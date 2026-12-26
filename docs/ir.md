@@ -1466,6 +1466,41 @@ bytes.
 **Decided (Claude, 2026-12-10, D24):** the binary form's layout above, built when caching or handing
 IR between processes is.
 
+## Layers
+
+A **layer** is a level above the IR: its functions hold every operation of the IR and some of the
+layer's own, over the IR's types and the layer's own. The array layer (`array.md`) is one. A layer is
+a type that implements `Layer` (`ir/…/layer.sysl`), and the builder (`LayerBuilder[L]`), the printer
+(`FuncPrinter[L]`), the parser (`BodyReader[L]`) and the IR's rules in the verifier (`ir_check[L]`)
+are written once, over `Layer`. The IR is the layer that adds nothing, so there is one copy of its
+text, its typing and its rules.
+
+**Decided (Claude, 2026-12-26, D2788):** the above, with these parts:
+
+- **What the layer says.** `of_op` and `ir_op` put an IR operation in and take it out, `of_ty` and
+  `ir_ty` a type; `ir_module` and `funcs` say where the module and the layer's functions are. Every
+  other member has a default and concerns only what the layer adds: `own_results`, `own_params` and
+  `own_yields` type an operation and its regions; `print_own` and `read_own` are an operation's text,
+  `own_ty_text` and `read_own_ty` a type's; `print_head`, `read_head` and `read_word` are a function's
+  head and the words after it; `symbols` are characters its text needs and the IR's lacks.
+- **What the skeleton keeps.** Blocks, block parameters, regions, labels, names, forward references,
+  locations, attributes, linkage, and where each error points.
+- **Its text** is the IR's with items `<kind> func` and `<kind> decl` (`array func @f…`), `kind` being
+  the layer's word. They share the `@` names of the module, and are printed after its functions. An
+  operation of the IR's reads and prints the same in either kind of function.
+- **An IR operation takes only the IR's types**, except the ones that hand a value on: `select`,
+  `freeze`, `loop`, `yield`, `break`, `continue`, `ret`, and a branch's arguments. A call's arguments
+  are held against its signature, which has only the IR's types.
+- **A type may name values** (`[f64; %n]`, D2790). A name in a function's head that no parameter has
+  becomes a parameter of its own, after the written ones, which the text does not list. The verifier
+  holds each named value to be defined wherever a value of the type is (D2793): before the operation
+  whose result has the type, or before the block whose parameter has it. A function's own parameters
+  may name each other, and its results name its parameters alone. `Level.ty_names` says what a type
+  names, and `Level.nameable` what may be named.
+- **A region of a layer's own operation is never what a `break` or `continue` names**; a `yield` ends it.
+- **A function's `sig` is the layer's own number** (D2791), for whatever its head says beyond its
+  parameters' types.
+
 ## The verifier
 
 The verifier checks, for a module:

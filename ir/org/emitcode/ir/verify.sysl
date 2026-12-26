@@ -494,10 +494,16 @@ private limb_runs(m: &Module, out: Buf[VerifyError], who: string, ts: []const Ty
 end limb_runs
 
 
-// The function, signature, type or slot `op` names that does not exist, said, or "".
-private ir_refers(c: *Checker[IrLevel], i: InstId) -> string
-    val op = c.f.inst_at(i).op
+// The function, signature, type or slot that operation `i`, one of the IR's in a function of layer `L`,
+// names and that does not exist, said, or "": a layer's `Level.refers` for such an operation.
+ir_refers[L: Layer](c: *Checker[L], i: InstId) -> string
+    val m = L.ir_module(c.env)
 
+    L.ir_op(c.f.inst_at(i).op) match
+        Some(op) -> refers_to(m, c.f, op)
+        None -> ""
+
+private refers_to[L: Layer](m: &Module, f: &Func[L], op: Op) -> string
     val t = op match
         OpExt(_, to) -> Some(to)
         OpTrunc(_, to) -> Some(to)
@@ -514,48 +520,87 @@ private ir_refers(c: *Checker[IrLevel], i: InstId) -> string
         OpVaArg(to) -> Some(to)
         _ -> None
 
-    if t is Some(to) && to.ix() >= c.env.types.len() then return s"names type ${u32(to)}, which does not exist"
+    if t is Some(to) && to.ix() >= m.types.len() then return s"names type ${u32(to)}, which does not exist"
 
     op match
-        OpCall(g) -> if g.ix() >= c.env.funcs.len() then s"calls function ${u32(g)}, which does not exist" else ""
-        OpTailCall(g) -> if g.ix() >= c.env.funcs.len() then s"calls function ${u32(g)}, which does not exist" else ""
-        OpCallIndirect(s) -> if s.ix() >= c.env.sigs.len() then s"names signature ${u32(s)}, which does not exist" else ""
-        OpAddr(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
-        OpSlotEnd(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
-        OpVaArgInto(l) -> if l.ix() >= c.env.layouts.len() then s"names layout ${u32(l)}, which does not exist" else ""
-        OpVecShuffle(k) -> if k.ix() >= c.env.consts.len() then s"names constant ${u32(k)}, which does not exist" else ""
+        OpCall(g) -> if g.ix() >= m.funcs.len() then s"calls function ${u32(g)}, which does not exist" else ""
+        OpTailCall(g) -> if g.ix() >= m.funcs.len() then s"calls function ${u32(g)}, which does not exist" else ""
+        OpCallIndirect(s) -> if s.ix() >= m.sigs.len() then s"names signature ${u32(s)}, which does not exist" else ""
+        OpAddr(s) -> if s.ix() >= f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+        OpSlotEnd(s) -> if s.ix() >= f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+        OpVaArgInto(l) -> if l.ix() >= m.layouts.len() then s"names layout ${u32(l)}, which does not exist" else ""
+        OpVecShuffle(k) -> if k.ix() >= m.consts.len() then s"names constant ${u32(k)}, which does not exist" else ""
         _ -> ""
-end ir_refers
+end refers_to
 
-// The IR's rules for operation `i` of block `b` (`Level.check`): its operands' types, its results'
-// types, then what only some operations owe.
-private ir_check(c: *Checker[IrLevel], b: BlockId, i: InstId)
+// The IR's rules for operation `i` of block `b`, one of the IR's in a function of layer `L`: its operands'
+// types, its results' types, then what only some operations owe. A layer's `Level.check` calls it for such
+// an operation; it says nothing of one of the layer's own.
+ir_check[L: Layer](c: *Checker[L], b: BlockId, i: InstId)
     val n = c.f.inst_at(i)
+
+    L.ir_op(n.op) match
+        Some(op) -> check_op(c, b, i, n, op)
+        None -> ()
+
+private check_op[L: Layer](c: *Checker[L], b: BlockId, i: InstId, n: Inst[L], op: Op)
+    val m = L.ir_module(c.env)
     val a = c.f.args(i)
     val ts = c.types_of(a)
-    val rule = Rules(c.env).rule(n.op, ts.view())
+    val rule = L.ir_tys(ts.view()) match
+        Some(irs) -> Rules(m).rule(op, irs)
+        None -> passed_on(c, m, op, ts.view())
 
     if rule != "" then c.fail(i, rule)
 
-    if desc(n.op).results != RrOwn
-        val rs = result_types(c.env, n.op, ts.view())
+    if desc(op).results != RrOwn
+        val rs = ir_results[L](m, op, ts.view())
 
-        c.agree(i, "gives", "result", c.results_of(i).view(), rs.view(), s"`${op_word(n.op)}`", false)
+        c.agree(i, "gives", "result", c.results_of(i).view(), rs.view(), s"`${op_word(op)}`", false)
 
-    specific(c, b, i, a, ts.view())
+    specific(c, m, b, i, n, op, a, ts.view())
+end check_op
+
+// The operand rule of `op`, one of the IR's, where some operand is of the layer's own type: only an
+// operation that hands its operands on and reads nothing in them takes such a one.
+private passed_on[L: Layer](c: *Checker[L], m: &Module, op: Op, ts: []const L::Ty) -> string
+    val bit = L.of_ty(m.bool_type())
+
+    op match
+        // What they are is held against the signature, the results or the entry they go to.
+        OpCall(_) -> ""
+        OpTailCall(_) -> ""
+        OpRet -> ""
+        OpYield -> ""
+        OpBreak(_) -> ""
+        OpContinue(_) -> ""
+        OpLoop -> ""
+        OpFreeze -> ""
+        OpSelect ->
+            if ts[2] != ts[1] then s"operand 2 is ${c.ty(ts[2])}, not ${c.ty(ts[1])}"
+            else if ts[0] != bit then s"operand 0 is ${c.ty(ts[0])}, not ${c.ty(bit)}"
+            else ""
+        OpCallIndirect(_) -> if L.ir_ty(ts[0]) is None then not_ir(c, ts, 0) else Rules(m).need_scalar_ptr([L.ir_ty(ts[0]).unwrap()], 0)
+        _ ->
+            for k in 0..<ts.len
+                if L.ir_ty(ts[k]) is None then return not_ir(c, ts, k)
+
+            ""
+end passed_on
+
+private not_ir[L: Layer](c: *Checker[L], ts: []const L::Ty, k: usize) -> string =
+    s"operand ${k} is ${c.ty(ts[k])}, not one of the IR's types"
 
 // What only some operations owe: calls their signatures, branches their targets, structured
 // operations their regions, region terminators their regions, memory operations their alignment.
-private specific(c: *Checker[IrLevel], b: BlockId, i: InstId, a: []const ValueId, ts: []const TypeId)
-    val n = c.f.inst_at(i)
-
-    n.op match
-        OpCall(callee) -> call(c, i, callee, ts, false)
-        OpTailCall(callee) -> call(c, i, callee, ts, true)
+private specific[L: Layer](c: *Checker[L], m: &Module, b: BlockId, i: InstId, n: Inst[L], op: Op, a: []const ValueId, ts: []const L::Ty)
+    op match
+        OpCall(callee) -> call(c, m, i, callee, ts, false)
+        OpTailCall(callee) -> call(c, m, i, callee, ts, true)
         OpCallIndirect(s) ->
             // The arguments a signature lists after its `...` are checked as its parameters are.
-            if ts.len > 0 then c.agree(i, "passes", "argument", ts[1..<ts.len], c.env.sig_at(s).params.view(),
-                s"`${sig_text(c.env, s)}`", c.env.sig_at(s).variadic)
+            if ts.len > 0 then c.agree(i, "passes", "argument", ts[1..<ts.len], of_types[L](m.sig_at(s).params).view(),
+                s"`${sig_text(m, s)}`", m.sig_at(s).variadic)
         OpIf ->
             if n.nresults > 0 && n.nregions == 1 then c.fail(i, "has results but no `else`")
 
@@ -574,16 +619,18 @@ private specific(c: *Checker[IrLevel], b: BlockId, i: InstId, a: []const ValueId
             for k in 1..<a.len
                 if !(c.f.value_at(a[k]).def is DConst(_)) then c.fail(i, s"case ${k} is not a constant")
         OpBrLabel -> if n.succ_len == 0 then c.fail(i, "has no label to go to")
-        OpRet -> c.agree(i, "returns", "value", ts, c.env.sig_at(c.f.sig).results.view(), "the signature", false)
+        OpRet -> c.agree(i, "returns", "value", ts, L.returns(c.env, c.f).view(), "the signature", false)
         OpYield ->
-            c.f.region_at(c.f.block_at(b).region).parent match
-                Some(p) -> c.agree(i, "yields", "value", ts, c.results_of(p).view(), s"the `${op_word(c.f.inst_at(p).op)}`", false)
+            val r = c.f.block_at(b).region
+
+            c.f.region_at(r).parent match
+                Some(p) -> c.agree(i, "yields", "value", ts, yielded(c, p, r).view(), s"the `${L.word(c.f.inst_at(p).op)}`", false)
                 None -> c.fail(i, "is outside any region")
         OpBreak(t) ->
             if target_of(c, b, i, t, false)
                 val p = c.f.region_at(t).parent.unwrap()
 
-                c.agree(i, "passes", "value", ts, c.results_of(p).view(), s"the `${op_word(c.f.inst_at(p).op)}`", false)
+                c.agree(i, "passes", "value", ts, c.results_of(p).view(), s"the `${L.word(c.f.inst_at(p).op)}`", false)
         OpContinue(t) ->
             if target_of(c, b, i, t, true)
                 c.agree(i, "passes", "value", ts, c.params_of(c.f.region_at(t).entry()).view(), "the loop's entry", false)
@@ -593,36 +640,79 @@ private specific(c: *Checker[IrLevel], b: BlockId, i: InstId, a: []const ValueId
         OpCopy(align, _) -> aligned(c, i, align)
         OpFill(align) -> aligned(c, i, align)
         OpLoadAtomic(t, _, align, _) -> atomic_aligned(c, i, align, t, 1)
-        OpStoreAtomic(_, align, _) -> if ts.len > 0 then atomic_aligned(c, i, align, ts[0], 1)
-        OpRmw(_, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 1)
-        OpCmpxchg(_, _, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 1)
+        OpStoreAtomic(_, align, _) -> moved_aligned(c, i, align, ts, 0, 1)
+        OpRmw(_, _, align, _) -> moved_aligned(c, i, align, ts, 1, 1)
+        OpCmpxchg(_, _, _, align, _) -> moved_aligned(c, i, align, ts, 1, 1)
         OpLoadAtomicPair(t, _, align, _) -> atomic_aligned(c, i, align, t, 2)
-        OpStoreAtomicPair(_, align, _) -> if ts.len > 0 then atomic_aligned(c, i, align, ts[0], 2)
-        OpCmpxchgPair(_, _, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 2)
+        OpStoreAtomicPair(_, align, _) -> moved_aligned(c, i, align, ts, 0, 2)
+        OpCmpxchgPair(_, _, _, align, _) -> moved_aligned(c, i, align, ts, 1, 2)
         // Only a variadic function has arguments after its parameters to start a list over; a list
         // started elsewhere may still be read anywhere it is passed (a `vprintf`).
-        OpVaStart -> if !c.env.sig_at(c.f.sig).variadic then c.fail(i, "is in a function that is not variadic")
+        OpVaStart -> if !L.is_variadic(c.env, c.f) then c.fail(i, "is in a function that is not variadic")
         OpVaArg(t) ->
-            val bad = memory_form(c.env, t)
+            val bad = memory_form(m, t)
 
             if bad != "" then c.fail(i, bad)
         _ -> ()
 end specific
 
-private aligned(c: *Checker[IrLevel], i: InstId, a: u32)
+// The types a `yield` in region `r` of operation `p` hands back: `p`'s results for one of the IR's, and what
+// the layer says for one of its own.
+private yielded[L: Layer](c: *Checker[L], p: InstId, r: RegionId) -> Buf[L::Ty]
+    val n = c.f.inst_at(p)
+    val rs = c.results_of(p)
+
+    if L.ir_op(n.op) is Some(_) then return rs
+
+    val vs = c.f.args(p)
+
+    L.own_yields(c.env, c.f, n.op, u32(r) - n.first_region, vs, c.types_of(vs).view(), rs.view())
+
+// Holds the results of operation `i`, one of the layer's own, against `Layer.own_results`, and its regions'
+// parameters against `Layer.own_params`. A layer's `Level.check` calls it once it has found nothing wrong
+// with the operands.
+own_check[L: Layer](c: *Checker[L], i: InstId)
+    val n = c.f.inst_at(i)
+    val vs = c.f.args(i)
+    val ts = c.types_of(vs)
+    val rs = c.results_of(i)
+
+    c.agree(i, "gives", "result", rs.view(), L.own_results(c.env, c.f, n.op, vs, ts.view()).view(), s"`${L.word(n.op)}`", false)
+
+    for k in 0..<n.nregions
+        val r = c.f.region_at(n.region(k))
+
+        if r.blocks.is_empty() then continue
+
+        c.agree(i, "passes", "value", L.own_params(c.env, c.f, n.op, k, vs, ts.view(), rs.view()).view(), c.params_of(r.entry()).view(),
+            c.region_name(n.region(k)), false)
+end own_check
+
+private aligned[L: Layer](c: *Checker[L], i: InstId, a: u32)
     if !is_power_of_two(a) then c.fail(i, s"alignment ${a} is not a power of two")
+
+// The same for an access that moves operand `k`; one that is missing or of the layer's own type is refused
+// by the operand rule.
+private moved_aligned[L: Layer](c: *Checker[L], i: InstId, a: u32, ts: []const L::Ty, k: usize, parts: u64)
+    if k >= ts.len then return
+
+    L.ir_ty(ts[k]) match
+        Some(t) -> atomic_aligned(c, i, a, t, parts)
+        None -> ()
 
 // An atomic access's alignment, `a`, is a power of two and at least the bytes it moves: `parts`
 // values of type `t` (`docs/ir.md § Atomics and the memory model`).
-private atomic_aligned(c: *Checker[IrLevel], i: InstId, a: u32, t: TypeId, parts: u64)
+private atomic_aligned[L: Layer](c: *Checker[L], i: InstId, a: u32, t: TypeId, parts: u64)
+    val m = L.ir_module(c.env)
+
     if !is_power_of_two(a)
         c.fail(i, s"alignment ${a} is not a power of two")
         return
 
-    val bytes = parts * atomic_bytes(c.env, t)
+    val bytes = parts * atomic_bytes(m, t)
 
     // A type no atomic access has is refused once, by the operand rule.
-    if atomic_type(c.env, t) && u64(a) < bytes then c.fail(i, s"alignment ${a} is below the ${bytes} bytes it moves")
+    if atomic_type(m, t) && u64(a) < bytes then c.fail(i, s"alignment ${a} is below the ${bytes} bytes it moves")
 
 // The bytes an access of scalar type `t` moves, or 0 for a vector.
 atomic_bytes(m: &Module, t: TypeId) -> u64 = m.type_at(t) match
@@ -640,7 +730,7 @@ atomic_type(m: &Module, t: TypeId) -> bool = m.type_at(t) match
     _ -> false
 
 // An `if`'s or `block`'s regions' entries take no parameters.
-private no_entry_params(c: *Checker[IrLevel], i: InstId)
+private no_entry_params[L: Layer](c: *Checker[L], i: InstId)
     val n = c.f.inst_at(i)
 
     for k in 0..<n.nregions
@@ -650,24 +740,28 @@ private no_entry_params(c: *Checker[IrLevel], i: InstId)
             c.fail(i, s"the entry of ${c.region_name(n.region(k))} takes parameters")
 
 // A call's arguments against its callee's signature; a tail call's callee also returns the caller's results.
-private call(c: *Checker[IrLevel], i: InstId, callee: FuncId, ts: []const TypeId, tail: bool)
-    val g = c.env.func_at(callee)
-    val s = c.env.sig_at(g.sig)
+private call[L: Layer](c: *Checker[L], m: &Module, i: InstId, callee: FuncId, ts: []const L::Ty, tail: bool)
+    val g = m.func_at(callee)
+    val s = m.sig_at(g.sig)
 
-    c.agree(i, "passes", "argument", ts, s.params.view(), s"`@${g.name}`", s.variadic)
+    c.agree(i, "passes", "argument", ts, of_types[L](s.params).view(), s"`@${g.name}`", s.variadic)
 
-    if tail && s.results != c.env.sig_at(c.f.sig).results
-        c.fail(i, s"`@${g.name}` returns ${results_list(c.env, s.results)} and the caller ${results_list(c.env, c.env.sig_at(c.f.sig).results)}")
+    if !tail then return
+
+    val gives = of_types[L](s.results)
+    val wants = L.returns(c.env, c.f)
+
+    if gives != wants then c.fail(i, s"`@${g.name}` returns ${results_list(c, gives)} and the caller ${results_list(c, wants)}")
 
 // A branch has `count` targets; the skeleton checked each one (`Checker.target`).
-private branch(c: *Checker[IrLevel], i: InstId, count: u32)
+private branch[L: Layer](c: *Checker[L], i: InstId, count: u32)
     val n = c.f.inst_at(i)
 
     if n.succ_len != count then c.fail(i, s"has ${count_of(usize(n.succ_len), "target")}, not ${count}")
 
 // Whether `t`, the region a `break` (or `continue`) names, encloses it and is a `loop` or `block`'s
 // (a `loop`'s for `continue`); says why not.
-private target_of(c: *Checker[IrLevel], b: BlockId, i: InstId, t: RegionId, is_continue: bool) -> bool
+private target_of[L: Layer](c: *Checker[L], b: BlockId, i: InstId, t: RegionId, is_continue: bool) -> bool
     val word = if is_continue then "continue" else "break"
 
     if t.ix() >= c.f.regions.len() || !c.encloses(t, b)
@@ -681,11 +775,11 @@ private target_of(c: *Checker[IrLevel], b: BlockId, i: InstId, t: RegionId, is_c
             c.fail(i, s"names the function's body; `${word}` ${wants}")
             return false
 
-    val k = desc(op).regions
+    val k = L.desc(op).regions
     val ok = if is_continue then continues(k) else breaks_out(k)
 
     if !ok
-        val w = op_word(op)
+        val w = L.word(op)
 
         c.fail(i, s"names ${c.region_name(t)}, which belongs to ${article(w)} `${w}`; `${word}` ${wants}")
 
@@ -913,7 +1007,7 @@ private struct Rules
 end Rules
 
 // `` `t, u` `` for a list of types, `nothing` for none.
-private results_list(m: &Module, ts: Buf[TypeId]) -> string
+private results_list[L: Layer](c: *Checker[L], ts: Buf[L::Ty]) -> string
     if ts.is_empty() then return "nothing"
 
     var b = str_builder()
@@ -921,7 +1015,7 @@ private results_list(m: &Module, ts: Buf[TypeId]) -> string
     for k in 0..<ts.len()
         if k > 0 then b.push(", ")
 
-        b.push(type_text(m, ts[k]))
+        b.push(L.ty_in(c.env, c.f, ts[k]))
 
     s"`${b.finish()}`"
 
@@ -935,5 +1029,6 @@ impl Level for IrLevel
     desc(op: Op) -> OpDesc[ResultRule] = desc(op)
     word(op: Op) -> string = op_word(op)
     ty_text(env: &Module, t: TypeId) -> string = type_text(env, t)
+    override returns(env: &Module, f: &Function) -> Buf[TypeId] = env.sig_at(f.sig).results
     refers(c: *Checker[IrLevel], i: InstId) -> string = ir_refers(c, i)
     check(c: *Checker[IrLevel], b: BlockId, i: InstId) = ir_check(c, b, i)

@@ -14,36 +14,85 @@ shaped(m: &Module, t: TypeId, elem: TypeId) -> TypeId = m.type_at(t) match
 
 // The result types of `op` over operands of types `args`, which number at least `desc(op).operands`.
 // A structured operation's results are its own, written with it, so it has none here.
-result_types(m: &Module, op: Op, args: []const TypeId) -> Buf[TypeId]
-    var rs: Buf[TypeId] = buf()
+result_types(m: &Module, op: Op, args: []const TypeId) -> Buf[TypeId] = ir_results[IrLevel](m, op, args)
+
+// The same for the IR's operation `op` in a function of layer `L`, whose operands may be of the layer's
+// own types: a `select`'s result is its arms' type, whatever it is. A rule that reads an operand's type as
+// the IR's takes one of the layer's own for a scalar; the verifier refuses the operand.
+ir_results[L: Layer](m: &Module, op: Op, args: []const L::Ty) -> Buf[L::Ty]
+    var rs: Buf[L::Ty] = buf()
 
     desc(op).results match
         RrNone -> ()
         RrFirst -> rs.push(args[0])
         RrFlagged ->
             rs.push(args[0])
-            rs.push(shaped(m, args[0], m.bool_type()))
-        RrPredicate -> rs.push(shaped(m, args[0], m.bool_type()))
+            rs.push(in_shape[L](m, args[0], m.bool_type()))
+        RrPredicate -> rs.push(in_shape[L](m, args[0], m.bool_type()))
         RrSecond -> rs.push(args[1])
         RrExchanged ->
             rs.push(args[1])
-            rs.push(m.bool_type())
+            rs.push(L.of_ty(m.bool_type()))
         RrExchangedPair ->
             rs.push(args[1])
             rs.push(args[1])
-            rs.push(m.bool_type())
-        RrTo(to) -> rs.push(to)
+            rs.push(L.of_ty(m.bool_type()))
+        RrTo(to) -> rs.push(L.of_ty(to))
         RrPair(to) ->
-            rs.push(to)
-            rs.push(to)
-        RrAddress -> rs.push(shaped(m, args[0], m.int(m.ptr_bits)))
-        RrPtr -> rs.push(m.ptr())
-        RrI32 -> rs.push(m.int(32))
-        RrLane -> rs.push(m.lanes(args[0]).1)
-        RrShuffled(mask) -> rs.push(m.ty(TVec(m.lanes(const_type(m.const_at(mask))).0, m.lanes(args[0]).1)))
-        RrCallee(callee) -> rs.extend(m.sig_at(m.func_at(callee).sig).results.view())
-        RrSig(s) -> rs.extend(m.sig_at(s).results.view())
+            rs.push(L.of_ty(to))
+            rs.push(L.of_ty(to))
+        RrAddress -> rs.push(in_shape[L](m, args[0], m.int(m.ptr_bits)))
+        RrPtr -> rs.push(L.of_ty(m.ptr()))
+        RrI32 -> rs.push(L.of_ty(m.int(32)))
+        RrLane -> rs.push(lane_of[L](m, args[0]))
+        RrShuffled(mask) ->
+            val lanes = m.lanes(const_type(m.const_at(mask))).0
+
+            rs.push(L.ir_ty(args[0]) match
+                Some(t) -> L.of_ty(m.ty(TVec(lanes, m.lanes(t).1)))
+                None -> args[0])
+        RrCallee(callee) -> push_types[L](rs, m.sig_at(m.func_at(callee).sig).results)
+        RrSig(s) -> push_types[L](rs, m.sig_at(s).results)
         RrOwn -> ()
 
     rs
-end result_types
+end ir_results
+
+private in_shape[L: Layer](m: &Module, t: L::Ty, elem: TypeId) -> L::Ty = L.ir_ty(t) match
+    Some(x) -> L.of_ty(shaped(m, x, elem))
+    None -> L.of_ty(elem)
+
+private lane_of[L: Layer](m: &Module, t: L::Ty) -> L::Ty = L.ir_ty(t) match
+    Some(x) -> L.of_ty(m.lanes(x).1)
+    None -> t
+
+private push_types[L: Layer](rs: Buf[L::Ty], ts: Buf[TypeId])
+    for t in ts
+        rs.push(L.of_ty(t))
+
+// The IR types `ts` as types of layer `L`.
+of_types[L: Layer](ts: Buf[TypeId]) -> Buf[L::Ty]
+    var rs: Buf[L::Ty] = buf()
+
+    push_types[L](rs, ts)
+    rs
+
+// The result types of operation `op` of layer `L` in `f`, over the operands `vals`, of types `args`: by the
+// IR's rule for one of its operations, and as the layer says for one of its own. How many there are does
+// not depend on the operands' types.
+layer_results[L: Layer](env: L::Env, f: &Func[L], op: L::Op, vals: []const ValueId, args: []const L::Ty) -> Buf[L::Ty] = L.ir_op(op) match
+    Some(o) -> ir_results[L](L.ir_module(env), o, args)
+    None -> L.own_results(env, f, op, vals, args)
+
+// The types of the parameters region `k` of `op` starts with, over operands `vals` of types `args` and
+// with results of types `results`: a `loop`'s are its operands' and the IR's other regions have none.
+layer_params[L: Layer](env: L::Env, f: &Func[L], op: L::Op, k: u32, vals: []const ValueId, args: []const L::Ty, results: []const L::Ty) -> Buf[L::Ty]
+    var ps: Buf[L::Ty] = buf()
+
+    L.ir_op(op) match
+        Some(OpLoop) -> ps.extend(args)
+        Some(_) -> ()
+        None -> ps = L.own_params(env, f, op, k, vals, args, results)
+
+    ps
+end layer_params

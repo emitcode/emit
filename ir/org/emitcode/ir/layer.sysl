@@ -1,0 +1,114 @@
+module org.emitcode.ir
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.{Diagnostic, Span}
+
+// A layer above the IR (`docs/ir.md § Layers`, D2788): a level that holds every operation and type of the
+// IR and adds its own, as the array layer does. Its functions are built (`LayerBuilder`), printed
+// (`print_layer`) and read back (`parse_layer`) by the code that does so for the IR, which is itself the
+// layer that adds nothing.
+//
+// The layer says how the IR's operations and types sit in its own, and speaks for its own alone: a member
+// named `own_…` is never asked about something of the IR's, so it repeats none of the IR's rules or text.
+// The rest is shared: a function's name, attributes, slots and inlined scopes, blocks and their
+// parameters, regions, labels, the names of values and their uses before their definitions, locations,
+// and errors with their places.
+//
+// The names of a function are the skeleton's, so an operation holds none: every value it uses is an operand
+// or a target's argument. A type may name values (`[f64; %n]`), which `renamed` finds.
+trait Layer: Level
+    // -- the IR within it ------------------------------------------------------------------------
+
+    // The IR's operation `op` as one of the layer's, and back: none for one of its own.
+    of_op(op: Op) -> Self::Op
+    ir_op(op: Self::Op) -> Option[Op]
+
+    // The IR's type `t` as one of the layer's, and back.
+    of_ty(t: TypeId) -> Self::Ty
+    ir_ty(t: Self::Ty) -> Option[TypeId]
+
+    // `ts` as IR types, or none where one is the layer's own.
+    ir_tys(ts: []const Self::Ty) -> Option[[]const TypeId]
+        var out: Buf[TypeId] = buf()
+
+        for t in ts
+            Self.ir_ty(t) match
+                Some(x) -> out.push(x)
+                None -> return None
+
+        Some(out.view())
+
+    // The module whose types, constants, functions and files the layer's functions name.
+    ir_module(env: Self::Env) -> &Module
+
+    // The layer's functions, in order. The parser adds each it reads. A function's `sig` is a number of the
+    // layer's own choosing: the IR's signature for the IR, a row of a table beside `env`'s functions for a
+    // layer that says more of a function than its parameters' types.
+    funcs(env: Self::Env) -> Buf[&Func[Self]]
+
+    // Whether `f` takes arguments after its parameters, which `va.start` begins.
+    is_variadic(env: Self::Env, f: &Func[Self]) -> bool = false
+
+    // -- typing its own operations ---------------------------------------------------------------
+
+    // The result types of the layer's operation `op` in `f`, over operands `vals`, of types `args`. How many
+    // there are follows from `op` and the number of operands alone: the parser asks before it knows every
+    // operand, when some of `vals` may name no value yet and some of `args` are wrong, and then again.
+    // `Func.constant_at` reads an operand that is a constant, and is safe to ask of any.
+    own_results(env: Self::Env, f: &Func[Self], op: Self::Op, vals: []const ValueId, args: []const Self::Ty) -> Buf[Self::Ty] = buf()
+
+    // The types of the parameters region `k` of the layer's operation `op` starts with, by the same rule.
+    own_params(env: Self::Env, f: &Func[Self], op: Self::Op, k: u32, vals: []const ValueId, args: []const Self::Ty,
+        results: []const Self::Ty) -> Buf[Self::Ty] = buf()
+
+    // The types of the values a `yield` in region `k` of the layer's operation `op` hands back.
+    own_yields(env: Self::Env, f: &Func[Self], op: Self::Op, k: u32, vals: []const ValueId, args: []const Self::Ty,
+        results: []const Self::Ty) -> Buf[Self::Ty] = buf()
+
+    // `t` with each value it names replaced by what `to` answers for it.
+    renamed(t: Self::Ty, to: &Fn(ValueId) -> ValueId) -> Self::Ty = t
+
+    // -- text ------------------------------------------------------------------------------------
+
+    // The word before `func` that says a function is the layer's: `array`. The IR's functions have none.
+    kind() -> string = ""
+
+    // The characters its text uses that the IR's does not, each a token by itself: `;+*`.
+    symbols() -> string = ""
+
+    // The layer's type `t`, as the function `p` prints writes it.
+    own_ty_text(p: *FuncPrinter[Self], t: Self::Ty) -> string = "?"
+
+    // Prints the layer's operation `i` whose line is `depth` deep: all that stands between `%r = ` and the
+    // location, its regions among it.
+    print_own(p: *FuncPrinter[Self], i: InstId, depth: u32) = p.push("?")
+
+    // Prints a function's head from its `(`: the parameters, and what else the layer says before the
+    // attributes every function may have.
+    print_head(p: *FuncPrinter[Self]) = p.params()
+
+    // One of the layer's own types, if the text has one here.
+    read_own_ty(b: *BodyReader[Self]) -> Result[Option[Self::Ty], Diagnostic] = Ok(None)
+
+    // The layer's operation whose word `w`, at `sp`, was just read, or none where `w` is not one of its
+    // words. It is asked before the IR is, so it may take a word of the IR's.
+    read_own(b: *BodyReader[Self], w: string, sp: Span) -> Result[Option[InstId], Diagnostic] = Ok(None)
+
+    // Reads what `print_head` prints. A word that may stand among the attributes is `read_word`'s.
+    read_head(b: *BodyReader[Self]) -> Result[unit, Diagnostic] = b.params()
+
+    // Reads the word the text is at, if it is one the layer says of a function, and says whether it was.
+    read_word(b: *BodyReader[Self]) -> Result[bool, Diagnostic] = Ok(false)
+end Layer
+
+// The IR is the layer that adds nothing.
+impl Layer for IrLevel
+    of_op(op: Op) -> Op = op
+    ir_op(op: Op) -> Option[Op] = Some(op)
+    of_ty(t: TypeId) -> TypeId = t
+    ir_ty(t: TypeId) -> Option[TypeId] = Some(t)
+    override ir_tys(ts: []const TypeId) -> Option[[]const TypeId] = Some(ts)
+    ir_module(env: &Module) -> &Module = env
+    funcs(env: &Module) -> Buf[&Function] = env.funcs
+    override is_variadic(env: &Module, f: &Function) -> bool = env.sig_at(f.sig).variadic
+    override print_head(p: *FuncPrinter[IrLevel]) = p.ir_head()

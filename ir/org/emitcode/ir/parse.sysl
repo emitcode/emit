@@ -13,6 +13,9 @@ import sh.sysl.parsing.{Diagnostic, Span, error, is_alpha, is_digit, is_hex_digi
 // printer's numbers and suffixes come out where they came from. A use may come before its definition
 // (a plain block may be printed before a block that dominates it); such operands, and the results
 // whose types follow from them, are settled once the whole function has been read.
+//
+// `TextReader` reads the module: its tokens, types, constants, signatures and items. `BodyReader[L]` reads
+// one function of layer `L` through it, the IR's among them.
 
 // -- tokens ---------------------------------------------------------------------------------------
 
@@ -24,7 +27,7 @@ private enum Tok derives Eq
     // A number as written: digits with an optional sign, fraction and exponent, or `0x` and hex digits.
     TkNum(text: string)
     TkStr(text: string)
-    // `( ) { } [ ] , : = < > #`, `->` or `...`.
+    // `( ) { } [ ] , : = < > #`, `->` or `...`, or a character a layer adds.
     TkPunct(text: string)
     TkEnd
 
@@ -45,7 +48,8 @@ private byte_at(text: []const u8, i: usize) -> u8 = if i < text.len then text[i]
 // A decimal number of two digits or more never starts with `0` (`docs/ir.md § Text form`).
 private val LEADING_ZERO = "a decimal number of more than one digit does not start with 0"
 
-private lex(text: string) -> Result[Buf[Token], Diagnostic]
+// `text` as tokens. Each character of `symbols` is a token too: a layer's own (`Layer.symbols`).
+private lex(text: string, symbols: string) -> Result[Buf[Token], Diagnostic]
     var s = scanner_of(text)
     var toks: Buf[Token] = buf()
     var first = true
@@ -119,7 +123,7 @@ private lex(text: string) -> Result[Buf[Token], Diagnostic]
         else if c == u8('.') && c1 == u8('.') && byte_at(s.src, start + 2) == u8('.')
             s.skip(3)
             tok = TkPunct("...")
-        else if "(){}[],:=<>#".bytes.contains(c)
+        else if "(){}[],:=<>#".bytes.contains(c) || symbols.bytes.contains(c)
             s.bump()
             tok = TkPunct(from_utf8_lossy(s.text_from(start)))
         else
@@ -293,13 +297,18 @@ private is_power_of_two(w: Buf[u64]) -> bool
 
 // A list of operands as read: where a name was not yet defined, its slot holds `UNSET` and `later`
 // says which name, by index in `ids`.
-private struct Vals
+struct OperandList
     ids: Buf[ValueId]
-    later: Buf[Later]
+    private later: Buf[Later]
 
-private vals() -> Vals = Vals(buf(), buf())
+// An empty list, which `BodyReader.operand`, `operands` and `bindings` add to.
+operand_list() -> OperandList = OperandList(buf(), buf())
 
 private val UNSET = ValueId(0xffffffff)
+
+// What a type holds for a value named before its definition: the `k`th such name is `UNMET - k`, until the
+// function's end says which value it is.
+private val UNMET: u32 = 0xfffffffe
 
 // A name used before its definition: an operand at pool index `at`, or a successor at index `at`.
 private struct Later
@@ -321,13 +330,31 @@ private struct Target
     known: bool
     name: string
     span: Span
-    args: Vals
+    args: OperandList
 
-// A region a `break` or `continue` may name: its holder's opcode and the label printed for it.
+// A region being read, which a `break` or `continue` may name: its holder's opcode, if it is the IR's, and
+// the label printed for it.
 private struct Scope
     region: RegionId
-    op: Op
+    op: Option[Op]
     label: string
+
+// An operation whose results' types (`infers`), or whose regions' parameters' types, wait for its operands'.
+private struct Pending
+    i: InstId
+    span: Span
+    infers: bool
+
+// The attributes a function of any layer may have, after its head.
+private struct Marks
+    linkage: Linkage = LkInternal
+    effects: Effects = EFF_ALL
+    file: u32 = NO_FILE
+    // Where `used` was written, if it was.
+    used: Option[Span] = None
+    // `inline.always` or `inline.never`, and where it was written.
+    inline: Inlining = InlDefault
+    inline_at: Option[Span] = None
 
 private struct Header
     params: Buf[TypeId]
@@ -335,19 +362,11 @@ private struct Header
     results: Buf[TypeId]
     variadic: bool
     cc: Conv
-    linkage: Linkage
-    effects: Effects
-    file: u32
     // Each parameter's attribute and each result's; an `sret` destination is the first parameter.
     attrs: Buf[PAttr] = buf()
     rattrs: Buf[PAttr] = buf()
     // How many of `params` an indirect call's signature lists after its `...`.
     extras: u32 = 0
-    // Where `used` was written, if it was.
-    used: Option[Span] = None
-    // `inline.always` or `inline.never`, and where it was written.
-    inline: Inlining = InlDefault
-    inline_at: Option[Span] = None
     // The parameters that are `noalias`, by index, ascending.
     noalias: Buf[u32] = buf()
     // Where the name of the function it is an alias of is, a token's index, and where `alias` was written.
@@ -362,7 +381,7 @@ private enum NameUse
     // It is the function hook `k` runs.
     NuHook(k: usize)
 
-private struct Parser
+private struct TextReader
     toks: Buf[Token]
     pos: usize
     m: &Module
@@ -371,21 +390,8 @@ private struct Parser
     ops: Map[string, Op]
     globals: Map[string, GlobalId]
     funcs: Map[string, FuncId]
-    // The function being read and what its body has named so far, by printed name.
-    f: &Function
-    cur: BlockId
-    values: Map[string, ValueId]
-    blocks: Map[string, BlockId]
-    labels: Map[string, bool]
-    slots: Map[string, SlotId]
-    // Whether each value's type is known yet.
-    settled: Buf[bool]
-    later_values: Buf[Later]
-    later_blocks: Buf[Later]
-    later_cases: Buf[LaterCase]
-    // Operations whose result types (or, for a `loop`, entry parameters' types) wait for operands.
-    pending: Buf[(InstId, Span)]
-    scopes: Buf[Scope]
+    // The functions of the layer being read, by index in `Layer.funcs`.
+    peers: Map[string, u32] = map()
     layouts: Map[string, LayoutId] = map()
     // The aliases and hooks whose symbol is read once every global and function is known: what each is,
     // and the index of the token naming it.
@@ -724,8 +730,8 @@ private struct Parser
     // `(params) [-> results]` and then attributes. A `func`'s parameters are named (`%p: T`), a
     // `decl`'s and an indirect call's are types; an indirect call has no attributes but `cc`, and it
     // alone may list arguments after its `...`, each as a parameter is written (`..., byval %L, i32`).
-    private header(*self, named: bool, attributes: bool) -> Result[Header, Diagnostic]
-        var h = Header(buf(), buf(), buf(), false, CvC, LkInternal, EFF_ALL, NO_FILE)
+    private header(*self, named: bool, attributes: bool, marks: *Marks) -> Result[Header, Diagnostic]
+        var h = Header(buf(), buf(), buf(), false, CvC)
 
         self.expect_punct("(")?
 
@@ -825,37 +831,59 @@ private struct Parser
                 self.pos += 1
             else if !attributes
                 break
-            else if w == "used"
-                h.used = Some(self.span())
-                self.pos += 1
             else if w == "alias"
                 h.alias = Some(self.alias_name()?)
-            else if w == "inline.always" || w == "inline.never"
-                val asked = if w == "inline.always" then InlAlways else InlNever
-
-                if h.inline != InlDefault && h.inline != asked then return Err(error(self.span(), "a function is not both `inline.always` and `inline.never`"))
-
-                h.inline = asked
-                h.inline_at = Some(self.span())
-                self.pos += 1
-            else if w == "effects"
-                self.pos += 1
-                h.effects = self.effects()?
-            else if w == "file"
-                self.pos += 1
-
-                self.tok() match
-                    TkStr(x) -> h.file = self.m.file(x)
-                    _ -> return Err(self.fail("a file name"))
-
-                self.pos += 1
-            else
-                self.linkage() match
-                    Some(l) -> h.linkage = l
-                    None -> break
+            else if !self.mark(marks)?
+                break
 
         Ok(h)
     end header
+
+    // One of the attributes a function of any layer may have, into `h`; whether one was here.
+    private mark(*self, h: *Marks) -> Result[bool, Diagnostic]
+        val w = self.word()
+
+        if w == "used"
+            h.used = Some(self.span())
+            self.pos += 1
+        else if w == "inline.always" || w == "inline.never"
+            val asked = if w == "inline.always" then InlAlways else InlNever
+
+            if h.inline != InlDefault && h.inline != asked then return Err(error(self.span(), "a function is not both `inline.always` and `inline.never`"))
+
+            h.inline = asked
+            h.inline_at = Some(self.span())
+            self.pos += 1
+        else if w == "effects"
+            self.pos += 1
+            h.effects = self.effects()?
+        else if w == "file"
+            self.pos += 1
+
+            self.tok() match
+                TkStr(x) -> h.file = self.m.file(x)
+                _ -> return Err(self.fail("a file name"))
+
+            self.pos += 1
+        else
+            self.linkage() match
+                Some(l) -> h.linkage = l
+                None -> return Ok(false)
+
+        Ok(true)
+    end mark
+
+    // Refuses what only a function with a body may say, of one that has none.
+    private no_body(self, h: Marks) -> Result[unit, Diagnostic]
+        h.used match
+            Some(at) -> return Err(error(at, "a `decl` is defined elsewhere, so only its definition can be `used`"))
+            None -> ()
+
+        h.inline_at match
+            Some(at) -> return Err(error(at, s"a `decl` has no body to inline, so it is not `${inlining_name(h.inline)}`"))
+            None -> ()
+
+        Ok(())
 
     // `alias @name`, at its word: the index of the name's token, which is read when every symbol is known,
     // and where the word is.
@@ -1062,29 +1090,11 @@ private struct Parser
             self.expect_punct(",")?
     end effects
 
-    // `-> T`, `-> (T, U)`, or nothing.
-    private results(*self) -> Result[Buf[TypeId], Diagnostic]
-        var ts: Buf[TypeId] = buf()
-
-        if !self.accept_punct("->") then return Ok(ts)
-
-        if !self.accept_punct("(")
-            ts.push(self.ty()?)
-
-            return Ok(ts)
-
-        loop
-            ts.push(self.ty()?)
-
-            if self.accept_punct(")") then return Ok(ts)
-
-            self.expect_punct(",")?
-
     // -- the module ------------------------------------------------------------------------------
 
     // Defines `@name`, which no global or function has yet.
     private claim(self, name: string, sp: Span) -> Result[unit, Diagnostic]
-        if self.globals.get(name) is Some(_) || self.funcs.get(name) is Some(_)
+        if self.globals.get(name) is Some(_) || self.funcs.get(name) is Some(_) || self.peers.get(name) is Some(_)
             return Err(error(sp, s"`@${name}` is defined twice"))
 
         Ok(())
@@ -1264,31 +1274,23 @@ private struct Parser
 
         self.claim(name, sp)?
 
-        val h = self.header(defined, true)?
+        var marks = Marks()
+        val h = self.header(defined, true, &marks)?
 
-        h.used match
-            Some(at) -> if !defined then return Err(error(at, "a `decl` is defined elsewhere, so only its definition can be `used`"))
-            None -> ()
-
-        h.inline_at match
-            Some(at) -> if !defined then return Err(error(at, s"a `decl` has no body to inline, so it is not `${inlining_name(h.inline)}`"))
-            None -> ()
+        if !defined then self.no_body(marks)?
 
         h.alias match
             Some((_, at)) -> if defined then return Err(error(at, "an `alias` is a name for another function, so it is a `decl`"))
             None -> ()
 
-        val id = self.m.func(name, self.sig_of(h), h.linkage)
+        val id = self.m.func(name, self.sig_of(h), marks.linkage)
         val f = self.m.func_at(id)
 
         h.alias match
             Some((at, _)) -> self.later_names.push((NuFunc(id), at))
             None -> ()
 
-        f.effects = h.effects
-        f.file = h.file
-        f.used = h.used.is_some()
-        f.inline = h.inline
+        give_marks(f, marks)
         f.noalias = h.noalias
         self.funcs.put(name, id)
 
@@ -1302,7 +1304,49 @@ private struct Parser
         Ok((id, h.names, body))
     end function
 
-    whole(*self) -> Result[unit, Diagnostic]
+    // A function of layer `L`, from the `func` or `decl` after its kind: its head is read, and a `func`'s body
+    // is skipped. What is left to read it with, and where its body starts, or none for a `decl`.
+    private layer_function[L: Layer](*self, env: L::Env) -> Result[Option[(BodyReader[L], usize)], Diagnostic]
+        val defined = self.word() == "func"
+
+        if !defined && self.word() != "decl" then return Err(self.fail("`func` or `decl`"))
+
+        self.pos += 1
+
+        val (name, sp) = self.name(u8('@'), "the function's name")?
+
+        self.claim(name, sp)?
+
+        val f = new_func[L](name, SigId(0), LkInternal, [])
+        var b = body_reader[L](self, env, f)
+        var marks = Marks()
+
+        L.read_head(&b)?
+        b.name_types()?
+
+        loop
+            if L.read_word(&b)? then continue
+
+            if !self.mark(&marks)? then break
+
+        if !defined then self.no_body(marks)?
+
+        give_marks(f, marks)
+        self.peers.put(name, u32(L.funcs(env).len()))
+        L.funcs(env).push(f)
+
+        if !defined then return Ok(None)
+
+        val at = self.pos
+
+        if self.punct() != "{" then return Err(self.fail("`{`"))
+
+        self.skip_body()?
+        Ok(Some((b, at)))
+    end layer_function
+
+    // The whole text, whose functions of layer `L` go beside `env` and the rest into its module.
+    whole[L: Layer](*self, env: L::Env) -> Result[unit, Diagnostic]
         self.expect_word("emit")?
 
         val vsp = self.span()
@@ -1312,9 +1356,21 @@ private struct Parser
 
         var inits: Buf[(GlobalId, usize)] = buf()
         var bodies: Buf[(FuncId, Buf[(string, Span)], usize)] = buf()
+        var layer_bodies: Buf[(BodyReader[L], usize)] = buf()
+        val kind = L.kind()
 
         while self.tok() != TkEnd
             val w = self.word()
+
+            if kind != "" && w == kind
+                self.own_line()?
+                self.pos += 1
+
+                self.layer_function[L](env)? match
+                    Some(x) -> layer_bodies.push(x)
+                    None -> ()
+
+                continue
 
             if w == "layout" || w == "global" || w == "decl" || w == "func" || w == "init" || w == "fini" then self.own_line()?
 
@@ -1331,7 +1387,9 @@ private struct Parser
             else if self.accept_word("fini")
                 self.hook(HkFini)?
             else
-                return Err(self.fail("`layout`, `global`, `init`, `fini`, `decl` or `func`"))
+                val last = if kind == "" then "`decl` or `func`" else s"`decl`, `func` or `${kind}`"
+
+                return Err(self.fail(s"`layout`, `global`, `init`, `fini`, ${last}"))
 
         self.named_later()?
 
@@ -1358,11 +1416,203 @@ private struct Parser
             self.m.globals[g.ix()] = x
 
         for (id, names, at) in bodies
+            var b = body_reader[IrLevel](self, self.m, self.m.func_at(id))
+
+            for k in 0..<names.len()
+                val (n, nsp) = names[k]
+
+                b.define(n, nsp, b.f.param(u32(k)))?
+
             self.pos = at
-            self.body(id, names)?
+            b.body()?
+
+        for (r, at) in layer_bodies
+            var b = r
+
+            self.pos = at
+            b.body()?
 
         Ok(())
     end whole
+end TextReader
+
+// Gives `f` the attributes `h`.
+private give_marks[L: Layer](f: &Func[L], h: Marks)
+    f.linkage = h.linkage
+    f.effects = h.effects
+    f.file = h.file
+    f.used = h.used.is_some()
+    f.inline = h.inline
+
+// Reads one function of layer `L`, whose text a layer reads its own part of through the pieces below. Each
+// piece reads from the token the text is at and stops after its own last one.
+struct BodyReader[L: Layer]
+    private r: *TextReader
+    env: L::Env
+    // The function being read and what its body has named so far, by printed name.
+    f: &Func[L]
+    private cur: BlockId
+    private values: Map[string, ValueId]
+    private blocks: Map[string, BlockId]
+    private labels: Map[string, bool]
+    private slots: Map[string, SlotId]
+    // Whether each value's type is known yet.
+    private settled: Buf[bool]
+    private later_values: Buf[Later]
+    private later_blocks: Buf[Later]
+    private later_cases: Buf[LaterCase]
+    // The names its types use that no value had yet, each once: see `UNMET`.
+    private later_types: Buf[Later]
+    private pending: Buf[Pending]
+    private scopes: Buf[Scope]
+
+    // The module the function's types, constants and files are in.
+    m -> &Module = L.ir_module(self.env)
+
+    // -- tokens ----------------------------------------------------------------------------------
+
+    private tok(self) -> Tok = self.r.tok()
+
+    // Where the current token is.
+    span(self) -> Span = self.r.span()
+
+    // The current token's text if it is a word (`map`, `add.wrap`, `f64`), else "".
+    word(self) -> string = self.r.word()
+
+    // The current token's text if it is punctuation, one of `Layer.symbols` included, else "".
+    punct(self) -> string = self.r.punct()
+
+    // The sigil of the name the text is at (`%`, `^`, `@`, `$` or `'`), else 0.
+    sigil(self) -> u8 = self.r.sigil()
+
+    // Whether the current token continues the line before it.
+    same_line(self) -> bool = self.r.same_line()
+
+    // The error that `want` was expected where the text is.
+    fail(self, want: string) -> Diagnostic = self.r.fail(want)
+
+    // Takes punctuation `p` or word `w`: if it is here, or as an error if it is not.
+    accept_punct(*self, p: string) -> bool = self.r.accept_punct(p)
+    expect_punct(*self, p: string) -> Result[unit, Diagnostic] = self.r.expect_punct(p)
+    accept_word(*self, w: string) -> bool = self.r.accept_word(w)
+    expect_word(*self, w: string) -> Result[unit, Diagnostic] = self.r.expect_word(w)
+
+    // A name with sigil `sg`, and where it is; `what` says what it names, in the error.
+    name(*self, sg: u8, what: string) -> Result[(string, Span), Diagnostic] = self.r.name(sg, what)
+
+    // A count or size written in decimal, of 64 bits and of 32.
+    number(*self, what: string) -> Result[u64, Diagnostic] = self.r.number(what)
+    small(*self, what: string) -> Result[u32, Diagnostic] = self.r.small(what)
+
+    // -- types -----------------------------------------------------------------------------------
+
+    // One of the IR's types.
+    ir_ty(*self) -> Result[TypeId, Diagnostic] = self.r.ty()
+
+    // A type: one of the layer's own, or the IR's.
+    ty(*self) -> Result[L::Ty, Diagnostic] = L.read_own_ty(self)? match
+        Some(t) -> Ok(t)
+        None -> Ok(L.of_ty(self.ir_ty()?))
+
+    // `%n`, a value a type names. One not defined yet is told by its name until the function's end.
+    ty_value(*self) -> Result[ValueId, Diagnostic]
+        val (n, sp) = self.name(u8('%'), "a value")?
+
+        self.values.get(n) match
+            Some(v) -> return Ok(v)
+            None -> ()
+
+        for k in 0..<self.later_types.len()
+            if self.later_types[k].name == n then return Ok(ValueId(UNMET - u32(k)))
+
+        self.later_types.push(Later(0, n, sp))
+        Ok(ValueId(UNMET - u32(self.later_types.len() - 1)))
+    end ty_value
+
+    // `-> T`, `-> (T, U)`, or nothing.
+    results(*self) -> Result[Buf[L::Ty], Diagnostic]
+        var ts: Buf[L::Ty] = buf()
+
+        if !self.accept_punct("->") then return Ok(ts)
+
+        if !self.accept_punct("(")
+            ts.push(self.ty()?)
+
+            return Ok(ts)
+
+        loop
+            ts.push(self.ty()?)
+
+            if self.accept_punct(")") then return Ok(ts)
+
+            self.expect_punct(",")?
+
+    // -- a function's head -----------------------------------------------------------------------
+
+    // `(%x: T, %p: ptr noalias)`, the function's parameters: what `FuncPrinter.params` prints.
+    params(*self) -> Result[unit, Diagnostic]
+        self.expect_punct("(")?
+
+        if self.accept_punct(")") then return Ok(())
+
+        loop
+            val (n, sp) = self.name(u8('%'), "a parameter")?
+
+            self.expect_punct(":")?
+
+            val t = self.ty()?
+            val v = self.param(n, sp, t)?
+
+            if self.accept_word("noalias") then self.f.noalias.push(u32(v))
+
+            if self.accept_punct(")") then return Ok(())
+
+            self.expect_punct(",")?
+    end params
+
+    // Gives the function one more parameter, `%name`, of type `ty`.
+    param(*self, name: string, sp: Span, ty: L::Ty) -> Result[ValueId, Diagnostic]
+        val v = self.f.add_param(ty)
+
+        self.grow()
+        self.define(name, sp, v)?
+        Ok(v)
+
+    // Gives the function a parameter of type `ty` for each name its parameters' types use and none of them
+    // has, in the order the text first uses them; how many there are. So `(%x: [f64; %n])` has `%n` too.
+    bind_names(*self, ty: L::Ty) -> Result[u32, Diagnostic]
+        var n: u32 = 0
+
+        for l in self.later_types
+            if self.values.get(l.name) is Some(_) then continue
+
+            self.param(l.name, l.span, ty)?
+            n += 1
+
+        Ok(n)
+
+    // The values the types name that no value had yet, now that every one is defined.
+    private name_types(*self) -> Result[unit, Diagnostic]
+        if self.later_types.is_empty() then return Ok(())
+
+        var found: Buf[ValueId] = buf()
+
+        for l in self.later_types
+            self.values.get(l.name) match
+                Some(v) -> found.push(v)
+                None -> return Err(error(l.span, s"no value is named `%${l.name}`"))
+
+        val to = (v: ValueId) -> if u32(v) <= UNMET && usize(UNMET - u32(v)) < found.len() then found[usize(UNMET - u32(v))] else v
+
+        for k in 0..<self.f.values.len()
+            var x = self.f.values[k]
+
+            x.ty = L.renamed(x.ty, to)
+            self.f.values[k] = x
+
+        self.later_types = buf()
+        Ok(())
+    end name_types
 
     // -- function bodies -------------------------------------------------------------------------
 
@@ -1370,7 +1620,11 @@ private struct Parser
     private grow(*self)
         self.settled.resize(self.f.values.len(), true)
 
-    private set_type(*self, v: ValueId, t: TypeId)
+    // Goes on past the current token.
+    private skip(*self)
+        self.r.pos += 1
+
+    private set_type(*self, v: ValueId, t: L::Ty)
         var x = self.f.values[v.ix()]
 
         x.ty = t
@@ -1379,8 +1633,8 @@ private struct Parser
 
     private is_settled(self, v: ValueId) -> bool = v != UNSET && self.settled[v.ix()]
 
-    private unsettled(self, vs: Vals) -> bool
-        for v in vs.ids
+    private unsettled(self, vs: []const ValueId) -> bool
+        for v in vs
             if !self.is_settled(v) then return true
 
         false
@@ -1393,30 +1647,13 @@ private struct Parser
         self.values.put(name, v)
         Ok(())
 
-    private body(*self, id: FuncId, names: Buf[(string, Span)]) -> Result[unit, Diagnostic]
-        self.f = self.m.func_at(id)
-        self.values = map()
-        self.blocks = map()
-        self.labels = map()
-        self.slots = map()
-        self.settled = buf()
-        self.later_values = buf()
-        self.later_blocks = buf()
-        self.later_cases = buf()
-        self.pending = buf()
-        self.scopes = buf()
-        self.grow()
-
-        for k in 0..<names.len()
-            val (n, sp) = names[k]
-
-            self.define(n, sp, self.f.param(u32(k)))?
-
+    // The function's body, from its `{`.
+    private body(*self) -> Result[unit, Diagnostic]
         self.expect_punct("{")?
 
         while self.word() == "slot"
-            self.own_line()?
-            self.pos += 1
+            self.r.own_line()?
+            self.skip()
 
             val (n, sp) = self.name(u8('$'), "the slot's name")?
 
@@ -1435,8 +1672,8 @@ private struct Parser
         // `inlined N = @f [#loc]`: scope N, numbered from 1 in order, is a body of `@f` inlined at the
         // location given, `nowhere` when none is (D877).
         while self.word() == "inlined"
-            self.own_line()?
-            self.pos += 1
+            self.r.own_line()?
+            self.skip()
 
             val nsp = self.span()
             val n = self.number("the scope's number")?
@@ -1454,7 +1691,8 @@ private struct Parser
             self.f.scopes.push(InlineScope(callee, at))
 
         self.region(self.f.body())?
-        self.resolve()
+        self.resolve()?
+        self.name_types()
     end body
 
     // The statements of region `r`, whose entry block exists, up to and past its `}`.
@@ -1466,7 +1704,7 @@ private struct Parser
 
             if self.tok() == TkEnd then return Err(self.fail("`}`"))
 
-            self.own_line()?
+            self.r.own_line()?
 
             if self.sigil() == u8('^')
                 self.label_line(r)?
@@ -1476,7 +1714,7 @@ private struct Parser
     // `^name:` or `^name(%p: T, …):`, starting a block of region `r`.
     private label_line(*self, r: RegionId) -> Result[unit, Diagnostic]
         val (n, sp) = self.name(u8('^'), "a block")?
-        var types: Buf[TypeId] = buf()
+        var types: Buf[L::Ty] = buf()
         var params: Buf[(string, Span)] = buf()
 
         if self.blocks.get(n) is Some(_) then return Err(error(sp, s"`^${n}` is defined twice"))
@@ -1510,7 +1748,7 @@ private struct Parser
     // -- operands --------------------------------------------------------------------------------
 
     // One operand, appended to `vs`: `%name`, or a constant written in place.
-    private operand(*self, vs: *Vals) -> Result[unit, Diagnostic]
+    operand(*self, vs: *OperandList) -> Result[unit, Diagnostic]
         if self.sigil() == u8('%')
             val (n, sp) = self.name(u8('%'), "a value")?
 
@@ -1522,32 +1760,64 @@ private struct Parser
 
             return Ok(())
 
-        val c = self.constant()?
-
-        vs.ids.push(self.f.constant(c, const_type(self.m.const_at(c))))
-        self.grow()
+        self.constant_operand(vs, self.r.constant()?)
         Ok(())
 
+    // The module's constant `c` appended to `vs`, for an operand a layer writes in a form of its own.
+    constant_operand(*self, vs: *OperandList, c: ConstId)
+        vs.ids.push(self.f.constant(c, L.of_ty(const_type(self.m.const_at(c)))))
+        self.grow()
+
     // Operands separated by commas, stopping before `, align`.
-    private operands(*self, vs: *Vals) -> Result[unit, Diagnostic]
+    operands(*self, vs: *OperandList) -> Result[unit, Diagnostic]
         self.operand(vs)?
 
-        while self.punct() == "," && !(self.toks[self.pos + 1].tok == TkWord("align"))
-            self.pos += 1
+        while self.punct() == "," && !(self.r.toks[self.r.pos + 1].tok == TkWord("align"))
+            self.skip()
             self.operand(vs)?
 
         Ok(())
 
+    // `(%x = a, %y = b)`: names for the parameters of an operation's region, each for the operand after its
+    // `=`, appended to `vs`; `what` says what one names, in the error.
+    bindings(*self, vs: *OperandList, what: string) -> Result[Buf[(string, Span)], Diagnostic]
+        var names: Buf[(string, Span)] = buf()
+
+        self.expect_punct("(")?
+
+        loop
+            names.push(self.name(u8('%'), what)?)
+            self.expect_punct("=")?
+            self.operand(vs)?
+
+            if self.accept_punct(")") then return Ok(names)
+
+            self.expect_punct(",")?
+    end bindings
+
+    // `(%x, %y)`: names alone.
+    names(*self, what: string) -> Result[Buf[(string, Span)], Diagnostic]
+        var names: Buf[(string, Span)] = buf()
+
+        self.expect_punct("(")?
+
+        loop
+            names.push(self.name(u8('%'), what)?)
+
+            if self.accept_punct(")") then return Ok(names)
+
+            self.expect_punct(",")?
+
     // Operands, if the line goes on: what `ret`, `yield`, `break` and `continue` pass.
-    private rest_of_line(*self) -> Result[Vals, Diagnostic]
-        var vs = vals()
+    private rest_of_line(*self) -> Result[OperandList, Diagnostic]
+        var vs = operand_list()
 
         if self.same_line() && self.punct() != "#" && self.punct() != "}" then self.operands(&vs)?
 
         Ok(vs)
 
     // `(a, b, …)`.
-    private call_args(*self, vs: *Vals) -> Result[unit, Diagnostic]
+    private call_args(*self, vs: *OperandList) -> Result[unit, Diagnostic]
         self.expect_punct("(")?
 
         if self.accept_punct(")") then return Ok(())
@@ -1557,8 +1827,8 @@ private struct Parser
 
     // A call's `(args)`, then `into %dst` exactly when signature `s` (what `who` names) returns a
     // struct; the destination goes into `vs` before the arguments, as the first parameter it is.
-    private call_rest(*self, vs: *Vals, s: SigId, who: string) -> Result[unit, Diagnostic]
-        var args = vals()
+    private call_rest(*self, vs: *OperandList, s: SigId, who: string) -> Result[unit, Diagnostic]
+        var args = operand_list()
 
         self.call_args(&args)?
 
@@ -1584,7 +1854,7 @@ private struct Parser
     // `^name` or `^name(args)`.
     private target(*self) -> Result[Target, Diagnostic]
         val (n, sp) = self.name(u8('^'), "a block")?
-        var args = vals()
+        var args = operand_list()
 
         if self.punct() == "(" then self.call_args(&args)?
 
@@ -1595,12 +1865,15 @@ private struct Parser
     // -- making operations -----------------------------------------------------------------------
 
     // Records `vs`' undefined names at pool index `base` onward.
-    private anchor(*self, vs: Vals, base: usize)
+    private anchor(*self, vs: OperandList, base: usize)
         for l in vs.later
             self.later_values.push(Later(base + l.at, l.name, l.span))
 
-    // Operation `op` at the end of the current block.
-    private make(*self, op: Op, vs: Vals, results: []const TypeId, targets: Buf[Target], nregions: u32, label: string) -> InstId
+    // Operation `op`, one of the IR's, at the end of the current block.
+    private make(*self, op: Op, vs: OperandList, results: []const L::Ty, targets: Buf[Target], nregions: u32, label: string) -> InstId =
+        self.put(L.of_op(op), vs, results, targets, nregions, label)
+
+    private put(*self, op: L::Op, vs: OperandList, results: []const L::Ty, targets: Buf[Target], nregions: u32, label: string) -> InstId
         var succs: Buf[(BlockId, []const ValueId)] = buf()
 
         for t in targets
@@ -1620,36 +1893,103 @@ private struct Parser
 
         self.grow()
         i
-    end make
+    end put
 
-    // An operation whose results' types follow from its operands' (`result_types`); if an operand's
+    // The types of `vs`, `i1` for one not known yet.
+    private types_so_far(self, vs: []const ValueId) -> Buf[L::Ty]
+        var ts: Buf[L::Ty] = buf()
+
+        for v in vs
+            ts.push(if self.is_settled(v) then self.f.type_of(v) else L.of_ty(self.m.bool_type()))
+
+        ts
+
+    // An operation whose results' types follow from its operands' (`layer_results`); if an operand's
     // type is not known yet, its results wait for it.
-    private make_typed(*self, op: Op, vs: Vals, sp: Span) -> InstId
-        var ts: Buf[TypeId] = buf()
+    private infer(*self, op: L::Op, vs: OperandList, nregions: u32, sp: Span) -> InstId
+        val rs = layer_results(self.env, self.f, op, vs.ids.view(), self.types_so_far(vs.ids.view()).view())
+        val i = self.put(op, vs, rs.view(), buf(), nregions, "")
 
-        for v in vs.ids
-            ts.push(if self.is_settled(v) then self.f.type_of(v) else self.m.bool_type())
-
-        val i = self.make(op, vs, result_types(self.m, op, ts.view()).view(), buf(), 0, "")
-
-        if self.unsettled(vs)
+        if self.unsettled(vs.ids.view())
             val n = self.f.inst_at(i)
 
             for k in 0..<n.nresults
                 self.settled[n.result(k).ix()] = false
 
-            self.pending.push((i, sp))
+            self.pending.push(Pending(i, sp, true))
 
         i
+    end infer
 
-    // Checks `op` was given as many operands as it takes.
-    private arity(self, op: Op, name: string, vs: Vals, sp: Span) -> Result[unit, Diagnostic]
-        val want = desc(op).operands
+    private make_typed(*self, op: Op, vs: OperandList, sp: Span) -> InstId = self.infer(L.of_op(op), vs, 0, sp)
 
+    // Checks the operation written `name`, at `sp`, was given as many operands as `want`, or any where that is
+    // below 0.
+    private arity(self, want: i32, name: string, vs: OperandList, sp: Span) -> Result[unit, Diagnostic]
         if want >= 0 && usize(want) != vs.ids.len()
             return Err(error(sp, s"`${name}` takes ${want} operand${if want == 1 then "" else "s"}, not ${vs.ids.len()}"))
 
         Ok(())
+
+    // The layer's operation `op`, written `w` at `sp`, over `vs` and with `nregions` regions, which
+    // `region_body` reads. Its results are typed by `Layer.own_results`.
+    own(*self, op: L::Op, w: string, vs: OperandList, nregions: u32, sp: Span) -> Result[InstId, Diagnostic]
+        self.arity(L.desc(op).operands, w, vs, sp)?
+
+        Ok(self.infer(op, vs, nregions, sp))
+
+    // `{ … }`: region `k` of `i`, the operation just made, whose parameters are named `names` and typed by
+    // `Layer.own_params`.
+    region_body(*self, i: InstId, k: u32, names: Buf[(string, Span)]) -> Result[unit, Diagnostic] = self.region_of(i, k, names, "")
+
+    // The same for a region a `break` or `continue` names `'printed`.
+    private region_of(*self, i: InstId, k: u32, names: Buf[(string, Span)], printed: string) -> Result[unit, Diagnostic]
+        val sp = self.span()
+
+        self.expect_punct("{")?
+
+        val n = self.f.inst_at(i)
+        val r = n.region(k)
+        val op = L.ir_op(n.op)
+        val vs = self.f.args(i)
+        val waits = self.unsettled(vs)
+        var results: Buf[L::Ty] = buf()
+
+        for j in 0..<n.nresults
+            results.push(self.f.type_of(n.result(j)))
+
+        val ps = layer_params(self.env, self.f, n.op, k, vs, self.types_so_far(vs).view(), results.view())
+
+        if ps.len() != names.len()
+            val have = names.len()
+
+            return Err(error(sp, s"this region of `${L.word(n.op)}` has ${count_of(ps.len(), "parameter")}, and ${have} ${if have == 1 then "is" else "are"} named"))
+
+        // A `loop`'s parameter waits for its own operand alone.
+        var known: Buf[bool] = buf()
+
+        for j in 0..<names.len()
+            known.push(if op == Some(OpLoop) then self.is_settled(vs[j]) else !waits)
+
+        val entry = self.f.block(r, ps.view(), "")
+
+        self.grow()
+
+        for j in 0..<names.len()
+            val (pn, psp) = names[j]
+            val p = self.f.block_at(entry).param(u32(j))
+
+            self.define(pn, psp, p)?
+            self.settled[p.ix()] = known[j]
+
+        val outer = self.cur
+
+        self.scopes.push(Scope(r, op, printed))
+        self.region(r)?
+        self.scopes.pop()
+        self.cur = outer
+        Ok(())
+    end region_of
 
     // -- statements ------------------------------------------------------------------------------
 
@@ -1670,9 +2010,11 @@ private struct Parser
 
         if w == "" then return Err(self.fail("an operation"))
 
-        self.pos += 1
+        self.skip()
 
-        val i = self.operation(w, sp)?
+        val i = L.read_own(self, w, sp)? match
+            Some(own) -> own
+            None -> self.operation(w, sp)?
         val n = self.f.inst_at(i)
 
         if usize(n.nresults) != names.len()
@@ -1720,7 +2062,7 @@ private struct Parser
 
         self.tok() match
             TkStr(x) ->
-                self.pos += 1
+                self.skip()
                 file = self.m.file(x)
                 self.expect_punct(":")?
             _ -> ()
@@ -1755,7 +2097,7 @@ private struct Parser
 
         if w == "call"
             val callee = self.callee()?
-            var vs = vals()
+            var vs = operand_list()
 
             self.call_rest(&vs, self.m.func_at(callee).sig, s"`@${self.m.func_at(callee).name}`")?
 
@@ -1765,16 +2107,17 @@ private struct Parser
             self.expect_word("call")?
 
             val callee = self.callee()?
-            var vs = vals()
+            var vs = operand_list()
 
             self.call_rest(&vs, self.m.func_at(callee).sig, s"`@${self.m.func_at(callee).name}`")?
 
             return Ok(self.make(OpTailCall(callee), vs, [], buf(), 0, ""))
 
         if w == "call.indirect"
-            val h = self.header(false, false)?
-            val s = self.sig_of(h)
-            var vs = vals()
+            var marks = Marks()
+            val h = self.r.header(false, false, &marks)?
+            val s = self.r.sig_of(h)
+            var vs = operand_list()
 
             self.expect_punct(",")?
             self.operand(&vs)?
@@ -1787,10 +2130,10 @@ private struct Parser
 
             ts.push(self.target()?)
 
-            return Ok(self.make(OpBr, vals(), [], ts, 0, ""))
+            return Ok(self.make(OpBr, operand_list(), [], ts, 0, ""))
 
         if w == "br.if"
-            var c = vals()
+            var c = operand_list()
             var ts: Buf[Target] = buf()
 
             self.operand(&c)?
@@ -1813,9 +2156,9 @@ private struct Parser
 
         if w == "yield" then return Ok(self.make(OpYield, self.rest_of_line()?, [], buf(), 0, ""))
 
-        if w == "trap" then return Ok(self.make(OpTrap, vals(), [], buf(), 0, ""))
+        if w == "trap" then return Ok(self.make(OpTrap, operand_list(), [], buf(), 0, ""))
 
-        if w == "unreachable" then return Ok(self.make(OpUnreachable, vals(), [], buf(), 0, ""))
+        if w == "unreachable" then return Ok(self.make(OpUnreachable, operand_list(), [], buf(), 0, ""))
 
         self.generic(w, sp)
     end operation
@@ -1823,13 +2166,31 @@ private struct Parser
     private callee(*self) -> Result[FuncId, Diagnostic]
         val (n, sp) = self.name(u8('@'), "the function called")?
 
-        self.funcs.get(n) match
+        self.r.funcs.get(n) match
             Some(f) -> Ok(f)
             None -> Err(error(sp, s"no function is named `@${n}`"))
 
+    // The layer's own function that the text names here, `@name`, which is taken; none, and nothing taken,
+    // where what is here names none. Every function is known by name before the first body is read.
+    peer(*self) -> Option[Id[Func[L]]]
+        self.tok() match
+            TkName(sg, n) ->
+                if sg != u8('@') then return None
+
+                self.r.peers.get(n) match
+                    Some(k) ->
+                        self.skip()
+
+                        return Some(Id[Func[L]](k))
+                    None -> ()
+            _ -> ()
+
+        None
+    end peer
+
     // `if %c [-> T] [weights(a, b)] { … } [else { … }]`.
     private if_op(*self) -> Result[InstId, Diagnostic]
-        var c = vals()
+        var c = operand_list()
 
         self.operand(&c)?
 
@@ -1838,32 +2199,23 @@ private struct Parser
 
         if self.punct() != "{" then return Err(self.fail("`{`"))
 
-        val open = self.pos
+        val open = self.r.pos
 
-        self.skip_body()?
+        self.r.skip_body()?
 
         val has_else = self.word() == "else"
 
-        self.pos = open + 1
+        self.r.pos = open
 
-        val outer = self.cur
         val i = self.make(OpIf, c, results.view(), buf(), if has_else then 2 else 1, "")
 
         self.f.weigh(i, ws.view())
+        self.region_body(i, 0, buf())?
 
-        for k in 0..<(if has_else then 2 else 1)
-            if k == 1
-                self.expect_word("else")?
-                self.expect_punct("{")?
+        if has_else
+            self.expect_word("else")?
+            self.region_body(i, 1, buf())?
 
-            val r = self.f.inst_at(i).region(u32(k))
-
-            self.f.block(r, [], "")
-            self.scopes.push(Scope(r, OpIf, ""))
-            self.region(r)?
-            self.scopes.pop()
-
-        self.cur = outer
         Ok(i)
     end if_op
 
@@ -1884,49 +2236,14 @@ private struct Parser
     private loop_op(*self) -> Result[InstId, Diagnostic]
         val sp = self.span()
         val (printed, stored) = self.label()?
-        var inits = vals()
-        var params: Buf[(string, Span)] = buf()
-
-        if self.accept_punct("(")
-            loop
-                params.push(self.name(u8('%'), "a loop variable")?)
-                self.expect_punct("=")?
-                self.operand(&inits)?
-
-                if self.accept_punct(")") then break
-
-                self.expect_punct(",")?
-
+        var inits = operand_list()
+        val params = if self.punct() == "(" then self.bindings(&inits, "a loop variable")? else buf()
         val results = self.results()?
-
-        self.expect_punct("{")?
-
-        val outer = self.cur
         val i = self.make(OpLoop, inits, results.view(), buf(), 1, stored)
-        val r = self.f.inst_at(i).region(0)
-        var types: Buf[TypeId] = buf()
 
-        for v in inits.ids
-            types.push(if self.is_settled(v) then self.f.type_of(v) else self.m.bool_type())
+        if self.unsettled(inits.ids.view()) then self.pending.push(Pending(i, sp, false))
 
-        val entry = self.f.block(r, types.view(), "")
-
-        self.grow()
-
-        for k in 0..<params.len()
-            val (pn, psp) = params[k]
-            val p = self.f.block_at(entry).param(u32(k))
-
-            self.define(pn, psp, p)?
-
-            if !self.is_settled(inits.ids[k]) then self.settled[p.ix()] = false
-
-        if self.unsettled(inits) then self.pending.push((i, sp))
-
-        self.scopes.push(Scope(r, OpLoop, printed))
-        self.region(r)?
-        self.scopes.pop()
-        self.cur = outer
+        self.region_of(i, 0, params, printed)?
         Ok(i)
     end loop_op
 
@@ -1934,18 +2251,9 @@ private struct Parser
     private block_op(*self) -> Result[InstId, Diagnostic]
         val (printed, stored) = self.label()?
         val results = self.results()?
+        val i = self.make(OpBlock, operand_list(), results.view(), buf(), 1, stored)
 
-        self.expect_punct("{")?
-
-        val outer = self.cur
-        val i = self.make(OpBlock, vals(), results.view(), buf(), 1, stored)
-        val r = self.f.inst_at(i).region(0)
-
-        self.f.block(r, [], "")
-        self.scopes.push(Scope(r, OpBlock, printed))
-        self.region(r)?
-        self.scopes.pop()
-        self.cur = outer
+        self.region_of(i, 0, buf(), printed)?
         Ok(i)
 
     // `break ['l] [vals]` or `continue ['l] [vals]`: without a label, to the innermost region it may
@@ -1968,7 +2276,7 @@ private struct Parser
             k -= 1
 
             val s = self.scopes[k]
-            val fits = s.op == OpLoop || (is_break && s.op == OpBlock)
+            val fits = s.op == Some(OpLoop) || (is_break && s.op == Some(OpBlock))
 
             if fits && (label == "" || s.label == label) then target = Some(s.region)
 
@@ -1986,7 +2294,7 @@ private struct Parser
 
     // `br.label %p [0: ^a, 1: ^b, …]`, the labels numbered in order.
     private br_label_op(*self) -> Result[InstId, Diagnostic]
-        var vs = vals()
+        var vs = operand_list()
         var ts: Buf[Target] = buf()
 
         self.operand(&vs)?
@@ -2038,7 +2346,7 @@ private struct Parser
 
     // `switch %v, ^default [k: ^b, …]`.
     private switch_op(*self) -> Result[InstId, Diagnostic]
-        var vs = vals()
+        var vs = operand_list()
         var ts: Buf[Target] = buf()
         var cases: Buf[(string, Span)] = buf()
 
@@ -2055,7 +2363,7 @@ private struct Parser
                     TkNum(x) -> cases.push((x, csp))
                     _ -> return Err(self.fail("a case's value"))
 
-                self.pos += 1
+                self.skip()
                 self.expect_punct(":")?
                 ts.push(self.target()?)
 
@@ -2085,7 +2393,7 @@ private struct Parser
         var found: Option[Op] = None
 
         loop
-            found = self.ops.get(w[0..<cut])
+            found = self.r.ops.get(w[0..<cut])
 
             if found is Some(_) || cut == 0 then break
 
@@ -2105,7 +2413,7 @@ private struct Parser
         if refused != "" then return Err(error(sp, refused))
 
         val env = self.environment(w, cut, sp)?
-        var vs = vals()
+        var vs = operand_list()
 
         op = op match
             OpFBin(k, _) -> OpFBin(k, env)
@@ -2125,12 +2433,12 @@ private struct Parser
                 self.expect_punct(",")?
                 self.operand(&vs)?
                 self.expect_punct(",")?
-                OpVecShuffle(self.mask()?)
+                OpVecShuffle(self.r.mask()?)
             OpPtrFromExposed(_) -> OpPtrFromExposed(self.ty_then_comma()?)
             // `va.arg T, %ap` reads a scalar; `va.arg %L, %ap into %dst` copies a struct passed by value.
             OpVaArg(_) ->
                 if self.sigil() == u8('%')
-                    val l = self.layout_name()?
+                    val l = self.r.layout_name()?
 
                     self.expect_punct(",")?
                     self.operand(&vs)?
@@ -2224,7 +2532,7 @@ private struct Parser
 
         if has_operands then self.operands(&vs)?
 
-        self.arity(op, w, vs, sp)?
+        self.arity(desc(op).operands, w, vs, sp)?
 
         Ok(self.make_typed(op, vs, sp))
     end generic
@@ -2238,7 +2546,7 @@ private struct Parser
             None -> Err(error(sp, s"no slot is named `$$${n}`"))
 
     private ty_then_comma(*self) -> Result[TypeId, Diagnostic]
-        val t = self.ty()?
+        val t = self.ir_ty()?
 
         self.expect_punct(",")?
         Ok(t)
@@ -2267,7 +2575,7 @@ private struct Parser
 
         val base = w[0..<cut]
 
-        self.ops.get(base) match
+        self.r.ops.get(base) match
             Some(OpFBin(_, _)) -> ()
             Some(OpFUn(_, _)) -> ()
             Some(OpFma(_)) -> ()
@@ -2342,9 +2650,10 @@ private struct Parser
             for k in 0..<self.pending.len()
                 if done[k] then continue
 
-                val (i, _) = self.pending[k]
+                val p = self.pending[k]
+                val i = p.i
                 val args = self.f.args(i)
-                var ts: Buf[TypeId] = buf()
+                var ts: Buf[L::Ty] = buf()
                 var ready = true
 
                 for v in args
@@ -2356,35 +2665,47 @@ private struct Parser
 
                 val n = self.f.inst_at(i)
 
-                if n.op == OpLoop
-                    val entry = self.f.region_at(n.region(0)).entry()
-
-                    for j in 0..<ts.len()
-                        self.set_type(self.f.block_at(entry).param(u32(j)), ts[j])
-                else
-                    val rs = result_types(self.m, n.op, ts.view())
+                if p.infers
+                    val rs = layer_results(self.env, self.f, n.op, args, ts.view())
 
                     for j in 0..<n.nresults
                         self.set_type(n.result(j), rs[usize(j)])
+
+                var results: Buf[L::Ty] = buf()
+
+                for j in 0..<n.nresults
+                    results.push(self.f.type_of(n.result(j)))
+
+                for r in 0..<n.nregions
+                    val entry = self.f.block_at(self.f.region_at(n.region(r)).entry())
+                    val ps = layer_params(self.env, self.f, n.op, r, args, ts.view(), results.view())
+
+                    for j in 0..<ps.len()
+                        self.set_type(entry.param(u32(j)), ps[j])
 
                 done[k] = true
                 progress = true
 
         for k in 0..<self.pending.len()
-            if !done[k]
-                val (_, sp) = self.pending[k]
-
-                return Err(error(sp, "the types this operation's results follow from depend on those results"))
+            if !done[k] then return Err(error(self.pending[k].span, "the types this operation's results follow from depend on those results"))
 
         for c in self.later_cases
             val t = self.f.type_of(self.f.operands[c.sel])
-            val k = self.literal(t, c.text, c.span)?
 
-            self.f.operands[c.at] = self.f.constant(k, t)
+            L.ir_ty(t) match
+                Some(x) -> self.f.operands[c.at] = self.f.constant(self.r.literal(x, c.text, c.span)?, t)
+                None -> return Err(error(c.span, "a case is an integer, and its selector is not one of the IR's types"))
 
         Ok(())
     end resolve
-end Parser
+end BodyReader
+
+// A reader of function `f` of layer `L`, beside `env`, from the text `r` reads.
+private body_reader[L: Layer](r: *TextReader, env: L::Env, f: &Func[L]) -> BodyReader[L]
+    var b = BodyReader(r, env, f, f.entry(), map(), map(), map(), map(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+
+    b.grow()
+    b
 
 // Every generic operation's name, mapped to the operation with placeholders where the text supplies
 // a type, alignment, slot or environment.
@@ -2528,11 +2849,14 @@ end op_table
 // Module text as `print_module` writes it, for a target whose pointers are `ptr_bits` wide; or the
 // first error, with where it is.
 parse_module(text: string, ptr_bits: u32) -> Result[&Module, Diagnostic]
-    val toks = lex(text)?
     val m = new_module(ptr_bits)
-    var p = Parser(toks, 0, m, op_table(), map(), map(), new_function("", SigId(0), LkInternal, []), BlockId(0), map(), map(), map(), map(),
-        buf(), buf(), buf(), buf(), buf(), buf())
 
-    p.whole()?
+    parse_layer[IrLevel](text, m)?
     Ok(m)
-end parse_module
+
+// Text as `print_layer` writes it, into `env`: its functions of layer `L` into `Layer.funcs` and the rest into
+// `Layer.ir_module`, each of them empty before; or the first error, with where it is.
+parse_layer[L: Layer](text: string, env: L::Env) -> Result[unit, Diagnostic]
+    var r = TextReader(lex(text, L.symbols())?, 0, L.ir_module(env), op_table(), map(), map())
+
+    r.whole[L](env)

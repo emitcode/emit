@@ -1,0 +1,1396 @@
+module org.emitcode.ir
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.{Diagnostic, Span, error}
+
+// A layer above the IR of the tests' own, `Rows` (`docs/ir.md § Layers`, D2788): every operation of the IR
+// and eight more over rows of numbers, one for each shape a layer's text may need. A row's type names the
+// values that say how long it is, an operation holds one named region or two, a function's head says more
+// than the IR's, and one function calls another. Nothing here repeats the IR's text, typing or rules.
+
+// How long a row is along one axis: a value of the function, or a number.
+enum Extent derives Eq
+    ExValue(v: ValueId)
+    ExNumber(n: u64)
+
+enum RowTy derives Eq
+    RtIr(t: TypeId)
+    // `[f64; %m, 3]`
+    RtRow(elem: TypeId, by: Buf[Extent])
+
+enum RowOp derives Eq
+    RoIr(op: Op)
+    // `each (%x = %a, %y = %b) -> f64 { … }`: a row of what the region yields for each element of `%a` and `%b`.
+    RoEach(to: TypeId)
+    // `gather (%x = %a) -> f64 from %z { … } with (%acc, %t) { … }`: one number, by two regions.
+    RoGather(to: TypeId)
+    // `fill %x, [%m, 3]`: a row of `%x`.
+    RoFill
+    // `window %a (%i: %m) = [%i + 2]`: `%m` elements of `%a`, from its third on. `%i` is no value.
+    RoWindow(from: u32)
+    // `pass @f(%a)`: a call of another function over rows.
+    RoPass(f: RowFuncId)
+    // `pair %x`: two results.
+    RoPair
+    // `again { … }`: a region a `break` may not name.
+    RoAgain
+    // `both -> i64, f64 { … } and { … }`: a result from each region.
+    RoBoth(a: TypeId, b: TypeId)
+
+enum RowRule derives Eq
+    RwIr(r: ResultRule)
+    RwOwn
+
+type RowFuncId = Id[Func[Rows]]
+
+// What a function over rows says beyond its parameters' types: how many of them its text lists, the word
+// before each one's type, its results and whether it says `order first`.
+struct RowHead
+    listed: u32
+    modes: Buf[string]
+    results: Buf[RowTy]
+    first: bool
+
+struct RowEnv
+    m: &Module
+    fs: Buf[&Func[Rows]]
+    // By a function's `sig`.
+    heads: Buf[RowHead]
+
+private row_env() -> &RowEnv = RowEnv(new_module(64), buf(), buf())
+
+struct Rows
+end Rows
+
+// The values of `xs`, in a buffer.
+private several[T](xs: []const T) -> Buf[T]
+    var b: Buf[T] = buf()
+
+    for x in xs
+        b.push(x)
+
+    b
+
+private own_desc(effects: Effects, regions: u32, operands: i32) -> OpDesc[RowRule] =
+    OpDesc(effects, false, false, false, if regions == 0 then RkNone else RkArm, regions, regions, false, operands, RwOwn)
+
+private extents_text(by: Buf[Extent], value: &Fn(ValueId) -> string) -> string
+    var parts: Buf[string] = buf()
+
+    for e in by
+        parts.push(e match
+            ExValue(v) -> value(v)
+            ExNumber(n) -> s"${n}")
+
+    parts.join(", ")
+
+private row_text(m: &Module, t: RowTy, value: &Fn(ValueId) -> string) -> string = t match
+    RtIr(x) -> type_text(m, x)
+    RtRow(e, by) -> s"[${type_text(m, e)}; ${extents_text(by, value)}]"
+
+private elem_of(t: RowTy) -> RowTy = t match
+    RtRow(e, _) -> RtIr(e)
+    x -> x
+
+// `v` as an extent: a constant is its number, so a type says one length one way.
+private extent(m: &Module, f: &Func[Rows], v: ValueId) -> Extent = f.constant_at(v) match
+    Some(c) -> m.const_at(c) match
+        CInt(_, ws) -> ExNumber(ws[0])
+        _ -> ExValue(v)
+    None -> ExValue(v)
+
+private extents(m: &Module, f: &Func[Rows], vs: []const ValueId) -> Buf[Extent]
+    var by: Buf[Extent] = buf()
+
+    for v in vs
+        by.push(extent(m, f, v))
+
+    by
+
+impl Level for Rows
+    type Op = RowOp
+    type Ty = RowTy
+    type Rule = RowRule
+    type Env = &RowEnv
+
+    desc(op: RowOp) -> OpDesc[RowRule] = op match
+        RoIr(o) ->
+            val d = desc(o)
+
+            OpDesc(d.effects, d.commutative, d.terminator, d.targets, d.regions, d.min_regions, d.max_regions, d.isolated, d.operands, RwIr(d.results))
+        RoEach(_) -> own_desc(0, 1, -1)
+        RoGather(_) -> own_desc(0, 2, -1)
+        RoFill -> own_desc(0, 0, -1)
+        RoWindow(_) -> own_desc(0, 0, 2)
+        RoPass(_) -> own_desc(EFF_ALL, 0, -1)
+        RoPair -> own_desc(0, 0, 1)
+        RoAgain -> own_desc(EFF_CONTROL, 1, 0)
+        RoBoth(_, _) -> own_desc(0, 2, 0)
+
+    word(op: RowOp) -> string = op match
+        RoIr(o) -> op_word(o)
+        RoEach(_) -> "each"
+        RoGather(_) -> "gather"
+        RoFill -> "fill"
+        RoWindow(_) -> "window"
+        RoPass(_) -> "pass"
+        RoPair -> "pair"
+        RoAgain -> "again"
+        RoBoth(_, _) -> "both"
+
+    ty_text(env: &RowEnv, t: RowTy) -> string = row_text(env.m, t, (v) -> s"value ${u32(v)}")
+    override ty_in(env: &RowEnv, f: &Func[Rows], t: RowTy) -> string = row_text(env.m, t, (v) -> value_name(f, v))
+
+    override ty_names(t: RowTy) -> Buf[ValueId]
+        var vs: Buf[ValueId] = buf()
+
+        t match
+            RtRow(_, by) ->
+                for e in by
+                    e match
+                        ExValue(v) -> vs.push(v)
+                        _ -> ()
+            _ -> ()
+
+        vs
+
+    override nameable(env: &RowEnv, t: RowTy) -> bool = t == RtIr(env.m.int(64))
+    override returns(env: &RowEnv, f: &Func[Rows]) -> Buf[RowTy] = env.heads[f.sig.ix()].results
+
+    refers(c: *Checker[Rows], i: InstId) -> string = c.f.inst_at(i).op match
+        RoIr(_) -> ir_refers(c, i)
+        RoPass(g) -> if g.ix() >= c.env.fs.len() then s"calls function ${u32(g)}, which does not exist" else ""
+        _ -> ""
+
+    check(c: *Checker[Rows], b: BlockId, i: InstId) = c.f.inst_at(i).op match
+        RoIr(_) -> ir_check(c, b, i)
+        RoEach(_) ->
+            for v in c.f.args(i)
+                if !(c.f.type_of(v) is RtRow(_, _)) then return c.fail(i, s"${value_name(c.f, v)} is ${c.ty(c.f.type_of(v))}, not a row")
+
+            own_check(c, i)
+        _ -> own_check(c, i)
+end Level
+
+impl Layer for Rows
+    of_op(op: Op) -> RowOp = RoIr(op)
+    ir_op(op: RowOp) -> Option[Op] = op match
+        RoIr(o) -> Some(o)
+        _ -> None
+
+    of_ty(t: TypeId) -> RowTy = RtIr(t)
+    ir_ty(t: RowTy) -> Option[TypeId] = t match
+        RtIr(x) -> Some(x)
+        _ -> None
+
+    ir_module(env: &RowEnv) -> &Module = env.m
+    funcs(env: &RowEnv) -> Buf[&Func[Rows]] = env.fs
+    override own_results(env: &RowEnv, f: &Func[Rows], op: RowOp, vals: []const ValueId, args: []const RowTy) -> Buf[RowTy]
+        var rs: Buf[RowTy] = buf()
+
+        op match
+            RoEach(to) -> rs.push(if args.len == 0 then RtIr(to) else args[0] match
+                RtRow(_, by) -> RtRow(to, by)
+                _ -> RtIr(to))
+            RoGather(to) -> rs.push(RtIr(to))
+            RoFill -> args[0] match
+                RtIr(t) -> rs.push(RtRow(t, extents(env.m, f, vals[1..<vals.len])))
+                t -> rs.push(t)
+            RoWindow(_) -> args[0] match
+                RtRow(e, _) -> rs.push(RtRow(e, extents(env.m, f, vals[1..<2])))
+                t -> rs.push(t)
+            RoPass(g) -> rs = Rows.returns(env, env.fs[g.ix()])
+            RoPair ->
+                rs.push(args[0])
+                rs.push(args[0])
+            RoBoth(a, b) ->
+                rs.push(RtIr(a))
+                rs.push(RtIr(b))
+            _ -> ()
+
+        rs
+    end own_results
+
+    override own_params(env: &RowEnv, f: &Func[Rows], op: RowOp, k: u32, vals: []const ValueId, args: []const RowTy,
+            results: []const RowTy) -> Buf[RowTy]
+        var ps: Buf[RowTy] = buf()
+
+        op match
+            RoEach(_) ->
+                for t in args
+                    ps.push(elem_of(t))
+            RoGather(to) ->
+                if k == 1
+                    ps.push(results[0])
+                    ps.push(RtIr(to))
+                else
+                    for t in args[0..<args.len - 1]
+                        ps.push(elem_of(t))
+            _ -> ()
+
+        ps
+    end own_params
+
+    override own_yields(env: &RowEnv, f: &Func[Rows], op: RowOp, k: u32, vals: []const ValueId, args: []const RowTy,
+            results: []const RowTy) -> Buf[RowTy]
+        var ys: Buf[RowTy] = buf()
+
+        op match
+            RoEach(to) -> ys.push(RtIr(to))
+            RoGather(to) -> ys.push(if k == 1 then results[0] else RtIr(to))
+            RoBoth(_, _) -> ys.push(results[usize(k)])
+            _ -> ()
+
+        ys
+    end own_yields
+
+    override renamed(t: RowTy, to: &Fn(ValueId) -> ValueId) -> RowTy = t match
+        RtRow(e, by) ->
+            var out: Buf[Extent] = buf()
+
+            for x in by
+                out.push(x match
+                    ExValue(v) -> ExValue(to(v))
+                    n -> n)
+
+            RtRow(e, out)
+        x -> x
+
+    override kind() -> string = "rows"
+    override symbols() -> string = ";+"
+
+    override own_ty_text(p: *FuncPrinter[Rows], t: RowTy) -> string = row_text(p.m, t, (v) -> p.value(v))
+
+    override print_own(p: *FuncPrinter[Rows], i: InstId, depth: u32)
+        val a = p.f.args(i)
+
+        p.f.inst_at(i).op match
+            RoEach(to) ->
+                p.push(s"each (${p.bindings(i, 0, 0, a)}) -> ${type_text(p.m, to)}")
+                p.region_body(i, 0, depth)
+            RoGather(to) ->
+                val z = a.len - 1
+
+                p.push(s"gather (${p.bindings(i, 0, 0, a[0..<z])}) -> ${type_text(p.m, to)} from ${p.value(a[z])}")
+                p.region_body(i, 0, depth)
+                p.push(s" with (${p.params_of(i, 1, 0, 2)})")
+                p.region_body(i, 1, depth)
+            RoFill -> p.push(s"fill ${p.value(a[0])}, [${extents_text(extents(p.m, p.f, a[1..<a.len]), (v) -> p.value(v))}]")
+            RoWindow(from) -> p.push(s"window ${p.value(a[0])} (%i: ${p.value(a[1])}) = [%i + ${from}]")
+            RoPass(g) -> p.push(s"pass @${p.env.fs[g.ix()].name}(${p.list(a)})")
+            RoPair -> p.push(s"pair ${p.list(a)}")
+            RoAgain ->
+                p.push("again")
+                p.region_body(i, 0, depth)
+            RoBoth(x, y) ->
+                p.push(s"both -> ${type_text(p.m, x)}, ${type_text(p.m, y)}")
+                p.region_body(i, 0, depth)
+                p.push(" and")
+                p.region_body(i, 1, depth)
+            RoIr(_) -> ()
+    end print_own
+
+    override print_head(p: *FuncPrinter[Rows])
+        val h = p.env.heads[p.f.sig.ix()]
+        val entry = p.f.block_at(p.f.entry())
+
+        p.push("(")
+
+        for k in 0..<h.listed
+            val v = entry.param(k)
+            val mode = h.modes[usize(k)]
+
+            if k > 0 then p.push(", ")
+
+            p.push(s"${p.value(v)}: ${if mode == "" then "" else mode + " "}${p.ty(p.f.type_of(v))}${p.promise(k)}")
+
+        p.push(")")
+
+        for t in h.results
+            p.push(" -> " + p.ty(t))
+
+        if h.first then p.push(" order first")
+    end print_head
+
+    override read_own_ty(b: *BodyReader[Rows]) -> Result[Option[RowTy], Diagnostic]
+        if !b.accept_punct("[") then return Ok(None)
+
+        val e = b.ir_ty()?
+        var by: Buf[Extent] = buf()
+
+        b.expect_punct(";")?
+
+        loop
+            by.push(if b.sigil() == u8('%') then ExValue(b.ty_value()?) else ExNumber(b.number("an extent")?))
+
+            if b.accept_punct("]") then return Ok(Some(RtRow(e, by)))
+
+            b.expect_punct(",")?
+    end read_own_ty
+
+    override read_own(b: *BodyReader[Rows], w: string, sp: Span) -> Result[Option[InstId], Diagnostic]
+        var vs = operand_list()
+
+        if w == "each"
+            val xs = b.bindings(&vs, "an element")?
+
+            b.expect_punct("->")?
+
+            val i = b.own(RoEach(b.ir_ty()?), w, vs, 1, sp)?
+
+            b.region_body(i, 0, xs)?
+
+            return Ok(Some(i))
+        end if
+
+        if w == "gather"
+            val xs = b.bindings(&vs, "an element")?
+
+            b.expect_punct("->")?
+
+            val to = b.ir_ty()?
+
+            b.expect_word("from")?
+            b.operand(&vs)?
+
+            val i = b.own(RoGather(to), w, vs, 2, sp)?
+
+            b.region_body(i, 0, xs)?
+            b.expect_word("with")?
+            b.region_body(i, 1, b.names("what is gathered")?)?
+
+            return Ok(Some(i))
+        end if
+
+        if w == "fill"
+            b.operand(&vs)?
+            b.expect_punct(",")?
+            b.expect_punct("[")?
+
+            loop
+                if b.sigil() == u8('%')
+                    b.operand(&vs)?
+                else
+                    b.constant_operand(&vs, b.m.const_int(b.m.int(64), i64(b.number("an extent")?)))
+
+                if b.accept_punct("]") then break
+
+                b.expect_punct(",")?
+
+            return Ok(Some(b.own(RoFill, w, vs, 0, sp)?))
+        end if
+
+        if w == "window"
+            b.operand(&vs)?
+            b.expect_punct("(")?
+
+            val (x, _) = b.name(u8('%'), "an axis")?
+
+            b.expect_punct(":")?
+            b.operand(&vs)?
+
+            for p in [")", "=", "["]
+                b.expect_punct(p)?
+
+            val at = b.span()
+            val (y, _) = b.name(u8('%'), "an axis")?
+
+            if y != x then return Err(error(at, s"`%${y}` is no axis of this window"))
+
+            b.expect_punct("+")?
+
+            val from = b.small("an offset")?
+
+            b.expect_punct("]")?
+
+            return Ok(Some(b.own(RoWindow(from), w, vs, 0, sp)?))
+        end if
+
+        if w == "pass"
+            val g = b.peer() match
+                Some(x) -> x
+                None -> return Err(b.fail("a function over rows"))
+
+            b.expect_punct("(")?
+
+            if !b.accept_punct(")")
+                b.operands(&vs)?
+                b.expect_punct(")")?
+
+            return Ok(Some(b.own(RoPass(g), w, vs, 0, sp)?))
+        end if
+
+        if w == "pair"
+            b.operands(&vs)?
+
+            return Ok(Some(b.own(RoPair, w, vs, 0, sp)?))
+
+        if w == "again"
+            val i = b.own(RoAgain, w, vs, 1, sp)?
+
+            b.region_body(i, 0, buf())?
+
+            return Ok(Some(i))
+
+        if w == "both"
+            b.expect_punct("->")?
+
+            val x = b.ir_ty()?
+
+            b.expect_punct(",")?
+
+            val i = b.own(RoBoth(x, b.ir_ty()?), w, vs, 2, sp)?
+
+            b.region_body(i, 0, buf())?
+            b.expect_word("and")?
+            b.region_body(i, 1, buf())?
+
+            return Ok(Some(i))
+        end if
+
+        Ok(None)
+    end read_own
+
+    override read_head(b: *BodyReader[Rows]) -> Result[unit, Diagnostic]
+        var modes: Buf[string] = buf()
+
+        b.expect_punct("(")?
+
+        if !b.accept_punct(")")
+            loop
+                val (n, sp) = b.name(u8('%'), "a parameter")?
+
+                b.expect_punct(":")?
+                modes.push(if b.accept_word("inout") then "inout" else "")
+
+                val v = b.param(n, sp, b.ty()?)?
+
+                if b.accept_word("noalias") then b.f.noalias.push(u32(v))
+
+                if b.accept_punct(")") then break
+
+                b.expect_punct(",")?
+
+        b.bind_names(RtIr(b.m.int(64)))?
+        b.f.sig = SigId(u32(b.env.heads.len()))
+        b.env.heads.push(RowHead(u32(modes.len()), modes, b.results()?, false))
+        Ok(())
+    end read_head
+
+    override read_word(b: *BodyReader[Rows]) -> Result[bool, Diagnostic]
+        if !b.accept_word("order") then return Ok(false)
+
+        b.expect_word("first")?
+
+        var h = b.env.heads[b.f.sig.ix()]
+
+        h.first = true
+        b.env.heads[b.f.sig.ix()] = h
+        Ok(true)
+end Layer
+
+// -- helpers --------------------------------------------------------------------------------------
+
+private row_errors(env: &RowEnv) -> string
+    var out: Buf[VerifyError] = buf()
+
+    for f in env.fs
+        if f.is_defined() then verify_func(env, f, out) else verify_head(env, f, out)
+
+    var lines: Buf[string] = buf()
+
+    for e in out
+        lines.push(error_text(e))
+
+    lines.join("\n")
+
+// `text` read and printed again, or what the reader refuses or the verifier finds.
+private reprint_rows(text: string) -> string
+    val env = row_env()
+
+    parse_layer[Rows](text, env) match
+        Err(d) -> s"error: ${d.message}"
+        Ok(_) ->
+            val errors = row_errors(env)
+
+            if errors == "" then print_layer[Rows](env) else s"verify: ${errors}"
+
+// What the reader refuses `text` for, and the text it points at.
+private rows_refusal(text: string) -> string = parse_layer[Rows](text, row_env()) match
+    Ok(_) -> "parsed"
+    Err(d) -> s"${d.message} | ${text[d.span.start..<d.span.end]}"
+
+// `lines` as the body of `rows func @f(%a: [f64; %n], %b: [f64; %n], %x: f64)`.
+private in_body(lines: string) -> string = s"emit 1\nrows func @f(%a: [f64; %n], %b: [f64; %n], %x: f64) {\n${lines}\n}\n"
+
+private body_refusal(lines: string) -> string = rows_refusal(in_body(lines))
+
+private body_errors(lines: string) -> string
+    val env = row_env()
+
+    parse_layer[Rows](in_body(lines), env) match
+        Ok(_) -> row_errors(env)
+        Err(d) -> s"error: ${d.message}"
+
+private row_func(env: &RowEnv, name: string, listed: u32, results: Buf[RowTy], params: []const RowTy) -> &Func[Rows]
+    val f = new_func[Rows](name, SigId(u32(env.heads.len())), LkInternal, params)
+    var modes: Buf[string] = buf()
+
+    for _ in 0..<listed
+        modes.push("")
+
+    env.heads.push(RowHead(listed, modes, results, false))
+    env.fs.push(f)
+    f
+
+// -- round trips ----------------------------------------------------------------------------------
+
+@test
+layer_round_trips_every_shape()
+    val text = raw"""
+        emit 1
+
+        global @g : i32 = i32 3, align 4
+
+        decl @sink(ptr)
+
+        func @ten() -> i64 {
+            %0 = add.wrap i64 4, i64 6  #1:2
+            ret %0
+        }
+
+        rows func @scale(%a: [f64; %n], %b: inout [f64; %n] noalias, %s: f64) -> [f64; %n] order first export {
+            %w = window %a (%i: %n) = [%i + 2]  #3:1
+            %r = each (%x = %w, %y = %b) -> f64 {
+                %p = fmul %x, %s  #4:5
+                %q = fadd %p, %y  #{4:5, 4:9}
+                yield %q
+            }  #4:1
+            ret %r
+        }
+
+        rows func @total(%a: [f64; %m, 3]) -> f64 {
+            %f = fill f64 1, [%m, 3]
+            %t = gather (%x = %a, %y = %f) -> f64 from f64 0 {
+                %z = fmul %x, %y
+                yield %z
+            } with (%acc, %v) {
+                %u = fadd %acc, %v
+                yield %u
+            }
+            %c = call @ten()
+            ret %t
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_round_trips_every_shape
+
+@test
+layer_an_empty_text_and_a_module_with_none_of_its_functions()
+    assert_eq(reprint_rows("emit 1\n"), "emit 1\n")
+    assert_eq(reprint_rows("emit 1\n\nfunc @f() {\n    ret\n}\n"), "emit 1\n\nfunc @f() {\n    ret\n}\n")
+
+@test
+layer_the_ir_reads_its_functions_only()
+    // `rows` starts no item of the IR's text.
+    parse_module("emit 1\nrows func @f() {\n    ret\n}\n", 64) match
+        Ok(_) -> assert_eq("parsed", "")
+        Err(d) -> assert_eq(d.message, "`layout`, `global`, `init`, `fini`, `decl` or `func` expected, found `rows`")
+
+    // Nor is a layer's character a token of the IR's.
+    parse_module("emit 1\nfunc @f() {\n    ret ;\n}\n", 64) match
+        Ok(_) -> assert_eq("parsed", "")
+        Err(d) -> assert_eq(d.message, "this character has no meaning here")
+end layer_the_ir_reads_its_functions_only
+
+@test
+layer_a_function_with_no_parameters_and_one_with_no_body()
+    val text = raw"""
+        emit 1
+
+        rows func @none() {
+            ret
+        }
+
+        rows decl @far(%a: [f64; %n], %k: i64) -> [f64; %k] order first weak
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_function_with_no_parameters_and_one_with_no_body
+
+@test
+layer_the_ir_functions_come_before_its_own()
+    val mixed = "emit 1\nrows func @r() {\n    ret\n}\nfunc @f() {\n    ret\n}\n"
+
+    assert_eq(reprint_rows(mixed), "emit 1\n\nfunc @f() {\n    ret\n}\n\nrows func @r() {\n    ret\n}\n")
+
+@test
+layer_every_attribute_in_any_order()
+    val out = "emit 1\n\nrows func @f() order first export used inline.never effects(reads) file \"a.c\" {\n    ret  #1:1\n}\n"
+
+    assert_eq(reprint_rows(out), out)
+    assert_eq(reprint_rows("emit 1\nrows func @f() file \"a.c\" effects(reads) order first inline.never used export {\n    ret  #1:1\n}\n"), out)
+
+@test
+layer_slots_scopes_and_places()
+    val text = raw"""
+        emit 1
+
+        rows func @f(%a: [f64; %n]) file "a.c" {
+            slot $s : 8 align 8
+
+            inlined 1 = @g  #9:1
+
+            %p = addr $s  #"b.h":3:4 in 1
+            store.volatile %n, %p, align 8  #{2:1, "b.h":3:4 in 1}
+            ret
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_slots_scopes_and_places
+
+@test
+layer_a_call_of_a_function_below()
+    val text = raw"""
+        emit 1
+
+        rows func @f(%a: [f64; %n], %x: f64) -> f64 {
+            %r = pass @g(%a, %x)
+            pass @h()
+            ret %r
+        }
+
+        rows func @g(%b: [f64; %k], %y: f64) -> f64 {
+            ret %y
+        }
+
+        rows func @h() {
+            ret
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_call_of_a_function_below
+
+@test
+layer_rows_through_the_irs_control_flow()
+    // A row is carried round a loop, chosen by an `if` and a `select`, and passed to a block.
+    val text = raw"""
+        emit 1
+
+        rows func @f(%a: [f64; %n], %b: [f64; %n], %c: i1) -> [f64; %n] {
+            %r = loop (%v = %a, %k = i64 0) -> [f64; %n] {
+                %e = each (%x = %v) -> f64 {
+                    %i = if %c -> f64 weights(3, 1) {
+                        yield %x
+                    } else {
+                        yield f64 2
+                    }
+                    yield %i
+                }
+                again {
+                    yield
+                }
+                %d = cmp.eq %k, %n
+                if %d {
+                    break %e
+                }
+                %k.1 = add.wrap %k, i64 1
+                continue %e, %k.1
+            }
+            %s = select %c, %r, %b
+            %t = freeze %s
+            br ^out(%t)
+        ^out(%z: [f64; %n]):
+            ret %z
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_rows_through_the_irs_control_flow
+
+@test
+layer_a_jump_out_of_a_layers_region_needs_no_label()
+    // A layer's region is nothing a `break` may name, so one inside it reaches the loop around it unlabelled.
+    val env = row_env()
+    val f = row_func(env, "f", 0, buf(), [])
+    var b = layer_builder(env, f)
+    val outer = b.loop_op("", [], [])
+
+    b.at(b.entry_of(outer, 0))
+
+    val i = b.open(RoAgain, [], 1, "")
+
+    b.at(b.entry_of(i, 0))
+    b.break_to(b.region_of(outer, 0), [])
+
+    assert_eq(print_func(env, f), "rows func @f() {\n    loop {\n        again {\n            break\n        }\n    }\n}\n")
+end layer_a_jump_out_of_a_layers_region_needs_no_label
+
+// -- names used before they are defined -------------------------------------------------------------
+
+@test
+layer_a_type_names_a_parameter_after_it()
+    val text = "emit 1\n\nrows func @f(%a: [f64; %n, %m], %m: i64, %n: i64) {\n    ret\n}\n"
+    val env = row_env()
+
+    assert_eq(reprint_rows(text), text)
+    parse_layer[Rows](text, env).unwrap()
+
+    val f = env.fs[0]
+
+    // `%n` is the third parameter and `%m` the second, and none was added.
+    assert_eq(f.values.len(), 3)
+    assert(f.type_of(ValueId(0)) == RtRow(env.m.float(F64), several([ExValue(ValueId(2)), ExValue(ValueId(1))])))
+end layer_a_type_names_a_parameter_after_it
+
+@test
+layer_the_names_its_types_use_become_parameters()
+    val env = row_env()
+
+    parse_layer[Rows]("emit 1\nrows func @f(%a: [f64; %n, %m], %b: [f64; %k, %n]) {\n    ret\n}\n", env).unwrap()
+
+    val f = env.fs[0]
+    val v = (k: u32) -> ExValue(ValueId(k))
+
+    // In the order the text first uses them, each once.
+    assert_eq(f.values.len(), 5)
+    assert_eq(f.value_at(ValueId(2)).name, "n")
+    assert_eq(f.value_at(ValueId(3)).name, "m")
+    assert_eq(f.value_at(ValueId(4)).name, "k")
+    assert(f.type_of(ValueId(4)) == RtIr(env.m.int(64)))
+    assert(f.type_of(ValueId(0)) == RtRow(env.m.float(F64), several([v(2), v(3)])))
+    assert(f.type_of(ValueId(1)) == RtRow(env.m.float(F64), several([v(4), v(2)])))
+end layer_the_names_its_types_use_become_parameters
+
+@test
+layer_a_types_names_and_an_operations_operands_wait_for_their_definitions()
+    // `^use` stands before `^make`, which dominates it: the types and results of what it holds are settled
+    // at the end, the parameters of the regions among them.
+    val text = raw"""
+        emit 1
+
+        rows func @f(%x: f64) -> f64 {
+            br ^make
+        ^use(%c: [f64; %k], %d: [f64; %k]):
+            %e = each (%p = %r, %q = %c) -> f64 {
+                %s = fadd %p, %q
+                yield %s
+            }
+            %o, %o.1 = pair %e
+            %t = gather (%y = %o.1) -> f64 from %z {
+                yield %y
+            } with (%acc, %u) {
+                %w = fadd %acc, %u
+                yield %w
+            }
+            ret %t
+        ^make:
+            %k = add.wrap i64 1, i64 2
+            %r = fill %x, [%k]
+            %z = fneg %x
+            br ^use(%r, %r)
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_types_names_and_an_operations_operands_wait_for_their_definitions
+
+@test
+layer_a_name_used_twice_before_its_definition_is_one_value()
+    // Two names wait at once, and each is used again after the other.
+    val text = raw"""
+        emit 1
+
+        rows func @f(%x: f64) {
+            br ^make
+        ^use(%a: [f64; %k], %b: [f64; %m, %k], %c: [f64; %m]):
+            ret
+        ^make:
+            %k = add.wrap i64 1, i64 2
+            %m = add.wrap %k, i64 2
+            %r = fill %x, [%k]
+            %s = fill %x, [%m, %k]
+            %t = fill %x, [%m]
+            br ^use(%r, %s, %t)
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_name_used_twice_before_its_definition_is_one_value
+
+@test
+layer_a_loop_that_starts_from_a_row_defined_below()
+    // The parameter takes the row's type once it is known; the loop's own results are written, and stay.
+    val text = raw"""
+        emit 1
+
+        rows func @f(%x: f64, %n: i64) -> i64 {
+            br ^make
+        ^use:
+            %t = loop (%v = %r) -> i64 {
+                %e = each (%y = %v) -> f64 {
+                    yield %y
+                }
+                break %n
+            }
+            ret %t
+        ^make:
+            %r = fill %x, [%n]
+            br ^use
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_loop_that_starts_from_a_row_defined_below
+
+@test
+layer_a_constant_extent_is_its_number()
+    val text = "emit 1\n\nrows func @f(%x: f64) -> [f64; 2, 3] {\n    %r = fill %x, [2, 3]\n    ret %r\n}\n"
+
+    assert_eq(reprint_rows(text), text)
+    // Written as an operand of the IR's, `i64 2` is no extent.
+    assert_eq(rows_refusal("emit 1\nrows func @f(%x: f64) {\n    %r = fill %x, [i64 2]\n    ret\n}\n"), "an extent expected, found `i64` | i64")
+
+// -- the builder ----------------------------------------------------------------------------------
+
+@test
+layer_builds_what_the_text_says()
+    val env = row_env()
+    val m = env.m
+    val f64t = m.float(F64)
+    val row = RtRow(f64t, several([ExValue(ValueId(2))]))
+    val f = row_func(env, "f", 2, several([RtIr(f64t)]), [row, RtIr(f64t), RtIr(m.int(64))])
+
+    f.name_value(f.param(0), "a")
+    f.name_value(f.param(1), "x")
+    f.name_value(f.param(2), "n")
+
+    var b = layer_builder(env, f)
+
+    b.locate(3, 1)
+
+    val w = b.result(b.make(RoWindow(1), [f.param(0), f.param(2)]), 0)
+
+    assert(b.type_of(w) == row)
+
+    val e = b.open(RoEach(f64t), [w, f.param(0)], 1, "")
+
+    assert(b.type_of(b.result(e, 0)) == row)
+    b.nowhere()
+    b.at(b.entry_of(e, 0))
+
+    val px = f.block_at(b.cur).param(0)
+    val py = f.block_at(b.cur).param(1)
+
+    assert(b.type_of(px) == RtIr(f64t))
+    b.yields([b.fbin(FbMul, fp_default(), px, py)])
+    b.at(f.entry())
+
+    val g = b.open(RoGather(f64t), [b.result(e, 0), f.param(1)], 2, "")
+
+    b.at(b.entry_of(g, 0))
+    b.yields([f.block_at(b.cur).param(0)])
+    b.at(b.entry_of(g, 1))
+
+    val acc = f.block_at(b.cur).param(0)
+
+    b.yields([b.fbin(FbAdd, fp_default(), acc, f.block_at(b.cur).param(1))])
+    b.at(f.entry())
+    b.ret([b.result(g, 0)])
+
+    assert_eq(row_errors(env), "")
+    assert_eq(print_layer[Rows](env), raw"""
+        emit 1
+
+        rows func @f(%a: [f64; %n], %x: f64) -> f64 {
+            %0 = window %a (%i: %n) = [%i + 1]  #3:1
+            %1 = each (%2 = %0, %3 = %a) -> f64 {
+                %4 = fmul %2, %3
+                yield %4
+            }  #3:1
+            %5 = gather (%6 = %1) -> f64 from %x {
+                yield %6
+            } with (%7, %8) {
+                %9 = fadd %7, %8
+                yield %9
+            }
+            ret %5
+        }
+        """)
+end layer_builds_what_the_text_says
+
+@test
+layer_builds_the_irs_operations_over_its_rows()
+    val env = row_env()
+    val m = env.m
+    val row = RtRow(m.float(F64), several([ExNumber(4)]))
+    val f = row_func(env, "f", 2, buf(), [row, RtIr(m.bool_type())])
+    var b = layer_builder(env, f)
+    val a = f.param(0)
+    val c = f.param(1)
+
+    // An operation that hands an operand on gives its type, whatever it is.
+    assert(b.type_of(b.select(c, a, a)) == row)
+    assert(b.type_of(b.freeze(a)) == row)
+
+    // The IR's own types come from the module.
+    assert(b.type_of(b.int(32, 7)) == RtIr(m.int(32)))
+    assert(b.type_of(b.null_ptr()) == RtIr(m.ptr()))
+    assert(b.type_of(b.cmp(CcEq, c, c)) == RtIr(m.bool_type()))
+
+    val i = b.if_op(c, [row], true)
+
+    assert(b.type_of(b.result(i, 0)) == row)
+
+    val l = b.entry_of(b.loop_op("l", [a, c], [row]), 0)
+
+    assert(b.type_of(f.block_at(l).param(0)) == row)
+    assert(b.type_of(f.block_at(l).param(1)) == RtIr(m.bool_type()))
+    assert(b.type_of(b.result(b.block_op("", [row]), 0)) == row)
+
+    val t = b.new_block([row], "t")
+
+    assert(b.type_of(f.block_at(t).param(0)) == row)
+end layer_builds_the_irs_operations_over_its_rows
+
+@test
+layer_the_builder_leaves_a_row_misused_to_the_verifier()
+    val env = row_env()
+    val row = RtRow(env.m.float(F64), several([ExNumber(4)]))
+    val f = row_func(env, "f", 1, buf(), [row])
+    var b = layer_builder(env, f)
+    val a = f.param(0)
+
+    f.name_value(a, "a")
+    b.cmp(CcEq, a, a)
+    b.arith_flag(ArAdd, SgS, a, a)
+    b.ptr_addr(a)
+    // A row has no lanes, so what is taken out of one is typed as the row is.
+    assert(b.type_of(b.extract(a, b.int(32, 0))) == row)
+    b.shuffle(a, a, [Some(0u32)])
+
+    val d = b.new_block([], "d")
+
+    b.switch(a, d, [], [(1i64, d, [])])
+    b.at(d)
+    b.ret([])
+
+    assert_eq(row_errors(env), raw"""
+        @f: cmp: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: add: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: ptr.addr: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: vec.extract: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: vec.shuffle: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: switch: operand 0 is `[f64; 4]`, not one of the IR's types""")
+end layer_the_builder_leaves_a_row_misused_to_the_verifier
+
+// -- refusals of the text -------------------------------------------------------------------------
+
+@test
+layer_refuses_a_head_the_layer_or_the_skeleton_does_not_know()
+    val at = (s: string) -> rows_refusal(s"emit 1\n${s}\n")
+
+    assert_eq(at("rows global @g"), "`func` or `decl` expected, found `global` | global")
+    assert_eq(at("rows"), "`func` or `decl` expected, found the end of the text | ")
+    assert_eq(at("rows func %f()"), "the function's name expected, found `%f` | %f")
+    assert_eq(at("rows func @f(%x: f63) {\n    ret\n}"), "a type expected, found `f63` | f63")
+    assert_eq(at("rows func @f(%a: [f64, 3]) {\n    ret\n}"), "`;` expected, found `,` | ,")
+    assert_eq(at("rows func @f(%a: [[f64; 2]; 3]) {\n    ret\n}"), "a type expected, found `[` | [")
+    assert_eq(at("rows func @f(%a: [f64; 3) {\n    ret\n}"), "`,` expected, found `)` | )")
+    assert_eq(at("rows func @f(%x: f64, %x: f64) {\n    ret\n}"), "`%x` is defined twice | %x")
+    assert_eq(at("rows func @f() order last {\n    ret\n}"), "`first` expected, found `last` | last")
+    assert_eq(at("rows func @f() -> [f64; %n] {\n    ret\n}"), "no value is named `%n` | %n")
+    assert_eq(at("rows func @f() order first"), "`{` expected, found the end of the text | ")
+    assert_eq(at("rows func @f() {\n    ret\n"), "this `{` is not closed | {")
+    assert_eq(at("rows decl @f() used"), "a `decl` is defined elsewhere, so only its definition can be `used` | used")
+    assert_eq(at("rows decl @f() inline.always"), "a `decl` has no body to inline, so it is not `inline.always` | inline.always")
+    assert_eq(at("rows func @f() inline.always inline.never {\n    ret\n}"),
+        "a function is not both `inline.always` and `inline.never` | inline.never")
+    assert_eq(at("rows func @f() {\n    ret\n} rows func @g() {\n    ret\n}"), "`rows` must start its own line | rows")
+    assert_eq(at("row func @f()"), "`layout`, `global`, `init`, `fini`, `decl`, `func` or `rows` expected, found `row` | row")
+end layer_refuses_a_head_the_layer_or_the_skeleton_does_not_know
+
+@test
+layer_names_its_functions_and_the_modules_apart()
+    val two = "`@f` is defined twice | @f"
+
+    assert_eq(rows_refusal("emit 1\nrows func @f() {\n    ret\n}\nrows func @f() {\n    ret\n}\n"), two)
+    assert_eq(rows_refusal("emit 1\nrows func @f() {\n    ret\n}\nfunc @f() {\n    ret\n}\n"), two)
+    assert_eq(rows_refusal("emit 1\nfunc @f() {\n    ret\n}\nrows decl @f()\n"), two)
+    assert_eq(rows_refusal("emit 1\nglobal @f : i32 = i32 0, align 4\nrows decl @f()\n"), two)
+
+    // Neither kind of call takes the other's.
+    assert_eq(rows_refusal("emit 1\nfunc @f() {\n    ret\n}\nrows func @g() {\n    pass @f()\n    ret\n}\n"), "a function over rows expected, found `@f` | @f")
+    assert_eq(rows_refusal("emit 1\nrows func @g() {\n    pass %f()\n    ret\n}\n"), "a function over rows expected, found `%f` | %f")
+    assert_eq(rows_refusal("emit 1\nrows func @g() {\n    pass %g()\n    ret\n}\n"), "a function over rows expected, found `%g` | %g")
+    assert_eq(rows_refusal("emit 1\nrows func @g() {\n    pass 1()\n    ret\n}\n"), "a function over rows expected, found `1` | 1")
+    assert_eq(rows_refusal("emit 1\nrows func @g() {\n    call @g()\n    ret\n}\n"), "no function is named `@g` | @g")
+    assert_eq(rows_refusal("emit 1\nrows func @g() {\n    ret\n}\nfunc @f() {\n    call @g()\n    ret\n}\n"), "no function is named `@g` | @g")
+end layer_names_its_functions_and_the_modules_apart
+
+@test
+layer_refuses_a_body_with_the_place_of_the_error()
+    assert_eq(body_refusal("    %r = each (%p = %a) -> f64 {\n        yield %q\n    }\n    ret"), "no value is named `%q` | %q")
+    assert_eq(body_refusal("    %r = each (%p = %q) -> f64 {\n        yield %p\n    }\n    ret"), "no value is named `%q` | %q")
+    assert_eq(body_refusal("    %r = each (%a = %a) -> f64 {\n        yield %a\n    }\n    ret"), "`%a` is defined twice | %a")
+    assert_eq(body_refusal("    %r = each () -> f64 {\n        yield %x\n    }\n    ret"), "an element expected, found `)` | )")
+    assert_eq(body_refusal("    %r = each (%p : %a) -> f64 {\n        yield %p\n    }\n    ret"), "`=` expected, found `:` | :")
+    assert_eq(body_refusal("    %r = each (%p = %a %q = %b) -> f64 {\n        yield %p\n    }\n    ret"), "`,` expected, found `%q` | %q")
+    assert_eq(body_refusal("    %r = each (%p = %a) -> f64\n    ret"), "`{` expected, found `ret` | ret")
+    assert_eq(body_refusal("    each (%p = %a) -> f64 {\n        yield %p\n    }\n    ret"), "`each` gives 1 result, and 0 are named | each")
+    assert_eq(body_refusal("    %r = pair %x\n    ret"), "`pair` gives 2 results, and 1 is named | %r")
+    assert_eq(body_refusal("    %r, %s = pair %x, %x\n    ret"), "`pair` takes 1 operand, not 2 | pair")
+    assert_eq(body_refusal("    %r = eech %x\n    ret"), "no operation is named `eech` | eech")
+    assert_eq(body_refusal("    %r = window %a (%i: %n) = [%j + 1]\n    ret"), "`%j` is no axis of this window | %j")
+    assert_eq(body_refusal("    %r = block -> [f64; %q] {\n        unreachable\n    }\n    ret"), "no value is named `%q` | %q")
+    assert_eq(body_refusal("    again {\n        break\n    }\n    ret"), "`break` outside any loop or block | break")
+end layer_refuses_a_body_with_the_place_of_the_error
+
+@test
+layer_refuses_a_region_whose_parameters_are_miscounted()
+    val body = (names: string) ->
+        s"    %r = gather (%p = %a) -> f64 from %x {\n        yield %p\n    } with ${names} {\n        yield %x\n    }\n    ret"
+
+    assert_eq(body_refusal(body("(%u, %v)")), "parsed")
+    assert_eq(body_refusal(body("(%u)")), "this region of `gather` has 2 parameters, and 1 is named | {")
+    assert_eq(body_refusal(body("(%u, %v, %w)")), "this region of `gather` has 2 parameters, and 3 are named | {")
+    assert_eq(body_refusal(body("(%u, %u)")), "`%u` is defined twice | %u")
+    assert_eq(body_refusal(body("()")), "what is gathered expected, found `)` | )")
+    assert_eq(body_refusal(body("(%u %v)")), "`,` expected, found `%v` | %v")
+end layer_refuses_a_region_whose_parameters_are_miscounted
+
+@test
+layer_refuses_types_that_wait_for_each_other()
+    assert_eq(body_refusal("    %r, %s = pair %u\n    %u, %v = pair %r\n    ret"),
+        "the types this operation's results follow from depend on those results | pair")
+
+@test
+layer_refuses_a_case_of_a_row()
+    assert_eq(body_refusal("    switch %a, ^d [1: ^d]\n^d:\n    ret"), "a case is an integer, and its selector is not one of the IR's types | 1")
+    assert_eq(body_errors("    switch %a, ^d []\n^d:\n    ret"), "@f: switch: operand 0 is `[f64; %n]`, not one of the IR's types")
+
+// -- the verifier ---------------------------------------------------------------------------------
+
+@test
+layer_the_irs_rules_hold_within_it()
+    assert_eq(body_errors("    %r = add.wrap %x, %x  #2:3\n    ret"), "@f: add #2:3: operand 0 is `f64`, not an integer")
+    assert_eq(body_errors("    %r = add.wrap %n, %a\n    ret"), "@f: add: operand 1 is `[f64; %n]`, not one of the IR's types")
+    assert_eq(body_errors("    %r = select %n, %a, %b\n    ret"), "@f: select: operand 0 is `i64`, not `i1`")
+    assert_eq(body_errors("    %f = fill %x, [2]\n    %c = cmp.eq %n, %n\n    %r = select %c, %a, %f\n    ret"),
+        "@f: select: operand 2 is `[f64; 2]`, not `[f64; %n]`")
+    assert_eq(body_errors("    store %a, %n, align 3\n    ret"),
+        "@f: store: operand 0 is `[f64; %n]`, not one of the IR's types\n@f: store: alignment 3 is not a power of two")
+    assert_eq(body_errors("    store.atomic relaxed %a, %n, align 8\n    ret"), "@f: store.atomic: operand 0 is `[f64; %n]`, not one of the IR's types")
+    assert_eq(body_errors("    va.start %n\n    ret"),
+        "@f: va.start: operand 0 is `i64`, not a pointer\n@f: va.start: is in a function that is not variadic")
+    assert_eq(body_errors("    %r = if %x -> [f64; %n] {\n        yield %a\n    } else {\n        yield %x\n    }\n    ret"),
+        "@f: if: operand 0 is `f64`, not `i1`\n@f: yield: value 0 is `f64` where the `if` wants `[f64; %n]`")
+end layer_the_irs_rules_hold_within_it
+
+@test
+layer_a_ret_gives_what_the_head_says()
+    assert_eq(body_errors("    ret %a"), "@f: ret: returns 1 value where the signature wants 0")
+    assert_eq(reprint_rows("emit 1\nrows func @f(%a: [f64; %n], %x: f64) -> [f64; %n] {\n    ret %x\n}\n"),
+        "verify: @f: ret: value 0 is `f64` where the signature wants `[f64; %n]`")
+
+@test
+layer_calls_are_held_against_the_irs_signatures()
+    val with = (line: string, results: string) ->
+        reprint_rows(s"emit 1\ndecl @g(f64) -> f64\nrows func @f(%a: [f64; %n], %p: ptr)${results} {\n${line}\n}\n")
+
+    assert_eq(with("    %r = call @g(%a)\n    ret", ""), "verify: @f: call: argument 0 is `[f64; %n]` where `@g` wants `f64`")
+    assert_eq(with("    tail call @g(f64 1.0)", ""), "verify: @f: tail call: `@g` returns `f64` and the caller nothing")
+    assert_eq(with("    tail call @g(f64 1.0)", " -> [f64; %n]"), "verify: @f: tail call: `@g` returns `f64` and the caller `[f64; %n]`")
+    assert_eq(with("    tail call @g(f64 1.0)", " -> f64"),
+        "emit 1\n\ndecl @g(f64) -> f64\n\nrows func @f(%a: [f64; %n], %p: ptr) -> f64 {\n    tail call @g(f64 1)\n}\n")
+    assert_eq(with("    call.indirect (f64), %p(%a)\n    ret", ""), "verify: @f: call.indirect: argument 0 is `[f64; %n]` where `(f64)` wants `f64`")
+    assert_eq(with("    call.indirect (f64), %a(f64 1.0)\n    ret", ""), "verify: @f: call.indirect: operand 0 is `[f64; %n]`, not one of the IR's types")
+    assert_eq(with("    call.indirect (f64), %n(%a)\n    ret", ""),
+        "verify: @f: call.indirect: operand 0 is `i64`, not a pointer\n@f: call.indirect: argument 0 is `[f64; %n]` where `(f64)` wants `f64`")
+end layer_calls_are_held_against_the_irs_signatures
+
+@test
+layer_its_own_rules_and_the_skeletons()
+    assert_eq(body_errors("    %r = each (%p = %x) -> f64 {\n        yield %p\n    }\n    ret"), "@f: each: %x is `f64`, not a row")
+    assert_eq(body_errors("    %r = each (%p = %a) -> f64 {\n        yield %n\n    }\n    ret"), "@f: yield: value 0 is `i64` where the `each` wants `f64`")
+    assert_eq(body_errors("    %r = each (%p = %a) -> f64 {\n        yield\n    }\n    ret"), "@f: yield: yields 0 values where the `each` wants 1")
+
+    // Each region of an operation yields what that region owes.
+    assert_eq(body_errors("    %r = gather (%p = %a) -> f64 from %x {\n        yield %n\n    } with (%u, %v) {\n        yield %a\n    }\n    ret"),
+        "@f: yield: value 0 is `i64` where the `gather` wants `f64`\n@f: yield: value 0 is `[f64; %n]` where the `gather` wants `f64`")
+
+    // And one of them may owe another type than the other.
+    val both = (x: string, y: string) -> body_errors(s"    %p, %q = both -> i64, f64 {\n        yield ${x}\n    } and {\n        yield ${y}\n    }\n    ret")
+
+    assert_eq(both("%n", "%x"), "")
+    assert_eq(both("%x", "%n"), "@f: yield: value 0 is `f64` where the `both` wants `i64`\n@f: yield: value 0 is `i64` where the `both` wants `f64`")
+    assert_eq(reprint_rows("emit 1\n\nrows func @f() {\n    %p, %q = both -> i64, f64 {\n        yield i64 1\n    } and {\n        yield f64 2\n    }\n    ret\n}\n"),
+        "emit 1\n\nrows func @f() {\n    %p, %q = both -> i64, f64 {\n        yield i64 1\n    } and {\n        yield f64 2\n    }\n    ret\n}\n")
+end layer_its_own_rules_and_the_skeletons
+
+@test
+layer_a_break_does_not_name_its_region()
+    val env = row_env()
+    val f = row_func(env, "f", 0, buf(), [])
+    var b = layer_builder(env, f)
+    val i = b.open(RoAgain, [], 1, "")
+
+    b.at(b.entry_of(i, 0))
+    b.break_to(b.region_of(i, 0), [])
+    b.at(f.entry())
+    b.ret([])
+
+    assert_eq(row_errors(env), "@f: break: names region 1, which belongs to an `again`; `break` leaves a `loop` or `block`")
+end layer_a_break_does_not_name_its_region
+
+@test
+layer_results_and_parameters_are_held_against_their_types()
+    val env = row_env()
+    val m = env.m
+    val f = row_func(env, "f", 1, buf(), [RtIr(m.int(32))])
+
+    f.inst(f.entry(), RoPair, [f.param(0)], [RtIr(m.int(32))], [], 0, "", NOWHERE)
+
+    val row = f.inst_at(f.inst(f.entry(), RoFill, [f.param(0)], [RtRow(m.int(32), buf())], [], 0, "", NOWHERE)).result(0)
+    val e = f.inst(f.entry(), RoEach(m.int(32)), [row], [RtIr(m.int(8))], [], 1, "", NOWHERE)
+    val inner = f.block(f.inst_at(e).region(0), [RtIr(m.int(16))], "")
+
+    f.inst(inner, RoIr(OpYield), [f.param(0)], [], [], 0, "", NOWHERE)
+    f.inst(f.entry(), RoPass(RowFuncId(4)), [], [], [], 0, "", NOWHERE)
+    f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
+
+    assert_eq(row_errors(env), raw"""
+        @f: pair: gives 1 result where `pair` wants 2
+        @f: each: result 0 is `i8` where `each` wants `[i32; ]`
+        @f: each: value 0 is `i32` where region 1 wants `i16`
+        @f: pass: calls function 4, which does not exist""")
+end layer_results_and_parameters_are_held_against_their_types
+
+@test
+layer_a_region_with_no_blocks_is_the_skeletons_to_refuse()
+    val env = row_env()
+    val f = row_func(env, "f", 0, buf(), [])
+
+    f.inst(f.entry(), RoAgain, [], [], [], 1, "", NOWHERE)
+    f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
+    assert_eq(row_errors(env), "@f: again: region 1 has no blocks")
+
+@test
+layer_the_ir_names_what_does_not_exist()
+    val env = row_env()
+    val f = row_func(env, "f", 0, buf(), [])
+
+    f.inst(f.entry(), RoIr(OpAddr(SlotId(2))), [], [RtIr(env.m.ptr())], [], 0, "", NOWHERE)
+    f.inst(f.entry(), RoIr(OpCall(FuncId(5))), [], [], [], 0, "", NOWHERE)
+    f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
+    assert_eq(row_errors(env), "@f: addr: names slot 2, which does not exist\n@f: call: calls function 5, which does not exist")
+
+// -- values that types name (D2793) ---------------------------------------------------------------
+
+@test
+layer_a_type_names_only_what_is_defined_before_it()
+    // `%k` is defined where its uses are, by a block before, an operation before, or the operation around.
+    assert_eq(body_errors(raw"""
+            %k = add.wrap %n, i64 1
+            %r = fill %x, [%k]
+            br ^b(%r)
+        ^b(%p: [f64; %k]):
+            %s = if i1 1 -> [f64; %k] {
+                %t = fill %x, [%k]
+                yield %t
+            } else {
+                yield %p
+            }
+            ret"""), "")
+
+    // An operation of the same block after it, and its own.
+    assert_eq(body_errors("    %r = fill %x, [%k]\n    %k = add.wrap %n, i64 1\n    ret"),
+        "@f: fill: the type of %r names %k, whose definition does not dominate it\n@f: fill: the definition of %k does not dominate this use")
+
+    // A parameter of the block itself, and an operation in it.
+    assert_eq(body_errors("    br ^b(%n, %a)\n^b(%k: i64, %p: [f64; %k]):\n    ret"),
+        "@f: the type of %p names %k, whose definition does not dominate it\n@f: br: argument 1 is `[f64; %n]` where ^b wants `[f64; %k]`")
+    assert_eq(body_errors("    br ^b(%a)\n^b(%p: [f64; %k]):\n    %k = add.wrap %n, i64 1\n    ret"),
+        "@f: the type of %p names %k, whose definition does not dominate it\n@f: br: argument 0 is `[f64; %n]` where ^b wants `[f64; %k]`")
+end layer_a_type_names_only_what_is_defined_before_it
+
+@test
+layer_a_type_names_nothing_of_another_branch_or_of_a_region_it_is_outside()
+    assert_eq(body_errors(raw"""
+            br.if i1 1, ^l, ^r
+        ^l:
+            %k = add.wrap %n, i64 1
+            br ^r
+        ^r:
+            unreachable
+        ^m(%p: [f64; %k]):
+            ret"""), "")
+    assert_eq(body_errors(raw"""
+            br.if i1 1, ^l, ^r(%a)
+        ^l:
+            %k = add.wrap %n, i64 1
+            br ^r(%a)
+        ^r(%p: [f64; %k]):
+            ret""").split("\n")[0], "@f: the type of %p names %k, whose definition does not dominate it")
+    assert_eq(body_errors(raw"""
+            %s = if i1 1 -> [f64; %k] {
+                %k = add.wrap %n, i64 1
+                %t = fill %x, [%k]
+                yield %t
+            } else {
+                unreachable
+            }
+            ret"""), "@f: if: the type of %s names %k, whose definition does not dominate it")
+
+    // Nor does an operation's region see its results.
+    assert_eq(body_errors("    %k, %j = pair %n\n    again {\n        %r = fill %x, [%j]\n        yield\n    }\n    ret"), "")
+    assert_eq(body_errors("    %k = block -> i64 {\n        %r = block -> [f64; %k] {\n            unreachable\n        }\n        yield %n\n    }\n    ret"),
+        "@f: block: the type of %r names %k, whose definition does not dominate it")
+end layer_a_type_names_nothing_of_another_branch_or_of_a_region_it_is_outside
+
+@test
+layer_a_type_names_a_value_a_type_may_name()
+    assert_eq(body_errors("    %r = fill %x, [%x]\n    ret"), "@f: fill: the type of %r names %x, and a `f64` is nothing a type may name")
+    assert_eq(body_errors("    %r = fill %x, [%a]\n    ret"), "@f: fill: the type of %r names %a, and a `[f64; %n]` is nothing a type may name")
+    assert_eq(reprint_rows("emit 1\nrows func @f(%a: [f64; %m], %m: i32) {\n    ret\n}\n"),
+        "verify: @f: the type of %a names %m, and a `i32` is nothing a type may name")
+
+    // A declaration's head is checked, though it has no body.
+    assert_eq(reprint_rows("emit 1\nrows decl @f(%a: [f64; %m], %m: i32)\n"),
+        "verify: @f: the type of %a names %m, and a `i32` is nothing a type may name")
+
+@test
+layer_a_parameters_type_names_another_but_not_itself()
+    assert_eq(reprint_rows("emit 1\nrows func @f(%a: [f64; %a]) {\n    ret\n}\n"),
+        "verify: @f: the type of %a names %a, whose definition does not dominate it")
+    assert_eq(reprint_rows("emit 1\nrows func @f(%k: i64, %a: [f64; %k, %n]) {\n    ret\n}\n"),
+        "emit 1\n\nrows func @f(%k: i64, %a: [f64; %k, %n]) {\n    ret\n}\n")
+
+@test
+layer_a_functions_result_names_its_parameters_alone()
+    val env = row_env()
+    val m = env.m
+    val f64t = m.float(F64)
+    val row = (v: u32) -> RtRow(f64t, several([ExValue(ValueId(v))]))
+    // The one parameter is value 0, and what the body adds is value 1.
+    val f = row_func(env, "f", 1, several([row(0), row(1), row(9)]), [RtIr(m.int(64))])
+    var b = layer_builder(env, f)
+
+    f.name_value(f.param(0), "n")
+    f.name_value(b.arith(ArAdd, OvWrap, f.param(0), f.param(0)), "k")
+    b.unreachable()
+    assert_eq(row_errors(env), "@f: the type of result 1 names %k, which is not a parameter\n@f: the type of result 2 names value 9, which does not exist")
+end layer_a_functions_result_names_its_parameters_alone
+
+@test
+layer_a_type_of_a_value_that_does_not_exist_or_is_nowhere()
+    val env = row_env()
+    val m = env.m
+    val f64t = m.float(F64)
+    val row = (v: u32) -> RtRow(f64t, several([ExValue(ValueId(v))]))
+    val f = row_func(env, "f", 1, buf(), [row(7), RtIr(m.int(64))])
+
+    // A constant is defined before everything, so its type may name a constant and nothing else.
+    f.constant(m.const_int(m.int(64), 3), row(1))
+    f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
+    assert_eq(row_errors(env), "@f: the type of value 0 names value 7, which does not exist\n@f: the type of value 2 names value 1, whose definition does not dominate it")
+end layer_a_type_of_a_value_that_does_not_exist_or_is_nowhere
+
+@test
+layer_the_ir_and_mir_name_no_values_in_types()
+    val m = new_module(64)
+
+    assert_eq(IrLevel.ty_names(m.int(8)).len(), 0)
+    assert(IrLevel.nameable(m, m.float(F64)))
+    assert_eq(TestLevel.ty_names(3).len(), 0)
+
+// -- the pieces -----------------------------------------------------------------------------------
+
+@test
+layer_the_ir_is_the_layer_that_adds_nothing()
+    val m = new_module(64)
+    val t = m.int(8)
+
+    assert(IrLevel.ir_op(OpNot) == Some(OpNot))
+    assert(IrLevel.of_op(OpNot) == OpNot)
+    assert(IrLevel.ir_ty(t) == Some(t))
+    assert(IrLevel.of_ty(t) == t)
+    assert_eq(IrLevel.ir_tys([t, t]).unwrap().len, 2)
+    assert_eq(IrLevel.kind(), "")
+    assert_eq(IrLevel.symbols(), "")
+    assert(IrLevel.renamed(t, (v) -> v) == t)
+
+    val f = m.func_at(m.func("f", m.sig([], [t], true, CvC), LkInternal))
+    val g = m.func_at(m.func("g", m.sig([], [], false, CvC), LkInternal))
+
+    assert(IrLevel.returns(m, f) == several([t]))
+    assert(IrLevel.is_variadic(m, f))
+    assert(!IrLevel.is_variadic(m, g))
+    assert_eq(IrLevel.funcs(m).len(), 2)
+end layer_the_ir_is_the_layer_that_adds_nothing
+
+@test
+layer_types_are_the_irs_together_or_not_at_all()
+    val row = RtRow(TypeId(0), buf())
+
+    assert_eq(Rows.ir_tys([]).unwrap().len, 0)
+
+    val both = Rows.ir_tys([RtIr(TypeId(3)), RtIr(TypeId(1))]).unwrap()
+
+    assert_eq(both.len, 2)
+    assert(both[0] == TypeId(3))
+    assert(both[1] == TypeId(1))
+    assert(Rows.ir_tys([RtIr(TypeId(3)), row]) is None)
+    assert(Rows.ir_tys([row, RtIr(TypeId(3))]) is None)
+end layer_types_are_the_irs_together_or_not_at_all
+
+@test
+layer_a_function_takes_parameters_one_at_a_time()
+    val m = new_module(64)
+    val f = new_func[IrLevel]("f", SigId(0), LkInternal, [m.int(8)])
+
+    assert_eq(u32(f.add_param(m.int(16))), 1)
+    assert_eq(u32(f.add_param(m.int(32))), 2)
+    assert_eq(f.block_at(f.entry()).nparams, 3)
+    assert(f.type_of(f.param(2)) == m.int(32))
+    assert(f.value_at(f.param(1)).def == DParam(f.entry(), 1))
+end layer_a_function_takes_parameters_one_at_a_time
+
+@test
+layer_a_constant_is_read_back_and_any_other_value_is_none()
+    val m = new_module(64)
+    val f = new_func[IrLevel]("f", SigId(0), LkInternal, [m.int(8)])
+    val c = m.const_int(m.int(8), 5)
+    val v = f.constant(c, m.int(8))
+
+    assert(f.constant_at(v) == Some(c))
+    assert(f.constant_at(f.param(0)) is None)
+    assert(f.constant_at(ValueId(2)) is None)
+    assert(f.constant_at(ValueId(0xffffffff)) is None)
+end layer_a_constant_is_read_back_and_any_other_value_is_none
+
+@test
+layer_a_message_names_a_value_by_its_name_or_number()
+    val env = row_env()
+    val f = row_func(env, "f", 1, buf(), [RtIr(env.m.int(64)), RtIr(env.m.int(64))])
+
+    f.name_value(f.param(0), "n")
+
+    val t = RtRow(env.m.int(8), several([ExValue(ValueId(0)), ExValue(ValueId(1)), ExValue(ValueId(9)), ExNumber(3)]))
+
+    assert_eq(value_name(f, ValueId(9)), "value 9")
+    assert_eq(Rows.ty_in(env, f, t), "[i8; %n, value 1, value 9, 3]")
+    assert_eq(Rows.ty_text(env, t), "[i8; value 0, value 1, value 9, 3]")
+end layer_a_message_names_a_value_by_its_name_or_number
+
+@test
+layer_prints_a_value_that_does_not_exist_as_a_question()
+    val env = row_env()
+    val f = row_func(env, "f", 1, buf(), [RtRow(env.m.int(8), several([ExValue(ValueId(7))]))])
+
+    f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
+    assert_eq(print_func(env, f), "rows func @f(%0: [i8; %?]) {\n    ret\n}\n")

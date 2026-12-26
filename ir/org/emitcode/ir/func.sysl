@@ -229,6 +229,14 @@ struct Func[L: Level]
 
     succ_args(self, s: Succ) -> []const ValueId = self.operands.view()[usize(s.args_at)..<usize(s.args_at + s.args_len)]
 
+    // The constant value `v` stands for, none for any other value and for one that does not exist.
+    constant_at(self, v: ValueId) -> Option[ConstId]
+        if v.ix() >= self.values.len() then return None
+
+        self.values[v.ix()].def match
+            DConst(c) -> Some(c)
+            _ -> None
+
     // The last operation of `b`, if it has any.
     last(self, b: BlockId) -> Option[InstId]
         val is = self.blocks[b.ix()].insts
@@ -264,6 +272,18 @@ struct Func[L: Level]
         reg.blocks.push(id)
         id
     end block
+
+    // One more parameter of the function, of type `ty`, for a function whose parameters are found one at a
+    // time: before it has any other value, since a block's parameters are numbered in a row.
+    add_param(*self, ty: L::Ty) -> ValueId
+        val e = self.entry()
+        var b = self.blocks[e.ix()]
+
+        if self.values.len() != usize(b.first_param + b.nparams) then panic("a function is given its parameters before its other values")
+
+        b.nparams += 1
+        self.blocks[e.ix()] = b
+        self.new_value(ty, DParam(e, b.nparams - 1))
 
     // A new region held by `parent`, with an empty block list.
     private new_region(*self, parent: Option[InstId], label: string) -> RegionId
