@@ -21085,3 +21085,12 @@ Leaving Darwin's marks would have been a silent miscompile when clang or GCC com
 **Question:** what does `cmit --target=aarch64-linux-gnu` do beyond `-c`?
 **Choice:** `-c`, `-S`, `-E`, `--emit-ir` and `-fsyntax-only`, with the twelve headers a compiler supplies alone. A link, `--sysroot`, `--obj=emit`, `-fPIC` and `-march` are refused, each by name. `-fPIE` is what the code is. A header of the C library is not found, which is said where
 it is included; reading glibc's or musl's is a piece of work of its own, as `<sys/cdefs.h>` was for Darwin.
+
+## D2816. What holds the objects of both systems to their readers
+*2026-12-26 · `conform/…/tests_objects.sysl`, `driver/…/tests_linux.sysl` · Decided (Claude, 2026-12-26, D2816)*
+
+**Question:** there is no Linux machine in the tests. What checks its objects, and what shows that Darwin's did not change?
+**Choice:** the corpus at each level is compiled for Linux: each program is linked by `ld.lld` and read by `llvm-objdump` with Armv8.0-A alone, which must know every instruction, or is one of a written list, with its refusal. Programs that need no library are compiled and linked, and
+run where `EMIT_LINUX_RUN` names a command that runs an ARM64 Linux executable; each is run on this machine too, so that what it should write is known to be right. The Mach-O objects of the corpus are compared byte for byte with those of the `cmit` that `EMIT_BASE_CMIT` names.
+Neither variable set, those two parts are not run.
+**Alternatives:** *A hash of each Mach-O object in the repository* — goes stale with every change to code generation, and says nothing of what changed.

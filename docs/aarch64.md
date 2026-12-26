@@ -681,8 +681,10 @@ register; a struct aligned to 16 bytes on the stack at a byte that is no multipl
 does extend it, which a C caller there does not promise.
 
 **Nothing has been run on Linux yet.** The code is checked by linking with LLVM's `ld.lld` at a fixed
-address and reading back each relocated place against the formula its type has (`tests_linux_link.sysl`), and
-the probe's loop by running its words here.
+address and reading back each relocated place against the formula its type has (`tests_linux_link.sysl`),
+by running the probe's loop here, and by compiling the whole corpus, where `llvm-objdump` must know every
+instruction as one of Armv8.0-A (`conform/…/tests_objects.sysl`). `EMIT_LINUX_RUN`, a command that runs an
+ARM64 Linux executable, has the driver's tests run their free-standing programs there (D2816).
 
 ## Runtime (`emitrt`)
 
