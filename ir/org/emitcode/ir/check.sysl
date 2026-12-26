@@ -422,7 +422,7 @@ struct Checker[L: Level]
         if w.ix() >= self.f.values.len() then return "which does not exist"
 
         val seen = self.f.value_at(v).def match
-            DParam(b, _) -> self.dominated(w, b, -1) || (b == self.f.entry() && self.is_own_param(w) && v != w)
+            DParam(b, _) -> self.dominated(w, b, -1) || (self.is_own_param(w) && v != w)
             DResult(i, _) -> self.pos[i.ix()] match
                 Some((b, k)) -> self.dominated(w, b, i64(k))
                 None -> true

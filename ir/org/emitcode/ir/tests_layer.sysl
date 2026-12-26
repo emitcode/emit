@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import sh.sysl.parsing.{Diagnostic, Span, error}
 
 // A layer above the IR of the tests' own, `Rows` (`docs/ir.md § Layers`, D2788): every operation of the IR
-// and seven more over rows of numbers, one for each shape a layer's text may need. A row's type names the
+// and eight more over rows of numbers, one for each shape a layer's text may need. A row's type names the
 // values that say how long it is, an operation holds one named region or two, a function's head says more
 // than the IR's, and one function calls another. Nothing here repeats the IR's text, typing or rules.
 
@@ -35,6 +35,8 @@ enum RowOp derives Eq
     RoPair
     // `again { … }`: a region a `break` may not name.
     RoAgain
+    // `both -> i64, f64 { … } and { … }`: a result from each region.
+    RoBoth(a: TypeId, b: TypeId)
 
 enum RowRule derives Eq
     RwIr(r: ResultRule)
@@ -124,6 +126,7 @@ impl Level for Rows
         RoPass(_) -> own_desc(EFF_ALL, 0, -1)
         RoPair -> own_desc(0, 0, 1)
         RoAgain -> own_desc(EFF_CONTROL, 1, 0)
+        RoBoth(_, _) -> own_desc(0, 2, 0)
 
     word(op: RowOp) -> string = op match
         RoIr(o) -> op_word(o)
@@ -134,6 +137,7 @@ impl Level for Rows
         RoPass(_) -> "pass"
         RoPair -> "pair"
         RoAgain -> "again"
+        RoBoth(_, _) -> "both"
 
     ty_text(env: &RowEnv, t: RowTy) -> string = row_text(env.m, t, (v) -> s"value ${u32(v)}")
     override ty_in(env: &RowEnv, f: &Func[Rows], t: RowTy) -> string = row_text(env.m, t, (v) -> value_name(f, v))
@@ -200,6 +204,9 @@ impl Layer for Rows
             RoPair ->
                 rs.push(args[0])
                 rs.push(args[0])
+            RoBoth(a, b) ->
+                rs.push(RtIr(a))
+                rs.push(RtIr(b))
             _ -> ()
 
         rs
@@ -232,6 +239,7 @@ impl Layer for Rows
         op match
             RoEach(to) -> ys.push(RtIr(to))
             RoGather(to) -> ys.push(if k == 1 then results[0] else RtIr(to))
+            RoBoth(_, _) -> ys.push(results[usize(k)])
             _ -> ()
 
         ys
@@ -275,6 +283,11 @@ impl Layer for Rows
             RoAgain ->
                 p.push("again")
                 p.region_body(i, 0, depth)
+            RoBoth(x, y) ->
+                p.push(s"both -> ${type_text(p.m, x)}, ${type_text(p.m, y)}")
+                p.region_body(i, 0, depth)
+                p.push(" and")
+                p.region_body(i, 1, depth)
             RoIr(_) -> ()
     end print_own
 
@@ -419,6 +432,22 @@ impl Layer for Rows
             b.region_body(i, 0, buf())?
 
             return Ok(Some(i))
+
+        if w == "both"
+            b.expect_punct("->")?
+
+            val x = b.ir_ty()?
+
+            b.expect_punct(",")?
+
+            val i = b.own(RoBoth(x, b.ir_ty()?), w, vs, 2, sp)?
+
+            b.region_body(i, 0, buf())?
+            b.expect_word("and")?
+            b.region_body(i, 1, buf())?
+
+            return Ok(Some(i))
+        end if
 
         Ok(None)
     end read_own
@@ -771,6 +800,54 @@ layer_a_types_names_and_an_operations_operands_wait_for_their_definitions()
 end layer_a_types_names_and_an_operations_operands_wait_for_their_definitions
 
 @test
+layer_a_name_used_twice_before_its_definition_is_one_value()
+    // Two names wait at once, and each is used again after the other.
+    val text = raw"""
+        emit 1
+
+        rows func @f(%x: f64) {
+            br ^make
+        ^use(%a: [f64; %k], %b: [f64; %m, %k], %c: [f64; %m]):
+            ret
+        ^make:
+            %k = add.wrap i64 1, i64 2
+            %m = add.wrap %k, i64 2
+            %r = fill %x, [%k]
+            %s = fill %x, [%m, %k]
+            %t = fill %x, [%m]
+            br ^use(%r, %s, %t)
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_name_used_twice_before_its_definition_is_one_value
+
+@test
+layer_a_loop_that_starts_from_a_row_defined_below()
+    // The parameter takes the row's type once it is known; the loop's own results are written, and stay.
+    val text = raw"""
+        emit 1
+
+        rows func @f(%x: f64, %n: i64) -> i64 {
+            br ^make
+        ^use:
+            %t = loop (%v = %r) -> i64 {
+                %e = each (%y = %v) -> f64 {
+                    yield %y
+                }
+                break %n
+            }
+            ret %t
+        ^make:
+            %r = fill %x, [%n]
+            br ^use
+        }
+        """
+
+    assert_eq(reprint_rows(text), text)
+end layer_a_loop_that_starts_from_a_row_defined_below
+
+@test
 layer_a_constant_extent_is_its_number()
     val text = "emit 1\n\nrows func @f(%x: f64) -> [f64; 2, 3] {\n    %r = fill %x, [2, 3]\n    ret %r\n}\n"
 
@@ -892,7 +969,8 @@ layer_the_builder_leaves_a_row_misused_to_the_verifier()
     b.cmp(CcEq, a, a)
     b.arith_flag(ArAdd, SgS, a, a)
     b.ptr_addr(a)
-    b.extract(a, b.int(32, 0))
+    // A row has no lanes, so what is taken out of one is typed as the row is.
+    assert(b.type_of(b.extract(a, b.int(32, 0))) == row)
     b.shuffle(a, a, [Some(0u32)])
 
     val d = b.new_block([], "d")
@@ -948,6 +1026,7 @@ layer_names_its_functions_and_the_modules_apart()
     // Neither kind of call takes the other's.
     assert_eq(rows_refusal("emit 1\nfunc @f() {\n    ret\n}\nrows func @g() {\n    pass @f()\n    ret\n}\n"), "a function over rows expected, found `@f` | @f")
     assert_eq(rows_refusal("emit 1\nrows func @g() {\n    pass %f()\n    ret\n}\n"), "a function over rows expected, found `%f` | %f")
+    assert_eq(rows_refusal("emit 1\nrows func @g() {\n    pass %g()\n    ret\n}\n"), "a function over rows expected, found `%g` | %g")
     assert_eq(rows_refusal("emit 1\nrows func @g() {\n    pass 1()\n    ret\n}\n"), "a function over rows expected, found `1` | 1")
     assert_eq(rows_refusal("emit 1\nrows func @g() {\n    call @g()\n    ret\n}\n"), "no function is named `@g` | @g")
     assert_eq(rows_refusal("emit 1\nrows func @g() {\n    ret\n}\nfunc @f() {\n    call @g()\n    ret\n}\n"), "no function is named `@g` | @g")
@@ -1043,6 +1122,14 @@ layer_its_own_rules_and_the_skeletons()
     // Each region of an operation yields what that region owes.
     assert_eq(body_errors("    %r = gather (%p = %a) -> f64 from %x {\n        yield %n\n    } with (%u, %v) {\n        yield %a\n    }\n    ret"),
         "@f: yield: value 0 is `i64` where the `gather` wants `f64`\n@f: yield: value 0 is `[f64; %n]` where the `gather` wants `f64`")
+
+    // And one of them may owe another type than the other.
+    val both = (x: string, y: string) -> body_errors(s"    %p, %q = both -> i64, f64 {\n        yield ${x}\n    } and {\n        yield ${y}\n    }\n    ret")
+
+    assert_eq(both("%n", "%x"), "")
+    assert_eq(both("%x", "%n"), "@f: yield: value 0 is `f64` where the `both` wants `i64`\n@f: yield: value 0 is `i64` where the `both` wants `f64`")
+    assert_eq(reprint_rows("emit 1\n\nrows func @f() {\n    %p, %q = both -> i64, f64 {\n        yield i64 1\n    } and {\n        yield f64 2\n    }\n    ret\n}\n"),
+        "emit 1\n\nrows func @f() {\n    %p, %q = both -> i64, f64 {\n        yield i64 1\n    } and {\n        yield f64 2\n    }\n    ret\n}\n")
 end layer_its_own_rules_and_the_skeletons
 
 @test
