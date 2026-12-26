@@ -111,6 +111,12 @@ elf_an_empty_object()
         sym 0 '' bind=0 type=0 vis=0 shndx=0 value=0 size=0
         """)
 
+    // The tables end at 64 + 24 + 1 + 43 = 132, and the five headers begin at the next multiple of 8.
+    val b = write_elf(new_object(), ARM).unwrap()
+
+    assert_eq(le(b, 40, 8), 136)
+    assert_eq(b.len(), 136 + 5 * 64)
+
 // The machine and its flags are the target's, and a target with no mark of code has no symbol for it.
 @test
 elf_the_target_names_the_machine()
