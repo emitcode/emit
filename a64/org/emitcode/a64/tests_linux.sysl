@@ -264,6 +264,8 @@ linux_values_aligned_to_16_are_refused_where_they_move()
     // With one register left neither uses it, and the stack is as good as Linux's.
     assert_eq(declared("i64, i64, i64, i64, i64, i64, i64, i128", "i64 1, i64 1, i64 1, i64 1, i64 1, i64 1, i64 1, i128 2"), "written")
     assert_eq(declared(EIGHT + ", i128, i64", ONES + ", i128 1, i64 1"), "written")
+    // A scalar of 16 bytes goes to the next multiple of 16 in both, past the 8 bytes before it.
+    assert_eq(declared(EIGHT + ", i64, i128, i64", ONES + ", i64 1, i128 1, i64 1"), "written")
     assert_eq(declared(EIGHT + ", i64, byval %a16", ONES + ", i64 1, %p"),
         "@f: call: argument 10 is a struct aligned to 16 bytes on the stack after 8 bytes, which" + TAIL + ": its convention asks whether its members are")
     assert_eq(declared(EIGHT + ", byval %a16", ONES + ", %p"), "written")
