@@ -1427,6 +1427,9 @@ numbers of threads, write identical object bytes, and a test checks it.
   line, so a second statement on the line would be read as one of those (`ret %a %b = …`). Only a
   comment and a closing `}` may follow a statement on its line. Spaces, tabs and carriage returns
   are otherwise interchangeable, and the printer writes four spaces per depth.
+- **Colours.** `editors/emit.tmLanguage.json` is a TextMate grammar of this form, for editors, sites and books; the
+  language is called `emit` and its files are `.ir`. A word that is no type, structure word or attribute is coloured as an
+  operation, so a new operation needs no change there, and a new attribute does.
 - **Decimal numbers.** No decimal number of two digits or more starts with `0` — a literal, a
   type's width (`i8`, never `i08`), an address space (`ptr(0)`, never `ptr(00)`), a lane count, an
   alignment, a slot's size, a switch case, a location's line and column, the version. C reads `010`
