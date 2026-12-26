@@ -26,6 +26,10 @@ trait Level
     // `t` as a verifier message writes it.
     ty_text(env: Self::Env, t: Self::Ty) -> string
 
+    // `t` as a message about `f` writes it: a level whose types name values of the function writes their
+    // names (`value_name`).
+    ty_in(env: Self::Env, f: &Func[Self], t: Self::Ty) -> string = Self.ty_text(env, t)
+
     // Something operation `i` names that does not exist (a type, a callee, a slot), said, or "". The
     // checker reports it and checks nothing more of `i`.
     refers(c: *Checker[Self], i: InstId) -> string

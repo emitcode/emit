@@ -7,13 +7,21 @@ import sysl.buf.{Buf, buf}
 // operands as `docs/ir.md` defines it, so a caller names a type only where an operation's name holds
 // one (`load`, the conversions, a call's signature).
 
-struct Builder
-    m: &Module
-    f: &Function
+// The builder of the IR's functions.
+type Builder = LayerBuilder[IrLevel]
+
+// The builder of a function of layer `L`: the IR's operations by name, and any of the layer's own through
+// `make` and `open`, which a layer wraps in functions that take a `*LayerBuilder[Self]`.
+struct LayerBuilder[L: Layer]
+    env: L::Env
+    f: &Func[L]
     // The block the next operation goes at the end of.
     cur: BlockId
     // The location the next operation gets.
     loc: LocId
+
+    // The module the function's types and constants are in.
+    m -> &Module = L.ir_module(self.env)
 
     // -- position and location -------------------------------------------------------------------
 
@@ -34,7 +42,7 @@ struct Builder
         self.loc = NOWHERE
 
     // A new block at the end of the current block's region, with parameters of `params`' types.
-    new_block(*self, params: []const TypeId, name: string) -> BlockId = self.f.block(self.f.block_at(self.cur).region, params, name)
+    new_block(*self, params: []const L::Ty, name: string) -> BlockId = self.f.block(self.f.block_at(self.cur).region, params, name)
 
     // The entry block of region `k` of the structured operation `i`.
     entry_of(self, i: InstId, k: u32) -> BlockId = self.f.region_at(self.f.inst_at(i).region(k)).entry()
@@ -51,34 +59,60 @@ struct Builder
     int(*self, bits: u32, v: i64) -> ValueId
         val t = self.m.int(bits)
 
-        self.f.constant(self.m.const_int(t, v), t)
+        self.f.constant(self.m.const_int(t, v), L.of_ty(t))
 
     // The value standing for module constant `c`.
-    constant(*self, c: ConstId) -> ValueId = self.f.constant(c, const_type(self.m.const_at(c)))
+    constant(*self, c: ConstId) -> ValueId = self.f.constant(c, L.of_ty(const_type(self.m.const_at(c))))
 
     poison(*self, t: TypeId) -> ValueId = self.constant(self.m.poison(t))
     null_ptr(*self) -> ValueId = self.constant(self.m.null_ptr(self.m.ptr()))
 
     // -- typing ----------------------------------------------------------------------------------
 
-    type_of(self, v: ValueId) -> TypeId = self.f.type_of(v)
+    type_of(self, v: ValueId) -> L::Ty = self.f.type_of(v)
+
+    // The types of `vs`, in order.
+    types_of(self, vs: []const ValueId) -> Buf[L::Ty]
+        var ts: Buf[L::Ty] = buf()
+
+        for v in vs
+            ts.push(self.type_of(v))
+
+        ts
+
+    // -- the layer's operations ------------------------------------------------------------------
+
+    // Operation `op` of the layer over `args`, its results' types following from theirs
+    // (`Layer.own_results`).
+    make(*self, op: L::Op, args: []const ValueId) -> InstId
+        val ts = self.types_of(args)
+
+        self.f.inst(self.cur, op, args, layer_results[L](self.env, op, args, ts.view()).view(), [], 0, "", self.loc)
+
+    // The same for one that holds `nregions` regions, labelled `label` (or ""), each given its entry block,
+    // whose parameters the layer types (`Layer.own_params`). `entry_of` answers it.
+    open(*self, op: L::Op, args: []const ValueId, nregions: u32, label: string) -> InstId
+        val ts = self.types_of(args)
+        val rs = layer_results[L](self.env, op, args, ts.view())
+        val i = self.f.inst(self.cur, op, args, rs.view(), [], nregions, label, self.loc)
+
+        for k in 0..<nregions
+            self.f.block(self.region_of(i, k), layer_params[L](self.env, op, k, args, ts.view(), rs.view()).view(), "")
+
+        i
+    end open
 
     // -- emitting --------------------------------------------------------------------------------
 
-    private emit(*self, op: Op, args: []const ValueId, results: []const TypeId, succs: []const (BlockId, []const ValueId),
-            nregions: u32, label: string) -> InstId = self.f.inst(self.cur, op, args, results, succs, nregions, label, self.loc)
+    private emit(*self, op: Op, args: []const ValueId, results: []const L::Ty, succs: []const (BlockId, []const ValueId),
+            nregions: u32, label: string) -> InstId = self.f.inst(self.cur, L.of_op(op), args, results, succs, nregions, label, self.loc)
 
     // An operation with no successors or regions.
-    private plain(*self, op: Op, args: []const ValueId, results: []const TypeId) -> InstId = self.emit(op, args, results, [], 0, "")
+    private plain(*self, op: Op, args: []const ValueId, results: []const L::Ty) -> InstId = self.emit(op, args, results, [], 0, "")
 
-    // An operation whose results' types follow from its operands' (`result_types`).
-    private typed(*self, op: Op, args: []const ValueId) -> InstId
-        var ts: Buf[TypeId] = buf()
-
-        for v in args
-            ts.push(self.type_of(v))
-
-        self.plain(op, args, result_types(self.m, op, ts.view()).view())
+    // An operation whose results' types follow from its operands' (`ir_results`).
+    private typed(*self, op: Op, args: []const ValueId) -> InstId =
+        self.plain(op, args, ir_results[L](self.m, op, self.types_of(args).view()).view())
 
     // The same, for an operation with one result.
     private one(*self, op: Op, args: []const ValueId) -> ValueId = self.f.inst_at(self.typed(op, args)).result(0)
@@ -326,7 +360,7 @@ struct Builder
 
     // An `if` on `c` with results of `results`' types; its regions (`then`, and `else` when
     // `with_else`) each have an entry block, reached with `entry_of`.
-    if_op(*self, c: ValueId, results: []const TypeId, with_else: bool) -> InstId
+    if_op(*self, c: ValueId, results: []const L::Ty, with_else: bool) -> InstId
         val i = self.emit(OpIf, [c], results, [], if with_else then 2 else 1, "")
 
         self.f.block(self.region_of(i, 0), [], "")
@@ -337,19 +371,14 @@ struct Builder
 
     // A `loop` labelled `label` (or "") whose entry block's parameters start as `inits` and whose
     // results are of `results`' types.
-    loop_op(*self, label: string, inits: []const ValueId, results: []const TypeId) -> InstId
-        var params: Buf[TypeId] = buf()
-
-        for v in inits
-            params.push(self.type_of(v))
-
+    loop_op(*self, label: string, inits: []const ValueId, results: []const L::Ty) -> InstId
         val i = self.emit(OpLoop, inits, results, [], 1, label)
 
-        self.f.block(self.region_of(i, 0), params.view(), "")
+        self.f.block(self.region_of(i, 0), self.types_of(inits).view(), "")
         i
 
     // A `block` labelled `label` (or "") with results of `results`' types.
-    block_op(*self, label: string, results: []const TypeId) -> InstId
+    block_op(*self, label: string, results: []const L::Ty) -> InstId
         val i = self.emit(OpBlock, [], results, [], 1, label)
 
         self.f.block(self.region_of(i, 0), [], "")
@@ -364,7 +393,10 @@ struct Builder
 
     // A `switch` on `v`: to `cases[k]`'s block when `v` is its value, else to `default`.
     switch(*self, v: ValueId, default: BlockId, default_args: []const ValueId, cases: []const (i64, BlockId, []const ValueId))
-        val t = self.type_of(v)
+        // A selector that is not of the IR's types is the verifier's to refuse.
+        val t = L.ir_ty(self.type_of(v)) match
+            Some(x) -> x
+            None -> self.m.int(64)
         var ops: Buf[ValueId] = buf()
         var succs: Buf[(BlockId, []const ValueId)] = buf()
 
@@ -372,7 +404,7 @@ struct Builder
         succs.push((default, default_args))
 
         for (value, target, args) in cases
-            ops.push(self.f.constant(self.m.const_int(t, value), t))
+            ops.push(self.constant(self.m.const_int(t, value)))
             succs.push((target, args))
 
         self.emit(OpSwitch, ops.view(), [], succs.view(), 0, "")
@@ -400,10 +432,10 @@ struct Builder
 
     // Goes back to the head of loop region `target`, with its entry block's arguments.
     continue_to(*self, target: RegionId, vals: []const ValueId) = self.none(OpContinue(target), vals)
-end Builder
+end LayerBuilder
 
 // A builder appending to the entry block of function `f` of `m`.
-builder(m: &Module, f: FuncId) -> Builder
-    val fn = m.func_at(f)
+builder(m: &Module, f: FuncId) -> Builder = layer_builder(m, m.func_at(f))
 
-    Builder(m, fn, fn.entry(), NOWHERE)
+// A builder appending to the entry block of `f`, a function of layer `L` beside `env`.
+layer_builder[L: Layer](env: L::Env, f: &Func[L]) -> LayerBuilder[L] = LayerBuilder(env, f, f.entry(), NOWHERE)

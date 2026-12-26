@@ -36,6 +36,12 @@ verify_func[L: Level](env: L::Env, f: &Func[L], out: Buf[VerifyError])
 
     c.run()
 
+// Value `v` of `f` as a message names it: `%x`, or `value 3` for one with no name or that does not exist.
+value_name[L: Level](f: &Func[L], v: ValueId) -> string
+    val name = if v.ix() < f.values.len() then f.value_at(v).name else ""
+
+    if name != "" then s"%${name}" else s"value ${u32(v)}"
+
 // `1 operand`, `2 operands`.
 count_of(n: usize, word: string) -> string = if n == 1 then s"1 ${word}" else s"${n} ${word}s"
 
@@ -184,10 +190,7 @@ struct Checker[L: Level]
     // -- names in messages -----------------------------------------------------------------------
 
     // A constant always dominates its uses, so only a parameter or a result is named here.
-    private value(self, v: ValueId) -> string
-        val name = self.f.value_at(v).name
-
-        if name != "" then s"%${name}" else s"value ${u32(v)}"
+    private value(self, v: ValueId) -> string = value_name(self.f, v)
 
     block_name(self, b: BlockId) -> string
         val name = self.f.block_at(b).name
@@ -199,7 +202,7 @@ struct Checker[L: Level]
 
         if label != "" then s"'${label}" else s"region ${u32(r)}"
 
-    ty(self, t: L::Ty) -> string = s"`${L.ty_text(self.env, t)}`"
+    ty(self, t: L::Ty) -> string = s"`${L.ty_in(self.env, self.f, t)}`"
 
     // -- placing operations and dominators -------------------------------------------------------
 
