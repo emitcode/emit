@@ -947,12 +947,12 @@ impl Checker
 
     // The alignment `aligned` attribute `a` asks for: its argument, an integer constant expression that
     // is a power of two no stricter than the target honours, checked as `_Alignas`'s is; or with no
-    // argument the strictest alignment the target ever needs, 16 on Darwin arm64 as clang has it and
+    // argument the strictest alignment the target ever needs, 16 on arm64 as clang has it and
     // 1 on Bitty8. 0 after a diagnostic.
     private attr_alignment(*self, a: Attr) -> u64
         val e = a.value match
             Some(e) -> e
-            None -> return if self.tables.target.platform == Platform.DarwinArm64 then 16 else 1
+            None -> return if self.tables.target.platform == Platform.Bitty8 then 1 else 16
 
         val (n, ty) = self.typed_constant(e, "an alignment", strict = true) match
             Some(c) -> c
@@ -1013,22 +1013,30 @@ impl Checker
             None -> ()
 
     // The typedef names a unit starts with besides those of C (D772, D775, D2200):
-    // `__builtin_va_list`, `char *` as `va_list` is on every target cmit has; `__int128_t` and
+    // `__builtin_va_list`, `char *` as `va_list` is on every target but Linux, where it is a
+    // type with no definition (D2813); `__int128_t` and
     // `__uint128_t`, clang's names for `__int128` and `unsigned __int128`, where the target has them; and
     // `_Float16`, which `<math.h>` declares functions of, as a type with no definition, so a prototype
     // naming it is read and any object or call of it is refused as of an incomplete type.
     builtin_typedefs(*self)
-        self.builtin_typedef(BUILTIN_VA_LIST, ptr_to(t_char()))
+        if self.tables.target.platform == Platform.LinuxArm64
+            self.undefined_typedef(BUILTIN_VA_LIST, LINUX_VA_LIST)
+        else
+            self.builtin_typedef(BUILTIN_VA_LIST, ptr_to(t_char()))
 
         if self.tables.target.int128 then
             self.builtin_typedef(INT128_T, t_int_of(Int128))
             self.builtin_typedef(UINT128_T, t_int_of(UInt128))
 
+        self.undefined_typedef(FLOAT16_T, FLOAT16_T)
+    end builtin_typedefs
+
+    // The typedef `name` of a struct with the tag `tag` and no definition.
+    private undefined_typedef(*self, name: string, tag: string)
         val id = self.tables.records.len()
 
-        self.tables.records.push(Record(false, FLOAT16_T, false, false, buf(), 0, Span(0, 0)))
-        self.builtin_typedef(FLOAT16_T, ctype(TRecord(id)))
-    end builtin_typedefs
+        self.tables.records.push(Record(false, tag, false, false, buf(), 0, Span(0, 0)))
+        self.builtin_typedef(name, ctype(TRecord(id)))
 
     private builtin_typedef(*self, name: string, ty: CType)
         val _ = self.declare_ordinary(Sym(name, SymKind.Typedef, ty, from_int(0), Span(0, 0), Linkage.NoLinkage, true, false, false))

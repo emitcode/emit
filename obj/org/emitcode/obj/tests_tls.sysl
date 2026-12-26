@@ -328,6 +328,11 @@ tls_emit_symbols_lie_where_their_flag_says()
     e.sections.push(new_section(SkTlv, 8))
     assert_eq(emit_refused(e), "section tlv: thread-local descriptors are made by a linker, and an EMIT object holds none")
 
+    var f = emit_tls_object()
+
+    f.sections.push(new_section(SkFini, 8))
+    assert_eq(emit_refused(f), "section fini: what runs after the program is registered by what runs before it, and an EMIT object lists none")
+
 // A kind's flags hold the branch bit and the thread-local bit, and no other.
 @test
 tls_emit_reader_refuses_unknown_kind_flags_and_section_kinds()

@@ -6,7 +6,7 @@ import sysl.fmt
 import sysl.math.max
 import sysl.slices.align_up
 import org.emitcode.obj.{EmitFile, Object, Section, Symbol, Reloc, SecKind, SkText, SkConst, SkConstRel, SkCString, SkData,
-                         SkZero, SkTData, SkTZero, SkTlv, SkInit, sec_label, section_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, DfAbs, TargetDesc,
+                         SkZero, SkTData, SkTZero, SkTlv, SkInit, SkFini, sec_label, section_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, DfAbs, TargetDesc,
                          RelocHow, RelocAt, Role, RlStub, RlIsland, Template, FmAbs, FmGotPage, FmGotPageOff, uses_got,
                          apply_how, how_range}
 
@@ -73,6 +73,7 @@ private out_of(k: SecKind) -> Out = k match
     SkTZero -> OTZero
     SkTlv -> OTlv
     SkInit -> OInit
+    SkFini -> panic("an EMIT object lists no functions run after the program")
 
 // An output section: its bytes (none for the zero section), its size, its alignment, and the address the
 // executable writer gives it.

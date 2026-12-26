@@ -30,6 +30,8 @@ struct Libc
     // Whether its sysroot is a macOS SDK, which `SDKROOT` or `xcrun` may name; a library with none is
     // found only by `--sysroot` (D1578).
     sdk: bool = true
+    // Whether it needs a sysroot at all.
+    sysroot: bool = true
 end Libc
 
 // The C library and runtime of a Bitty8 sysroot, as `b8cc --make-sysroot` builds it: its headers in
@@ -61,6 +63,10 @@ libsystem() -> Libc
     Libc("system", inc, buf())
 end libsystem
 
+// Linux's C library, before cmit reads one's headers (D2815): it has no directory and needs no sysroot, so a hosted unit
+// sees cmit's own headers alone.
+no_libc() -> Libc = Libc("Linux", buf(), buf(), false, false)
+
 // A sysroot found, and where its name came from: `--sysroot`, `SDKROOT` or `xcrun`.
 struct Sysroot
     dir: string
@@ -75,6 +81,8 @@ find_sysroot(libc: Libc, given: Option[string], sdkroot: Option[string]) -> Resu
 // The sysroot of library `libc` as `find_sysroot` chooses it, with `xcrun` the SDK `xcrun` names,
 // asked only when neither `given` nor `sdkroot` is.
 sysroot_from(libc: Libc, given: Option[string], sdkroot: Option[string], xcrun: &Fn() -> Option[string]) -> Result[Sysroot, string]
+    if !libc.sysroot then return Ok(Sysroot("", "the target"))
+
     if given.is_none() && !libc.sdk then return Err(s"the ${libc.name} C library is found only by --sysroot: give the directory of its sysroot")
 
     val found = given match

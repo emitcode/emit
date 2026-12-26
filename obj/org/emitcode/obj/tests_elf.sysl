@@ -1,0 +1,454 @@
+module org.emitcode.obj
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.text.{str_builder}
+import org.emitcode.ir.{parse_module}
+
+// The ELF writer (D2800, D2808–D2811), read back by a reader of its own: the header, each section, each relocation and
+// each symbol, field by field. The numbers are the System V ABI's (gABI chapters 4 and 5), and for the machine, its
+// relocation types and its mapping symbols those of "ELF for the Arm 64-bit Architecture" (AAELF64), given here by hand.
+
+private val ABS64: RelocType = RelocType(257, false, 3, AmRecord, "R_AARCH64_ABS64")
+private val CALL26: RelocType = RelocType(283, true, 2, AmRecord, "R_AARCH64_CALL26")
+private val ARM: ElfTarget = ElfTarget(183, 0, "$x")
+private val PLAIN: ElfTarget = ElfTarget(62, 5)
+
+// -- the reader -------------------------------------------------------------------------------------
+
+private name_of(b: Buf[u8], table: u64, at: u64) -> string = cstr(b, le(b, table + 24, 8) + at, 1000)
+
+// Object `b` as text.
+private elf_dump(b: Buf[u8]) -> string
+    var out = str_builder()
+    val shoff = le(b, 40, 8)
+    val n = le(b, 60, 2)
+    val names = shoff + 64 * le(b, 62, 2)
+
+    out.push(s"ident=${bytes_hex(b, 0, 16)}\ntype=${le(b, 16, 2)} machine=${le(b, 18, 2)} version=${le(b, 20, 4)} entry=${le(b, 24, 8)} phoff=${le(b, 32, 8)} flags=${le(b, 48, 4)} ehsize=${le(b, 52, 2)} ph=${le(b, 54, 2)}*${le(b, 56, 2)} shentsize=${le(b, 58, 2)} shnum=${n} shstrndx=${le(b, 62, 2)}\n")
+
+    for k in 0..<n
+        val s = shoff + 64 * k
+
+        out.push(s"${k} '${name_of(b, names, le(b, s, 4))}' type=${le(b, s + 4, 4)} flags=${hex(le(b, s + 8, 8))} addr=${le(b, s + 16, 8)} size=${le(b, s + 32, 8)} link=${le(b, s + 40, 4)} info=${le(b, s + 44, 4)} align=${le(b, s + 48, 8)} entsize=${le(b, s + 56, 8)}\n")
+
+    for k in 0..<n
+        val s = shoff + 64 * k
+        val at = le(b, s + 24, 8)
+
+        if le(b, s + 4, 4) == 4
+            for j in 0..<le(b, s + 32, 8) / 24
+                val r = at + 24 * j
+
+                out.push(s"rela ${le(b, s + 44, 4)}+${le(b, r, 8)} type=${le(b, r + 8, 4)} sym=${le(b, r + 12, 4)} addend=${i64.wrap(le(b, r + 16, 8))}\n")
+        elif le(b, s + 4, 4) == 2
+            for j in 0..<le(b, s + 32, 8) / 24
+                val y = at + 24 * j
+
+                out.push(s"sym ${j} '${name_of(b, shoff + 64 * le(b, s + 40, 4), le(b, y, 4))}' bind=${le(b, y + 4, 1) >> 4} type=${le(b, y + 4, 1) & 15} vis=${le(b, y + 5, 1)} shndx=${le(b, y + 6, 2)} value=${le(b, y + 8, 8)} size=${le(b, y + 16, 8)}\n")
+
+    out.finish()
+end elf_dump
+
+// The bytes of section `k` of object `b`.
+private section_bytes(b: Buf[u8], k: u64) -> string
+    val s = le(b, 40, 8) + 64 * k
+
+    bytes_hex(b, le(b, s + 24, 8), le(b, s + 32, 8))
+
+private wrote(o: Object, et: ElfTarget = ARM) -> string = write_elf(o, et) match
+    Ok(b) -> elf_dump(b)
+    Err(e) -> "refused: " + e
+
+// The lines of object `o`'s reading that begin with `word`.
+private lines_of(o: Object, word: string) -> string
+    var s = ""
+
+    for l in wrote(o).split("\n")
+        if l.starts_with(word) then s = s + l + "\n"
+
+    s
+
+private sec(kind: SecKind, bytes: []const u8, align: u64) -> Section
+    var s = new_section(kind, align)
+
+    s.bytes.extend(bytes)
+    s.size = u64(bytes.len)
+    s
+
+private zeros(kind: SecKind, size: u64, align: u64) -> Section
+    var s = new_section(kind, align)
+
+    s.size = size
+    s
+
+private one(x: Section) -> Object
+    var o = new_object()
+
+    o.sections.push(x)
+    o
+
+private named(y: Symbol, x: Section = sec(SkText, [1, 2, 3, 4], 4)) -> Object
+    var o = one(x)
+
+    o.symbols.push(y)
+    o
+
+private val HEAD = "ident=7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00\n"
+
+// -- the whole --------------------------------------------------------------------------------------
+
+// No section, no symbol: what every object has.
+@test
+elf_an_empty_object()
+    assert_eq(wrote(new_object()), HEAD + raw"""
+        type=1 machine=183 version=1 entry=0 phoff=0 flags=0 ehsize=64 ph=0*0 shentsize=64 shnum=5 shstrndx=4
+        0 '' type=0 flags=0x0 addr=0 size=0 link=0 info=0 align=0 entsize=0
+        1 '.note.GNU-stack' type=1 flags=0x0 addr=0 size=0 link=0 info=0 align=1 entsize=0
+        2 '.symtab' type=2 flags=0x0 addr=0 size=24 link=3 info=1 align=8 entsize=24
+        3 '.strtab' type=3 flags=0x0 addr=0 size=1 link=0 info=0 align=1 entsize=0
+        4 '.shstrtab' type=3 flags=0x0 addr=0 size=43 link=0 info=0 align=1 entsize=0
+        sym 0 '' bind=0 type=0 vis=0 shndx=0 value=0 size=0
+        """)
+
+// The machine and its flags are the target's, and a target with no mark of code has no symbol for it.
+@test
+elf_the_target_names_the_machine()
+    val s = wrote(one(sec(SkText, [0, 0, 0, 0], 4)), PLAIN)
+
+    assert(s.contains("machine=62 version=1 entry=0 phoff=0 flags=5 "), s)
+    assert(!s.contains("sym 1"), s)
+
+// Two sections with relocations beside every kind of symbol: the locals first, the `info` of the symbol table the first
+// that is not, each RELA section naming its table and its section.
+@test
+elf_a_whole_object()
+    var o = new_object()
+    var text = sec(SkText, [0, 0, 0, 0x94, 0, 0, 0, 0x94], 4)
+    var data = sec(SkData, [0, 0, 0, 0, 0, 0, 0, 0], 8)
+
+    // Out of order: they are written by offset.
+    text.relocs.push(Reloc(4, 1, CALL26, -4))
+    text.relocs.push(Reloc(0, 2, CALL26, 0))
+    data.relocs.push(Reloc(0, 0, ABS64, 12))
+    o.sections.push(text)
+    o.sections.push(data)
+    o.symbols.push(Symbol("main", DfSection(0, 0, 8), BdGlobal))
+    o.symbols.push(Symbol("d", DfSection(1, 0, 8), BdLocal))
+    o.symbols.push(Symbol("puts", DfUndefined, BdGlobal))
+
+    assert_eq(wrote(o), HEAD + raw"""
+        type=1 machine=183 version=1 entry=0 phoff=0 flags=0 ehsize=64 ph=0*0 shentsize=64 shnum=9 shstrndx=8
+        0 '' type=0 flags=0x0 addr=0 size=0 link=0 info=0 align=0 entsize=0
+        1 '.text' type=1 flags=0x6 addr=0 size=8 link=0 info=0 align=4 entsize=0
+        2 '.data' type=1 flags=0x3 addr=0 size=8 link=0 info=0 align=8 entsize=0
+        3 '.note.GNU-stack' type=1 flags=0x0 addr=0 size=0 link=0 info=0 align=1 entsize=0
+        4 '.rela.text' type=4 flags=0x40 addr=0 size=48 link=6 info=1 align=8 entsize=24
+        5 '.rela.data' type=4 flags=0x40 addr=0 size=24 link=6 info=2 align=8 entsize=24
+        6 '.symtab' type=2 flags=0x0 addr=0 size=120 link=7 info=3 align=8 entsize=24
+        7 '.strtab' type=3 flags=0x0 addr=0 size=16 link=0 info=0 align=1 entsize=0
+        8 '.shstrtab' type=3 flags=0x0 addr=0 size=77 link=0 info=0 align=1 entsize=0
+        rela 1+0 type=283 sym=4 addend=0
+        rela 1+4 type=283 sym=2 addend=-4
+        rela 2+0 type=257 sym=3 addend=12
+        sym 0 '' bind=0 type=0 vis=0 shndx=0 value=0 size=0
+        sym 1 '$x' bind=0 type=0 vis=0 shndx=1 value=0 size=0
+        sym 2 'd' bind=0 type=1 vis=0 shndx=2 value=0 size=8
+        sym 3 'main' bind=1 type=2 vis=0 shndx=1 value=0 size=8
+        sym 4 'puts' bind=1 type=0 vis=0 shndx=0 value=0 size=0
+        """)
+
+    // The relocated bytes are the object's, untouched: a linker reads the addend from the record.
+    assert_eq(section_bytes(write_elf(o, ARM).unwrap(), 1), "00 00 00 94 00 00 00 94")
+end elf_a_whole_object
+
+@test
+elf_is_known_by_its_first_four_bytes()
+    assert(is_elf(write_elf(new_object(), ARM).unwrap().view()))
+    assert(is_elf([0x7f, 0x45, 0x4c, 0x46]))
+    assert(!is_elf([0x7f, 0x45, 0x4c]))
+    assert(!is_elf([0x7e, 0x45, 0x4c, 0x46]))
+    assert(!is_elf([0x7f, 0x46, 0x4c, 0x46]))
+    assert(!is_elf([0x7f, 0x45, 0x4d, 0x46]))
+    assert(!is_elf([0x7f, 0x45, 0x4c, 0x47]))
+    assert(!is_elf([]))
+
+// -- the sections -----------------------------------------------------------------------------------
+
+// Each kind's name, type and flags, as the gABI's table of special sections has them (`.rodata.str1.1` and
+// `.data.rel.ro`, which it has not, as clang 21 writes them for aarch64-linux-gnu).
+@test
+elf_the_kinds_of_section()
+    var o = new_object()
+
+    o.sections.push(sec(SkText, [0, 0, 0, 0], 4))
+    o.sections.push(sec(SkCString, [0x68, 0], 1))
+    o.sections.push(sec(SkConst, [1], 1))
+    o.sections.push(sec(SkConstRel, [0, 0, 0, 0, 0, 0, 0, 0], 8))
+    o.sections.push(sec(SkData, [1], 1))
+    o.sections.push(zeros(SkZero, 40, 16))
+    o.sections.push(sec(SkTData, [7, 0, 0, 0], 4))
+    o.sections.push(zeros(SkTZero, 12, 4))
+    o.sections.push(sec(SkInit, [0, 0, 0, 0, 0, 0, 0, 0], 8))
+    o.sections.push(sec(SkFini, [0, 0, 0, 0, 0, 0, 0, 0], 8))
+
+    var got = ""
+
+    for l in wrote(o).split("\n")
+        if l.contains("addr=0") && !l.contains("tab'") && !l.contains("''") && !l.contains("GNU") then got = got + l + "\n"
+
+    assert_eq(got, raw"""
+        1 '.text' type=1 flags=0x6 addr=0 size=4 link=0 info=0 align=4 entsize=0
+        2 '.rodata.str1.1' type=1 flags=0x32 addr=0 size=2 link=0 info=0 align=1 entsize=1
+        3 '.rodata' type=1 flags=0x2 addr=0 size=1 link=0 info=0 align=1 entsize=0
+        4 '.data.rel.ro' type=1 flags=0x3 addr=0 size=8 link=0 info=0 align=8 entsize=0
+        5 '.data' type=1 flags=0x3 addr=0 size=1 link=0 info=0 align=1 entsize=0
+        6 '.bss' type=8 flags=0x3 addr=0 size=40 link=0 info=0 align=16 entsize=0
+        7 '.tdata' type=1 flags=0x403 addr=0 size=4 link=0 info=0 align=4 entsize=0
+        8 '.tbss' type=8 flags=0x403 addr=0 size=12 link=0 info=0 align=4 entsize=0
+        9 '.init_array' type=14 flags=0x3 addr=0 size=8 link=0 info=0 align=8 entsize=0
+        10 '.fini_array' type=15 flags=0x3 addr=0 size=8 link=0 info=0 align=8 entsize=0
+        """)
+end elf_the_kinds_of_section
+
+// Sections of functions of several priorities are several sections, a priority five digits wide.
+@test
+elf_a_priority_is_in_the_name()
+    var o = new_object()
+
+    for p in [0, 101, 65534, 65535]
+        for kind in [SkInit, SkFini]
+            var x = sec(kind, [0, 0, 0, 0, 0, 0, 0, 0], 8)
+
+            x.priority = u32(p)
+            o.sections.push(x)
+
+    val s = wrote(o)
+
+    for n in ["1 '.init_array.00000' type=14", "2 '.fini_array.00000' type=15", "3 '.init_array.00101' type=14", "4 '.fini_array.00101' type=15",
+            "5 '.init_array.65534' type=14", "6 '.fini_array.65534' type=15", "7 '.init_array' type=14", "8 '.fini_array' type=15"]
+        assert(s.contains("\n" + n), n + " in\n" + s)
+
+// Strings aligned to more than a byte are in a section of their own name, which is merged with no other.
+@test
+elf_strings_are_named_by_their_alignment()
+    assert(wrote(one(sec(SkCString, [0], 8))).contains("'.rodata.str1.8' type=1 flags=0x32 addr=0 size=1 link=0 info=0 align=8 entsize=1\n"))
+
+// Every section with bytes lies at a multiple of its alignment in the file, where its bytes are; one of zeros takes none.
+@test
+elf_sections_lie_at_their_alignment()
+    var o = new_object()
+
+    o.sections.push(sec(SkText, [1, 2, 3, 4], 4))
+    o.sections.push(sec(SkConst, [5], 1))
+    o.sections.push(zeros(SkZero, 1 << 40, 4096))
+    o.sections.push(sec(SkData, [6, 7], 64))
+
+    val b = write_elf(o, ARM).unwrap()
+    val at = (k: u64) -> le(b, le(b, 40, 8) + 64 * k + 24, 8)
+
+    assert_eq(at(1), 64)
+    assert_eq(at(2), 68)
+    assert_eq(at(3), 69)
+    assert_eq(at(4), 128)
+    assert_eq(section_bytes(b, 1), "01 02 03 04")
+    assert_eq(section_bytes(b, 2), "05")
+    assert_eq(section_bytes(b, 4), "06 07")
+    assert_eq(le(b, 40, 8) % 8, 0)
+    // The tables of the file too.
+    assert_eq(at(6) % 8, 0)
+    assert(b.len() < 2000)
+end elf_sections_lie_at_their_alignment
+
+@test
+elf_sections_refused()
+    val word = [u8(0), 0, 0, 0, 0, 0, 0, 0]
+    var mine = sec(SkData, [1], 1)
+
+    mine.name = "__DATA,__mine"
+    assert_eq(wrote(one(mine)), "refused: section __DATA,__mine: a section named by the program is not supported in an ELF object")
+    assert_eq(wrote(one(sec(SkTlv, word[..], 8))), "refused: a section of thread-local descriptors, which ELF has no use for: a linker makes what reaches a thread-local")
+    assert_eq(wrote(one(sec(SkData, [1], 3))), "refused: section .data: alignment 3 is not a power of two")
+    assert_eq(wrote(one(sec(SkData, [1], 0))), "refused: section .data: alignment 0 is not a power of two")
+
+    var fat = sec(SkZero, [1], 1)
+
+    assert_eq(wrote(one(fat)), "refused: section .bss: a zero section holds no bytes, and it has 1")
+
+    var short = sec(SkData, [1], 1)
+
+    short.size = 2
+    assert_eq(wrote(one(short)), "refused: section .data: its size is 2, and it holds 1 bytes")
+
+    var o = one(sec(SkData, [1], 1))
+
+    o.sections.push(sec(SkData, [2], 1))
+    assert_eq(wrote(o), "refused: section .data is given twice")
+
+    var z = one(zeros(SkTZero, 8, 8))
+    var x = z.sections[0]
+
+    x.relocs.push(Reloc(0, 0, ABS64, 0))
+    z.sections[0] = x
+    assert_eq(wrote(z), "refused: section .tbss: a zero section has no bytes to relocate")
+end elf_sections_refused
+
+// -- the symbols ------------------------------------------------------------------------------------
+
+// Each binding, visibility, place and type.
+@test
+elf_the_kinds_of_symbol()
+    var o = new_object()
+
+    o.sections.push(sec(SkText, [0, 0, 0, 0, 0, 0, 0, 0], 4))
+    o.sections.push(sec(SkTData, [0, 0, 0, 0], 4))
+    o.sections.push(zeros(SkTZero, 4, 4))
+    o.sections.push(sec(SkConst, [1, 2], 1))
+    o.symbols.push(Symbol("g", DfSection(0, 4, 4), BdGlobal))
+    o.symbols.push(Symbol("l", DfSection(0, 0, 4), BdLocal))
+    o.symbols.push(Symbol("w", DfSection(3, 1, 1), BdWeak))
+    o.symbols.push(Symbol("h", DfSection(3, 0, 1), BdGlobal, VsHidden))
+    o.symbols.push(Symbol("t", DfSection(1, 0, 4), BdLocal, tls = true))
+    o.symbols.push(Symbol("z", DfSection(2, 0, 4), BdGlobal, tls = true))
+    o.symbols.push(Symbol("u", DfUndefined, BdGlobal))
+    o.symbols.push(Symbol("uw", DfUndefined, BdWeak))
+    o.symbols.push(Symbol("ut", DfUndefined, BdGlobal, tls = true))
+    o.symbols.push(Symbol("uh", DfUndefined, BdGlobal, VsHidden))
+    o.symbols.push(Symbol("c", DfCommon(24, 16), BdGlobal))
+    o.symbols.push(Symbol("a", DfAbs(64), BdGlobal))
+    o.symbols.push(Symbol("al", DfAbs(~u64(0)), BdLocal))
+
+    assert_eq(lines_of(o, "sym"), raw"""
+        sym 0 '' bind=0 type=0 vis=0 shndx=0 value=0 size=0
+        sym 1 '$x' bind=0 type=0 vis=0 shndx=1 value=0 size=0
+        sym 2 'l' bind=0 type=2 vis=0 shndx=1 value=0 size=4
+        sym 3 't' bind=0 type=6 vis=0 shndx=2 value=0 size=4
+        sym 4 'al' bind=0 type=0 vis=0 shndx=65521 value=18446744073709551615 size=0
+        sym 5 'g' bind=1 type=2 vis=0 shndx=1 value=4 size=4
+        sym 6 'w' bind=2 type=1 vis=0 shndx=4 value=1 size=1
+        sym 7 'h' bind=1 type=1 vis=2 shndx=4 value=0 size=1
+        sym 8 'z' bind=1 type=6 vis=0 shndx=3 value=0 size=4
+        sym 9 'u' bind=1 type=0 vis=0 shndx=0 value=0 size=0
+        sym 10 'uw' bind=2 type=0 vis=0 shndx=0 value=0 size=0
+        sym 11 'ut' bind=1 type=6 vis=0 shndx=0 value=0 size=0
+        sym 12 'uh' bind=1 type=0 vis=2 shndx=0 value=0 size=0
+        sym 13 'c' bind=1 type=1 vis=0 shndx=65522 value=16 size=24
+        sym 14 'a' bind=1 type=0 vis=0 shndx=65521 value=64 size=0
+        """)
+    assert(wrote(o).contains("'.symtab' type=2 flags=0x0 addr=0 size=360 link=7 info=5 "), wrote(o))
+end elf_the_kinds_of_symbol
+
+// Code is marked where there is any, and nothing else is.
+@test
+elf_only_code_is_marked()
+    assert_eq(lines_of(one(sec(SkText, [], 4)), "sym 1"), "")
+    assert_eq(lines_of(one(sec(SkConst, [1], 1)), "sym 1"), "")
+
+@test
+elf_symbols_refused()
+    val r = (y: Symbol) -> wrote(named(y))
+
+    assert_eq(r(Symbol("", DfUndefined, BdGlobal)), "refused: a symbol has no name")
+    assert_eq(r(Symbol("a\0b", DfUndefined, BdGlobal)), "refused: symbol a\0b: its name holds a NUL")
+    assert_eq(r(Symbol("s", DfSection(1, 0, 0), BdGlobal)), "refused: symbol s names section 1, and there are 1")
+    assert_eq(r(Symbol("s", DfSection(0, 0, 5), BdGlobal)), "refused: symbol s at 0, 5 bytes, lies outside .text's 4 bytes")
+    assert_eq(r(Symbol("s", DfSection(0, 5, 0), BdGlobal)), "refused: symbol s at 5, 0 bytes, lies outside .text's 4 bytes")
+    assert_eq(r(Symbol("s", DfSection(0, 1, ~u64(0)), BdGlobal)), "refused: symbol s at 1, 18446744073709551615 bytes, lies outside .text's 4 bytes")
+    // The end is a place in the section.
+    assert(r(Symbol("s", DfSection(0, 4, 0), BdGlobal)).contains("sym 2 's' bind=1 type=2 vis=0 shndx=1 value=4 size=0"))
+    assert_eq(r(Symbol("s", DfSection(0, 0, 4), BdGlobal, tls = true)), "refused: symbol s is thread-local, and .text holds no thread-local image")
+    assert_eq(wrote(named(Symbol("s", DfSection(0, 0, 4), BdGlobal), zeros(SkTZero, 4, 4))), "refused: symbol s lies in .tbss, and is not thread-local")
+    assert_eq(r(Symbol("s", DfUndefined, BdLocal)), "refused: symbol s is undefined and local")
+    assert_eq(r(Symbol("s", DfCommon(4, 4), BdLocal)), "refused: symbol s is common, and a common symbol is global")
+    assert_eq(r(Symbol("s", DfCommon(4, 4), BdWeak)), "refused: symbol s is common, and a common symbol is global")
+    assert_eq(r(Symbol("s", DfCommon(4, 4), BdGlobal, tls = true)), "refused: symbol s is thread-local and common, which no linker allocates")
+    assert_eq(r(Symbol("s", DfCommon(0, 4), BdGlobal)), "refused: symbol s is common with no bytes")
+    assert_eq(r(Symbol("s", DfCommon(4, 6), BdGlobal)), "refused: symbol s: common alignment 6 is not a power of two")
+    assert_eq(r(Symbol("s", DfAbs(4), BdGlobal, tls = true)), "refused: symbol s is thread-local and absolute")
+
+    var o = named(Symbol("s", DfUndefined, BdGlobal))
+
+    o.symbols.push(Symbol("s", DfSection(0, 0, 4), BdLocal))
+    assert_eq(wrote(o), "refused: two symbols are named s")
+end elf_symbols_refused
+
+// -- the relocations --------------------------------------------------------------------------------
+
+private relocated(r: Reloc) -> string
+    var x = sec(SkData, [0, 0, 0, 0, 0, 0, 0, 0], 8)
+
+    x.relocs.push(r)
+    wrote(named(Symbol("s", DfUndefined, BdGlobal), x))
+
+// Those at one place stay in their order, and an addend is any 64-bit number.
+@test
+elf_relocations_keep_their_order_and_addends()
+    var x = sec(SkData, buf_filled(16, u8(0)).view(), 8)
+
+    x.relocs.push(Reloc(8, 0, ABS64, 9223372036854775807))
+    x.relocs.push(Reloc(0, 0, ABS64, -9223372036854775807 - 1))
+    x.relocs.push(Reloc(0, 0, CALL26, 1))
+    assert_eq(lines_of(named(Symbol("s", DfUndefined, BdGlobal), x), "rela"),
+        "rela 1+0 type=257 sym=1 addend=-9223372036854775808\nrela 1+0 type=283 sym=1 addend=1\nrela 1+8 type=257 sym=1 addend=9223372036854775807\n")
+
+@test
+elf_relocations_refused()
+    assert_eq(relocated(Reloc(0, 1, ABS64, 0)), "refused: section .data: R_AARCH64_ABS64 at 0 names symbol 1, and there are 1")
+    assert_eq(relocated(Reloc(1, 0, ABS64, 0)), "refused: section .data: R_AARCH64_ABS64 at 1 to s writes past its 8 bytes")
+    assert_eq(relocated(Reloc(~u64(0), 0, ABS64, 0)), "refused: section .data: R_AARCH64_ABS64 at 18446744073709551615 to s writes past its 8 bytes")
+    assert(relocated(Reloc(4, 0, CALL26, 0)).contains("rela 1+4 type=283 "))
+    assert_eq(relocated(Reloc(5, 0, CALL26, 0)), "refused: section .data: R_AARCH64_CALL26 at 5 to s writes past its 8 bytes")
+    assert_eq(relocated(Reloc(0, 0, RelocType(1, false, 4, AmRecord, "wide"), 0)), "refused: section .data: wide at 0 to s: it writes 16 bytes, more than 8")
+
+    for a in [AmNone, AmPaired(10), AmInPlace]
+        assert_eq(relocated(Reloc(0, 0, RelocType(257, false, 3, a, "abs"), 0)), "refused: section .data: abs at 0 to s: its addend is not in its record, which is where RELA has it")
+end elf_relocations_refused
+
+// -- a module's object ------------------------------------------------------------------------------
+
+private object_of(text: string, lists: HookLists) -> Result[Object, string]
+    val m = parse_module("emit 1\n" + text, 64).unwrap()
+    var funcs: Buf[FuncPlace] = buf()
+
+    for f in m.funcs
+        if f.is_defined() then funcs.push(FuncPlace(f.name, 4 * u64(funcs.len()), 4))
+
+    assemble(m, Code(buf_filled(4 * funcs.len(), 0), funcs, buf(), 4), ABS64, lists)
+end object_of
+
+private val FOUR = "func @f() {\n    ret\n}\nfunc @g() {\n    ret\n}\nfunc @h() {\n    ret\n}\nfunc @k() {\n    ret\n}\n"
+
+// Each priority of the functions run before and after the program is a section, one after another, those of a priority
+// in the module's order; a loader runs an `init` section forwards and a `fini` one backwards.
+@test
+elf_hooks_are_a_section_for_each_priority()
+    val hooks = "init @f\nfini @f\ninit @g, priority 200\nfini @g, priority 101\ninit @h\nfini @h\ninit @k, priority 0\n"
+    val o = object_of(hooks + FOUR, HlArrays).unwrap()
+    var s = ""
+
+    for x in o.sections
+        s = s + s"${sec_label(x)} ${x.priority} size=${x.size} align=${x.align}:"
+
+        for r in x.relocs
+            s = s + s" ${o.symbols[usize(r.sym)].name}@${r.at}"
+
+        s = s + "\n"
+
+    assert_eq(s, "text 65535 size=16 align=4:\ninit 0 size=8 align=8: k@0\ninit 200 size=8 align=8: g@0\ninit 65535 size=16 align=8: f@0 h@8\n" +
+        "fini 101 size=8 align=8: g@0\nfini 65535 size=16 align=8: f@0 h@8\n")
+    assert_eq(lines_of(o, "rela"), "rela 2+0 type=257 sym=5 addend=0\nrela 3+0 type=257 sym=3 addend=0\nrela 4+0 type=257 sym=2 addend=0\nrela 4+8 type=257 sym=4 addend=0\n" +
+        "rela 5+0 type=257 sym=3 addend=0\nrela 6+0 type=257 sym=2 addend=0\nrela 6+8 type=257 sym=4 addend=0\n")
+    // A module with none has no section for them.
+    assert_eq(object_of(FOUR, HlArrays).unwrap().sections.len(), 1)
+    // A format of one list still refuses what it cannot list.
+    assert_eq(object_of(hooks + FOUR, HlInits).unwrap_err(), "@f runs after the program, which no object format lists")
+end elf_hooks_are_a_section_for_each_priority
+
+// What the other formats say of a section of functions run after the program, which only ELF has.
+@test
+elf_only_elf_lists_what_runs_after()
+    val o = one(sec(SkFini, [0, 0, 0, 0, 0, 0, 0, 0], 8))
+
+    assert_eq(write_macho(o, MachoTarget(0x0100000c, 0, 1, 0xb0000, 0)).unwrap_err(),
+        "section __DATA,__mod_term_func: EMIT writes none, and registers what runs after the program instead")
+    assert_eq(sec_label(o.sections[0]), "fini")

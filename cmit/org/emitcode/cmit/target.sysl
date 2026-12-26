@@ -120,6 +120,9 @@ enum Platform
     // large as its largest member, a bit-field taking its width in whole bytes; a record's size is
     // rounded up to its alignment.
     DarwinArm64
+    // Linux arm64's, AAPCS64 as clang has it for `aarch64-linux-gnu` (D2812): Darwin's rules, but that an unnamed
+    // bit-field, one of zero width too, raises the record's alignment as a named one does.
+    LinuxArm64
 end Platform
 
 // An edition of C (`-std=`), in the order they were published. C11's keywords are keywords in every
@@ -214,6 +217,13 @@ darwin_arm64() -> Target = Target(true, 2, 4, 8, 8, 8, 2, 4, 8, 8, 8, ULong, Lon
     wchar_type = IInt, wint_type = IInt, platform = Platform.DarwinArm64, max_align = 8, align_limit = u64(1) << 28, atomic_max = 16,
     bitint_max = 128, int128 = true)
 
+// Linux on arm64 with glibc's types, as `clang -target aarch64-linux-gnu` has it (D2812): plain `char` unsigned,
+// `wchar_t` and `wint_t` `unsigned int`, and `long double` 16 bytes. What cmit cannot make right code of there is
+// refused where it is written (`linux_gap`).
+linux_arm64() -> Target = Target(false, 2, 4, 8, 8, 8, 2, 4, 8, 8, 8, ULong, Long, 8, 4, 8, 16, 4, 8, 16,
+    wchar_type = UInt, wint_type = UInt, platform = Platform.LinuxArm64, max_align = 16, align_limit = u64(1) << 28, atomic_max = 16,
+    bitint_max = 128, int128 = true)
+
 // Bitty8's ABI (`docs/abi.md`).
 bitty8() -> Target = Target(false, 2, 2, 4, 8, 2, 1, 1, 1, 1, 1, UInt, IInt, 2, 4, 8, 8, 1, 1, 1,
     char16_type = UInt, char32_type = ULong)
@@ -246,16 +256,16 @@ end with_double_size
 
 // Why the compiler cannot generate for `t`, or `None` when it can. Every field is checked, the first
 // refused named; a value C allows but this compiler does not handle says so. A Darwin target is
-// Darwin's in every fact of its ABI (`darwin_problem`); a Bitty8 one may vary only as its options
+// Darwin's in every fact of its ABI, and a Linux one Linux's (`arm64_problem`); a Bitty8 one may vary only as its options
 // vary it (`bitty8_problem`).
 target_problem(t: Target) -> Option[string] = t.platform match
     Bitty8 -> bitty8_problem(t)
-    DarwinArm64 -> darwin_problem(t)
+    DarwinArm64 -> arm64_problem(t, darwin_arm64(), "Darwin arm64")
+    LinuxArm64 -> arm64_problem(t, linux_arm64(), "Linux arm64")
 
-// Why `t` is not Darwin arm64's ABI: the first fact that differs from `darwin_arm64()`'s, named with
-// both values. Plain `char`'s signedness, the edition, `hosted` and the epoch are free.
-private darwin_problem(t: Target) -> Option[string]
-    val d = darwin_arm64()
+// Why `t` is not the ABI `d`, that of the platform called `whose`: the first fact that differs from `d`'s, named
+// with both values. Plain `char`'s signedness, the edition, `hosted` and the epoch are free.
+private arm64_problem(t: Target, d: Target, whose: string) -> Option[string]
     val facts = [("the size of short", t.short_size, d.short_size), ("the size of int", t.int_size, d.int_size),
         ("the size of long", t.long_size, d.long_size), ("the size of long long", t.long_long_size, d.long_long_size),
         ("the size of a pointer", t.ptr_size, d.ptr_size), ("the alignment of short", t.short_align, d.short_align),
@@ -272,7 +282,7 @@ private darwin_problem(t: Target) -> Option[string]
     for i in 0..<facts.len
         val (name, got, want) = facts[i]
 
-        if got != want then return Some(s"${name} is ${got} bytes, and Darwin arm64's is ${want}")
+        if got != want then return Some(s"${name} is ${got} bytes, and ${whose}'s is ${want}")
 
     val kinds = [("size_t", t.size_type, d.size_type), ("ptrdiff_t", t.ptrdiff_type, d.ptrdiff_type),
         ("wchar_t", t.wchar_type, d.wchar_type), ("wint_t", t.wint_type, d.wint_type),
@@ -281,16 +291,16 @@ private darwin_problem(t: Target) -> Option[string]
     for i in 0..<kinds.len
         val (name, got, want) = kinds[i]
 
-        if got != want then return Some(s"${name} is '${int_name(got)}', and Darwin arm64's is '${int_name(want)}'")
+        if got != want then return Some(s"${name} is '${int_name(got)}', and ${whose}'s is '${int_name(want)}'")
 
     if t.small_math then return Some("the small math tier is Bitty8's")
 
-    if t.bitint_max != d.bitint_max then return Some(s"BITINT_MAXWIDTH is ${t.bitint_max}, and Darwin arm64's is ${d.bitint_max}")
+    if t.bitint_max != d.bitint_max then return Some(s"BITINT_MAXWIDTH is ${t.bitint_max}, and ${whose}'s is ${d.bitint_max}")
 
-    if !t.int128 then return Some("the target has no __int128, and Darwin arm64 has it")
+    if !t.int128 then return Some(s"the target has no __int128, and ${whose} has it")
 
     None
-end darwin_problem
+end arm64_problem
 
 // Why `t` is not a Bitty8 ABI cmit handles.
 private bitty8_problem(t: Target) -> Option[string]
@@ -362,6 +372,12 @@ binary64_limits() -> FloatLimits =
     FloatLimits(53, 15, 17, -1021, -307, 1024, 308, "1.7976931348623157e+308", "2.2250738585072014e-308",
         "2.2204460492503131e-16", "4.9406564584124654e-324")
 
+// `long double` on Linux arm64.
+binary128_limits() -> FloatLimits =
+    FloatLimits(113, 33, 36, -16381, -4931, 16384, 4932, "1.18973149535723176508575932662800702e+4932",
+        "3.36210314311209350626267781732175260e-4932", "1.92592994438723585305597794258492732e-34",
+        "6.47517511943802511092443895822764655e-4966")
+
 // `__<p>_*__` for one floating type, `suffix` its constants' suffix.
 private float_macros(b: *StrBuilder, p: string, suffix: string, l: FloatLimits)
     b.push(s"#define __${p}_MANT_DIG__ ${l.mant_dig}\n")
@@ -421,7 +437,8 @@ impl Target
     single(self, k: FloatKind) -> bool = self.float_size_of(k) == 4
 
     // The limits of `k`'s format as `<float.h>` names them.
-    limits_of(self, k: FloatKind) -> FloatLimits = if self.single(k) then binary32_limits() else binary64_limits()
+    limits_of(self, k: FloatKind) -> FloatLimits =
+        if self.single(k) then binary32_limits() elif self.float_size_of(k) == 16 then binary128_limits() else binary64_limits()
 
     // Whether the unit is compiled for, and a library built as, the small math tier: `-mmath=small` with
     // a binary64 `double`. Under `-mdouble=32` every `double` function is already its `float` one,
@@ -437,7 +454,7 @@ impl Target
     // The alignment of `k` in bytes: the character types and `_Bool` are aligned to 1, a bit-precise
     // type on Darwin to its size up to 16 bytes, as clang measures (D1626), and on Bitty8 to 1.
     align(self, k: IntKind) -> u64 = k match
-        BitInt(_, _) -> if self.platform != Platform.DarwinArm64 then 1 elif self.size(k) > 16 then 16 else self.size(k)
+        BitInt(_, _) -> if self.platform == Platform.Bitty8 then 1 elif self.size(k) > 16 then 16 else self.size(k)
         Short -> self.short_align
         UShort -> self.short_align
         IInt -> self.int_align
@@ -455,12 +472,12 @@ impl Target
     // How many registers the platform's C convention passes floating-point arguments in: eight on
     // Darwin arm64 (`v0`–`v7`), none on Bitty8, whose every argument is on the stack.
     float_arg_regs(self) -> u64 = self.platform match
-        DarwinArm64 -> 8
+        DarwinArm64 | LinuxArm64 -> 8
         Bitty8 -> 0
 
     object_limit(self) -> u64 = self.platform match
         Bitty8 -> self.umax(self.size_type)
-        DarwinArm64 -> (u64(1) << 61) - 1
+        DarwinArm64 | LinuxArm64 -> (u64(1) << 61) - 1
 
     // The size of `k` in bytes. A bit-precise type on Darwin takes the smallest of 1, 2, 4, 8 and 16
     // bytes that holds it, and past 128 bits whole 16-byte chunks, AAPCS64's rule for the wider ones
@@ -469,7 +486,7 @@ impl Target
         BitInt(w, _) ->
             val n = u64(w)
 
-            if self.platform != Platform.DarwinArm64 then (n + 7) / 8
+            if self.platform == Platform.Bitty8 then (n + 7) / 8
             elif n <= 8 then 1
             elif n <= 16 then 2
             elif n <= 32 then 4
@@ -703,6 +720,8 @@ impl Target
 
         if self.platform == Platform.DarwinArm64 then darwin_macros(&b)
 
+        if self.platform == Platform.LinuxArm64 then linux_macros(&b)
+
         b.finish()
     end predefined
 
@@ -721,7 +740,7 @@ impl Target
 
     // clang's macros for the types of `<stdint.h>`, and the widths and the `printf` conversions of those of
     // `<stddef.h>`, in every edition (D2742). The type of each width is the first of `signed char`, `short`,
-    // `int` and `long` that has it, and of 64 bits `long long`, as Darwin's headers have them, the least and
+    // `int` and `long` that has it, and of 64 bits `long long` but on Linux, as each platform's headers have them, the least and
     // the fast types the same; `intmax_t` is the first of `long` and `long long` with 64 bits, and
     // `intptr_t` is `ptrdiff_t`'s type.
     private stdint_macros(self, b: *StrBuilder)
@@ -759,7 +778,7 @@ impl Target
     // The signed integer type `<stdint.h>` names for `n` bits.
     private kind_of_width(self, n: u64) -> IntKind
         for k in [SChar, Short, IInt, Long]
-            if self.bits(k) == n && n < 64 then return k
+            if self.bits(k) == n && (n < 64 || self.platform == Platform.LinuxArm64) then return k
 
         LLong
     end kind_of_width
@@ -888,13 +907,27 @@ val DARWIN_MIN_OS = "110000"
 // no blocks, and it reads a unit as clang does with no `-std`, seeing every POSIX and Darwin name the
 // headers offer.
 private darwin_macros(b: *StrBuilder)
-    for name in ["__APPLE__", "__MACH__", "__aarch64__", "__arm64__", "__arm64", "__AARCH64EL__", "__LITTLE_ENDIAN__", "__LP64__", "_LP64",
-            "__GNUC_STDC_INLINE__"]
+    for name in ["__APPLE__", "__MACH__", "__arm64__", "__arm64"]
         b.push(s"#define ${name} 1\n")
+
+    arm64_macros(b)
 
     // Every Mach-O arm64 image is position independent, and clang says so (D2135).
     b.push("#define __PIC__ 2\n")
     b.push("#define __pic__ 2\n")
+
+    b.push("#define __APPLE_CC__ 6000\n")
+    b.push("#define __USER_LABEL_PREFIX__ _\n")
+    // An image dyld loads.
+    b.push("#define __DYNAMIC__ 1\n")
+    b.push(s"#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
+    b.push(s"#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
+end darwin_macros
+
+// What a unit sees of the architecture and of the compiler on either arm64 platform.
+private arm64_macros(b: *StrBuilder)
+    for name in ["__aarch64__", "__AARCH64EL__", "__LITTLE_ENDIAN__", "__LP64__", "_LP64", "__GNUC_STDC_INLINE__"]
+        b.push(s"#define ${name} 1\n")
 
     b.push("#define __ORDER_LITTLE_ENDIAN__ 1234\n")
     b.push("#define __ORDER_BIG_ENDIAN__ 4321\n")
@@ -903,15 +936,38 @@ private darwin_macros(b: *StrBuilder)
     b.push("#define __GNUC__ 4\n")
     b.push("#define __GNUC_MINOR__ 2\n")
     b.push("#define __GNUC_PATCHLEVEL__ 1\n")
-    b.push("#define __APPLE_CC__ 6000\n")
-    b.push("#define __USER_LABEL_PREFIX__ _\n")
-    // An image dyld loads; registers named bare in assembly; the version as `__GNUC__` gives it, in words;
-    // and the bytes two objects must be within to share a cache line, and apart to share none.
-    b.push("#define __DYNAMIC__ 1\n")
+    // Registers named bare in assembly; the version as `__GNUC__` gives it, in words; and the bytes two
+    // objects must be within to share a cache line, and apart to share none.
     b.push("#define __REGISTER_PREFIX__\n")
     b.push("#define __VERSION__ \"4.2.1 compatible cmit\"\n")
     b.push("#define __GCC_CONSTRUCTIVE_SIZE 64\n")
     b.push("#define __GCC_DESTRUCTIVE_SIZE 256\n")
-    b.push(s"#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
-    b.push(s"#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
-end darwin_macros
+end arm64_macros
+
+// The macros a Linux arm64 unit sees besides those (D2812): the system's, its object format's, no prefix on a symbol,
+// and position-independent code fit for an executable, as clang's default there is. `linux` and `unix`, which
+// clang defines in its GNU editions and which are a program's own names, are not defined. It has no `<threads.h>`
+// or `<complex.h>`, and says so.
+private linux_macros(b: *StrBuilder)
+    for name in ["__linux__", "__linux", "__gnu_linux__", "__unix__", "__unix", "__ELF__", "__STDC_NO_THREADS__", "__STDC_NO_COMPLEX__"]
+        b.push(s"#define ${name} 1\n")
+
+    for name in ["__PIC__", "__pic__", "__PIE__", "__pie__"]
+        b.push(s"#define ${name} 2\n")
+
+    b.push("#define __USER_LABEL_PREFIX__\n")
+    arm64_macros(b)
+end linux_macros
+
+// The name of the Linux target, as a refusal names it.
+val LINUX_NAME = "aarch64-linux-gnu"
+
+// Why `what`, which cmit would compile wrongly for Linux, is refused there, `why` what differs (D2813).
+linux_gap(what: string, why: string) -> string = s"${what} is not supported for ${LINUX_NAME}: ${why}"
+
+// What is different of `long double`.
+val LONG_DOUBLE_WHY = "it is IEEE binary128 there, and cmit computes in binary64"
+
+// The tag of the type `va_list` is on Linux until its struct is described: it has no definition, so a prototype naming
+// it is read, and an object or a parameter of it is refused by this name.
+val LINUX_VA_LIST = s"va_list, which is not supported for ${LINUX_NAME}"

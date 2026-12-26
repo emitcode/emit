@@ -11,6 +11,9 @@ backend_target_id_is_named_arch_then_os()
 backend_each_part_has_its_spelling()
     assert_eq(arch_name(Aarch64), "aarch64")
     assert_eq(os_name(Darwin), "darwin")
+    assert_eq(os_name(Linux), "linux-gnu")
+    assert_eq(abi_name(Aapcs64), "aapcs64")
+    assert_eq(TargetId(Aarch64, Linux, Aapcs64).name(), "aarch64-linux-gnu")
     assert_eq(abi_name(DarwinPcs), "darwinpcs")
 
 @test

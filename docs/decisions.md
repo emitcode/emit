@@ -20954,3 +20954,134 @@ no mask, so the masks may be on either amount, on both or on neither, and a plai
 **Choice:** no. AArch64 rotates 32 and 64 bits alone, and clang writes the same shifts there. The one gain is `rev16` for a rotation of 16 bits by 8, which is a rule
 for a byte swap and not for a rotation.
 **Revisit when:** x86-64 comes, which rotates bytes and words. The rule then reads through the `trunc.wrap` and the `ext.u`.
+
+## D2800. ARM64 Linux is a target of its own name, and ELF a second writer
+*2026-12-26 · `backend/…/backend.sysl`, `obj/…/elf.sysl`, `a64/…/linux.sysl` · Decided (Claude, 2026-12-26, D2800)*
+
+**Question:** what is the Linux target called, and what does the object writer know of it?
+**Choice:** `aarch64-linux-gnu`: architecture `aarch64`, system `linux-gnu`, convention `aapcs64`. That is clang's and GCC's own spelling, so `--target=aarch64-linux-gnu`
+means the same to all three. `write_elf` takes an `Object` and three facts of the target (the machine's number, the header's flags, the name of the symbol that marks code).
+Relocations arrive with their type numbers from the target's table `elf_reloc`, as Mach-O's do from `macho_reloc`. So the writer names no instruction and serves x86-64 as it is.
+Every relocation is `AmRecord`, the addend in its record, which EMIT's own format already had; the `AmEntry` that D181 expected is that.
+**Alternatives:** *`aarch64-linux`* — a triple with no C library in it says less than the code depends on. *One writer with a flag* — the formats share no field.
+
+## D2801. The system is a fact of a compilation, not a second target type
+*2026-12-26 · `backend/…/pipeline.sysl` `Checks.os` · Decided (Claude, 2026-12-26, D2801)*
+
+**Question:** does Linux get an `A64LinuxT` beside `A64T`?
+**Choice:** no. `Checks` names the system, and the few stages that care are told it: `ready_hooks`, `os_check`, `leaf_area`, and the encoder. The description, its rules, its
+proofs and its costs are one, so nothing is derived or checked twice, and a rule cannot be right on one system and missing on the other.
+**Alternatives:** *A second `Target` type* — every generic function compiled twice, and two caches of one description.
+**Revisit when:** AAPCS64's convention is described: the boundary is then the first part of the description the system chooses.
+
+## D2802. ELF lists what runs around the program itself, a section for each priority
+*2026-12-26 · `obj/…/assemble.sysl` `HlArrays`, `obj/…/elf.sysl` · Decided (Claude, 2026-12-26, D2802)*
+
+**Question:** how are `init @f, priority N` and `fini @f, priority N` written in ELF?
+**Choice:** `.init_array.NNNNN` and `.fini_array.NNNNN` with five digits, and `.init_array` and `.fini_array` for the last priority, which linkers put last. A linker then sorts the priorities
+across all objects, which Mach-O cannot do. `.fini_array` holds the functions in the module's order, and the loader runs it from its end. No function is registered with `__cxa_atexit`.
+Five digits, GCC's spelling, are in the right order for a linker that sorts names as text and for one that reads the number. clang writes `.init_array.200`, which only the second sorts rightly.
+**Alternatives:** *Registration as on Mach-O* — needs the C library, and loses the order between objects.
+
+## D2803. A thread-local on Linux is reached by the initial-exec model
+*2026-12-26 · `a64/…/encode.sysl` `tls_address` · Decided (Claude, 2026-12-26, D2803)*
+
+**Question:** ELF has four models: local-exec, initial-exec, and two that call the loader. Which does `tlv` become?
+**Choice:** initial-exec, for every thread-local: `adrp` and `ldr` of the variable's distance from the thread pointer out of the GOT, `mrs x16, tpidr_el0`, `add`. It is right in an executable
+for a variable defined anywhere, and in a library loaded with the program. It calls nothing, so it destroys `x16` alone, less than Darwin's `tlv`. For an executable's own variable the linker
+rewrites the load to `movz`/`movk`, local-exec's own code but for the `mrs`. The offset of `@x + k` is added after, since the slot is the variable's.
+Nothing in selection or allocation changed: it is a second encoding of one operation.
+**Alternatives:** *Local-exec for the unit's own* — saves nothing after the linker's rewriting, and is wrong in a shared library. *TLS descriptors* — a library may then be opened by `dlopen`
+with any amount of thread-local data, at a call each; it belongs with `-fPIC`, which is refused.
+**Revisit when:** `-fPIC` for Linux.
+
+## D2804. A large frame is probed by a loop in line on Linux
+*2026-12-26 · `a64/…/encode.sysl` `probe_pages` · Decided (Claude, 2026-12-26, D2804)*
+
+**Question:** Darwin's prologue calls `___chkstk_darwin` for a frame of more than a page. Linux's C library has no such routine.
+**Choice:** the loop itself, in `x9` and `x17`, a load of each 4 KiB from `sp` down and of the last byte. It is nine or ten words. A guard page is at least 4 KiB on every Linux, so a step of 4 KiB cannot
+pass one. clang probes only under `-fstack-clash-protection`; EMIT does so always, so that a stack that has run out stops the program and overwrites nothing.
+**Alternatives:** *No probe, as clang's default* — a frame larger than the guard writes into other memory in silence.
+
+## D2805. What Linux has otherwise is asked of the module before selection
+*2026-12-26 · `Stages.os_check`, `a64/…/linux.sysl` `linux_refusal` · Decided (Claude, 2026-12-26, D2805)*
+
+**Question:** the back end has Darwin's convention alone. Where would that miscompile for Linux, and who says so?
+**Choice:** the back end, over each function that is compiled, so that every front end is covered, nex's too. Refused by name: `va.*`; an argument after the `...`; a value on the stack that
+Darwin packs and AAPCS64 gives 8 bytes; a value aligned to 16 at an odd register; a struct aligned to 16 on the stack where its members' own alignment would tell; and atomics past
+Armv8.0-A (D2807). Everything else of the two conventions was compared rule by rule and is the same, so a signature that is not refused is right.
+The check asks where each value *is*, and refuses a difference, not a kind of type: `f(i64 × 8, i32)` compiles, and `f(i64 × 8, i32, i32)` does not.
+**Alternatives:** *Refuse any signature that uses the stack* — refuses programs that are right. *Build AAPCS64's description here* — the next piece of work, and it removes this check's middle.
+
+## D2806. No red zone on Linux
+*2026-12-26 · `Stages.leaf_area` · Decided (Claude, 2026-12-26, D2806)*
+
+**Question:** a leaf function's slots lie below `sp` on Darwin, which leaves 128 bytes there alone. Does Linux?
+**Choice:** no. AAPCS64 lets a process access its stack from `sp` up and not below, and Linux puts a signal's frame there. So a leaf with slots takes a frame. This would have been a silent miscompile.
+
+## D2807. The Linux baseline is Armv8.0-A, and atomics past it are refused
+*2026-12-26 · `a64/…/linux.sysl`, `encode.sysl` `linux_pieces` · Decided (Claude, 2026-12-26, D2807)*
+
+**Question:** EMIT's code is the Apple M1's. Which of its instructions may a Linux object hold?
+**Choice:** those every ARM64 Linux has. An acquiring load is `ldar` in place of `ldapr` (FEAT_LRCPC), which is stronger and so right. A read-modify-write, a compare-exchange (FEAT_LSE) and a 16-byte atomic load
+or store (FEAT_LSE2) are refused by name. The encoder has no pattern of any other feature.
+**Alternatives:** *Assume LSE, as every AWS Graviton since the second has it* — a program that stops with an illegal instruction elsewhere. *A loop of `ldaxr` and `stlxr`* — no memory access may be allocated between the two, which
+needs a pseudo-operation; outline helpers or `-march` are the way, as `docs/aarch64.md § Platform` says.
+
+## D2808. The names of sections in an ELF object are clang's
+*2026-12-26 · `obj/…/elf.sysl` `elf_section` · Decided (Claude, 2026-12-26, D2808)*
+
+**Question:** what are the ten kinds of section called?
+**Choice:** `.text`, `.rodata`, `.data.rel.ro` (constant data the loader relocates), `.rodata.str1.A` (strings, `A` their alignment), `.data`, `.bss`, `.tdata`, `.tbss`, `.init_array`, `.fini_array`: the names every linker
+script knows, with the types and flags of the gABI's table. `.note.GNU-stack` says the stack need not be executable. A section the program names is refused: its name is Mach-O's.
+**Alternatives:** *A section a function, for `--gc-sections`* — more headers than the object has code, at 64 bytes each; wait for a need.
+
+## D2809. The symbol table's order, and one mark of code
+*2026-12-26 · `obj/…/elf.sysl` · Decided (Claude, 2026-12-26, D2809)*
+
+**Question:** what beside the object's own symbols is in the table?
+**Choice:** none first, then `$x` at the start of a section with code, which AAELF64 requires, then the locals, then the rest, each in the object's order. No symbol for a file or a section: a relocation names the symbol
+itself. EMIT puts no data among code, so one mark is enough. A thread-local's symbol is `STT_TLS` where it is undefined too, since a linker checks it.
+
+## D2810. The writer checks its object
+*2026-12-26 · `obj/…/elf.sysl` · Decided (Claude, 2026-12-26, D2810)*
+
+**Question:** what does `write_elf` believe of the `Object` it is given?
+**Choice:** nothing that would make a wrong file: sizes, alignments, places, bindings, thread-local symbols and sections agreeing, names given twice, an addend not in its record, a relocation past its section. Each is refused by its message, as in the Mach-O writer.
+
+## D2811. The readers name an ELF object, and do not read it
+*2026-12-26 · `objdump/…/tools.sysl`, `ld/…/cli.sysl` · Decided (Claude, 2026-12-26, D2811)*
+
+**Question:** `emit-objdump`, `emit-nm`, `emit-size` and `emit-ld` read EMIT's own objects and refuse Mach-O. What do they do with ELF?
+**Choice:** the same, and by name: the three say that it is an ELF object and that `llvm-readelf` and `llvm-objdump` read it; the linker, that a linker for its system does.
+**Alternatives:** *An ELF reader now* — it belongs with an ELF linker, which needs one, and would be the one place that reads a system's format while Mach-O has none.
+
+## D2812. C for Linux is a target of cmit's own
+*2026-12-26 · `cmit/…/target.sysl` `linux_arm64`, `layout.sysl` · Decided (Claude, 2026-12-26, D2812)*
+
+**Question:** which facts of C differ on `aarch64-linux-gnu`?
+**Choice:** those clang answers there, each measured: plain `char`, `wchar_t` and `wint_t` unsigned; `long double` of 16 bytes; `int64_t` a `long`; the strictest alignment 16; an **unnamed bit-field raises its record's alignment**, one of zero
+width too, in a union and a packed record too, which Darwin's does not; no prefix on a symbol; the macros of the system. `linux` and `unix` without underscores are not defined, being a program's own names.
+`__STDC_NO_THREADS__` and `__STDC_NO_COMPLEX__` are, since there is no such header there.
+
+## D2813. What cmit cannot compile rightly for Linux is refused where it is written
+*2026-12-26 · `cmit/…/check.sysl`, `check_expr.sysl` · Decided (Claude, 2026-12-26, D2813)*
+
+**Question:** the back end's refusal (D2805) names a function. When can the front end say more?
+**Choice:** for three things. **`long double`** as a type, and any constant or builtin that has it: it is binary128 there and cmit computes in binary64. **An argument after the `...`**, at the argument. **`va_list`**: a type with no definition
+there, so a prototype that names it is read, and an object, a member or a parameter of it is an error that names it; `va_start` and the rest are refused too.
+**Alternatives:** *`long double` as binary64* — wrong in silence against every library. *`va_list` as `char *`* — compiles `vprintf(s, ap)` into a call that passes the wrong thing.
+
+## D2814. A narrow value crosses a call unextended on Linux
+*2026-12-26 · `cmit/…/lower.sysl` `wire_bits` · Decided (Claude, 2026-12-26, D2814)*
+
+**Question:** Darwin's caller extends a `char` or a `short` to 32 bits, and its callee relies on it. AAPCS64's does neither.
+**Choice:** on Linux no parameter or result says `sext` or `zext`, so the callee extends what it reads. A `_Bool` crosses as a byte, 0 or 1, since AAPCS64 gives it one, and is read by its low bit, as clang reads it.
+Leaving Darwin's marks would have been a silent miscompile when clang or GCC compiled the caller.
+
+## D2815. cmit makes objects for Linux and links nothing
+*2026-12-26 · `driver/…/cli.sysl` `unlinked_problem`, `cmit/…/headers.sysl` `linux_headers` · Decided (Claude, 2026-12-26, D2815)*
+
+**Question:** what does `cmit --target=aarch64-linux-gnu` do beyond `-c`?
+**Choice:** `-c`, `-S`, `-E`, `--emit-ir` and `-fsyntax-only`, with the twelve headers a compiler supplies alone. A link, `--sysroot`, `--obj=emit`, `-fPIC` and `-march` are refused, each by name. `-fPIE` is what the code is. A header of the C library is not found, which is said where
+it is included; reading glibc's or musl's is a piece of work of its own, as `<sys/cdefs.h>` was for Darwin.

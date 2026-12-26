@@ -412,7 +412,7 @@ linker nor Apple's sorts priorities across objects.
 | format | an `init` | a `fini` |
 |---|---|---|
 | Mach-O, and EMIT's own for it | `__DATA,__mod_init_func`, type `S_MOD_INIT_FUNC_POINTERS`; in an executable `__DATA_CONST,__mod_init_func` | an `init` that registers it, below |
-| ELF, when it is written | `.init_array.N`, `.init_array` for the last priority | `.fini_array.N`, `.fini_array` |
+| ELF | `.init_array.N` (five digits), `.init_array` for the last priority | `.fini_array.N`, `.fini_array` |
 | `.b8o`, `.k48o` | refused: nothing runs them | refused |
 
 **On Mach-O a `fini` becomes a registration.** Clang 21 writes no `__mod_term_func` there, and
@@ -424,7 +424,7 @@ makes are compiled as any other.
 
 **ELF needs no registration.** The loader runs `.fini_array` from its end to its start, so `.fini_array.N`
 sorted by its linker script and written in the module's order gives the same order, and the priorities then
-hold between objects too, which ELF programs count on.
+hold between objects too, which ELF programs count on (D2802).
 
 A target says which it does by `Stages.ready_hooks`; one that says nothing refuses either item, in the words
 `@f runs before the program, and nothing on this target runs it`.
@@ -456,7 +456,8 @@ A sysroot with no `include` directory is refused too.
 
 ## Not built yet
 
-Reading Mach-O or ELF objects (an interop link stays on the system path), ELF output, DWARF, archives
+Reading Mach-O or ELF objects (an interop link stays on the system path; each tool names what it was given,
+D2811), linking ELF, DWARF, archives
 for macOS links, an archiver command, Bitty8's debug records and `.dbg` file,
 string merging of `cstring` sections (D574), exporting more than `__mh_execute_header`, GOT-load
 relaxation, and yalibc.
