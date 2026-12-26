@@ -20924,6 +20924,8 @@ its left side writes as `wrap` or `mod` then stands for that operation in every 
 the same number or poison, and every operation of such a left side passes poison on; a test proves each rule in the `poison` modes, and refuses a `select`.
 **Alternatives:** *Before legalisation, as LLVM does* — a rotation is then in front of the vectoriser, the target without a rotation and the loop phase, none of
 which gains by it. *A matcher in the selector* — a second place where IR is recognised, and unproved. *A rule for each mode* — nine times the rules.
+An amount past the width is reduced to the one below it, which an instruction's immediate holds, and two rotations by constants become one. That last
+rule is proved at 64 bits one first amount at a time: z3 does not settle two unknown rotations of 64 bits within its limit.
 **What it leaves out:** a target without machine rules (the 48K and Bitty8 today) keeps its shifts, and its code is as it was.
 
 ## D2785. The rotations by a variable, and the plain form at 0
