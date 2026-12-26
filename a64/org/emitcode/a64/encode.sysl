@@ -1210,7 +1210,7 @@ end probe_pages
 
 // The pieces of `op` where Linux's code for it is not Darwin's, or none where it is: a thread-local's address, a
 // frame's probe, and an acquiring load, which is `ldar` since Armv8.0-A has no `ldapr` (D2807).
-private linux_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, out: Buf[Piece]) -> Option[Result[unit, string]] = op match
+linux_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, out: Buf[Piece]) -> Option[Result[unit, string]] = op match
     MTlv(sym, off) -> Some(tls_address(out, sym, off, d))
     MProbe(bytes) -> Some(probe_pages(out, bytes))
     MLdar(a, true) -> Some(encode_op(MLdar(a, false), d, u, wide, false, out))

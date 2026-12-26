@@ -918,8 +918,9 @@ private darwin_macros(b: *StrBuilder)
 
     b.push("#define __APPLE_CC__ 6000\n")
     b.push("#define __USER_LABEL_PREFIX__ _\n")
-    // An image dyld loads.
+    // An image dyld loads; and registers named bare in assembly, which clang says there alone.
     b.push("#define __DYNAMIC__ 1\n")
+    b.push("#define __REGISTER_PREFIX__\n")
     b.push(s"#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
     b.push(s"#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
 end darwin_macros
@@ -936,9 +937,8 @@ private arm64_macros(b: *StrBuilder)
     b.push("#define __GNUC__ 4\n")
     b.push("#define __GNUC_MINOR__ 2\n")
     b.push("#define __GNUC_PATCHLEVEL__ 1\n")
-    // Registers named bare in assembly; the version as `__GNUC__` gives it, in words; and the bytes two
+    // The version as `__GNUC__` gives it, in words; and the bytes two
     // objects must be within to share a cache line, and apart to share none.
-    b.push("#define __REGISTER_PREFIX__\n")
     b.push("#define __VERSION__ \"4.2.1 compatible cmit\"\n")
     b.push("#define __GCC_CONSTRUCTIVE_SIZE 64\n")
     b.push("#define __GCC_DESTRUCTIVE_SIZE 256\n")

@@ -1,5 +1,7 @@
 module org.emitcode.cmit
 
+import sysl.text.replace_all
+
 // The headers cmit carries itself, compiled into the binary (D187, D776).
 //
 // **A hosted program reads the platform's own headers**, from the sysroot the driver finds (D778):
@@ -54,7 +56,7 @@ end darwin_headers
 linux_headers() -> MemoryFiles
     var f = memory_files()
 
-    f.add(include_dir + "/stddef.h", STDDEF_H.replace("typedef long double max_align_t;", LINUX_MAX_ALIGN))
+    f.add(include_dir + "/stddef.h", replace_all(STDDEF_H, "typedef long double max_align_t;", LINUX_MAX_ALIGN))
     f.add(include_dir + "/stdint.h", linux_stdint())
     f.add(include_dir + "/stdbool.h", STDBOOL_H)
     f.add(include_dir + "/limits.h", LIMITS_H)
@@ -79,7 +81,7 @@ private linux_stdint() -> string
     for (from, to) in [("long long int64_t", "long int64_t"), ("unsigned long long uint64_t", "unsigned long uint64_t"),
             ("9223372036854775807LL", "9223372036854775807L"), ("18446744073709551615ULL", "18446744073709551615UL"), ("(v ## LL)", "(v ## L)"),
             ("(v ## ULL)", "(v ## UL)"), ("(-WCHAR_MAX - 1)", "0U"), ("(-WINT_MAX - 1)", "0U")]
-        s = s.replace(from, to)
+        s = replace_all(s, from, to)
 
     s
 end linux_stdint

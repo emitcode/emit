@@ -1,0 +1,171 @@
+module org.emitcode.conform
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.fs.{temp_dir, remove_dir_all, read_bytes, write_bytes, write_text}
+import sysl.process.{capture, Exited}
+import sysl.slices.sort
+import org.emitcode.ir.Module
+import org.emitcode.opt.{OptLevel, O0, O1, O2}
+import org.emitcode.backend.{Backend, CodegenOptions, OfSystem}
+import org.emitcode.a64.{A64Darwin, A64Linux, address_costs}
+import org.emitcode.cmit.{linux_arm64, linux_headers}
+import org.emitcode.obj.is_elf
+
+// The corpus as object files (D2800, D2801): every program written for ARM64 Linux, or refused by a construct's name, and
+// what is written read by LLVM's `ld.lld`; and the Mach-O objects, byte for byte what they are without Linux in the compiler.
+
+private val LLD = "/opt/homebrew/bin/ld.lld"
+private val OBJDUMP = "/opt/homebrew/opt/llvm/bin/llvm-objdump"
+
+// The code of object `file` as LLVM reads it with Armv8.0-A and no extension: an instruction past it is `<unknown>`.
+private baseline(file: string) -> string
+    val r = capture(OBJDUMP, ["-d", "--mcpu=generic", file], timeout = 60000).unwrap()
+
+    assert(r.status is Exited(0) && r.text != "", file)
+    r.text
+
+private linux_machine() -> Machine
+    var m = a64_machine()
+
+    m.c = linux_arm64()
+    m.headers = linux_headers()
+    m
+
+private object_with(b: &Backend, mc: &Machine, p: Program, level: OptLevel) -> Result[Buf[u8], string]
+    val m = module_of(mc, corpus().headers.view(), p, level)?
+
+    b.object(m, CodegenOptions(true, false, level, OfSystem))
+end object_with
+
+// Every program at `level` for Linux: the names of those refused, each with why; an object is linked into an
+// executable, which reads its every section, symbol and relocation, the C library's names left undefined, and holds no
+// instruction past Armv8.0-A (D2807).
+private linux_refused(level: OptLevel) -> string
+    val dir = temp_dir("emit-objects-").unwrap()
+    val mc = linux_machine()
+    var out = ""
+
+    for p in corpus().programs
+        object_with(A64Linux(), mc, p, level) match
+            Err(e) ->
+                val lines = e.split("\n")
+
+                // cmit's refusal is its first diagnostic, under a heading.
+                out = out + s"${p.name}: ${if lines.len > 1 then lines[1] else lines[0]}\n"
+            Ok(b) ->
+                assert(is_elf(b.view()), p.name)
+                write_bytes(dir + "/p.o", b.view()).unwrap()
+
+                val r = capture(LLD, ["-pie", "-e", "main", "--unresolved-symbols=ignore-all", "-z", "notext", "--fatal-warnings", "-o", dir + "/p", dir + "/p.o"], stderr = true, timeout = 60000).unwrap()
+
+                assert(r.status is Exited(0), s"${p.name}: ${r.err.unwrap_or("")}")
+                assert(!baseline(dir + "/p.o").contains("<unknown>"), p.name)
+
+    remove_dir_all(dir).unwrap()
+    out
+end linux_refused
+
+// What a program uses that is refused for Linux: a `va_list`, an argument after `...`, a header of the C library, an
+// `__int128` that would begin at an odd register, and an atomic read-modify-write.
+private val REFUSED = raw"""
+    c23_bitint_128: @show128: parameter 2 is aligned to 16 bytes and begins at an odd register, which is not supported for aarch64-linux-gnu: its convention begins it at an even one
+    c23_bitint_dots: corpus/c23_bitint_dots.c:18:13: 'ap' has the incomplete type 'struct va_list, which is not supported for aarch64-linux-gnu'
+    c23_decls_stmts: corpus/c23_decls_stmts.c:79:13: 'ap' has the incomplete type 'struct va_list, which is not supported for aarch64-linux-gnu'
+    c23_nullptr: corpus/c23_nullptr.c:39:13: 'ap' has the incomplete type 'struct va_list, which is not supported for aarch64-linux-gnu'
+    c23_pp_vaopt: corpus/c23_pp_vaopt.c:59:35: an argument after the '...' is not supported for aarch64-linux-gnu: it goes in a register there, and cmit puts it on the stack
+    fenv_int128: corpus/fenv_int128.c:8:2: cannot find the include file 'fenv.h'
+    int128: @show128: parameter 2 is aligned to 16 bytes and begins at an odd register, which is not supported for aarch64-linux-gnu: its convention begins it at an even one
+    sync_builtins: @main: rmw.add: an atomic read-modify-write is not supported for aarch64-linux-gnu: its instructions (FEAT_LSE) are not in Armv8.0-A, where that target starts
+    sync_minmax: @main: rmw.min.s: an atomic read-modify-write is not supported for aarch64-linux-gnu: its instructions (FEAT_LSE) are not in Armv8.0-A, where that target starts
+    varargs: corpus/varargs.c:10:13: 'ap' has the incomplete type 'struct va_list, which is not supported for aarch64-linux-gnu'
+    """
+
+// And, at -O0 alone, a call past the registers whose narrow arguments Darwin packs: the optimiser inlines both.
+private val PACKED = raw"""
+    params: @many: parameter 10 is at byte 4 of the stack, which is not supported for aarch64-linux-gnu: its convention gives each at least 8 bytes, and puts it at byte 8
+    stack_align: @many: parameter 10 is at byte 4 of the stack, which is not supported for aarch64-linux-gnu: its convention gives each at least 8 bytes, and puts it at byte 8
+    """
+
+// The lines of `text` in order, with no empty one.
+private in_order(text: string) -> string
+    var out: Buf[string] = buf()
+
+    for l in text.split("\n")
+        if l != "" then out.push(l)
+
+    sort(out.view_mut())
+    out.join("\n")
+
+@test
+objects_the_corpus_for_linux_at_o0()
+    assert_eq(in_order(linux_refused(O0)), in_order(REFUSED + PACKED))
+
+@test
+objects_the_corpus_for_linux_at_o1()
+    assert_eq(in_order(linux_refused(O1)), in_order(REFUSED))
+
+@test
+objects_the_corpus_for_linux_at_o2()
+    assert_eq(in_order(linux_refused(O2)), in_order(REFUSED))
+
+// What tells such an instruction: Darwin's code for the same corpus has `ldadd` and its like (FEAT_LSE).
+@test
+objects_darwins_code_is_past_the_baseline()
+    val dir = temp_dir("emit-objects-").unwrap()
+
+    for p in corpus().programs
+        if p.name != "sync_builtins" then continue
+
+        write_bytes(dir + "/p.o", object_with(A64Darwin(), a64_machine(), p, O0).unwrap().view()).unwrap()
+        assert(baseline(dir + "/p.o").contains("<unknown>"))
+        remove_dir_all(dir).unwrap()
+        return
+
+    panic("the corpus has no sync_builtins")
+end objects_darwins_code_is_past_the_baseline
+
+// A compilation for Linux leaves nothing behind it: the Mach-O object made after it is the one made before.
+@test
+objects_macho_is_the_same_after_linux()
+    val mc = a64_machine()
+
+    for p in corpus().programs
+        val before = object_with(A64Darwin(), mc, p, O2).unwrap()
+        val _ = object_with(A64Linux(), mc, p, O2)
+
+        assert(object_with(A64Darwin(), mc, p, O2).unwrap() == before, p.name)
+end objects_macho_is_the_same_after_linux
+
+// The Mach-O object of every C program at each level is, byte for byte, the one the `cmit` that `EMIT_BASE_CMIT` names
+// makes: a compiler built before a change that should leave them alone. With none named there is nothing to hold them to.
+@test
+objects_macho_is_the_base_compilers()
+    val base = env.get("EMIT_BASE_CMIT") match
+        Some(b) if b != "" -> b
+        _ -> return
+    val dir = temp_dir("emit-base-").unwrap()
+    val mc = a64_machine()
+    var n = 0
+
+    for (name, text) in corpus().headers
+        write_text(dir + "/" + name, text).unwrap()
+
+    for p in corpus().programs
+        if ext_of(p.lang) != ".c" then continue
+
+        write_text(dir + "/p.c", p.text).unwrap()
+
+        for level in [O0, O1, O2]
+            val std = if reads_as_c23(p.needs.view()) then "-std=c23" else "-std=c17"
+            val r = capture(base, [level_flag(level), std, "-I", dir, "-c", dir + "/p.c", "-o", dir + "/p.o"], stderr = true, timeout = 60000).unwrap()
+
+            assert(r.status is Exited(0), s"${p.name}: ${r.err.unwrap_or("")}")
+            assert(read_bytes(dir + "/p.o").unwrap() == object_with(A64Darwin(), mc, p, level).unwrap().view(), s"${p.name} at ${level_flag(level)}")
+            n += 1
+
+    remove_dir_all(dir).unwrap()
+    prints(s"${n} objects are the base compiler's\n")
+    assert(n > 200)
+end objects_macho_is_the_base_compilers

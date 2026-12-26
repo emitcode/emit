@@ -227,7 +227,7 @@ private refused_with(text: string, h: Hook) -> string = final_under(text, Checks
 @test
 pipe_a_target_is_asked_about_its_system()
     val text = "emit 1\nfunc @darwins() {\n    ret\n}\nfunc @unselectable() {\n    ret\n}\n"
-    val at = (os: Os) -> final_under(text, Checks[ToyT](true, os = os)) match
+    val at = (os: Os) -> final_under(text, Checks[ToyT](true, None, os = os)) match
         Ok(_) -> "accepted"
         Err(e) -> e
 

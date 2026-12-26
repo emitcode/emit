@@ -13,7 +13,7 @@ import org.emitcode.ir.parse_module
 
 private val LLD = "/opt/homebrew/bin/ld.lld"
 
-private le(b: Buf[u8], at: u64, n: u64) -> u64
+private le(b: []const u8, at: u64, n: u64) -> u64
     var v: u64 = 0
 
     for k in 0..<n
@@ -46,7 +46,7 @@ private struct Rel
 
 // What the tests ask of an ELF file.
 private struct Elf
-    bytes: Buf[u8]
+    bytes: []const u8
     secs: Buf[Sec]
     syms: Buf[Sy]
     rels: Buf[Rel]
@@ -76,7 +76,7 @@ private struct Elf
     end section
 end Elf
 
-private text_at(b: Buf[u8], at: u64) -> string
+private text_at(b: []const u8, at: u64) -> string
     var s = ""
     var k = usize(at)
 
@@ -86,7 +86,7 @@ private text_at(b: Buf[u8], at: u64) -> string
 
     s
 
-private read_elf(b: Buf[u8]) -> Elf
+private read_elf(b: []const u8) -> Elf
     var e = Elf(b, buf(), buf(), buf(), 0)
     val shoff = le(b, 40, 8)
     val names = le(b, shoff + 64 * le(b, 62, 2) + 24, 8)
@@ -186,8 +186,8 @@ private val ONE = raw"""
     global @far : i64, align 8, extern
     global @near : %a40 = {}, align 8
     global @seven : i64 = i64 7, align 8
-    global @hold : %two = { 0: @near + 24, 8: @here }, align 8, constant, export
-    global @table : %two = { 0: ptr @far, 8: ptr.add(@far, i64 -8) }, align 8, export
+    global @hold : %two = { 0: ptr.add(@near, i64 24), 8: @here }, align 8, constant, export
+    global @table : %two = { 0: @far, 8: ptr.add(@far, i64 -8) }, align 8, export
     global @mine : i32 = i32 3, align 4, thread_local
     global @blank : %a100 = {}, align 32, thread_local
     global @theirs : i64, align 8, thread_local, extern
@@ -255,7 +255,7 @@ private linked(args: []const string) -> (Elf, Elf, Elf)
     val x = read_bytes(dir + "/x").unwrap()
 
     remove_dir_all(dir).unwrap()
-    (read_elf(a), read_elf(b), read_elf(x))
+    (read_elf(a.view()), read_elf(b.view()), read_elf(x))
 end linked
 
 // Every relocation of both, each type among them, holds what its formula says.
@@ -283,12 +283,12 @@ linux_linked_hooks_are_the_loaders_arrays()
         assert_eq(x.section(n).size, 8)
         assert_eq(x.at(x.section(n).addr, 8), x.symbol("here").value)
 
-// In a shared library the same code stays as it was written: the slot is the loader's to fill, by
+// In a shared library, its names bound within it, the same code stays as it was written: the slot is the loader's to fill, by
 // `R_AARCH64_TLS_TPREL64` (1030), and the library says it must be loaded with the program (`DF_STATIC_TLS`, 0x10, in
 // `DT_FLAGS`, 30).
 @test
 linux_a_shared_library_has_the_loader_fill_the_slot()
-    val (a, _, x) = linked(["-shared", "-z", "notext", "--no-relax"])
+    val (a, _, x) = linked(["-shared", "-Bsymbolic", "-z", "notext", "--no-relax"])
     var slots = 0
 
     for r in a.rels

@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import sysl.fs.{temp_dir, remove_dir_all, write_text}
 import sysl.process.{capture, Exited}
 import org.emitcode.ir.{parse_module, SymGlobal, GlobalId}
-import org.emitcode.backend.{Backend, CodegenOptions, TargetId, Aarch64, Linux, Aapcs64, OfEmit}
+import org.emitcode.backend.{Os, Darwin, Backend, CodegenOptions, TargetId, Aarch64, Linux, Aapcs64, OfEmit}
 import org.emitcode.obj.{RelocType, AmRecord, ElfTarget}
 
 // AArch64 on Linux (D2800–D2807): the ELF relocation of each fixup kind, by the numbers of "ELF for the Arm 64-bit
@@ -35,7 +35,7 @@ linux_the_target()
 
 // The words function 0 of `text` is encoded to for `os`, eight hexadecimal digits each, with its fixups.
 private coded(text: string, os: Os) -> string
-    val fm = final_with(parse_module(text, 64).unwrap(), Checks(true, os = os)) match
+    val fm = final_with(parse_module(text, 64).unwrap(), Checks(true, None, os = os)) match
         Ok(fm) -> fm
         Err(e) -> return "refused: " + e
     val t = encode_module(fm, os).unwrap()
@@ -60,7 +60,7 @@ private tls_at(offset: i64) -> string =
 // no addend of the relocations since the slot is the variable's.
 @test
 linux_a_thread_local_is_a_distance_from_the_thread_pointer()
-    val ie = "90000000/tlvpage21 f9400000/tlvpageoff12 d53bd050 8b000200"
+    val ie = "90000000/tlv.page21 f9400000/tlv.pageoff12 d53bd050 8b000200"
 
     assert(tls_at(0).contains(ie), tls_at(0))
     assert(!tls_at(0).contains("d63f"), tls_at(0))
@@ -74,7 +74,7 @@ linux_a_thread_locals_address_has_two_registers()
     var out: Buf[Piece] = buf()
 
     assert_eq(tls_words([16], out), "the result cannot be x16, which holds the thread pointer")
-    assert_eq(tls_words([31], out), "the result cannot be xzr")
+    assert_eq(tls_words([XZR], out), "the result cannot be xzr")
     assert_eq(tls_words([3], out), "")
     assert_eq(out.len(), 4)
 
@@ -125,7 +125,7 @@ linux_a_probe_is_a_loop()
     assert_eq(hexes(probe_words(0x10000)), "52800009 72a00029" + rest)
     assert_eq(hexes(probe_words(0x12000)), "52840009 72a00029" + rest)
 
-    val big = "emit 1\ndecl @g(ptr)\nfunc @f() {\n    %p = alloca i8 5000, align 8\n    call @g(%p)\n    ret\n}\n"
+    val big = "emit 1\ndecl @g(ptr)\nfunc @f() {\n    slot $p : 5000 align 8\n    %p = addr $p\n    call @g(%p)\n    ret\n}\n"
 
     assert(coded(big, Linux).contains(rest), coded(big, Linux))
     assert(!coded(big, Darwin).contains(rest))
@@ -179,10 +179,10 @@ linux_an_acquiring_load_is_ldar()
 // signal's handler would write over them.
 @test
 linux_a_leaf_takes_a_frame()
-    val leaf = "emit 1\nfunc @f(%x: i64) -> i64 {\n    %p = alloca i64, align 8\n    store.volatile %x, %p, align 8\n    %y = load.volatile i64, %p, align 8\n    ret %y\n}\n"
+    val leaf = "emit 1\nfunc @f(%x: i64) -> i64 {\n    slot $p : 8 align 8\n    %p = addr $p\n    store.volatile %x, %p, align 8\n    %y = load.volatile i64, %p, align 8\n    ret %y\n}\n"
 
-    // `sub sp, sp, #16`.
-    assert(coded(leaf, Linux).starts_with("d10043ff "), coded(leaf, Linux))
+    // The frame record, then `sub sp, sp, #16`.
+    assert(coded(leaf, Linux).starts_with("a9bf7bfd 910003fd d10043ff "), coded(leaf, Linux))
     assert(!coded(leaf, Darwin).contains("d10043ff"), coded(leaf, Darwin))
 
 // -- what is refused --------------------------------------------------------------------------------
@@ -198,7 +198,7 @@ private val TAIL = " is not supported for aarch64-linux-gnu"
 linux_variadic_arguments_are_refused()
     val reading = TAIL + ": its va_list describes registers, and Darwin's is an address on the stack"
 
-    assert_eq(refused("func @f(%x: i32, ...) {\n    %p = alloca ptr, align 8\n    va.start %p\n    ret\n}\n"), "@f: va.start: reading variadic arguments" + reading)
+    assert_eq(refused("func @f(%x: i32, ...) {\n    slot $p : 8 align 8\n    %p = addr $p\n    va.start %p\n    ret\n}\n"), "@f: va.start: reading variadic arguments" + reading)
     assert_eq(refused("func @f(%p: ptr) -> i32 {\n    %a = va.arg i32, %p\n    ret %a\n}\n"), "@f: va.arg: reading variadic arguments" + reading)
     assert_eq(refused("func @f(%p: ptr, %q: ptr) {\n    va.copy %p, %q\n    ret\n}\n"), "@f: va.copy: reading variadic arguments" + reading)
 
