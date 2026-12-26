@@ -36,6 +36,15 @@ verify_func[L: Level](env: L::Env, f: &Func[L], out: Buf[VerifyError])
 
     c.run()
 
+// Appends to `out` every error in what the head of `f` says: the types of its parameters and results. It is
+// all there is to check of a function defined elsewhere, which `verify_func` is not for.
+verify_head[L: Level](env: L::Env, f: &Func[L], out: Buf[VerifyError])
+    var c = Checker(env, f, out, buf(), buf(), buf(), buf(), buf())
+
+    c.place()
+    c.dominators()
+    c.named_values()
+
 // Value `v` of `f` as a message names it: `%x`, or `value 3` for one with no name or that does not exist.
 value_name[L: Level](f: &Func[L], v: ValueId) -> string
     val name = if v.ix() < f.values.len() then f.value_at(v).name else ""
@@ -84,6 +93,7 @@ struct Checker[L: Level]
             if !is_power_of_two(s.align) then self.fail_block(s"slot `$$${s.name}`: alignment ${s.align} is not a power of two")
 
         self.fused_locations()
+        self.named_values()
 
         // Each inlined scope's call is a location of the function in an earlier scope (D877); a fused
         // one's every member is.
@@ -345,8 +355,9 @@ struct Checker[L: Level]
         DConst(_) -> None
 
     // Whether `v`'s definition dominates a use by operation `k` of block `b`. A use inside a region is
-    // a use by the operation holding it, so a value defined inside a region is not seen after it.
-    private dominated(self, v: ValueId, b: BlockId, k: u32) -> bool
+    // a use by the operation holding it, so a value defined inside a region is not seen after it. At `k` = -1
+    // the use is where the block begins, before its parameters are.
+    private dominated(self, v: ValueId, b: BlockId, k: i64) -> bool
         if self.f.value_at(v).def is DConst(_) then return true
 
         val (db, dk) = self.def_point(v) match
@@ -355,7 +366,7 @@ struct Checker[L: Level]
 
         val home = self.f.block_at(db).region
         var ub = b
-        var uk = i64(k)
+        var uk = k
 
         loop
             if ub == db then return dk < uk
@@ -374,6 +385,60 @@ struct Checker[L: Level]
                     uk = i64(pk)
                 None -> return false
     end dominated
+
+    // -- values that types name -------------------------------------------------------------------
+
+    // Holds each value a type of the function names to exist, to be one a type may name, and to be defined
+    // wherever a value of that type is (D2793): before the operation whose result has the type, or before the
+    // block whose parameter has it. The function's own parameters are defined together, so the type of one
+    // may name another; its results are for its caller, which knows the parameters alone.
+    private named_values(*self)
+        for v in 0..<self.f.values.len()
+            val x = self.f.values[v]
+
+            for w in L.ty_names(x.ty)
+                val why = self.misnamed(ValueId(u32(v)), w)
+
+                if why != ""
+                    val said = s"the type of ${self.value(ValueId(u32(v)))} names ${self.value(w)}, ${why}"
+
+                    x.def match
+                        DResult(i, _) -> self.fail(i, said)
+                        _ -> self.fail_block(said)
+
+        val rs = L.returns(self.env, self.f)
+
+        for k in 0..<rs.len()
+            for w in L.ty_names(rs[k])
+                val why = if w.ix() >= self.f.values.len() then "which does not exist"
+                else if !self.is_own_param(w) then "which is not a parameter"
+                else ""
+
+                if why != "" then self.fail_block(s"the type of result ${k} names ${self.value(w)}, ${why}")
+    end named_values
+
+    // What is wrong with the type of `v` naming `w`, or "".
+    private misnamed(self, v: ValueId, w: ValueId) -> string
+        if w.ix() >= self.f.values.len() then return "which does not exist"
+
+        val seen = self.f.value_at(v).def match
+            DParam(b, _) -> self.dominated(w, b, -1) || (b == self.f.entry() && self.is_own_param(w) && v != w)
+            DResult(i, _) -> self.pos[i.ix()] match
+                Some((b, k)) -> self.dominated(w, b, i64(k))
+                None -> true
+            DConst(_) -> self.f.value_at(w).def is DConst(_)
+
+        if !seen then return "whose definition does not dominate it"
+
+        val t = self.f.type_of(w)
+
+        if L.nameable(self.env, t) then "" else s"and a ${self.ty(t)} is nothing a type may name"
+    end misnamed
+
+    // Whether `v` is a parameter of the function.
+    private is_own_param(self, v: ValueId) -> bool = self.f.value_at(v).def match
+        DParam(b, _) -> b == self.f.entry()
+        _ -> false
 
     // Whether region `t` is `b`'s own or one holding it.
     encloses(self, t: RegionId, b: BlockId) -> bool
@@ -495,7 +560,7 @@ struct Checker[L: Level]
             if v.ix() >= self.f.values.len()
                 self.fail(i, s"uses value ${u32(v)}, which does not exist")
                 ok = false
-            else if !self.dominated(v, b, k)
+            else if !self.dominated(v, b, i64(k))
                 self.fail(i, s"the definition of ${self.value(v)} does not dominate this use")
 
         ok

@@ -1029,5 +1029,6 @@ impl Level for IrLevel
     desc(op: Op) -> OpDesc[ResultRule] = desc(op)
     word(op: Op) -> string = op_word(op)
     ty_text(env: &Module, t: TypeId) -> string = type_text(env, t)
+    override returns(env: &Module, f: &Function) -> Buf[TypeId] = env.sig_at(f.sig).results
     refers(c: *Checker[IrLevel], i: InstId) -> string = ir_refers(c, i)
     check(c: *Checker[IrLevel], b: BlockId, i: InstId) = ir_check(c, b, i)

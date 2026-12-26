@@ -1,5 +1,7 @@
 module org.emitcode.ir
 
+import sysl.buf.{Buf, buf}
+
 // A level of the function skeleton (`docs/mir.md § Overview`, `docs/decisions.md` D4, D75). The IR and
 // each target's MIR share one container, `Func[L]`: its arenas and IDs, blocks with parameters,
 // regions, locations and the structural verifier. A level supplies only what differs: its operation
@@ -29,6 +31,16 @@ trait Level
     // `t` as a message about `f` writes it: a level whose types name values of the function writes their
     // names (`value_name`).
     ty_in(env: Self::Env, f: &Func[Self], t: Self::Ty) -> string = Self.ty_text(env, t)
+
+    // The values of its function that `t` names, for a level whose types name any (D2790). The checker
+    // holds each to be defined wherever a value of type `t` is.
+    ty_names(t: Self::Ty) -> Buf[ValueId] = buf()
+
+    // Whether a type may name a value of type `t`.
+    nameable(env: Self::Env, t: Self::Ty) -> bool = true
+
+    // The types of the values a `ret` of `f` hands back, for a level whose functions say.
+    returns(env: Self::Env, f: &Func[Self]) -> Buf[Self::Ty] = buf()
 
     // Something operation `i` names that does not exist (a type, a callee, a slot), said, or "". The
     // checker reports it and checks nothing more of `i`.

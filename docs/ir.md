@@ -1492,7 +1492,11 @@ text, its typing and its rules.
   `freeze`, `loop`, `yield`, `break`, `continue`, `ret`, and a branch's arguments. A call's arguments
   are held against its signature, which has only the IR's types.
 - **A type may name values** (`[f64; %n]`, D2790). A name in a function's head that no parameter has
-  becomes a parameter of its own, after the written ones, which the text does not list.
+  becomes a parameter of its own, after the written ones, which the text does not list. The verifier
+  holds each named value to be defined wherever a value of the type is (D2793): before the operation
+  whose result has the type, or before the block whose parameter has it. A function's own parameters
+  may name each other, and its results name its parameters alone. `Level.ty_names` says what a type
+  names, and `Level.nameable` what may be named.
 - **A region of a layer's own operation is never what a `break` or `continue` names**; a `yield` ends it.
 - **A function's `sig` is the layer's own number** (D2791), for whatever its head says beyond its
   parameters' types.

@@ -46,9 +46,6 @@ trait Layer: Level
     // layer that says more of a function than its parameters' types.
     funcs(env: Self::Env) -> Buf[&Func[Self]]
 
-    // The types of the values a `ret` of `f` hands back.
-    returns(env: Self::Env, f: &Func[Self]) -> Buf[Self::Ty] = buf()
-
     // Whether `f` takes arguments after its parameters, which `va.start` begins.
     is_variadic(env: Self::Env, f: &Func[Self]) -> bool = false
 
@@ -113,6 +110,5 @@ impl Layer for IrLevel
     override ir_tys(ts: []const TypeId) -> Option[[]const TypeId] = Some(ts)
     ir_module(env: &Module) -> &Module = env
     funcs(env: &Module) -> Buf[&Function] = env.funcs
-    override returns(env: &Module, f: &Function) -> Buf[TypeId] = env.sig_at(f.sig).results
     override is_variadic(env: &Module, f: &Function) -> bool = env.sig_at(f.sig).variadic
     override print_head(p: *FuncPrinter[IrLevel]) = p.ir_head()

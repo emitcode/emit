@@ -138,6 +138,22 @@ impl Level for Rows
     ty_text(env: &RowEnv, t: RowTy) -> string = row_text(env.m, t, (v) -> s"value ${u32(v)}")
     override ty_in(env: &RowEnv, f: &Func[Rows], t: RowTy) -> string = row_text(env.m, t, (v) -> value_name(f, v))
 
+    override ty_names(t: RowTy) -> Buf[ValueId]
+        var vs: Buf[ValueId] = buf()
+
+        t match
+            RtRow(_, by) ->
+                for e in by
+                    e match
+                        ExValue(v) -> vs.push(v)
+                        _ -> ()
+            _ -> ()
+
+        vs
+
+    override nameable(env: &RowEnv, t: RowTy) -> bool = t == RtIr(env.m.int(64))
+    override returns(env: &RowEnv, f: &Func[Rows]) -> Buf[RowTy] = env.heads[f.sig.ix()].results
+
     refers(c: *Checker[Rows], i: InstId) -> string = c.f.inst_at(i).op match
         RoIr(_) -> ir_refers(c, i)
         RoPass(g) -> if g.ix() >= c.env.fs.len() then s"calls function ${u32(g)}, which does not exist" else ""
@@ -166,8 +182,6 @@ impl Layer for Rows
 
     ir_module(env: &RowEnv) -> &Module = env.m
     funcs(env: &RowEnv) -> Buf[&Func[Rows]] = env.fs
-    override returns(env: &RowEnv, f: &Func[Rows]) -> Buf[RowTy] = env.heads[f.sig.ix()].results
-
     override own_results(env: &RowEnv, f: &Func[Rows], op: RowOp, vals: []const ValueId, args: []const RowTy) -> Buf[RowTy]
         var rs: Buf[RowTy] = buf()
 
@@ -453,7 +467,7 @@ private row_errors(env: &RowEnv) -> string
     var out: Buf[VerifyError] = buf()
 
     for f in env.fs
-        verify_func(env, f, out)
+        if f.is_defined() then verify_func(env, f, out) else verify_head(env, f, out)
 
     var lines: Buf[string] = buf()
 
@@ -528,8 +542,8 @@ layer_round_trips_every_shape()
         }
 
         rows func @total(%a: [f64; %m, 3]) -> f64 {
-            %f = fill f64 1.0, [%m, 3]
-            %t = gather (%x = %a, %y = %f) -> f64 from f64 0.0 {
+            %f = fill f64 1, [%m, 3]
+            %t = gather (%x = %a, %y = %f) -> f64 from f64 0 {
                 %z = fmul %x, %y
                 yield %z
             } with (%acc, %v) {
@@ -596,11 +610,11 @@ layer_slots_scopes_and_places()
         emit 1
 
         rows func @f(%a: [f64; %n]) file "a.c" {
-            slot $$s : 8 align 8
+            slot $s : 8 align 8
 
             inlined 1 = @g  #9:1
 
-            %p = addr $$s  #"b.h":3:4 in 1
+            %p = addr $s  #"b.h":3:4 in 1
             store.volatile %n, %p, align 8  #{2:1, "b.h":3:4 in 1}
             ret
         }
@@ -644,7 +658,7 @@ layer_rows_through_the_irs_control_flow()
                     %i = if %c -> f64 weights(3, 1) {
                         yield %x
                     } else {
-                        yield f64 2.0
+                        yield f64 2
                     }
                     yield %i
                 }
@@ -888,8 +902,8 @@ layer_the_builder_leaves_a_row_misused_to_the_verifier()
     b.ret([])
 
     assert_eq(row_errors(env), raw"""
-        @f: cmp.eq: operand 0 is `[f64; 4]`, not one of the IR's types
-        @f: add.flag.s: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: cmp: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: add: operand 0 is `[f64; 4]`, not one of the IR's types
         @f: ptr.addr: operand 0 is `[f64; 4]`, not one of the IR's types
         @f: vec.extract: operand 0 is `[f64; 4]`, not one of the IR's types
         @f: vec.shuffle: operand 0 is `[f64; 4]`, not one of the IR's types
@@ -984,8 +998,8 @@ layer_refuses_a_case_of_a_row()
 
 @test
 layer_the_irs_rules_hold_within_it()
-    assert_eq(body_errors("    %r = add.wrap %x, %x  #2:3\n    ret"), "@f: add.wrap #2:3: operand 0 is `f64`, not an integer")
-    assert_eq(body_errors("    %r = add.wrap %n, %a\n    ret"), "@f: add.wrap: operand 1 is `[f64; %n]`, not one of the IR's types")
+    assert_eq(body_errors("    %r = add.wrap %x, %x  #2:3\n    ret"), "@f: add #2:3: operand 0 is `f64`, not an integer")
+    assert_eq(body_errors("    %r = add.wrap %n, %a\n    ret"), "@f: add: operand 1 is `[f64; %n]`, not one of the IR's types")
     assert_eq(body_errors("    %r = select %n, %a, %b\n    ret"), "@f: select: operand 0 is `i64`, not `i1`")
     assert_eq(body_errors("    %f = fill %x, [2]\n    %c = cmp.eq %n, %n\n    %r = select %c, %a, %f\n    ret"),
         "@f: select: operand 2 is `[f64; 2]`, not `[f64; %n]`")
@@ -1010,10 +1024,10 @@ layer_calls_are_held_against_the_irs_signatures()
         reprint_rows(s"emit 1\ndecl @g(f64) -> f64\nrows func @f(%a: [f64; %n], %p: ptr)${results} {\n${line}\n}\n")
 
     assert_eq(with("    %r = call @g(%a)\n    ret", ""), "verify: @f: call: argument 0 is `[f64; %n]` where `@g` wants `f64`")
-    assert_eq(with("    tail call @g(f64 1.0)", ""), "verify: @f: tail: `@g` returns `f64` and the caller nothing")
-    assert_eq(with("    tail call @g(f64 1.0)", " -> [f64; %n]"), "verify: @f: tail: `@g` returns `f64` and the caller `[f64; %n]`")
+    assert_eq(with("    tail call @g(f64 1.0)", ""), "verify: @f: tail call: `@g` returns `f64` and the caller nothing")
+    assert_eq(with("    tail call @g(f64 1.0)", " -> [f64; %n]"), "verify: @f: tail call: `@g` returns `f64` and the caller `[f64; %n]`")
     assert_eq(with("    tail call @g(f64 1.0)", " -> f64"),
-        "emit 1\n\ndecl @g(f64) -> f64\n\nrows func @f(%a: [f64; %n], %p: ptr) -> f64 {\n    tail call @g(f64 1.0)\n}\n")
+        "emit 1\n\ndecl @g(f64) -> f64\n\nrows func @f(%a: [f64; %n], %p: ptr) -> f64 {\n    tail call @g(f64 1)\n}\n")
     assert_eq(with("    call.indirect (f64), %p(%a)\n    ret", ""), "verify: @f: call.indirect: argument 0 is `[f64; %n]` where `(f64)` wants `f64`")
     assert_eq(with("    call.indirect (f64), %a(f64 1.0)\n    ret", ""), "verify: @f: call.indirect: operand 0 is `[f64; %n]`, not one of the IR's types")
     assert_eq(with("    call.indirect (f64), %n(%a)\n    ret", ""),
@@ -1087,6 +1101,125 @@ layer_the_ir_names_what_does_not_exist()
     f.inst(f.entry(), RoIr(OpCall(FuncId(5))), [], [], [], 0, "", NOWHERE)
     f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
     assert_eq(row_errors(env), "@f: addr: names slot 2, which does not exist\n@f: call: calls function 5, which does not exist")
+
+// -- values that types name (D2793) ---------------------------------------------------------------
+
+@test
+layer_a_type_names_only_what_is_defined_before_it()
+    // `%k` is defined where its uses are, by a block before, an operation before, or the operation around.
+    assert_eq(body_errors(raw"""
+            %k = add.wrap %n, i64 1
+            %r = fill %x, [%k]
+            br ^b(%r)
+        ^b(%p: [f64; %k]):
+            %s = if i1 1 -> [f64; %k] {
+                %t = fill %x, [%k]
+                yield %t
+            } else {
+                yield %p
+            }
+            ret"""), "")
+
+    // An operation of the same block after it, and its own.
+    assert_eq(body_errors("    %r = fill %x, [%k]\n    %k = add.wrap %n, i64 1\n    ret"),
+        "@f: fill: the type of %r names %k, whose definition does not dominate it\n@f: fill: the definition of %k does not dominate this use")
+
+    // A parameter of the block itself, and an operation in it.
+    assert_eq(body_errors("    br ^b(%n, %a)\n^b(%k: i64, %p: [f64; %k]):\n    ret"),
+        "@f: the type of %p names %k, whose definition does not dominate it\n@f: br: argument 1 is `[f64; %n]` where ^b wants `[f64; %k]`")
+    assert_eq(body_errors("    br ^b(%a)\n^b(%p: [f64; %k]):\n    %k = add.wrap %n, i64 1\n    ret"),
+        "@f: the type of %p names %k, whose definition does not dominate it\n@f: br: argument 0 is `[f64; %n]` where ^b wants `[f64; %k]`")
+end layer_a_type_names_only_what_is_defined_before_it
+
+@test
+layer_a_type_names_nothing_of_another_branch_or_of_a_region_it_is_outside()
+    assert_eq(body_errors(raw"""
+            br.if i1 1, ^l, ^r
+        ^l:
+            %k = add.wrap %n, i64 1
+            br ^r
+        ^r:
+            unreachable
+        ^m(%p: [f64; %k]):
+            ret"""), "")
+    assert_eq(body_errors(raw"""
+            br.if i1 1, ^l, ^r(%a)
+        ^l:
+            %k = add.wrap %n, i64 1
+            br ^r(%a)
+        ^r(%p: [f64; %k]):
+            ret""").split("\n")[0], "@f: the type of %p names %k, whose definition does not dominate it")
+    assert_eq(body_errors(raw"""
+            %s = if i1 1 -> [f64; %k] {
+                %k = add.wrap %n, i64 1
+                %t = fill %x, [%k]
+                yield %t
+            } else {
+                unreachable
+            }
+            ret"""), "@f: if: the type of %s names %k, whose definition does not dominate it")
+
+    // Nor does an operation's region see its results.
+    assert_eq(body_errors("    %k, %j = pair %n\n    again {\n        %r = fill %x, [%j]\n        yield\n    }\n    ret"), "")
+    assert_eq(body_errors("    %k = block -> i64 {\n        %r = block -> [f64; %k] {\n            unreachable\n        }\n        yield %n\n    }\n    ret"),
+        "@f: block: the type of %r names %k, whose definition does not dominate it")
+end layer_a_type_names_nothing_of_another_branch_or_of_a_region_it_is_outside
+
+@test
+layer_a_type_names_a_value_a_type_may_name()
+    assert_eq(body_errors("    %r = fill %x, [%x]\n    ret"), "@f: fill: the type of %r names %x, and a `f64` is nothing a type may name")
+    assert_eq(body_errors("    %r = fill %x, [%a]\n    ret"), "@f: fill: the type of %r names %a, and a `[f64; %n]` is nothing a type may name")
+    assert_eq(reprint_rows("emit 1\nrows func @f(%a: [f64; %m], %m: i32) {\n    ret\n}\n"),
+        "verify: @f: the type of %a names %m, and a `i32` is nothing a type may name")
+
+    // A declaration's head is checked, though it has no body.
+    assert_eq(reprint_rows("emit 1\nrows decl @f(%a: [f64; %m], %m: i32)\n"),
+        "verify: @f: the type of %a names %m, and a `i32` is nothing a type may name")
+
+@test
+layer_a_parameters_type_names_another_but_not_itself()
+    assert_eq(reprint_rows("emit 1\nrows func @f(%a: [f64; %a]) {\n    ret\n}\n"),
+        "verify: @f: the type of %a names %a, whose definition does not dominate it")
+    assert_eq(reprint_rows("emit 1\nrows func @f(%k: i64, %a: [f64; %k, %n]) {\n    ret\n}\n"),
+        "emit 1\n\nrows func @f(%k: i64, %a: [f64; %k, %n]) {\n    ret\n}\n")
+
+@test
+layer_a_functions_result_names_its_parameters_alone()
+    val env = row_env()
+    val m = env.m
+    val f64t = m.float(F64)
+    val row = (v: u32) -> RtRow(f64t, several([ExValue(ValueId(v))]))
+    // The one parameter is value 0, and what the body adds is value 1.
+    val f = row_func(env, "f", 1, several([row(0), row(1), row(9)]), [RtIr(m.int(64))])
+    var b = layer_builder(env, f)
+
+    f.name_value(f.param(0), "n")
+    f.name_value(b.arith(ArAdd, OvWrap, f.param(0), f.param(0)), "k")
+    b.unreachable()
+    assert_eq(row_errors(env), "@f: the type of result 1 names %k, which is not a parameter\n@f: the type of result 2 names value 9, which does not exist")
+end layer_a_functions_result_names_its_parameters_alone
+
+@test
+layer_a_type_of_a_value_that_does_not_exist_or_is_nowhere()
+    val env = row_env()
+    val m = env.m
+    val f64t = m.float(F64)
+    val row = (v: u32) -> RtRow(f64t, several([ExValue(ValueId(v))]))
+    val f = row_func(env, "f", 1, buf(), [row(7), RtIr(m.int(64))])
+
+    // A constant is defined before everything, so its type may name a constant and nothing else.
+    f.constant(m.const_int(m.int(64), 3), row(1))
+    f.inst(f.entry(), RoIr(OpRet), [], [], [], 0, "", NOWHERE)
+    assert_eq(row_errors(env), "@f: the type of value 0 names value 7, which does not exist\n@f: the type of value 2 names value 1, whose definition does not dominate it")
+end layer_a_type_of_a_value_that_does_not_exist_or_is_nowhere
+
+@test
+layer_the_ir_and_mir_name_no_values_in_types()
+    val m = new_module(64)
+
+    assert_eq(IrLevel.ty_names(m.int(8)).len(), 0)
+    assert(IrLevel.nameable(m, m.float(F64)))
+    assert_eq(TestLevel.ty_names(3).len(), 0)
 
 // -- the pieces -----------------------------------------------------------------------------------
 

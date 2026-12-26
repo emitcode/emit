@@ -62,7 +62,9 @@ The trait, `Level` (`ir/…/level.sysl`), declares four associated types: `Op`, 
 `Ty`, what a value is typed by (an IR type, a register class); `Rule`, the descriptor's typing part;
 and `Env`, what the level's rules read beside the function (the IR's module). Its members, all
 without a receiver, are `desc`, `word`, `ty_text`, `ty_in` (a type's text in a message about one
-function, which is `ty_text` unless the level's types name values), and the verifier's two hooks,
+function, which is `ty_text` unless the level's types name values), `ty_names` and `nameable` (the
+values a type names, and which may be named; MIR's name none, D2793), `returns` (the types a function
+returns, empty for MIR), and the verifier's two hooks,
 `refers` and `check`. The descriptor `OpDesc[R]` is shared: every field but `results` means the same at every
 level. Only an operation's `op` and a value's `ty` depend on the level, so every ID (`ValueId`,
 `InstId`, `BlockId`, `RegionId`) means the same entity at every level, and selection keeps them. A

@@ -21001,3 +21001,16 @@ In a head, `bind_names` makes a parameter for each name still unknown, in the or
 (``operand 0 is `[f64; %n]`, not one of the IR's types``), before its own rule is asked. A layer's `check` calls `ir_check` for an operation of the IR's, and `own_check`
 for its own, which holds results and region parameters against `own_results` and `own_params`.
 **Alternatives:** *Let each rule meet the type* — each of them would need an answer for a type it knows nothing of, and one that forgot would accept it.
+
+## D2793. What a type names is defined wherever a value of the type is
+*2026-12-26 · `ir/…/check.sysl` `named_values`, `Level.ty_names`, `nameable`, `returns` · Decided (Claude, 2026-12-26, D2793)*
+
+**Question:** an operand must be dominated by its definition. What does `%n` owe in the type `[f64; %n]`, which no operand list holds?
+**Choice:** the same, at the definition of the value that has the type: `%n` dominates the operation whose result it is, or the start of the block whose parameter it is. A use of
+the value then needs no check of its own, since dominance carries over. So a type may not name a parameter of its own block, nor anything inside the region the value leaves.
+The parameters of a function are the exception: they are defined together, and one's type may name another, not itself. A function's results name its parameters alone, being
+for its caller. `nameable` says which types of value may be named, so the array layer says `i64` once and a parameter's type is held to it, though no operation is there to check.
+It is the skeleton's check, over `Level`, with defaults for a level whose types name nothing. `verify_head` applies it to a function defined elsewhere.
+**Alternatives:** *Leave it to each layer's `check`* — that sees operations, and the types of block and function parameters are on none. *Let `br ^b(%n, %a)` give `^b(%k: i64, %p: [f64; %k])`* —
+the argument's type would have to be compared after replacing `%k` by `%n`, at every branch and in every pass that edits one.
+**Revisit when:** a program needs an array whose length changes from trip to trip of a loop. The `loop` would carry the length and the array together, and need that comparison.
