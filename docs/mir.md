@@ -61,8 +61,9 @@ monomorphised per target; see D129.
 The trait, `Level` (`ir/…/level.sysl`), declares four associated types: `Op`, the operation;
 `Ty`, what a value is typed by (an IR type, a register class); `Rule`, the descriptor's typing part;
 and `Env`, what the level's rules read beside the function (the IR's module). Its members, all
-without a receiver, are `desc`, `word`, `ty_text`, and the verifier's two hooks, `refers` and
-`check`. The descriptor `OpDesc[R]` is shared: every field but `results` means the same at every
+without a receiver, are `desc`, `word`, `ty_text`, `ty_in` (a type's text in a message about one
+function, which is `ty_text` unless the level's types name values), and the verifier's two hooks,
+`refers` and `check`. The descriptor `OpDesc[R]` is shared: every field but `results` means the same at every
 level. Only an operation's `op` and a value's `ty` depend on the level, so every ID (`ValueId`,
 `InstId`, `BlockId`, `RegionId`) means the same entity at every level, and selection keeps them. A
 non-register operand (an immediate, a condition, a symbol, a frame object) is part of the level's
@@ -70,8 +71,8 @@ non-register operand (an immediate, a condition, a symbol, a frame object) is pa
 
 The verifier is shared as a framework (`Checker[L]`): placement, dominance, terminators, operand and
 region counts, and targets are checked once for every level, and the level's rules run inside the
-same walk. The printer and the parser are still the IR's own; they are split when the MIR text form
-is built.
+same walk. The builder, printer and parser are shared by the levels above the IR (`Layer`, `ir.md`
+§ Layers, D2788). A MIR level is below it and is no `Layer`: it takes in none of the IR's operations.
 
 **Decided (user, 2026-12-10):** one shared skeleton for the IR and MIR. **Decided (Claude,
 2026-12-10, D4):** a level is a type parameter of it. **Decided (Claude, 2026-12-10, D75, D76):**

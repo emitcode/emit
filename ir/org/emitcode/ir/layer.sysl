@@ -54,18 +54,19 @@ trait Layer: Level
 
     // -- typing its own operations ---------------------------------------------------------------
 
-    // The result types of the layer's operation `op` over operands `vals`, of types `args`. How many there
-    // are follows from `op` and the number of operands alone: the parser asks before it knows every
-    // operand, and then again.
-    own_results(env: Self::Env, op: Self::Op, vals: []const ValueId, args: []const Self::Ty) -> Buf[Self::Ty] = buf()
+    // The result types of the layer's operation `op` in `f`, over operands `vals`, of types `args`. How many
+    // there are follows from `op` and the number of operands alone: the parser asks before it knows every
+    // operand, when some of `vals` may name no value yet and some of `args` are wrong, and then again.
+    // `Func.constant_at` reads an operand that is a constant, and is safe to ask of any.
+    own_results(env: Self::Env, f: &Func[Self], op: Self::Op, vals: []const ValueId, args: []const Self::Ty) -> Buf[Self::Ty] = buf()
 
     // The types of the parameters region `k` of the layer's operation `op` starts with, by the same rule.
-    own_params(env: Self::Env, op: Self::Op, k: u32, vals: []const ValueId, args: []const Self::Ty, results: []const Self::Ty) -> Buf[Self::Ty] =
-        buf()
+    own_params(env: Self::Env, f: &Func[Self], op: Self::Op, k: u32, vals: []const ValueId, args: []const Self::Ty,
+        results: []const Self::Ty) -> Buf[Self::Ty] = buf()
 
     // The types of the values a `yield` in region `k` of the layer's operation `op` hands back.
-    own_yields(env: Self::Env, op: Self::Op, k: u32, vals: []const ValueId, args: []const Self::Ty, results: []const Self::Ty) -> Buf[Self::Ty] =
-        buf()
+    own_yields(env: Self::Env, f: &Func[Self], op: Self::Op, k: u32, vals: []const ValueId, args: []const Self::Ty,
+        results: []const Self::Ty) -> Buf[Self::Ty] = buf()
 
     // `t` with each value it names replaced by what `to` answers for it.
     renamed(t: Self::Ty, to: &Fn(ValueId) -> ValueId) -> Self::Ty = t

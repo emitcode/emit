@@ -1760,11 +1760,13 @@ struct BodyReader[L: Layer]
 
             return Ok(())
 
-        val c = self.r.constant()?
+        self.constant_operand(vs, self.r.constant()?)
+        Ok(())
 
+    // The module's constant `c` appended to `vs`, for an operand a layer writes in a form of its own.
+    constant_operand(*self, vs: *OperandList, c: ConstId)
         vs.ids.push(self.f.constant(c, L.of_ty(const_type(self.m.const_at(c)))))
         self.grow()
-        Ok(())
 
     // Operands separated by commas, stopping before `, align`.
     operands(*self, vs: *OperandList) -> Result[unit, Diagnostic]
@@ -1905,7 +1907,7 @@ struct BodyReader[L: Layer]
     // An operation whose results' types follow from its operands' (`layer_results`); if an operand's
     // type is not known yet, its results wait for it.
     private infer(*self, op: L::Op, vs: OperandList, nregions: u32, sp: Span) -> InstId
-        val rs = layer_results[L](self.env, op, vs.ids.view(), self.types_so_far(vs.ids.view()).view())
+        val rs = layer_results(self.env, self.f, op, vs.ids.view(), self.types_so_far(vs.ids.view()).view())
         val i = self.put(op, vs, rs.view(), buf(), nregions, "")
 
         if self.unsettled(vs.ids.view())
@@ -1956,7 +1958,7 @@ struct BodyReader[L: Layer]
         for j in 0..<n.nresults
             results.push(self.f.type_of(n.result(j)))
 
-        val ps = layer_params[L](self.env, n.op, k, vs, self.types_so_far(vs).view(), results.view())
+        val ps = layer_params(self.env, self.f, n.op, k, vs, self.types_so_far(vs).view(), results.view())
 
         if ps.len() != names.len()
             val have = names.len()
@@ -2664,7 +2666,7 @@ struct BodyReader[L: Layer]
                 val n = self.f.inst_at(i)
 
                 if p.infers
-                    val rs = layer_results[L](self.env, n.op, args, ts.view())
+                    val rs = layer_results(self.env, self.f, n.op, args, ts.view())
 
                     for j in 0..<n.nresults
                         self.set_type(n.result(j), rs[usize(j)])
@@ -2676,7 +2678,7 @@ struct BodyReader[L: Layer]
 
                 for r in 0..<n.nregions
                     val entry = self.f.block_at(self.f.region_at(n.region(r)).entry())
-                    val ps = layer_params[L](self.env, n.op, r, args, ts.view(), results.view())
+                    val ps = layer_params(self.env, self.f, n.op, r, args, ts.view(), results.view())
 
                     for j in 0..<ps.len()
                         self.set_type(entry.param(u32(j)), ps[j])

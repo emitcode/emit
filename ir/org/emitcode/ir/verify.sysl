@@ -666,7 +666,27 @@ private yielded[L: Layer](c: *Checker[L], p: InstId, r: RegionId) -> Buf[L::Ty]
 
     val vs = c.f.args(p)
 
-    L.own_yields(c.env, n.op, u32(r) - n.first_region, vs, c.types_of(vs).view(), rs.view())
+    L.own_yields(c.env, c.f, n.op, u32(r) - n.first_region, vs, c.types_of(vs).view(), rs.view())
+
+// Holds the results of operation `i`, one of the layer's own, against `Layer.own_results`, and its regions'
+// parameters against `Layer.own_params`. A layer's `Level.check` calls it once it has found nothing wrong
+// with the operands.
+own_check[L: Layer](c: *Checker[L], i: InstId)
+    val n = c.f.inst_at(i)
+    val vs = c.f.args(i)
+    val ts = c.types_of(vs)
+    val rs = c.results_of(i)
+
+    c.agree(i, "gives", "result", rs.view(), L.own_results(c.env, c.f, n.op, vs, ts.view()).view(), s"`${L.word(n.op)}`", false)
+
+    for k in 0..<n.nregions
+        val r = c.f.region_at(n.region(k))
+
+        if r.blocks.is_empty() then continue
+
+        c.agree(i, "passes", "value", L.own_params(c.env, c.f, n.op, k, vs, ts.view(), rs.view()).view(), c.params_of(r.entry()).view(),
+            c.region_name(n.region(k)), false)
+end own_check
 
 private aligned[L: Layer](c: *Checker[L], i: InstId, a: u32)
     if !is_power_of_two(a) then c.fail(i, s"alignment ${a} is not a power of two")

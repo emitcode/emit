@@ -229,6 +229,14 @@ struct Func[L: Level]
 
     succ_args(self, s: Succ) -> []const ValueId = self.operands.view()[usize(s.args_at)..<usize(s.args_at + s.args_len)]
 
+    // The constant value `v` stands for, none for any other value and for one that does not exist.
+    constant_at(self, v: ValueId) -> Option[ConstId]
+        if v.ix() >= self.values.len() then return None
+
+        self.values[v.ix()].def match
+            DConst(c) -> Some(c)
+            _ -> None
+
     // The last operation of `b`, if it has any.
     last(self, b: BlockId) -> Option[InstId]
         val is = self.blocks[b.ix()].insts

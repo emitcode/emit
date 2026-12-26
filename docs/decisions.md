@@ -20954,3 +20954,50 @@ no mask, so the masks may be on either amount, on both or on neither, and a plai
 **Choice:** no. AArch64 rotates 32 and 64 bits alone, and clang writes the same shifts there. The one gain is `rev16` for a rotation of 16 bits by 8, which is a rule
 for a byte swap and not for a rotation.
 **Revisit when:** x86-64 comes, which rotates bytes and words. The rule then reads through the `trunc.wrap` and the `ext.u`.
+
+## D2788. A level above the IR takes the IR in whole: the trait `Layer`
+*2026-12-26 · `ir/…/layer.sysl`, `docs/ir.md` § Layers · Decided (Claude, 2026-12-26, D2788)*
+
+**Question:** the array layer's functions hold every IR operation and 20 more. How are the builder, printer and parser shared, when they were written for the IR alone?
+**Choice:** a second trait, `Layer`, whose supertrait is `Level`. A layer puts IR operations and types in and takes them out (`of_op`, `ir_op`, `of_ty`, `ir_ty`), and
+gives hooks for what it adds. The skeleton asks `ir_op` of each operation: `Some` goes to the one copy of the IR's text, typing and rules, `None` to the layer's hook.
+The IR implements `Layer` and adds nothing, so its text and messages are what they were. `Builder` is the name of `LayerBuilder[IrLevel]`.
+**Alternatives:** *Hooks on `Level` itself* — every MIR level would have to answer for the IR's operations, which it does not hold. *A table of operations a layer
+registers at run time* — a second way to say what `desc` says, and no check that it is whole. *An `OpOwn(n)` case in the IR's `Op`* — every client's `match` on `Op` would
+meet operations it cannot know, which is how a dialect leaks.
+**Why:** adding a level costs its own operations and nothing else, and at `IrLevel` each question folds when the generic code is instantiated.
+**Revisit when:** a MIR text form is wanted. It would share the tokens, the block skeleton and the locations, and not `ir_op`.
+
+## D2789. The parser is a reader of text and a reader of one function
+*2026-12-26 · `ir/…/parse.sysl` `TextReader`, `BodyReader[L]` · Decided (Claude, 2026-12-26, D2789)*
+
+**Question:** one text holds a module's items and the functions of two levels. What is generic?
+**Choice:** the tokens, the module, its types, constants, layouts and signatures are read by `TextReader`, which knows no level. `BodyReader[L]` reads one function through it,
+and is what a layer's hooks are given. An own operation's hook runs before the IR's words are tried, so a layer may take a word the IR has.
+**Alternatives:** *One generic parser* — two copies of the module's half, one for each level, in every client of the array layer.
+
+## D2790. Types that name values, and the parameters they imply
+*2026-12-26 · `Layer.renamed`, `BodyReader.ty_value`, `bind_names`, `Level.ty_in` · Decided (Claude, 2026-12-26, D2790)*
+
+**Question:** in `[f64; %n]` a type names a value, which may be defined below, or, in a function's head, nowhere. How is it read, and what is it in a message?
+**Choice:** an unknown name gets a placeholder ID, and when the head or the body has been read each type is rewritten once with the values the names turned out to be (`renamed`).
+In a head, `bind_names` makes a parameter for each name still unknown, in the order of first use, after the written ones; the text leaves them out. A message writes
+`[f64; %n]`, by a new member of `Level`, `ty_in`, that has the function to hand. Operations never hold a value's ID: a value an operation uses is an operand.
+**Alternatives:** *Define before use in types* — breaks the rule that a use may come first. *Write the extents as parameters* — `(%a: [f64; %n], %n: i64)` says one thing twice.
+*IDs inside operations* — every pass that renames values would have to ask each operation.
+
+## D2791. A layer's function keeps what its head adds in a table of the layer's
+*2026-12-26 · `Layer.returns`, `is_variadic` · Decided (Claude, 2026-12-26, D2791)*
+
+**Question:** an array function has modes on its parameters, results of the layer's types and `order first`. Where do they live?
+**Choice:** in the layer's `Env`, in a table the function's `sig` numbers. `returns` and `is_variadic` answer what the IR's rules ask (`ret`, a tail call, `va.start`).
+**Alternatives:** *A field of `Func` typed by the level* — every level pays for it, and MIR has nothing to put there. *The module's signatures* — they hold the IR's types only.
+
+## D2792. The IR's rules hold in a layer, and own types pass through few operations
+*2026-12-26 · `ir/…/verify.sysl` `ir_check`, `own_check` · Decided (Claude, 2026-12-26, D2792)*
+
+**Question:** what may an IR operation do with a value of a layer's type?
+**Choice:** hand it on: `select`, `freeze`, `loop`, `yield`, `break`, `continue`, `ret` and a branch's arguments. Every other operation refuses it, in one message for all
+(``operand 0 is `[f64; %n]`, not one of the IR's types``), before its own rule is asked. A layer's `check` calls `ir_check` for an operation of the IR's, and `own_check`
+for its own, which holds results and region parameters against `own_results` and `own_params`.
+**Alternatives:** *Let each rule meet the type* — each of them would need an answer for a type it knows nothing of, and one that forgot would accept it.

@@ -87,17 +87,17 @@ struct LayerBuilder[L: Layer]
     make(*self, op: L::Op, args: []const ValueId) -> InstId
         val ts = self.types_of(args)
 
-        self.f.inst(self.cur, op, args, layer_results[L](self.env, op, args, ts.view()).view(), [], 0, "", self.loc)
+        self.f.inst(self.cur, op, args, layer_results(self.env, self.f, op, args, ts.view()).view(), [], 0, "", self.loc)
 
     // The same for one that holds `nregions` regions, labelled `label` (or ""), each given its entry block,
     // whose parameters the layer types (`Layer.own_params`). `entry_of` answers it.
     open(*self, op: L::Op, args: []const ValueId, nregions: u32, label: string) -> InstId
         val ts = self.types_of(args)
-        val rs = layer_results[L](self.env, op, args, ts.view())
+        val rs = layer_results(self.env, self.f, op, args, ts.view())
         val i = self.f.inst(self.cur, op, args, rs.view(), [], nregions, label, self.loc)
 
         for k in 0..<nregions
-            self.f.block(self.region_of(i, k), layer_params[L](self.env, op, k, args, ts.view(), rs.view()).view(), "")
+            self.f.block(self.region_of(i, k), layer_params(self.env, self.f, op, k, args, ts.view(), rs.view()).view(), "")
 
         i
     end open

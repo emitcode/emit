@@ -59,8 +59,9 @@ operations are **every EMIT IR operation, plus the 20 below** (D2764). So blocks
 locations, fused locations, the skeleton's verifier and the survival check come with it. A scalar computation beside
 an array expression is just EMIT IR, and an array may be carried round a loop as a block parameter.
 
-Today the verifier's skeleton and the survival check are generic over the level. The builder, parser and printer
-are written for the IR alone, apart from the printing of locations. They have to be opened up first (§ 5).
+The verifier's skeleton, the survival check, the builder, the parser and the printer are all generic. The level
+implements `Layer` (`ir.md` § Layers): it gives the text, types and rules of its own 20 operations, and the IR's
+come with it.
 
 ### Types and shapes
 
@@ -532,7 +533,7 @@ Ordered by what blocks most. The first group blocks the first stage.
 
 | # | gap today | what is needed |
 |---|---|---|
-| 1 | the builder, parser and printer work only on the IR's level | make them generic over `Level`, as the verifier's skeleton is |
+| 1 | **closed** (D2788): the builder, parser and printer worked only on the IR's level | nothing more: they are generic over `Layer`, a level that takes in the IR's operations whole and adds its own (`ir.md` § Layers) |
 | 2 | `noalias` is a parameter's promise, dropped when the function is inlined; `allocates` is reserved, so two fresh buffers may alias as far as EMIT knows | an `independent` promise on `loop` (foreseen in D268), with its undefined-behaviour item and interpreter check as D970 demands; and `allocates` |
 | 3 | the vectoriser takes only accesses that go up one element a trip | negative steps and small constant steps; a stride unknown until run time stays scalar, or is copied by this layer |
 | 4 | no conditional store; `vec.load` and `vec.store` with masks are specified and not built | either; needed for masked assignment (`where`) |
@@ -541,7 +542,7 @@ Ordered by what blocks most. The first group blocks the first stage.
 | 7 | no alias classes | not needed: this layer states independence directly |
 | 8 | calls keep a loop scalar | vector versions of `sin`, `exp` and the like, if a client supplies them. nex requires its scalar library's bits, so not for nex |
 | 9 | no loop interchange, no parallel support | not needed in EMIT: both are done here |
-| 10 | arm64 macOS objects only | ELF and x86-64, before nex can leave MLIR on Linux |
+| 10 | arm64 macOS objects only | ELF and x86-64, before nex can leave MLIR on Linux. ARM64 Linux objects are being built now, ahead of § 9's order, for the reason in § 10; x86-64 waits |
 | 11 | `f16` is not interpreted | needed to check `real16` |
 
 ## 6. The hooks
@@ -628,6 +629,7 @@ loops EMIT vectorises, so they should do better than that. Nothing has been meas
 ## 9. The order of building
 
 Each stage ends usable and tested. The first is the smallest worth having: it answers whether fused failures and good loops are real.
+The ARM64 Linux half of gap 10 belongs to no stage: it is built beside the first (§ 10).
 
 | stage | built | tested by |
 |---|---|---|
@@ -642,6 +644,11 @@ Each stage ends usable and tested. The first is the smallest worth having: it an
 A small tensor library in sysl, a few hundred lines, is written during stage 2 as the second client. Without one, "general" would mean "nex".
 
 ## 10. For the user
+
+**Answered on 2026-12-26: the user accepted all four recommendations.** Trap order is kept; targets are kept after a caught trap; stages 1 and 2 come
+before a nex redesign; sums stay in blocks of 4096. The user's aim is that nex work like modern Fortran and run fast on a supercomputer or an AWS parallel
+cluster. Such machines run Linux, many of them on ARM64, so ARM64 Linux objects (gap 10) are being built now, ahead of § 9's order. The questions stay below
+as they were put.
 
 **1. May a nex trap promise only *that* a trap happens, not which one? — You no longer have to give that up. Recommended: keep today's rule.**
 Under D2768 a fused integer expression reports exactly the trap the operations one at a time would. The price is one flag for each operation that can fail.

@@ -77,22 +77,22 @@ of_types[L: Layer](ts: Buf[TypeId]) -> Buf[L::Ty]
     push_types[L](rs, ts)
     rs
 
-// The result types of operation `op` of layer `L` over the operands `vals`, of types `args`: by the IR's
-// rule for one of its operations, and as the layer says for one of its own. How many there are does not
-// depend on the operands' types.
-layer_results[L: Layer](env: L::Env, op: L::Op, vals: []const ValueId, args: []const L::Ty) -> Buf[L::Ty] = L.ir_op(op) match
+// The result types of operation `op` of layer `L` in `f`, over the operands `vals`, of types `args`: by the
+// IR's rule for one of its operations, and as the layer says for one of its own. How many there are does
+// not depend on the operands' types.
+layer_results[L: Layer](env: L::Env, f: &Func[L], op: L::Op, vals: []const ValueId, args: []const L::Ty) -> Buf[L::Ty] = L.ir_op(op) match
     Some(o) -> ir_results[L](L.ir_module(env), o, args)
-    None -> L.own_results(env, op, vals, args)
+    None -> L.own_results(env, f, op, vals, args)
 
 // The types of the parameters region `k` of `op` starts with, over operands `vals` of types `args` and
 // with results of types `results`: a `loop`'s are its operands' and the IR's other regions have none.
-layer_params[L: Layer](env: L::Env, op: L::Op, k: u32, vals: []const ValueId, args: []const L::Ty, results: []const L::Ty) -> Buf[L::Ty]
+layer_params[L: Layer](env: L::Env, f: &Func[L], op: L::Op, k: u32, vals: []const ValueId, args: []const L::Ty, results: []const L::Ty) -> Buf[L::Ty]
     var ps: Buf[L::Ty] = buf()
 
     L.ir_op(op) match
         Some(OpLoop) -> ps.extend(args)
         Some(_) -> ()
-        None -> ps = L.own_params(env, op, k, vals, args, results)
+        None -> ps = L.own_params(env, f, op, k, vals, args, results)
 
     ps
 end layer_params
