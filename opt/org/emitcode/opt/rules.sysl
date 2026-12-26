@@ -588,8 +588,10 @@ private rotates(t: Buf[Rule])
     offer(rule_if("rotl x, n => rotr x, -n if the width is a power of two", op2(OpCount(CtRotl), x, XVar(1)), op2(rotr, x, op1(OpNeg(OvWrap), XVar(1))), pow2_wide, 2, 0))
     val under = (t: Term) -> op2(rotr, x, op2(OpBit(BwAnd), t, op2(OpArith(ArSub, OvWrap), width, XLit(1))))
 
-    offer(rule_if("rotr (rotr x, C), D => rotr x, C + D if the width is a power of two", op2(rotr, op2(rotr, x, c1), c2), under(op2(add, c1, c2)), pow2_wide, 3, 0))
-    // An instruction's immediate amount is below the width.
+    // Both amounts are below the width so that the solver, which cannot settle two unknown rotations of 64 bits, is
+    // asked of each `C` by itself. The next rule brings any amount there, which an instruction's immediate also is.
+    offer(rule_all("rotr (rotr x, C), D => rotr x, C + D if the width is a power of two above both", op2(rotr, op2(rotr, x, c1), c2), under(op2(add, c1, c2)),
+        [CTrue(op2(OpCmp(CcUlt), c1, width)), CTrue(op2(OpCmp(CcUlt), c2, width)), pow2_wide], 3, 0))
     offer(rule_all("rotr x, C => rotr x, C mod the width if C is not below it", op2(rotr, x, c1), under(c1), [CTrue(op2(OpCmp(CcUge), c1, width)), pow2_wide], 2, 0))
     offer(rule("rotr x, 0 => x", op2(rotr, x, XLit(0)), x, 1))
 end rotates

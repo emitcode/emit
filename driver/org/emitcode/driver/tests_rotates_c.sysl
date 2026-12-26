@@ -67,7 +67,7 @@ private val QUARTER = raw"""
 @test
 cli_o2_does_rotations_in_one_instruction()
     val d = dir_with([("t.c", ROTATES)])
-    val r = cmit_in(d, ["-S", "-O2", "t.c", "-o", "-"])
+    val r = cmit_in(d, ["-S", "-O2", "t.c"])
 
     assert_eq(r.err, "")
     assert_eq(r.code, 0)

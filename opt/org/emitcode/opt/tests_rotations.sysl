@@ -64,8 +64,8 @@ private without(r: Rule, k: usize) -> Rule
     out
 
 // Every condition of every rule is needed: the rule without it is refused. `or` by constants alone holds of an
-// amount of 0, where both halves are `x`, and shares the condition with `xor` and `add`; and an amount already
-// below the width may be reduced too, to itself.
+// amount of 0, where both halves are `x`, and shares the condition with `xor` and `add`; an amount already
+// below the width may be reduced too, to itself; and two rotations add at any amounts, where z3 is slow to say so.
 @test
 rotations_every_condition_is_needed()
     var spare = ""
@@ -75,6 +75,7 @@ rotations_every_condition_is_needed()
             if prove(without(r, k)).refusal == "" then spare = spare + s"${r.name}: ${k}\n"
 
     assert_eq(spare, "or (x << C), (x >> D) => rotr x, D if C + D is the width and 0 < C < the width: 1\n" +
+        "rotr (rotr x, C), D => rotr x, C + D if the width is a power of two above both: 0\nrotr (rotr x, C), D => rotr x, C + D if the width is a power of two above both: 1\n" +
         "rotr x, C => rotr x, C mod the width if C is not below it: 0\n")
 
 // A sum or `xor` of the two halves by an amount that varies is not a rotation where the amount is 0: each
@@ -295,7 +296,7 @@ rotations_a_mask_of_the_amount()
 @test
 rotations_every_rotation_is_one_right_rotation()
     val turn = "rotl x, n => rotr x, -n if the width is a power of two"
-    val both = "rotr (rotr x, C), D => rotr x, C + D if the width is a power of two"
+    val both = "rotr (rotr x, C), D => rotr x, C + D if the width is a power of two above both"
 
     assert_eq(made(P32, "i32", "%r = rotl %x, %n\n"), turn)
     assert_eq(made(P32, "i32", "%r = rotl %x, i32 5\n"), turn)

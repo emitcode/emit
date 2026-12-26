@@ -6,7 +6,7 @@ import sysl.fs.{temp_dir, remove_dir_all, write_text}
 import sysl.text.{str_builder, lines, parse_ulong}
 import sysl.process.{capture, Status}
 import org.emitcode.ir.*
-import org.emitcode.opt.{Rule, Term, XVar, XConst, XLit, XOp, CZero, CSame, rule, rule_if, rule_table, lane_rules, rule_queries, prove, prove_generic, SOLVER_HEADER, SOLVER_WIDTHS, FACT_CHECK_LIMIT}
+import org.emitcode.opt.{Rule, Cond, Term, XVar, XConst, XLit, XOp, CZero, CSame, rule, rule_if, rule_table, lane_rules, rule_queries, prove, prove_generic, SOLVER_HEADER, SOLVER_WIDTHS, FACT_CHECK_LIMIT}
 
 // The solver tier of the optimiser's rule proofs (`docs/optimizer.md § What is proved`, D347): every
 // rule the table records as solver-proved is proved here by z3, at every assignment of the solver's
@@ -216,6 +216,10 @@ private three(op: Op, a: Term, b: Term, c: Term) -> Term
 // past them each power by itself (`solver_a_product_by_a_power_of_two_holds_at_each_power`).
 private by_power(r: Rule) -> bool = r.generic && r.name.contains(" if pow2 ")
 
+// Whether `r` is two rotations by constants as one. The solver settles two unknown amounts to 32 bits, and at 64
+// each first amount by itself (`solver_two_rotations_are_one_at_each_amount`).
+private two_turns(r: Rule) -> bool = r.name.starts_with("rotr (rotr x, C), D")
+
 // Every rule is proved by the solver at every width it records, in one run of the solver.
 @test(timeout: 7200)
 solver_every_recorded_proof_is_proved()
@@ -224,6 +228,7 @@ solver_every_recorded_proof_is_proved()
     var narrow: Buf[Rule] = buf()
     var shifts: Buf[Rule] = buf()
     var sums: Buf[Rule] = buf()
+    var turns: Buf[Rule] = buf()
     var out = ""
 
     for r in t
@@ -231,9 +236,13 @@ solver_every_recorded_proof_is_proved()
             assert_eq(r.solver, 64)
 
             if r.name.ends_with(" if pow2 C") then shifts.push(r) else sums.push(r)
+        else if two_turns(r)
+            assert_eq(r.solver, 64)
+            turns.push(r)
         else if r.solver == 64 then wide.push(r)
         else narrow.push(r)
 
+    assert_eq(verdicts(turns, upto(32).view()).join(","), "proved")
     assert_eq(verdicts(shifts, upto(32).view()).join(","), "proved,proved,proved,proved")
     assert_eq(sums.len(), 16)
     assert_eq(verdicts(sums, upto(16).view()).filter((a) -> a != "proved").join(","), "")
@@ -244,7 +253,7 @@ solver_every_recorded_proof_is_proved()
         if v[k] != "proved" then out = out + s"${if k < wide.len() then wide[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 205)
+    assert_eq(v.len(), 204)
     assert_eq(narrow.len(), 8)
 
     for r in narrow
@@ -325,6 +334,32 @@ solver_a_product_by_a_power_of_two_holds_at_each_power()
 
     wrong.push(rule("r", two(OpArith(ArMul, OvWrap), XVar(0), power(70)), two(OpShift(ShShl, AmMod), XVar(0), XLit(71)), 1))
     assert_eq(unproved(wrong, [100]), "r: sat\n")
+
+// The rule asks that `C` is below the width, so at 64 bits it is its instances at 0 to 63, each with `D` any
+// amount below the width.
+@test(timeout: 7200)
+solver_two_rotations_are_one_at_each_amount()
+    var each: Buf[Rule] = buf()
+    var wrong: Buf[Rule] = buf()
+
+    for r in rule_table()
+        if two_turns(r)
+            // The condition on `C` itself comes first, and holds of each.
+            for k in 0..<64
+                val c = XLit(i64(k))
+                var conds: Buf[Cond] = buf()
+
+                for j in 1..<r.conds.len()
+                    conds.push(r.conds[j])
+
+                each.push(Rule(s"${r.name}, C = ${k}", with_constant(r.lhs, c), with_constant(r.rhs, c), conds, 3, 0, 0))
+
+                // The other instance's right side is refused.
+                if k == 5 then wrong.push(Rule("r", with_constant(r.lhs, c), with_constant(r.rhs, XLit(6)), conds, 3, 0, 0))
+
+    assert_eq(each.len(), 64)
+    assert_eq(unproved(each, [64]), "")
+    assert_eq(unproved(wrong, [64]), "r: sat\n")
 
 // `1 << k`.
 private power(k: u32) -> Term = two(OpShift(ShShl, AmMod), XLit(1), XLit(i64(k)))
