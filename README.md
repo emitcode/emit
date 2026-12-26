@@ -24,6 +24,9 @@ The repository is a workspace:
   undefined behaviour.
 - **`legal/`** — legalisation of the IR for a target ([`docs/mir.md`](docs/mir.md) § Legalisation):
   narrow integers promoted, wide ones split into 64-bit limbs, wide division to runtime calls.
+- **`array/`** — the array layer ([`docs/array.md`](docs/array.md)), a level above the IR for programs
+  that compute with whole arrays: its text form, builder, verifier, plain lowering to the IR, and
+  reference interpreter. The rest of EMIT does not depend on it.
 
 Design decisions, with the alternatives weighed, are logged in [`docs/decisions.md`](docs/decisions.md).
 

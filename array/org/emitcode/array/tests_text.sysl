@@ -1,0 +1,289 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// Every form of the layer's text, read and written back the same, and every text that is refused as it is read.
+
+@test
+text_heads()
+    same("emit 1\n\narray func @f() order first {\n    ret\n}\n")
+    same("emit 1\n\narray func @f() order last {\n    ret\n}\n")
+    same("emit 1\n\narray decl @f(%a: [f64; %n]) order first\n")
+    same("emit 1\n\narray decl @f(%n: i64, %a: [f64; %n]) order first\n")
+    same("emit 1\n\narray decl @f(%a: [f64; %n], %n: i64) order last\n")
+    same("emit 1\n\narray decl @f(%a: [f64; %n, %m, %n], %b: inout [{f64, f64}; %m, 3], %c: out [i8; 0, -1, poison]) -> f64 order last\n")
+    same("emit 1\n\narray decl @f(%a: inout [f64; %n] noalias, %b: out [f64; %n] noalias, %p: ptr noalias) -> (f64, i64) order first\n")
+    same("emit 1\n\narray func @f(%a: [ptr; %n]) order first reads {\n    ret\n}\n")
+    same("emit 1\n\narray func @f(%a: [ptr; %n]) order first weak {\n    ret\n}\n")
+end text_heads
+
+// `read` is what a parameter that says nothing is.
+@test
+text_read_may_be_said()
+    assert_eq(reprint("emit 1\narray decl @f(%a: read [f64; %n]) order first\n"), "emit 1\n\narray decl @f(%a: [f64; %n]) order first\n")
+
+@test
+text_splat()
+    same_body("    %r = splat %x, [%n]\n")
+    same_body("    %r = splat %x, [%n, 3, -1, poison i64, 9223372036854775807, -9223372036854775808]\n")
+    same_body("    %r = splat {%x, %i}, [%i]\n")
+    same_body("    %r = splat {f64 1, f64 0, f64 1}, [%i]\n")
+
+@test
+text_elements()
+    same_body("    %r = elements %x\n")
+    same_body("    %r = elements %x, f64 2, %x\n")
+    same_body("    %r = elements {%x, %i}\n")
+    same_body("    %r = elements {%x, %i}, {f64 2, i64 3}\n")
+
+@test
+text_unwritten()
+    same_body("    %r = unwritten [f64; %n]\n")
+    same_body("    %r = unwritten [{i32, ptr}; 2, %i]\n")
+
+@test
+text_view()
+    same_body("    %r = view %a (%j: %i) = [%j]\n")
+    same_body("    %r = view %a (%i: 3) = [2 * %i + 1]\n")
+    same_body("    %r = view %a (%j: 3) = [-1 * %j + %i]\n")
+    same_body("    %r = view %a (%j: 3) = [%i * %j]\n")
+    same_body("    %r = view %a (%i: 3) = [0]\n")
+    same_body("    %r = view %a (%j: 3) = [%i]\n")
+    same_body("    %r = view %c (%i: %n, %j: %m) = [%j, %i]\n")
+    same_body("    %r = view %c (%i: %n, %j: %m, %k: 7) = [%j + -2, 0 * %i + 4]\n")
+    same_body("    %r = view %p (%i: 2) = [%i + 1]\n")
+end text_view
+
+// The names of a view's axes are not kept: they are the letters from `i` on that no value it uses has.
+@test
+text_a_views_axes_are_named_anew()
+    assert_eq(reprint(in_body("    %r = view %c (%row: 1, %a: 2) = [%a, %row + 1]\n")), in_body("    %r = view %c (%i: 1, %j: 2) = [%j, %i + 1]\n"))
+
+    // An axis hides a value of its name.
+    assert_eq(reprint(in_body("    %r = view %a (%n: %n) = [%n]\n")), in_body("    %r = view %a (%i: %n) = [%i]\n"))
+
+    // Nineteen axes have more names than there are letters from `i`.
+    var by: Buf[string] = buf()
+
+    // `%x` is used, so its letter is passed over.
+    for c in ["i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "y", "z", "i1", "j1"]
+        by.push(s"%${c}: 1")
+
+    same(s"emit 1\n\narray func @f(%a: [f64; 1], %x: i64) order first {\n    %r = view %a (${by.join(", ")}) = [%j1 + %x]\n    ret\n}\n")
+end text_a_views_axes_are_named_anew
+
+@test
+text_map()
+    same_body("    %r = map (%s = %a) -> f64 {\n        yield %s\n    }\n")
+    same_body("    %r = map (%s = %a, %t = %b) -> f64 {\n        %u = fmul %s, %t\n        yield %u\n    }\n")
+    same_body("    %r, %v = map (%s = %a) -> (f64, {f64, f64}) {\n        yield %s, %s, %s\n    }\n")
+    same_body("    %r = map ({%re, %im} = %c) -> {f64, f64} {\n        yield %im, %re\n    }\n")
+    same_body("    %r = map at (%k) (%s = %a) -> i64 {\n        yield %k\n    }\n")
+    same_body("    %r = map at (%j, %k) ({%re, %im} = %c) -> i64 {\n        yield %k\n    }\n")
+    same_body("    %r = map at (%k: %n) -> i64 {\n        yield %k\n    }\n")
+    same_body("    %r = map inorder at (%k: %n, %l: 3) -> i64 {\n        yield %k\n    }\n")
+    same_body("    %r = map par (%s = %a) -> f64 {\n        yield %s\n    }\n")
+end text_map
+
+@test
+text_fold()
+    val with = (head: string) -> s"    %r = fold ${head} {\n        yield %s\n    } with (%u, %v) {\n        %w = fadd %u, %v\n        yield %w\n    }\n"
+
+    same_body(with("(%s = %a) -> f64 over(all) order(seq) init %x"))
+    same_body(with("(%s = %a) -> f64 over(all) order(any) init f64 0"))
+    same_body(with("(%s = %a) -> f64 over(all) order(tree 4096 f64 0) init %x"))
+    same_body(with("par (%s = %a) -> f64 over(all) order(tree 1 %x) init %x"))
+    same_body(with("at (%j, %k) ({%s, %t} = %c) -> f64 over(1) order(seq) init %x"))
+    same_body("    %r = fold at (%j: 2, %k: 3, %l: %n) -> i64 over(0, 2) order(seq) init i64 0 {\n        yield %l\n    } with (%u, %v) {\n        yield %v\n    }\n")
+    same_body("    %r, %z = fold ({%s, %t} = %c) -> {f64, f64} over(all) order(tree 8 {f64 0, f64 1}) init {%x, f64 2} {\n        yield %s, %t\n    } with ({%u, %v}, {%w, %y}) {\n        yield %u, %y\n    }\n")
+    same_body("    %r = fold ({%s, %t} = %c) -> {f64, f64} over(0) order(seq) init {%x, %x} {\n        yield %s, %t\n    } with ({%u, %v}, {%w, %y}) {\n        yield %u, %y\n    }\n")
+end text_fold
+
+@test
+text_get_and_put()
+    same_body("    %r = get %a[%i]\n    %s = get %a[3]\n")
+    same_body("    %r = get %c[%i, 0].0\n    %s = get %c[0, %i].1\n")
+    same_body("    %r = get %p[-1]\n")
+    same_body("    put %x, %p[%i]\n    put f64 1, %p[0]\n")
+
+@test
+text_places()
+    same_body("    %r = read %p\n    write %p, %a\n")
+    same_body("    %r = pointer %p\n")
+    same_body("    %r = place %q, [f64; %i], strides [8]\n")
+    same_body("    %r = place %q, [{f32, i8}; %i, 3], strides [%i, -12]\n    %s = get %r[0, 0].1\n    put %s, %r[1, 1].1\n")
+
+@test
+text_fail_if()
+    same_body("    %t = cmp.ne %n, %m\n    fail.if %t, 3\n")
+    same_body("    %t = cmp.ne %n, %m\n    fail.if %t, 0 (%n, %m)\n    fail.if i1 0, 4294967295 (%x)\n")
+
+// An array function is called by the word the IR has for its own, and either may be meant.
+@test
+text_calls()
+    same(raw"""
+        emit 1
+
+        decl @h(f64) -> f64
+
+        func @g(%x: f64) -> f64 {
+            ret %x
+        }
+
+        array func @f(%a: [f64; %n], %p: out [f64; %n]) order first {
+            call @k(%a, %p)
+            %0 = call @j()
+            %1 = call @g(%0)
+            %2 = call @h(%1)
+            ret
+        }
+
+        array func @k(%x: [f64; %m], %y: out [f64; %m]) order first {
+            write %y, %x
+            ret
+        }
+
+        array decl @j() -> f64 order first
+        """)
+end text_calls
+
+// The IR's operations are written as they always are, and hold arrays where any type may stand.
+@test
+text_the_irs_operations_on_arrays()
+    same_body("    %t = cmp.eq %n, %i\n    %r = select %t, %a, %b\n    %s = freeze %a\n")
+    same_body("    %t = cmp.eq %n, %i\n    %r = if %t -> [f64; %n] {\n        yield %a\n    } else {\n        yield %b\n    }\n")
+    same_body("    %r = loop 'top (%u = %a, %k = i64 0) -> [f64; %n] {\n        %t = cmp.eq %k, %i\n        if %t {\n            break 'top %u\n        }\n        %j = add.wrap %k, i64 1\n        continue 'top %b, %j\n    }\n")
+    same_body("    %r = block 'out -> place [f64; %n] {\n        break 'out %p\n    }\n")
+
+// -- refusals -------------------------------------------------------------------------------------
+
+private head_refusal(head: string) -> string = refusal(s"emit 1\narray decl @f${head}\n")
+
+@test
+text_refuses_a_head()
+    assert_eq(head_refusal("()"), "`order first` or `order last` expected, found the end of the text | ")
+    assert_eq(head_refusal("() order"), "`first` or `last` expected, found the end of the text | ")
+    assert_eq(head_refusal("() order third"), "`first` or `last` expected, found `third` | third")
+    assert_eq(head_refusal("(a: i64) order first"), "a parameter expected, found `a` | a")
+    assert_eq(head_refusal("(%a i64) order first"), "`:` expected, found `i64` | i64")
+    assert_eq(head_refusal("(%a: i64 %b: i64) order first"), "`,` expected, found `%b` | %b")
+    assert_eq(head_refusal("(%a: own [f64; 1]) order first"), "`own` is a word of the array layer that this version does not have | own")
+    assert_eq(head_refusal("(%a: inout [f64; 1] loose) order first"), "`loose` is a word of the array layer that this version does not have | loose")
+    assert_eq(head_refusal("(%a: inout [f64; 1] noalias loose) order first"), "`loose` is a word of the array layer that this version does not have | loose")
+
+    for w in ["read", "inout", "out"]
+        assert_eq(head_refusal(s"(%a: ${w} f64) order first"), s"`${w}` is said of an array, and `f64` is none | ${w}")
+        assert_eq(head_refusal(s"(%a: ${w} place [f64; 3]) order first"), s"`${w}` is said of an array, and `place [f64; 3]` is none | ${w}")
+
+    assert_eq(head_refusal("(%a: place [f64; 3]) order first"), "a parameter that is a place says `inout` or `out`, and then the array | place")
+end text_refuses_a_head
+
+@test
+text_refuses_a_type()
+    assert_eq(head_refusal("(%a: [f64, 3]) order first"), "`;` expected, found `,` | ,")
+    assert_eq(head_refusal("(%a: [f64;]) order first"), "an extent expected, found `]` | ]")
+    assert_eq(head_refusal("(%a: [f64; x]) order first"), "an extent expected, found `x` | x")
+    assert_eq(head_refusal("(%a: [f64; 1 2]) order first"), "`,` expected, found `2` | 2")
+    assert_eq(head_refusal("(%a: [f64; 9223372036854775808]) order first"), "an extent must be a whole number that fits 64 bits | 9223372036854775808")
+    assert_eq(head_refusal("(%a: [{f64}; 1]) order first"), "a record has two parts or more; one of one part is written as the part | {")
+    assert_eq(head_refusal("(%a: [{f64 f64}; 1]) order first"), "`,` expected, found `f64` | f64")
+    assert_eq(head_refusal("(%a: [; 1]) order first"), "a type expected, found `;` | ;")
+    assert_eq(head_refusal("(%a: place f64) order first"), "`[` expected, found `f64` | f64")
+end text_refuses_a_type
+
+// The names the type of a parameter leaves unbound are extents, but a result's must be a parameter's.
+@test
+text_refuses_an_extent_no_parameter_has()
+    assert_eq(head_refusal("() -> [f64; %n] order first"), "no value is named `%n` | %n")
+
+@test
+text_refuses_the_words_it_does_not_have()
+    for w in ["reshape", "update", "matmul", "adopt", "give", "renew", "nest"]
+        assert_eq(body_refusal(s"    %r = ${w} %a\n"), s"`${w}` is a word of the array layer that this version does not have | ${w}")
+
+    assert_eq(body_refusal("    %r = scan %a\n"), "no operation is named `scan` | scan")
+
+@test
+text_refuses_the_simple_operations()
+    assert_eq(body_refusal("    %r = splat %x [%n]\n"), "`,` expected, found `[` | [")
+    assert_eq(body_refusal("    %r = splat %x, %n\n"), "`[` expected, found `%n` | %n")
+    assert_eq(body_refusal("    %r = splat %x, []\n"), "a value or a whole number expected, found `]` | ]")
+    assert_eq(body_refusal("    %r = splat {%x %x}, [1]\n"), "`,` expected, found `%x` | %x")
+    assert_eq(body_refusal("    %r = elements {%x, %x}, %x\n"), "this element has 1 part, and the first has 2 | %x")
+    assert_eq(body_refusal("    %r = elements %x, {%x, %x}\n"), "this element has 2 parts, and the first has 1 | {")
+    assert_eq(body_refusal("    %r = unwritten f64\n"), "`[` expected, found `f64` | f64")
+    assert_eq(body_refusal("    %r = unwritten [f64]\n"), "`;` expected, found `]` | ]")
+    assert_eq(body_refusal("    %r = get %a\n"), "`[` expected, found `ret` | ret")
+    assert_eq(body_refusal("    %r = get %a[%i].x\n"), "a part expected, found `x` | x")
+    assert_eq(body_refusal("    put %x %p[%i]\n"), "`,` expected, found `%p` | %p")
+    assert_eq(body_refusal("    put %x, %p\n"), "`[` expected, found `ret` | ret")
+    assert_eq(body_refusal("    write %p %a\n"), "`,` expected, found `%a` | %a")
+    assert_eq(body_refusal("    fail.if %x\n"), "`,` expected, found `ret` | ret")
+    assert_eq(body_refusal("    fail.if i1 1, -1\n"), "a failure's code must be a whole number that fits 64 bits | -1")
+    assert_eq(body_refusal("    fail.if i1 1, 4294967296\n"), "a failure's code must fit 32 bits | 4294967296")
+    assert_eq(body_refusal("    fail.if i1 1, 1 (%x\n"), "`)` expected, found `ret` | ret")
+    assert_eq(body_refusal("    %r = pointer\n"), "an operand expected, found `ret` | ret")
+end text_refuses_the_simple_operations
+
+@test
+text_refuses_a_place()
+    assert_eq(body_refusal("    %r = place %q [f64; 1], strides [8]\n"), "`,` expected, found `[` | [")
+    assert_eq(body_refusal("    %r = place %q, %i, strides [8]\n"), "`[` expected, found `%i` | %i")
+    assert_eq(body_refusal("    %r = place %q, [f64, 1], strides [8]\n"), "`;` expected, found `,` | ,")
+    assert_eq(body_refusal("    %r = place %q, [f64; 1]\n"), "`,` expected, found `ret` | ret")
+    assert_eq(body_refusal("    %r = place %q, [f64; 1], [8]\n"), "`strides` expected, found `[` | [")
+    assert_eq(body_refusal("    %r = place %q, [f64; 1], strides 8\n"), "`[` expected, found `8` | 8")
+    assert_eq(body_refusal("    %r = place %q, [f64; 1], strides [8, 8]\n"), "2 strides for 1 axis | [")
+    assert_eq(body_refusal("    %r = place %q, [f64; 1, 1], strides [8]\n"), "1 stride for 2 axes | [")
+end text_refuses_a_place
+
+@test
+text_refuses_a_view()
+    assert_eq(body_refusal("    %r = view %a [%i]\n"), "`(` expected, found `[` | [")
+    assert_eq(body_refusal("    %r = view %a (3) = [0]\n"), "an axis expected, found `3` | 3")
+    assert_eq(body_refusal("    %r = view %a (%i) = [0]\n"), "`:` expected, found `)` | )")
+    assert_eq(body_refusal("    %r = view %a (%i: 1 %j: 1) = [0]\n"), "`,` expected, found `%j` | %j")
+    assert_eq(body_refusal("    %r = view %c (%i: 1, %i: 1) = [0, %i]\n"), "axis `%i` is named twice | %i")
+    assert_eq(body_refusal("    %r = view %a (%i: 1) [%i]\n"), "`=` expected, found `[` | [")
+    assert_eq(body_refusal("    %r = view %a (%i: 1) = %i\n"), "`[` expected, found `%i` | %i")
+    assert_eq(body_refusal("    %r = view %a (%i: 1) = [2 * %n]\n"), "an axis of the view expected, found `%n` | %n")
+    assert_eq(body_refusal("    %r = view %a (%i: 1) = [2 * 3]\n"), "an axis of the view expected, found `3` | 3")
+    assert_eq(body_refusal("    %r = view %a (%i: 1) = [%i + ]\n"), "a value or a whole number expected, found `]` | ]")
+    assert_eq(body_refusal("    %r = view %a (%i: 1) = [%i * 2]\n"), "`,` expected, found `*` | *")
+end text_refuses_a_view
+
+@test
+text_refuses_a_map()
+    assert_eq(body_refusal("    %r = map -> f64 {\n        yield %x\n    }\n"), "`(` expected, found `->` | ->")
+    assert_eq(body_refusal("    %r = map () -> f64 {\n        yield %x\n    }\n"), "an element expected, found `)` | )")
+    assert_eq(body_refusal("    %r = map at (%k) -> f64 {\n        yield %x\n    }\n"), "`(` expected, found `->` | ->")
+    assert_eq(body_refusal("    %r = map at () -> f64 {\n        yield %x\n    }\n"), "an index expected, found `)` | )")
+    assert_eq(body_refusal("    %r = map at (%j: 3, %k) -> f64 {\n        yield %x\n    }\n"), "`:` expected, found `)` | )")
+    assert_eq(body_refusal("    %r = map at (%j, %k: 3) -> f64 {\n        yield %x\n    }\n"), "`,` expected, found `:` | :")
+    assert_eq(body_refusal("    %r = map (%s %a) -> f64 {\n        yield %x\n    }\n"), "`=` expected, found `%a` | %a")
+    assert_eq(body_refusal("    %r = map ({%s %t} = %c) -> f64 {\n        yield %x\n    }\n"), "`,` expected, found `%t` | %t")
+    assert_eq(body_refusal("    %r = map (%s = %a) {\n        yield %x\n    }\n"), "`->` expected, found `{` | {")
+    assert_eq(body_refusal("    %r = map (%s = %a) -> () {\n        yield %x\n    }\n"), "a type expected, found `)` | )")
+    assert_eq(body_refusal("    map (%s = %a) -> f64 {\n        yield %x\n    }\n"), "`map` gives 1 result, and 0 are named | map")
+end text_refuses_a_map
+
+@test
+text_refuses_a_fold()
+    val fold = (tail: string) -> body_refusal(s"    %r = fold (%s = %a) -> ${tail}\n")
+
+    assert_eq(fold("f64 order(seq)"), "`over` expected, found `order` | order")
+    assert_eq(fold("f64 over()"), "an axis or `all` expected, found `)` | )")
+    assert_eq(fold("f64 over(all, 1)"), "`)` expected, found `,` | ,")
+    assert_eq(fold("f64 over(1) init %x"), "`order` expected, found `init` | init")
+    assert_eq(fold("f64 over(1) order(up) init %x"), "`seq`, `tree` or `any` expected, found `up` | up")
+    assert_eq(fold("f64 over(1) order(tree f64 0) init %x"), "the length of a block expected, found `f64` | f64")
+    assert_eq(fold("f64 over(1) order(tree 8) init %x"), "a type expected, found `)` | )")
+    assert_eq(fold("f64 over(1) order(tree 8 {%x, %x}) init %x"), "the identity has 2 parts, and `f64` has 1 | {")
+    assert_eq(fold("{f64, f64} over(1) order(tree 8 {%x, %x}) init %x"), "`init` has 1 part, and `{f64, f64}` has 2 | %x")
+    assert_eq(fold("f64 over(1) order(seq) {"), "`init` expected, found `{` | {")
+    assert_eq(fold("f64 over(1) order(seq) init %x {\n        yield %s\n    }"), "`with` expected, found `ret` | ret")
+    assert_eq(fold("f64 over(1) order(seq) init %x {\n        yield %s\n    } with (%u) {"), "`,` expected, found `)` | )")
+end text_refuses_a_fold

@@ -28,7 +28,7 @@ enum RowOp derives Eq
     // `fill %x, [%m, 3]`: a row of `%x`.
     RoFill
     // `window %a (%i: %m) = [%i + 2]`: `%m` elements of `%a`, from its third on. `%i` is no value.
-    RoWindow(from: u32)
+    RoWindow(from: i64)
     // `pass @f(%a)`: a call of another function over rows.
     RoPass(f: RowFuncId)
     // `pair %x`: two results.
@@ -394,13 +394,14 @@ impl Layer for Rows
                 b.expect_punct(p)?
 
             val at = b.span()
-            val (y, _) = b.name(u8('%'), "an axis")?
+            val y = b.named()
 
-            if y != x then return Err(error(at, s"`%${y}` is no axis of this window"))
+            if y != x then return Err(if y == "" then b.fail("an axis") else error(at, s"`%${y}` is no axis of this window"))
 
+            b.name(u8('%'), "an axis")?
             b.expect_punct("+")?
 
-            val from = b.small("an offset")?
+            val from = b.integer("an offset")?
 
             b.expect_punct("]")?
 
@@ -1049,6 +1050,24 @@ layer_refuses_a_body_with_the_place_of_the_error()
     assert_eq(body_refusal("    %r = block -> [f64; %q] {\n        unreachable\n    }\n    ret"), "no value is named `%q` | %q")
     assert_eq(body_refusal("    again {\n        break\n    }\n    ret"), "`break` outside any loop or block | break")
 end layer_refuses_a_body_with_the_place_of_the_error
+
+@test
+layer_a_whole_number_has_a_sign_and_64_bits()
+    val window = (from: string) -> s"    %w = window %a (%i: %n) = [%i + ${from}]\n    ret\n"
+
+    for from in ["0", "-1", "9223372036854775807", "-9223372036854775808"]
+        assert_eq(reprint_rows(in_body(window(from)[0..<window(from).len - 1])),
+            s"emit 1\n\nrows func @f(%a: [f64; %n], %b: [f64; %n], %x: f64) {\n${window(from)}}\n")
+
+    for from in ["9223372036854775808", "-9223372036854775809", "0x10", "1.5"]
+        assert_eq(body_refusal(window(from)), s"an offset must be a whole number that fits 64 bits | ${from}")
+
+    assert_eq(body_refusal(window("%x")), "an offset expected, found `%x` | %x")
+
+@test
+layer_a_name_is_seen_before_it_is_taken()
+    assert_eq(body_refusal("    %r = window %a (%i: %n) = [3 + 1]\n    ret"), "an axis expected, found `3` | 3")
+    assert_eq(body_refusal("    %r = window %a (%i: %n) = [^i + 1]\n    ret"), "an axis expected, found `^i` | ^i")
 
 @test
 layer_refuses_a_region_whose_parameters_are_miscounted()

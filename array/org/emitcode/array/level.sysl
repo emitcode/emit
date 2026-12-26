@@ -1,0 +1,291 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import sh.sysl.parsing.{Diagnostic, Span}
+
+// The array layer as a level of the skeleton and a layer above the IR (`docs/ir.md § Layers`): what each of
+// its operations is, how it is typed, and where its text and its rules are.
+
+private own_desc(effects: Effects, regions: u32, operands: i32) -> OpDesc[ArrayRule] =
+    OpDesc(effects, false, false, false, if regions == 0 then RkNone else RkArm, regions, regions, false, operands, ArOwn)
+
+// What decides an operation's result types: the IR's rule, or `Layer.own_results`.
+enum ArrayRule derives Eq
+    ArIr(r: ResultRule)
+    ArOwn
+
+// `v` as an extent. A constant is its number, so a type says one length one way.
+extent(m: &Module, f: &ArrayFunc, v: ValueId) -> Extent = f.constant_at(v) match
+    Some(c) -> m.const_at(c) match
+        CInt(_, ws) -> ExNumber(i64.wrap(ws[0]))
+        CPoison(_) -> ExPoison
+        _ -> ExValue(v)
+    None -> ExValue(v)
+
+extents(m: &Module, f: &ArrayFunc, vs: []const ValueId) -> Buf[Extent]
+    var by: Buf[Extent] = buf()
+
+    for v in vs
+        by.push(extent(m, f, v))
+
+    by
+
+// -- text of types --------------------------------------------------------------------------------
+
+elem_name(m: &Module, e: Elem) -> string
+    var parts: Buf[string] = buf()
+
+    for t in e
+        parts.push(if t.ix() < m.types.len() then type_text(m, t) else s"type ${u32(t)}")
+
+    if parts.len() == 1 then parts[0] else s"{${parts.join(", ")}}"
+
+extent_text(e: Extent, value: &Fn(ValueId) -> string) -> string = e match
+    ExValue(v) -> value(v)
+    ExNumber(n) -> s"${n}"
+    ExPoison -> "poison"
+
+// `[f64; %m, 3]`.
+shape_text(m: &Module, e: Elem, by: Buf[Extent], value: &Fn(ValueId) -> string) -> string
+    var parts: Buf[string] = buf()
+
+    for x in by
+        parts.push(extent_text(x, value))
+
+    s"[${elem_name(m, e)}; ${parts.join(", ")}]"
+
+array_ty_text(m: &Module, t: ArrayTy, value: &Fn(ValueId) -> string) -> string = t match
+    AtIr(x) -> type_text(m, x)
+    AtArray(e, by) -> shape_text(m, e, by, value)
+    AtPlace(e, by) -> "place " + shape_text(m, e, by, value)
+
+// -- the level ------------------------------------------------------------------------------------
+
+impl Level for ArrayLevel
+    type Op = ArrayOp
+    type Ty = ArrayTy
+    type Rule = ArrayRule
+    type Env = &ArrayEnv
+
+    desc(op: ArrayOp) -> OpDesc[ArrayRule] = op match
+        AoIr(o) ->
+            val d = desc(o)
+
+            OpDesc(d.effects, d.commutative, d.terminator, d.targets, d.regions, d.min_regions, d.max_regions, d.isolated, d.operands, ArIr(d.results))
+        AoSplat(_) -> own_desc(0, 0, -1)
+        AoElements(_) -> own_desc(0, 0, -1)
+        AoUnwritten(_) -> own_desc(0, 0, -1)
+        AoView(_, _) -> own_desc(0, 0, -1)
+        // A body in any order reads and fails; one in order may do anything.
+        AoMap(_, kind, _, _, _) -> own_desc(if kind == MkInOrder then EFF_ALL else EFF_READS | EFF_TRAPS | EFF_CONTROL, 1, -1)
+        AoFold(_, _, _, _, _, _, _) -> own_desc(EFF_READS | EFF_TRAPS | EFF_CONTROL, 2, -1)
+        AoGet(_) -> own_desc(EFF_READS, 0, -1)
+        AoPut(_) -> own_desc(EFF_WRITES, 0, -1)
+        AoRead -> own_desc(EFF_READS, 0, 1)
+        AoWrite -> own_desc(EFF_WRITES, 0, 2)
+        AoPlace(_) -> own_desc(0, 0, -1)
+        AoPointer -> own_desc(0, 0, 1)
+        AoFail(_) -> own_desc(EFF_TRAPS | EFF_CONTROL, 0, -1)
+        AoCall(_) -> own_desc(EFF_ALL, 0, -1)
+
+    word(op: ArrayOp) -> string = op match
+        AoIr(o) -> op_word(o)
+        AoSplat(_) -> "splat"
+        AoElements(_) -> "elements"
+        AoUnwritten(_) -> "unwritten"
+        AoView(_, _) -> "view"
+        AoMap(_, _, _, _, _) -> "map"
+        AoFold(_, _, _, _, _, _, _) -> "fold"
+        AoGet(_) -> "get"
+        AoPut(_) -> "put"
+        AoRead -> "read"
+        AoWrite -> "write"
+        AoPlace(_) -> "place"
+        AoPointer -> "pointer"
+        AoFail(_) -> "fail.if"
+        AoCall(_) -> "call"
+
+    ty_text(env: &ArrayEnv, t: ArrayTy) -> string = array_ty_text(env.m, t, (v) -> s"value ${u32(v)}")
+    override ty_in(env: &ArrayEnv, f: &ArrayFunc, t: ArrayTy) -> string = array_ty_text(env.m, t, (v) -> value_name(f, v))
+
+    override ty_names(t: ArrayTy) -> Buf[ValueId]
+        var vs: Buf[ValueId] = buf()
+
+        for e in extents_of(t)
+            e match
+                ExValue(v) -> vs.push(v)
+                _ -> ()
+
+        vs
+
+    override nameable(env: &ArrayEnv, t: ArrayTy) -> bool = t == AtIr(env.m.int(64))
+    override returns(env: &ArrayEnv, f: &ArrayFunc) -> Buf[ArrayTy] = env.head(f).results
+
+    refers(c: *Checker[ArrayLevel], i: InstId) -> string = c.f.inst_at(i).op match
+        AoIr(_) -> ir_refers(c, i)
+        AoCall(g) -> if g.ix() >= c.env.fs.len() then s"calls array function ${u32(g)}, which does not exist" else ""
+        _ -> ""
+
+    check(c: *Checker[ArrayLevel], b: BlockId, i: InstId) = check_array_op(c, b, i)
+end Level
+
+// -- the layer ------------------------------------------------------------------------------------
+
+// `n` types to stand for a part whose element is not known yet, or wrong.
+private unknown(m: &Module, n: u32) -> Elem = buf_filled(usize(n), m.bool_type())
+
+// The types of the scalars `ts`; for one that is no type of the IR's, which the verifier refuses, `i1`.
+private parts_of(m: &Module, ts: []const ArrayTy) -> Elem
+    var e: Elem = buf()
+
+    for t in ts
+        e.push(t match
+            AtIr(x) -> x
+            _ -> m.bool_type())
+
+    e
+
+private push_scalars(ps: Buf[ArrayTy], e: Elem)
+    for t in e
+        ps.push(AtIr(t))
+
+// The parameters a body starts with: `axes` indices, then the parts of each array's elements.
+private body_params(m: &Module, axes: u32, parts: Buf[u32], args: []const ArrayTy) -> Buf[ArrayTy]
+    var ps: Buf[ArrayTy] = buf()
+
+    for _ in 0..<axes
+        ps.push(AtIr(m.int(64)))
+
+    for k in 0..<parts.len()
+        val e = if k < args.len then elem_of(args[k]) else buf()
+
+        push_scalars(ps, if e.len() == usize(parts[k]) then e else unknown(m, parts[k]))
+
+    ps
+
+// The extents a map or fold runs over: its own, or its first array's.
+run_extents(m: &Module, f: &ArrayFunc, own: u32, vals: []const ValueId, args: []const ArrayTy) -> Buf[Extent] =
+    if own > 0 then extents(m, f, vals[0..<min_len(usize(own), vals.len)]) else if args.len > 0 then extents_of(args[0]) else buf()
+
+private min_len(a: usize, b: usize) -> usize = if a < b then a else b
+
+impl Layer for ArrayLevel
+    of_op(op: Op) -> ArrayOp = AoIr(op)
+    ir_op(op: ArrayOp) -> Option[Op] = op match
+        AoIr(o) -> Some(o)
+        _ -> None
+
+    of_ty(t: TypeId) -> ArrayTy = AtIr(t)
+    ir_ty(t: ArrayTy) -> Option[TypeId] = t match
+        AtIr(x) -> Some(x)
+        _ -> None
+
+    ir_module(env: &ArrayEnv) -> &Module = env.m
+    funcs(env: &ArrayEnv) -> Buf[&ArrayFunc] = env.fs
+
+    override own_results(env: &ArrayEnv, f: &ArrayFunc, op: ArrayOp, vals: []const ValueId, args: []const ArrayTy) -> Buf[ArrayTy]
+        val m = env.m
+        var rs: Buf[ArrayTy] = buf()
+
+        op match
+            AoSplat(parts) ->
+                val n = min_len(usize(parts), vals.len)
+
+                rs.push(AtArray(parts_of(m, args[0..<n]), extents(m, f, vals[n..<vals.len])))
+            AoElements(parts) ->
+                val n = min_len(usize(parts), vals.len)
+                var by: Buf[Extent] = buf()
+
+                by.push(ExNumber(if parts == 0 then 0 else i64(vals.len / usize(parts))))
+                rs.push(AtArray(parts_of(m, args[0..<n]), by))
+            AoUnwritten(e) -> rs.push(AtArray(e, extents(m, f, vals)))
+            AoView(rank, _) ->
+                val by = if vals.len > usize(rank) then extents(m, f, vals[1..<1 + usize(rank)]) else buf()
+
+                rs.push(if args.len > 0 && is_place(args[0]) then AtPlace(elem_of(args[0]), by)
+                    else AtArray(if args.len > 0 then elem_of(args[0]) else unknown(m, 1), by))
+            AoMap(to, _, _, _, own) ->
+                for e in to
+                    rs.push(AtArray(e, run_extents(m, f, own, vals, args)))
+            AoFold(to, over, _, _, _, _, own) ->
+                if over.is_empty()
+                    push_scalars(rs, to)
+                else
+                    val by = run_extents(m, f, own, vals, args)
+                    var kept: Buf[Extent] = buf()
+
+                    for k in 0..<by.len()
+                        if !over.contains(u32(k)) then kept.push(by[k])
+
+                    rs.push(AtArray(to, kept))
+            AoGet(part) ->
+                val e = if args.len > 0 then elem_of(args[0]) else buf()
+                val k = usize(part.unwrap_or(0))
+
+                rs.push(AtIr(if k < e.len() then e[k] else m.bool_type()))
+            AoRead -> rs.push(if args.len > 0 then AtArray(elem_of(args[0]), extents_of(args[0])) else AtIr(m.bool_type()))
+            AoPlace(e) ->
+                val rank = if vals.len > 0 then (vals.len - 1) / 2 else 0
+
+                rs.push(AtPlace(e, extents(m, f, if rank > 0 then vals[1..<1 + rank] else [])))
+            AoPointer -> rs.push(AtIr(m.ptr()))
+            AoCall(g) -> rs.extend(env.head(env.func_at(g)).results.view())
+            _ -> ()
+
+        rs
+    end own_results
+
+    override own_params(env: &ArrayEnv, f: &ArrayFunc, op: ArrayOp, k: u32, vals: []const ValueId, args: []const ArrayTy,
+            results: []const ArrayTy) -> Buf[ArrayTy]
+        var ps: Buf[ArrayTy] = buf()
+
+        op match
+            AoMap(_, _, axes, parts, _) -> ps = body_params(env.m, axes, parts, args)
+            AoFold(to, _, _, _, axes, parts, _) ->
+                if k == 0
+                    ps = body_params(env.m, axes, parts, args)
+                else
+                    push_scalars(ps, to)
+                    push_scalars(ps, to)
+            _ -> ()
+
+        ps
+    end own_params
+
+    override own_yields(env: &ArrayEnv, f: &ArrayFunc, op: ArrayOp, k: u32, vals: []const ValueId, args: []const ArrayTy,
+            results: []const ArrayTy) -> Buf[ArrayTy]
+        var ys: Buf[ArrayTy] = buf()
+
+        op match
+            AoMap(to, _, _, _, _) ->
+                for e in to
+                    push_scalars(ys, e)
+            AoFold(to, _, _, _, _, _, _) -> push_scalars(ys, to)
+            _ -> ()
+
+        ys
+
+    override renamed(t: ArrayTy, to: &Fn(ValueId) -> ValueId) -> ArrayTy
+        var by: Buf[Extent] = buf()
+
+        for x in extents_of(t)
+            by.push(x match
+                ExValue(v) -> ExValue(to(v))
+                n -> n)
+
+        t match
+            AtArray(e, _) -> AtArray(e, by)
+            AtPlace(e, _) -> AtPlace(e, by)
+            x -> x
+
+    override kind() -> string = "array"
+    override symbols() -> string = ";+*."
+
+    override own_ty_text(p: *FuncPrinter[ArrayLevel], t: ArrayTy) -> string = array_ty_text(p.m, t, (v) -> p.value(v))
+    override print_own(p: *FuncPrinter[ArrayLevel], i: InstId, depth: u32) = print_array_op(p, i, depth)
+    override print_head(p: *FuncPrinter[ArrayLevel]) = print_array_head(p)
+    override read_own_ty(b: *BodyReader[ArrayLevel]) -> Result[Option[ArrayTy], Diagnostic] = read_array_ty(b)
+    override read_own(b: *BodyReader[ArrayLevel], w: string, sp: Span) -> Result[Option[InstId], Diagnostic] = read_array_op(b, w, sp)
+    override read_head(b: *BodyReader[ArrayLevel]) -> Result[unit, Diagnostic] = read_array_head(b)
+end Layer

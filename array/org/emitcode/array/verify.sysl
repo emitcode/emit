@@ -1,0 +1,700 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// The rules of the array layer (`docs/array.md § 2`, The verifier), beside the skeleton's and the IR's.
+
+type ArrayChecker = Checker[ArrayLevel]
+
+// Every error in the module beside `env` and in its array functions; empty when all are well formed.
+verify_array(env: &ArrayEnv) -> Buf[VerifyError]
+    val out = verify_module(env.m)
+
+    for f in env.fs
+        check_head(env, f, out)
+
+        if f.is_defined()
+            verify_func(env, f, out)
+            check_out(env, f, out)
+        else
+            verify_head(env, f, out)
+
+    out
+end verify_array
+
+// The same as text, a line for each error; "" when there is none.
+verify_array_text(env: &ArrayEnv) -> string
+    var lines: Buf[string] = buf()
+
+    for e in verify_array(env)
+        lines.push(error_text(e))
+
+    lines.join("\n")
+
+// -- heads and types ------------------------------------------------------------------------------
+
+// What is wrong with an element of parts `e`, or "".
+private bad_elem(m: &Module, e: Elem) -> string
+    if e.is_empty() then return "an element with no parts"
+
+    for t in e
+        if t.ix() >= m.types.len() then return s"type ${u32(t)}, which does not exist"
+
+        val why = memory_form(m, t)
+
+        if why != "" then return why
+
+    ""
+
+// The modes agree with the parameters' types, only a place takes the promise `noalias`, the results are the IR's,
+// and each type of the function is one an array may have.
+private check_head(env: &ArrayEnv, f: &ArrayFunc, out: Buf[VerifyError])
+    val fail = (message: string) -> out.push(VerifyError(f.name, None, "", Loc(0, 0, 0), message))
+    val h = env.head(f)
+    val entry = f.block_at(f.entry())
+
+    if usize(h.listed) != h.modes.len() || h.listed > entry.nparams
+        return fail(s"lists ${count_of(usize(h.listed), "parameter")} of ${entry.nparams}, with ${count_of(h.modes.len(), "mode")}")
+
+    for k in 0..<entry.nparams
+        val v = entry.param(k)
+        val t = f.type_of(v)
+
+        if k >= h.listed
+            if t != AtIr(env.m.int(64)) then fail(s"${value_name(f, v)} is not listed, so it is an extent, and a `${ArrayLevel.ty_in(env, f, t)}` is none")
+
+            continue
+
+        val mode = h.modes[usize(k)]
+
+        if is_place(t) != (mode != PmRead)
+            fail(s"${value_name(f, v)} is `${ArrayLevel.ty_in(env, f, t)}`, and its mode is `${mode_name(mode)}`")
+
+        if is_array(t) && f.is_noalias(k)
+            fail(s"${value_name(f, v)} is lent for the call, so nothing writes it: `noalias` would say no more")
+
+    for k in 0..<h.results.len()
+        if !(h.results[k] is AtIr(_))
+            fail(s"result ${k} is `${ArrayLevel.ty_in(env, f, h.results[k])}`: an array leaves a function through an `out` parameter")
+
+    for v in 0..<f.values.len()
+        val t = f.values[v].ty
+
+        if t is AtIr(_) then continue
+
+        val why = if extents_of(t).is_empty() then "has no extents" else bad_elem(env.m, elem_of(t))
+
+        if why != "" then fail(s"the type of ${value_name(f, ValueId(u32(v)))}: ${why}")
+end check_head
+
+mode_name(m: Mode) -> string = m match
+    PmRead -> "read"
+    PmInOut -> "inout"
+    PmOut -> "out"
+
+// -- operations -----------------------------------------------------------------------------------
+
+check_array_op(c: *ArrayChecker, b: BlockId, i: InstId)
+    val holder = body_holder(c.f, b)
+
+    holder match
+        Some(p) -> if !in_body(c, b, i, p) then return
+        None -> ()
+
+    c.f.inst_at(i).op match
+        AoIr(op) ->
+            ir_check(c, b, i)
+
+            if op == OpFreeze && is_place(c.f.type_of(c.f.arg(i, 0))) then c.fail(i, "takes a value, and a place is none")
+        op ->
+            if operands(c, i, op) then own_check(c, i)
+end check_array_op
+
+// Whether operation `i` of block `b` may stand in the body of `p`, a map or a fold; says why not.
+private in_body(c: *ArrayChecker, b: BlockId, i: InstId, p: InstId) -> bool
+    val n = c.f.inst_at(i)
+    val holder = c.f.inst_at(p).op
+    val word = s"the body of ${article(ArrayLevel.word(holder))} `${ArrayLevel.word(holder)}`"
+    val ordered = holder is AoMap(_, MkInOrder, _, _, _)
+    val free = if holder is AoMap(_, _, _, _, _) then s"${word} that is not `inorder`" else word
+
+    n.op match
+        AoIr(op) ->
+            val leaves = op match
+                OpRet -> true
+                OpTailCall(_) -> true
+                OpBreak(t) -> outside(c.f, t, p)
+                OpContinue(t) -> outside(c.f, t, p)
+                _ -> false
+
+            if leaves
+                c.fail(i, s"leaves ${word}")
+                return false
+
+            if holds_array(c, i, n)
+                c.fail(i, s"handles an array in ${word}, which computes elements")
+                return false
+
+            op match
+                OpCall(g) -> return ordered || callee_allowed(c, i, c.env.m.func_at(g).name, c.env.m.func_at(g).effects, free)
+                OpCallIndirect(_) ->
+                    if ordered then return true
+
+                    c.fail(i, s"calls through a pointer, whose effects are not stated, in ${free}")
+                    return false
+                _ -> ()
+
+            val e = desc(op).effects
+
+            if (e & EFF_TRAPS) != 0
+                c.fail(i, s"traps in ${word}: use a `flag` mode or a test, and `fail.if`")
+                return false
+
+            val more = e & ~(EFF_READS | EFF_EXPOSES | EFF_CONTROL)
+
+            if !ordered && more != 0
+                c.fail(i, s"has ${effects_text(more)} in ${free}")
+                return false
+        AoGet(_) -> ()
+        AoFail(_) -> ()
+        AoPut(_) ->
+            if !ordered
+                c.fail(i, s"has ${effects_text(EFF_WRITES)} in ${free}")
+                return false
+        AoCall(g) ->
+            return ordered || callee_allowed(c, i, c.env.func_at(g).name, c.env.func_at(g).effects, free)
+        _ ->
+            c.fail(i, s"is in ${word}, which computes elements")
+            return false
+
+    true
+end in_body
+
+// Whether region `t` is not inside operation `p`.
+private outside(f: &ArrayFunc, t: RegionId, p: InstId) -> bool
+    // One that does not exist is the IR's rule to refuse.
+    if t.ix() >= f.regions.len() then return false
+
+    var r = t
+
+    loop
+        f.region_at(r).parent match
+            Some(q) ->
+                if q == p then return false
+
+                r = f.block_at(f.inst_at(q).block).region
+            None -> return true
+
+// Whether an operand, a result or an argument passed to a block is an array or a place.
+private holds_array(c: *ArrayChecker, i: InstId, n: Inst[ArrayLevel]) -> bool
+    for t in c.types_of(c.f.args(i))
+        if !(t is AtIr(_)) then return true
+
+    for t in c.results_of(i)
+        if !(t is AtIr(_)) then return true
+
+    for k in 0..<n.succ_len
+        for t in c.types_of(c.f.succ_args(c.f.succ(i, k)))
+            if !(t is AtIr(_)) then return true
+
+    false
+
+private callee_allowed(c: *ArrayChecker, i: InstId, name: string, effects: Effects, free: string) -> bool
+    if effects == EFF_ALL
+        c.fail(i, s"calls `@${name}`, whose effects are not stated, in ${free}")
+        return false
+
+    val more = effects & ~(EFF_READS | EFF_EXPOSES)
+
+    if more != 0
+        c.fail(i, s"calls `@${name}`, which has ${effects_text(more)}, in ${free}")
+        return false
+
+    true
+
+// The rules of the layer's own operations: what the operands are, how many, and what the operation says.
+private operands(c: *ArrayChecker, i: InstId, op: ArrayOp) -> bool
+    val a = c.f.args(i)
+
+    op match
+        AoSplat(parts) ->
+            many(c, i, a.len > usize(parts) && parts > 0, "takes an element's parts and at least one extent") &&
+                element(c, i, 0, usize(parts)) && whole(c, i, usize(parts), a.len, "extent")
+        AoElements(parts) ->
+            many(c, i, parts > 0 && a.len > 0 && a.len % usize(parts) == 0, "takes one element or more, of the same parts") &&
+                element(c, i, 0, usize(parts)) && alike(c, i, usize(parts))
+        AoUnwritten(e) -> many(c, i, a.len > 0, "takes at least one extent") && of_elem(c, i, e) && whole(c, i, 0, a.len, "extent")
+        AoView(rank, axes) -> view(c, i, rank, axes)
+        AoMap(to, _, axes, parts, own) ->
+            if to.is_empty() then return no(c, i, "gives no array")
+
+            for e in to
+                if !of_elem(c, i, e) then return false
+
+            run_over(c, i, axes, parts, own, 0)
+        AoFold(to, over, order, _, axes, parts, own) -> fold(c, i, to, over, order, axes, parts, own)
+        AoGet(part) ->
+            many(c, i, a.len > 0, "takes an array and its subscripts") && element_at(c, i, 0, part)
+        AoPut(part) ->
+            if !(many(c, i, a.len > 1, "takes a value, a place and its subscripts") && a_place(c, i, 1) && element_at(c, i, 1, part)) then return false
+
+            val want = AtIr(elem_of(type_at(c, i, 1))[usize(part.unwrap_or(0))])
+
+            if type_at(c, i, 0) != want then return no(c, i, s"operand 0 is ${c.ty(type_at(c, i, 0))}, not ${c.ty(want)}")
+
+            true
+        AoRead -> a_place(c, i, 0)
+        AoWrite ->
+            if !(a_place(c, i, 0) && an_array(c, i, 1)) then return false
+
+            val p = type_at(c, i, 0)
+            val v = type_at(c, i, 1)
+
+            if elem_of(p) != elem_of(v)
+                return no(c, i, s"stores elements `${elem_name(c.env.m, elem_of(v))}` in a place of `${elem_name(c.env.m, elem_of(p))}`")
+
+            same_shape(c, i, 0, 1)
+        AoPlace(e) ->
+            if !(many(c, i, a.len > 1 && a.len % 2 == 1, "takes a pointer, its extents and as many strides") && of_elem(c, i, e)) then return false
+
+            val rank = (a.len - 1) / 2
+
+            if type_at(c, i, 0) != AtIr(c.env.m.ptr()) then return no(c, i, s"operand 0 is ${c.ty(type_at(c, i, 0))}, not `ptr`")
+
+            whole(c, i, 1, 1 + rank, "extent") && whole(c, i, 1 + rank, a.len, "stride")
+        AoPointer -> a_place(c, i, 0)
+        AoFail(_) ->
+            if !many(c, i, a.len > 0, "takes a condition") then return false
+
+            val bit = AtIr(c.env.m.bool_type())
+
+            if type_at(c, i, 0) != bit then return no(c, i, s"operand 0 is ${c.ty(type_at(c, i, 0))}, not ${c.ty(bit)}")
+
+            for k in 1..<a.len
+                if !(type_at(c, i, k) is AtIr(_)) then return no(c, i, s"reports ${value_name(c.f, a[k])}, and a failure reports scalars")
+
+            true
+        AoCall(g) -> call(c, i, c.env.func_at(g))
+        AoIr(_) -> true
+end operands
+
+private no(c: *ArrayChecker, i: InstId, message: string) -> bool
+    c.fail(i, message)
+    false
+
+private many(c: *ArrayChecker, i: InstId, ok: bool, takes: string) -> bool = ok || no(c, i, s"${takes}, not ${count_of(c.f.args(i).len, "operand")}")
+
+private type_at(c: *ArrayChecker, i: InstId, k: usize) -> ArrayTy = c.f.type_of(c.f.args(i)[k])
+
+// Operand `k` as a message names it.
+private at_name(c: *ArrayChecker, i: InstId, k: usize) -> string = value_name(c.f, c.f.args(i)[k])
+
+private of_elem(c: *ArrayChecker, i: InstId, e: Elem) -> bool
+    val why = bad_elem(c.env.m, e)
+
+    why == "" || no(c, i, s"names ${why}")
+
+private a_place(c: *ArrayChecker, i: InstId, k: usize) -> bool =
+    is_place(type_at(c, i, k)) || no(c, i, s"operand ${k} is ${c.ty(type_at(c, i, k))}, not a place")
+
+private an_array(c: *ArrayChecker, i: InstId, k: usize) -> bool
+    val t = type_at(c, i, k)
+
+    if is_place(t) then return no(c, i, s"operand ${k} is ${c.ty(t)}: `read` it for its value")
+
+    is_array(t) || no(c, i, s"operand ${k} is ${c.ty(t)}, not an array")
+
+// Operands `from` to `to` are scalars an element may hold.
+private element(c: *ArrayChecker, i: InstId, from: usize, to: usize) -> bool
+    for k in from..<to
+        type_at(c, i, k) match
+            AtIr(t) ->
+                val why = memory_form(c.env.m, t)
+
+                if why != "" then return no(c, i, why)
+            t -> return no(c, i, s"operand ${k} is ${c.ty(t)}, and an element holds scalars")
+
+    true
+
+// Each element after the first has the types of the first.
+private alike(c: *ArrayChecker, i: InstId, parts: usize) -> bool
+    for k in parts..<c.f.args(i).len
+        val want = type_at(c, i, k % parts)
+
+        if type_at(c, i, k) != want then return no(c, i, s"operand ${k} is ${c.ty(type_at(c, i, k))}, not ${c.ty(want)}")
+
+    true
+
+// Operands `from` to `to`, each a `what`, are `i64`s.
+private whole(c: *ArrayChecker, i: InstId, from: usize, to: usize, what: string) -> bool
+    val want = AtIr(c.env.m.int(64))
+
+    for k in from..<to
+        if type_at(c, i, k) != want then return no(c, i, s"${what} ${k - from} is ${c.ty(type_at(c, i, k))}, not `i64`")
+
+    true
+
+private axes_text(n: usize) -> string = if n == 1 then "1 axis" else s"${n} axes"
+
+private extent_in(c: *ArrayChecker, e: Extent) -> string = extent_text(e, (v) -> value_name(c.f, v))
+
+// Arrays or places `j` and `k` of `i` have the same extents.
+private same_shape(c: *ArrayChecker, i: InstId, j: usize, k: usize) -> bool
+    val x = extents_of(type_at(c, i, j))
+    val y = extents_of(type_at(c, i, k))
+
+    if x.len() != y.len()
+        return no(c, i, s"${at_name(c, i, k)} has ${axes_text(y.len())}, and ${at_name(c, i, j)} ${x.len()}")
+
+    for n in 0..<x.len()
+        if x[n] != y[n]
+            return no(c, i, s"${at_name(c, i, k)} is ${extent_in(c, y[n])} long along axis ${n}, and ${at_name(c, i, j)} is ${extent_in(c, x[n])}")
+
+    true
+end same_shape
+
+private view(c: *ArrayChecker, i: InstId, rank: u32, axes: Buf[Option[u32]]) -> bool
+    val a = c.f.args(i)
+
+    if !many(c, i, a.len > 0 && rank > 0 && a.len == view_operands(rank, axes), "takes an array, its new extents and its subscripts") then return false
+
+    val t = type_at(c, i, 0)
+
+    if t is AtIr(_) then return no(c, i, s"operand 0 is ${c.ty(t)}, not an array or a place")
+
+    val have = extents_of(t).len()
+
+    if axes.len() != have then return no(c, i, s"has ${count_of(axes.len(), "subscript")}, and ${at_name(c, i, 0)} has ${axes_text(have)}")
+
+    for axis in axes
+        axis match
+            Some(k) -> if k >= rank then return no(c, i, s"a subscript follows axis ${k}, and the view has ${rank}")
+            None -> ()
+
+    if is_place(t)
+        for k in 0..<rank
+            if !axes.contains(Some(k))
+                return no(c, i, s"no subscript follows axis ${k}, so the place would hold each element more than once")
+
+    val from = 1 + usize(rank)
+
+    whole(c, i, 1, from, "extent") && whole(c, i, from, a.len, "offset or step")
+end view
+
+// What a map or fold runs over: arrays of one shape, or `own` extents. `tail` operands follow.
+private run_over(c: *ArrayChecker, i: InstId, axes: u32, parts: Buf[u32], own: u32, tail: usize) -> bool
+    val a = c.f.args(i)
+    val n = usize(own) + parts.len()
+
+    if (own == 0) == parts.is_empty() then return no(c, i, "runs over arrays or over extents of its own, one of the two")
+
+    if !many(c, i, a.len == n + tail, s"takes ${n + tail} operands") then return false
+
+    if own > 0
+        if axes != own then return no(c, i, s"has ${axes_text(usize(own))}, and names ${axes} of them")
+
+        return whole(c, i, 0, n, "extent")
+
+    for k in 0..<n
+        if !an_array(c, i, k) then return false
+
+        val have = elem_of(type_at(c, i, k)).len()
+
+        if have != usize(parts[k]) then return no(c, i, s"an element of ${at_name(c, i, k)} has ${count_of(have, "part")}, and ${parts[k]} ${if parts[k] == 1 then "is" else "are"} named")
+
+        if k > 0 && !same_shape(c, i, 0, k) then return false
+
+    val rank = extents_of(type_at(c, i, 0)).len()
+
+    if axes != 0 && usize(axes) != rank then return no(c, i, s"has ${axes_text(rank)}, and names ${axes} of them")
+
+    true
+end run_over
+
+private fold(c: *ArrayChecker, i: InstId, to: Elem, over: Buf[u32], order: FoldOrder, axes: u32, parts: Buf[u32], own: u32) -> bool
+    val (ident, init) = fold_tail(to, order)
+
+    if !of_elem(c, i, to) || !run_over(c, i, axes, parts, own, ident + init) then return false
+
+    val rank = if own > 0 then usize(own) else extents_of(type_at(c, i, 0)).len()
+
+    for k in 0..<over.len()
+        if usize(over[k]) >= rank then return no(c, i, s"folds axis ${over[k]}, and has ${axes_text(rank)}")
+
+        if k > 0 && over[k] <= over[k - 1] then return no(c, i, "names the axes it folds in ascending order, each once")
+
+    if over.len() == rank then return no(c, i, "folds every axis, which is `over(all)`")
+
+    order match
+        FoTree(0) -> return no(c, i, "a block of a tree has at least one element")
+        FoTree(n) -> if n > 0x7fffffffffffffff then return no(c, i, s"a block of ${n} elements is longer than any array")
+        _ -> ()
+
+    val z = c.f.args(i).len - ident - init
+
+    for k in 0..<ident + init
+        val want = AtIr(to[k % to.len()])
+
+        if type_at(c, i, z + k) != want
+            return no(c, i, s"${if k < ident then "the identity" else "`init`"} is ${c.ty(type_at(c, i, z + k))}, not ${c.ty(want)}")
+
+    true
+end fold
+
+// The array or place operand `k` of `i`, whose subscripts follow it, and `part` of its elements.
+private element_at(c: *ArrayChecker, i: InstId, k: usize, part: Option[u32]) -> bool
+    val a = c.f.args(i)
+    val t = type_at(c, i, k)
+
+    if t is AtIr(_) then return no(c, i, s"operand ${k} is ${c.ty(t)}, not an array or a place")
+
+    val rank = extents_of(t).len()
+    val got = a.len - k - 1
+
+    if got != rank then return no(c, i, s"has ${count_of(got, "subscript")}, and ${at_name(c, i, k)} has ${axes_text(rank)}")
+
+    val parts = elem_of(t).len()
+
+    part match
+        Some(p) ->
+            if parts == 1 then return no(c, i, s"names part ${p}, and an element of ${at_name(c, i, k)} has only one")
+
+            if usize(p) >= parts then return no(c, i, s"names part ${p}, and an element of ${at_name(c, i, k)} has ${parts}")
+        None -> if parts > 1 then return no(c, i, s"names no part, and an element of ${at_name(c, i, k)} has ${parts}")
+
+    whole(c, i, k + 1, a.len, "subscript")
+end element_at
+
+// The extents the arguments of a call give the callee's parameters: by parameter, what stands for it in the
+// caller, where a type names it. A scalar argument gives its own.
+bound_extents(m: &Module, f: &ArrayFunc, args: []const ValueId, g: &ArrayFunc, listed: u32) -> Buf[Option[Extent]]
+    val entry = g.block_at(g.entry())
+    var out: Buf[Option[Extent]] = buf()
+
+    for _ in 0..<entry.nparams
+        out.push(None)
+
+    for k in 0..<listed
+        if g.type_of(entry.param(k)) is AtIr(_) then out[usize(k)] = Some(extent(m, f, args[usize(k)]))
+
+    for k in 0..<listed
+        val want = extents_of(g.type_of(entry.param(k)))
+        val got = extents_of(f.type_of(args[usize(k)]))
+
+        for n in 0..<want.len()
+            want[n] match
+                ExValue(v) -> if n < got.len() && v.ix() < out.len() && out[v.ix()].is_none() then out[v.ix()] = Some(got[n])
+                _ -> ()
+
+    out
+end bound_extents
+
+// Each argument has the callee's type, with the callee's extents read as what the arguments make them.
+private call(c: *ArrayChecker, i: InstId, g: &ArrayFunc) -> bool
+    val a = c.f.args(i)
+    val h = c.env.head(g)
+    val entry = g.block_at(g.entry())
+
+    if a.len != usize(h.listed) then return no(c, i, s"passes ${count_of(a.len, "argument")} where `@${g.name}` wants ${h.listed}")
+
+    val bound = bound_extents(c.env.m, c.f, a, g, h.listed)
+
+    for k in 0..<h.listed
+        val want = g.type_of(entry.param(k))
+        val got = type_at(c, i, usize(k))
+        val ok = want match
+            AtIr(_) -> got == want
+            AtArray(e, by) -> is_array(got) && elem_of(got) == e && extents_of(got).len() == by.len()
+            AtPlace(e, by) -> is_place(got) && elem_of(got) == e && extents_of(got).len() == by.len()
+
+        if !ok then return no(c, i, s"argument ${k} is ${c.ty(got)} where `@${g.name}` wants `${ArrayLevel.ty_in(c.env, g, want)}`")
+
+        val by = extents_of(want)
+        val have = extents_of(got)
+
+        for n in 0..<by.len()
+            val need = by[n] match
+                ExValue(v) -> bound[v.ix()].unwrap_or(by[n])
+                x -> x
+
+            if need != have[n]
+                return no(c, i, s"argument ${k} is ${extent_in(c, have[n])} long along axis ${n}, and `@${g.name}` wants ${extent_in(c, need)}")
+
+    true
+end call
+
+// -- places not yet written -----------------------------------------------------------------------
+
+// Refuses a read of an `out` parameter that nothing on any path to it has written (D2825). A write of any
+// element counts: which of them are written is known only as the function runs, and one that is not reads as
+// poison.
+private check_out(env: &ArrayEnv, f: &ArrayFunc, out: Buf[VerifyError])
+    val h = env.head(f)
+    val entry = f.block_at(f.entry())
+    var w = OutWalk(env, f, out, buf(), buf())
+
+    for v in 0..<f.values.len()
+        w.root.push(None)
+
+    for k in 0..<min_u32(h.listed, u32(h.modes.len()))
+        if h.modes[usize(k)] == PmOut
+            w.root[entry.param(k).ix()] = Some(k)
+            w.any = true
+
+    for _ in 0..<entry.nparams
+        w.written.push(false)
+
+    if !w.any then return
+
+    // The views of each, which stand for it. A view may be written before its source where blocks are out of order.
+    var changed = true
+
+    while changed
+        changed = false
+
+        for i in 0..<f.insts.len()
+            if f.insts[i].op is AoView(_, _) && f.insts[i].nresults > 0
+                val r = f.insts[i].result(0)
+                val from = f.arg(InstId(u32(i)), 0)
+
+                if from.ix() < w.root.len() && w.root[r.ix()] != w.root[from.ix()]
+                    w.root[r.ix()] = w.root[from.ix()]
+                    changed = true
+
+    w.region(f.body(), w.written, true)
+end check_out
+
+private min_u32(a: u32, b: u32) -> u32 = if a < b then a else b
+
+private struct OutWalk
+    env: &ArrayEnv
+    f: &ArrayFunc
+    out: Buf[VerifyError]
+    // The `out` parameter each value stands for a part of.
+    root: Buf[Option[u32]]
+    // By parameter, none written: what the walk starts with.
+    written: Buf[bool]
+    any: bool = false
+
+    // Walks region `r`, which begins with `had` written, and answers what may be written after it. It reports
+    // the reads it finds only where `say` is set, once what comes before each block is known.
+    region(*self, r: RegionId, had: Buf[bool], say: bool) -> Buf[bool]
+        val blocks = self.f.region_at(r).blocks
+        val all = had.copy()
+        var before: Buf[Buf[bool]] = buf()
+
+        for k in 0..<blocks.len()
+            before.push(if k == 0 then had.copy() else self.nothing())
+
+        var changed = true
+
+        while changed
+            changed = false
+
+            for k in 0..<blocks.len()
+                val after = self.block(blocks[k], before[k], false)
+
+                join(all, after)
+
+                self.f.last(blocks[k]) match
+                    Some(i) ->
+                        for s in 0..<self.f.inst_at(i).succ_len
+                            for j in 0..<blocks.len()
+                                if blocks[j] == self.f.succ(i, s).block && join(before[j], after) then changed = true
+                    None -> ()
+
+        if say
+            for k in 0..<blocks.len()
+                self.block(blocks[k], before[k], true)
+
+        all
+    end region
+
+    private nothing(self) -> Buf[bool]
+        var none: Buf[bool] = buf()
+
+        none.resize(self.written.len(), false)
+        none
+
+    private block(*self, b: BlockId, had: Buf[bool], say: bool) -> Buf[bool]
+        var now = had.copy()
+
+        for i in self.f.block_at(b).insts
+            val n = self.f.inst_at(i)
+            val a = self.f.args(i)
+
+            n.op match
+                AoRead -> self.reads(i, a[0], now, say)
+                AoGet(_) -> self.reads(i, a[0], now, say)
+                AoWrite -> self.writes(a[0], now)
+                AoPut(_) -> if a.len > 1 then self.writes(a[1], now)
+                AoCall(g) ->
+                    val modes = self.env.head(self.env.func_at(g)).modes
+
+                    for k in 0..<a.len
+                        if k < modes.len() && modes[k] == PmInOut then self.reads(i, a[k], now, say)
+
+                    for k in 0..<a.len
+                        if k < modes.len() && modes[k] != PmRead then self.writes(a[k], now)
+                // Whoever has its address may write it.
+                AoPointer -> self.writes(a[0], now)
+                _ -> self.passes(i, now)
+
+            if n.nregions > 0
+                val from = now.copy()
+
+                // What a loop's body, or a map's for its other elements, wrote comes before it too.
+                if n.op == AoIr(OpLoop) || has_body(n.op) then join(from, self.region(n.region(0), now, false))
+
+                for k in 0..<n.nregions
+                    join(now, self.region(n.region(k), from, say))
+
+        now
+    end block
+
+    // A place handed on by an operation of the IR's may be written under the name it gets there.
+    private passes(*self, i: InstId, now: Buf[bool])
+        val n = self.f.inst_at(i)
+
+        if !(n.op is AoIr(_)) then return
+
+        for v in self.f.args(i)
+            self.writes(v, now)
+
+        for k in 0..<n.succ_len
+            for v in self.f.succ_args(self.f.succ(i, k))
+                self.writes(v, now)
+
+    private writes(self, v: ValueId, now: Buf[bool])
+        if v.ix() >= self.root.len() then return
+
+        self.root[v.ix()] match
+            Some(k) -> now[usize(k)] = true
+            None -> ()
+
+    private reads(*self, i: InstId, v: ValueId, now: Buf[bool], say: bool)
+        if !say || v.ix() >= self.root.len() then return
+
+        self.root[v.ix()] match
+            Some(k) ->
+                if !now[usize(k)]
+                    val n = self.f.inst_at(i)
+                    val at = if n.loc.ix() < self.f.locs.len() then self.f.loc_at(self.f.first_place(n.loc)).place() else Loc(0, 0, 0)
+
+                    self.out.push(VerifyError(self.f.name, Some(i), ArrayLevel.word(n.op), at,
+                        s"reads ${value_name(self.f, v)}, and nothing has written the `out` parameter ${value_name(self.f, self.f.param(k))}"))
+            None -> ()
+    end reads
+end OutWalk
+
+// Adds what `more` has to `into`; whether it had any that was new.
+private join(into: Buf[bool], more: Buf[bool]) -> bool
+    var new = false
+
+    for k in 0..<into.len()
+        if more[k] && !into[k]
+            into[k] = true
+            new = true
+
+    new

@@ -1,0 +1,24 @@
+// array, the array layer (`docs/array.md`). Module `org.emitcode.array`: a level above the IR for programs
+// that compute with whole arrays — its types and operations, text form, builder and verifier; the plain
+// lowering, which writes an array function as EMIT IR one operation at a time and is what the function means;
+// and the reference interpreter, which is that lowering run by `interp`. Nothing in EMIT depends on it.
+
+package {
+  name    = "array"
+  version = "0.1.0"
+  sysl    = "0.24.0"
+}
+
+dependencies {
+  // The IR: the skeleton its functions are made of, and what they are lowered to.
+  ir { workspace = true }
+  // What runs the plain lowering.
+  interp { workspace = true }
+  // The spans and diagnostics its text form reports errors with.
+  parsing { git = "github.com/sysl-lang/parsing", version = "0.15.7" }
+}
+
+// **`heap`** for functions and their tables.
+requires {
+  heap = true
+}

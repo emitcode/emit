@@ -1,0 +1,1427 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// The plain lowering (`docs/array.md § 3`): an array function as a function of EMIT IR, each operation by
+// itself, in the order written, by loops in element order over memory of its own. It is what the array function
+// means, so it is written to be read, and has no choice to make: nothing here is for speed.
+//
+// An array value is a base pointer and a stride in bytes for each axis. Its memory is never written once the
+// operation that made it is done, so a `view`, a `select` and the results of an `if`, a `loop` or a `block` name
+// the memory of the array they are made from. A block's parameter is the exception: it may outlive the next run
+// of the operation its value came from, so it gets a copy.
+//
+// Every buffer is held in a cell of the frame, `{pointer, size}`, null when there is none. An operation run
+// again releases what it made before, and each way out of the function releases every cell.
+
+// Why a function ends early.
+enum Failure derives Eq
+    // `fail.if`, with its code.
+    FaCode(code: u32)
+    // An array of more bytes than an `i64` counts.
+    FaTooLarge
+    // The host's `allocate` answered null.
+    FaNoMemory
+
+// What the lowering asks of the client (`docs/array.md § 6`). Each method appends IR where the builder is; the
+// builder's location is that of the operation it is asked for.
+trait ArrayHost
+    // The address of `size` bytes, more than none, aligned to `align`; null is `FaNoMemory`. A host that answers
+    // `None` has no memory to give, and a function that needs a buffer is refused.
+    allocate(self, b: *Builder, size: ValueId, align: u32) -> Option[ValueId] = None
+
+    // Gives back what `allocate` gave for `size` bytes.
+    release(self, b: *Builder, p: ValueId, size: ValueId) = ()
+
+    // Ends the function with a failure, once its buffers are released. What it appends must not return.
+    fail(self, b: *Builder, why: Failure, operands: []const ValueId)
+        b.trap()
+end ArrayHost
+
+// A host with the defaults alone: a failure traps, and there is no memory.
+struct BareHost
+end BareHost
+
+impl ArrayHost for BareHost
+
+// -- the convention -------------------------------------------------------------------------------
+
+// What a parameter of the lowered function is.
+enum Passing derives Eq
+    // Parameter `k`, of the IR's types.
+    PsScalar(k: u32)
+    // The address of element 0 of parameter `k`, an array or a place.
+    PsBase(k: u32)
+    // Extent `k`, one that only types name.
+    PsExtent(k: u32)
+    // The stride in bytes of parameter `k` along `axis`.
+    PsStride(k: u32, axis: u32)
+
+// The parameters of the function `f` is lowered to, in order (`docs/array.md § 5`): each parameter of `f` in its
+// place, an array as its address, then the extents its type is the first to name, then its strides.
+passing(env: &ArrayEnv, f: &ArrayFunc) -> Buf[Passing]
+    val h = env.head(f)
+    val entry = f.block_at(f.entry())
+    var out: Buf[Passing] = buf()
+
+    for k in 0..<h.listed
+        val t = f.type_of(entry.param(k))
+
+        if t is AtIr(_)
+            out.push(PsScalar(k))
+            continue
+
+        out.push(PsBase(k))
+
+        val by = extents_of(t)
+
+        for x in by
+            x match
+                ExValue(v) ->
+                    val e = PsExtent(u32(v))
+
+                    if u32(v) >= h.listed && !out.contains(e) then out.push(e)
+                _ -> ()
+
+        for axis in 0..<by.len()
+            out.push(PsStride(k, u32(axis)))
+
+    out
+end passing
+
+// -- lowering -------------------------------------------------------------------------------------
+
+// Lowers every array function of `env`, which is well formed, into `m`: the module beside it, or a copy of that
+// one. A function gets its own name, linkage and effects. Answers what cannot be lowered with `host`; `m` is
+// then of no use.
+lower_plain(env: &ArrayEnv, m: &Module, host: &ArrayHost) -> Buf[VerifyError]
+    var out: Buf[VerifyError] = buf()
+    var ids: Buf[FuncId] = buf()
+
+    for f in env.fs
+        ids.push(declare(env, m, f))
+
+    for k in 0..<env.fs.len()
+        if env.fs[k].is_defined()
+            var p = plain(env, m, host, k, ids, out)
+
+            p.function()
+
+    out
+end lower_plain
+
+private declare(env: &ArrayEnv, m: &Module, f: &ArrayFunc) -> FuncId
+    val entry = f.block_at(f.entry())
+    val h = env.head(f)
+    var ts: Buf[TypeId] = buf()
+    var rs: Buf[TypeId] = buf()
+    val how = passing(env, f)
+
+    for p in how
+        ts.push(p match
+            PsScalar(k) -> f.type_of(entry.param(k)) match
+                AtIr(t) -> t
+                _ -> m.ptr()
+            PsBase(_) -> m.ptr()
+            _ -> m.int(64))
+
+    for t in h.results
+        t match
+            AtIr(x) -> rs.push(x)
+            _ -> ()
+
+    val id = m.func(f.name, m.sig(ts.view(), rs.view(), false, CvC), f.linkage)
+    val g = m.func_at(id)
+
+    g.effects = f.effects
+    g.file = f.file
+    g.used = f.used
+    g.inline = f.inline
+
+    for q in 0..<how.len()
+        val v = g.param(u32(q))
+
+        how[q] match
+            PsScalar(k) ->
+                g.name_value(v, name_of(f, entry.param(k)))
+
+                if f.is_noalias(k) then g.noalias.push(u32(q))
+            PsBase(k) ->
+                g.name_value(v, name_of(f, entry.param(k)))
+
+                // Nothing writes a value that is lent.
+                if f.is_noalias(k) || h.modes[usize(k)] == PmRead then g.noalias.push(u32(q))
+            PsExtent(k) -> g.name_value(v, name_of(f, entry.param(k)))
+            PsStride(k, axis) -> g.name_value(v, stride_name(f, entry.param(k), axis))
+
+    id
+end declare
+
+private name_of(f: &ArrayFunc, v: ValueId) -> string = f.value_at(v).name
+
+private stride_name(f: &ArrayFunc, v: ValueId, axis: u32) -> string
+    val n = name_of(f, v)
+
+    if n == "" then "" else s"${n}.s${axis}"
+
+// An array or a place as the lowered function holds it.
+private struct Held
+    base: ValueId
+    strides: Buf[ValueId]
+
+// The loops open over a shape: each `loop`, the block it is in, and the index of each axis.
+private struct Loops
+    ops: Buf[InstId]
+    around: Buf[BlockId]
+    at: Buf[ValueId]
+
+// Where the body being copied leaves an element: `yield` of region `from` stores to `to`, whose parts are those of
+// `elems`, and ends `out`.
+private struct Sink
+    from: RegionId
+    out: RegionId
+    to: Buf[ValueId]
+    elems: Buf[Elem]
+
+// The failure points of a map whose elements run in any order, in the order of the text: the operation of each and
+// where its operands are kept, and where the least that has failed is.
+private struct Points
+    ops: Buf[InstId]
+    kept: Buf[Buf[SlotId]]
+    least: SlotId
+
+private struct Plain
+    env: &ArrayEnv
+    m: &Module
+    host: &ArrayHost
+    f: &ArrayFunc
+    ids: Buf[FuncId]
+    errors: Buf[VerifyError]
+    b: Builder
+    // By value of `f`: what stands for it, a scalar's one value, or an array's base and strides.
+    vals: Buf[Buf[ValueId]]
+    blocks: Buf[u32]
+    regions: Buf[u32]
+    // The first cell of each operation, and of each block's parameters; how many there are, and the slot of them.
+    op_cells: Buf[u32]
+    block_cells: Buf[u32]
+    cells: u32 = 0
+    held: Option[SlotId] = None
+    sink: Option[Sink] = None
+    points: Option[Points] = None
+    // The operation being lowered.
+    at_op: Option[InstId] = None
+
+    // -- the function ----------------------------------------------------------------------------
+
+    function(*self)
+        val f = self.f
+        val g = self.b.f
+
+        g.inherit_locs(f.locs, f.fused)
+        g.scopes.extend(f.scopes.view())
+
+        for s in f.slots
+            g.slot(s.name, s.size, s.align)
+
+        self.count_cells()
+        self.receive()
+
+        if self.cells > 0
+            val s = g.slot("arrays", u64(self.cells) * 16, 8)
+
+            self.held = Some(s)
+
+            val all = self.b.addr(s)
+
+            self.b.fill(all, self.b.int(8, 0), self.i64_of(i64(self.cells) * 16), 8)
+
+        self.entry_promises()
+        self.region(f.body(), g.body(), g.entry())
+    end function
+
+    // Numbers the cells: a buffer for each array an operation makes, two more for a fold's own, and two for each
+    // array a block receives, the second for its copy while the first still holds the one before.
+    private count_cells(*self)
+        for i in 0..<self.f.insts.len()
+            self.op_cells.push(self.cells)
+            self.cells += self.cells_of(InstId(u32(i)))
+
+        for k in 0..<self.f.blocks.len()
+            self.block_cells.push(self.cells)
+
+            if BlockId(u32(k)) != self.f.entry()
+                val blk = self.f.blocks[k]
+
+                for q in 0..<blk.nparams
+                    if is_array(self.f.type_of(blk.param(q))) then self.cells += 2
+
+    private cells_of(self, i: InstId) -> u32 = self.f.inst_at(i).op match
+        AoSplat(_) -> 1
+        AoElements(_) -> 1
+        AoUnwritten(_) -> 1
+        AoRead -> 1
+        AoMap(to, _, _, _, _) -> u32(to.len())
+        AoFold(_, _, _, _, _, _, _) -> 3
+        AoIr(OpFreeze) -> if is_array(self.f.type_of(self.f.arg(i, 0))) then 1 else 0
+        _ -> 0
+
+    // Binds the parameters of `f` to those of the lowered function.
+    private receive(*self)
+        val entry = self.f.block_at(self.f.entry())
+        val how = passing(self.env, self.f)
+
+        for q in 0..<how.len()
+            val v = self.b.f.param(u32(q))
+            val k = how[q] match
+                PsScalar(k) -> k
+                PsBase(k) -> k
+                PsExtent(k) -> k
+                PsStride(k, _) -> k
+
+            self.vals[entry.param(k).ix()].push(v)
+
+    // What holds as the function begins: no extent its parameters have is negative, and an `out` place is unwritten.
+    private entry_promises(*self)
+        val h = self.env.head(self.f)
+        val entry = self.f.block_at(self.f.entry())
+        var seen: Buf[Extent] = buf()
+
+        for k in 0..<h.listed
+            for x in extents_of(self.f.type_of(entry.param(k)))
+                if !seen.contains(x)
+                    seen.push(x)
+                    self.not_negative(self.length(x))
+
+        for k in 0..<h.listed
+            if h.modes[usize(k)] == PmOut
+                val v = entry.param(k)
+                val t = self.f.type_of(v)
+                val to = self.held_of(v)
+                val loops = self.open(self.lengths(extents_of(t)))
+                val p = self.element(to, loops.at)
+                val e = elem_of(t)
+                var none: Buf[ValueId] = buf()
+
+                for part in e
+                    none.push(self.b.poison(part))
+
+                self.store_element(none.view(), p, e)
+                self.close(loops)
+    end entry_promises
+
+    // -- numbers ---------------------------------------------------------------------------------
+
+    private i64_of(*self, n: i64) -> ValueId = self.b.int(64, n)
+    private times(*self, x: ValueId, y: ValueId) -> ValueId = self.b.mul(OvWrap, x, y)
+    private plus(*self, x: ValueId, y: ValueId) -> ValueId = self.b.add(OvWrap, x, y)
+    private both(*self, x: ValueId, y: ValueId) -> ValueId = self.b.bit(BwAnd, x, y)
+    private either(*self, x: ValueId, y: ValueId) -> ValueId = self.b.bit(BwOr, x, y)
+    private is_zero(*self, x: ValueId) -> ValueId = self.b.cmp(CcEq, x, self.i64_of(0))
+
+    private length(*self, x: Extent) -> ValueId = x match
+        ExValue(v) -> self.scalar(v)
+        ExNumber(n) -> self.i64_of(n)
+        ExPoison -> self.b.poison(self.m.int(64))
+
+    private lengths(*self, by: Buf[Extent]) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for x in by
+            out.push(self.length(x))
+
+        out
+
+    private not_negative(*self, n: ValueId)
+        val ok = self.b.cmp(CcSge, n, self.i64_of(0))
+
+        self.b.assume(ok)
+
+    // Whether a shape has no elements.
+    private is_empty(*self, by: Buf[ValueId]) -> ValueId
+        var none = self.is_zero(by[0])
+
+        for k in 1..<by.len()
+            none = self.either(none, self.is_zero(by[k]))
+
+        none
+
+    // The strides of a buffer that holds elements of `size` bytes in element order, one after another.
+    private dense(*self, by: Buf[ValueId], size: u64) -> Buf[ValueId]
+        val n = by.len()
+        var out = buf_filled(n, self.i64_of(i64(size)))
+
+        for k in 1..<n
+            // The axis before in element order, and this one.
+            val (from, to) = if self.first() then (k - 1, k) else (n - k, n - k - 1)
+
+            out[to] = self.times(out[from], by[from])
+
+        out
+
+    private first(self) -> bool = self.env.head(self.f).first
+
+    // -- values ----------------------------------------------------------------------------------
+
+    // What stands for value `v` of `f`.
+    private held_vals(*self, v: ValueId) -> Buf[ValueId]
+        self.f.constant_at(v) match
+            Some(c) ->
+                var one: Buf[ValueId] = buf()
+
+                one.push(self.b.constant(c))
+                one
+            None -> self.vals[v.ix()]
+
+    private scalar(*self, v: ValueId) -> ValueId = self.held_vals(v)[0]
+
+    private scalars(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.extend(self.held_vals(v).view())
+
+        out
+
+    private held_of(*self, v: ValueId) -> Held
+        val all = self.vals[v.ix()]
+        var strides: Buf[ValueId] = buf()
+
+        strides.extend(all.view()[1..<all.len()])
+        Held(all[0], strides)
+
+    private bind(*self, v: ValueId, h: Held)
+        var all: Buf[ValueId] = buf()
+
+        all.push(h.base)
+        all.extend(h.strides.view())
+        self.vals[v.ix()] = all
+
+        if name_of(self.f, v) != "" && self.b.f.value_at(h.base).name == "" then self.b.f.name_value(h.base, name_of(self.f, v))
+
+    // The types of what stands for a value of type `t`.
+    private types(self, t: ArrayTy) -> Buf[TypeId]
+        var ts: Buf[TypeId] = buf()
+
+        t match
+            AtIr(x) -> ts.push(x)
+            _ ->
+                ts.push(self.m.ptr())
+
+                for _ in extents_of(t)
+                    ts.push(self.m.int(64))
+
+        ts
+
+    // -- memory ----------------------------------------------------------------------------------
+
+    private offset(*self, p: ValueId, n: ValueId) -> ValueId = self.b.ptr_add(false, p, n)
+
+    // The address of element `at` of `h`.
+    private element(*self, h: Held, at: Buf[ValueId]) -> ValueId
+        var p = h.base
+
+        for k in 0..<at.len()
+            val n = self.times(at[k], h.strides[k])
+
+            p = self.offset(p, n)
+
+        p
+
+    private part(*self, p: ValueId, layout: ElemLayout, k: usize) -> ValueId =
+        if layout.offsets[k] == 0 then p else self.offset(p, self.i64_of(i64(layout.offsets[k])))
+
+    // The parts of the element at `p`. No alignment is promised of a place, so none is said.
+    private load_element(*self, p: ValueId, e: Elem) -> Buf[ValueId]
+        val layout = elem_layout(self.m, e)
+        var out: Buf[ValueId] = buf()
+
+        for k in 0..<e.len()
+            val at = self.part(p, layout, k)
+
+            out.push(self.b.load(e[k], at, 1, false))
+
+        out
+
+    private store_element(*self, vs: []const ValueId, p: ValueId, e: Elem)
+        val layout = elem_layout(self.m, e)
+
+        for k in 0..<e.len()
+            val at = self.part(p, layout, k)
+
+            self.b.store(vs[k], at, 1, false)
+
+    // Copies `from` to `to`, both with extents `by`, in element order; each part frozen where `freeze` says so.
+    private copy(*self, from: Held, to: Held, by: Buf[ValueId], e: Elem, freeze: bool)
+        val loops = self.open(by)
+        val q = self.element(from, loops.at)
+        var vs = self.load_element(q, e)
+
+        if freeze
+            for k in 0..<vs.len()
+                vs[k] = self.b.freeze(vs[k])
+
+        val p = self.element(to, loops.at)
+
+        self.store_element(vs.view(), p, e)
+        self.close(loops)
+    end copy
+
+    // -- loops -----------------------------------------------------------------------------------
+
+    // Opens a loop for each axis of `by`, the slowest outermost; the builder is left in the innermost.
+    private open(*self, by: Buf[ValueId]) -> Loops
+        val n = by.len()
+        var ops: Buf[InstId] = buf()
+        var around: Buf[BlockId] = buf()
+        var at = buf_filled(n, ValueId(0))
+
+        for k in 0..<n
+            val axis = if self.first() then n - 1 - k else k
+
+            around.push(self.b.cur)
+
+            val l = self.b.loop_op("", [self.i64_of(0)], [])
+
+            ops.push(l)
+            self.b.at(self.b.entry_of(l, 0))
+            at[axis] = self.b.f.block_at(self.b.cur).param(0)
+
+            val done = self.b.cmp(CcSge, at[axis], by[axis])
+
+            self.leave_if(done, self.b.region_of(l, 0))
+
+        Loops(ops, around, at)
+    end open
+
+    private leave_if(*self, c: ValueId, out: RegionId)
+        val back = self.b.cur
+        val i = self.b.if_op(c, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+        self.b.break_to(out, [])
+        self.b.at(back)
+
+    private close(*self, loops: Loops)
+        for q in 0..<loops.ops.len()
+            val k = loops.ops.len() - 1 - q
+            val l = loops.ops[k]
+            val i = self.b.f.block_at(self.b.entry_of(l, 0)).param(0)
+            val next = self.plus(i, self.i64_of(1))
+
+            self.b.continue_to(self.b.region_of(l, 0), [next])
+            self.b.at(loops.around[k])
+
+    // -- buffers ---------------------------------------------------------------------------------
+
+    // The address of cell `k`, and of the size in it.
+    private cell(*self, k: u32) -> (ValueId, ValueId)
+        val all = self.b.addr(self.held.unwrap())
+        val p = self.offset(all, self.i64_of(i64(k) * 16))
+
+        (p, self.offset(p, self.i64_of(8)))
+
+    // A buffer of extents `by`, in cell `k`, which is empty. With no elements there is none, and the base is null.
+    private buffer(*self, k: u32, by: Buf[ValueId], e: Elem) -> Held
+        val layout = elem_layout(self.m, e)
+        var bytes = self.i64_of(i64(layout.size))
+        var over = self.b.int(1, 0)
+
+        for n in by
+            val (x, o) = self.b.arith_flag(ArMul, SgS, bytes, n)
+
+            bytes = x
+            over = self.either(over, o)
+
+        // An extent of 0 makes the size 0, whatever the others are.
+        val none = self.is_empty(by)
+        val some = self.b.bit_not(none)
+        val large = self.both(over, some)
+
+        self.fail_if(large, FaTooLarge, [])
+
+        val size = self.b.select(none, self.i64_of(0), bytes)
+        val back = self.b.cur
+        val i = self.b.if_op(some, [self.m.ptr()], true)
+
+        self.b.at(self.b.entry_of(i, 0))
+
+        val p = self.host.allocate(&self.b, size, layout.align) match
+            Some(p) -> p
+            None ->
+                self.refuse("needs a buffer, and the host has no memory to give")
+                self.b.null_ptr()
+        val no = self.b.cmp(CcEq, p, self.b.null_ptr())
+
+        self.fail_if(no, FaNoMemory, [])
+
+        val (at, n) = self.cell(k)
+
+        self.b.store(p, at, 8, false)
+        self.b.store(size, n, 8, false)
+        self.b.yields([p])
+        self.b.at(self.b.entry_of(i, 1))
+        self.b.yields([self.b.null_ptr()])
+        self.b.at(back)
+        Held(self.b.result(i, 0), self.dense(by, layout.size))
+    end buffer
+
+    // Releases what the cell at `at` holds, if anything, and empties it.
+    private empty(*self, at: ValueId, n: ValueId)
+        val p = self.b.load(self.m.ptr(), at, 8, false)
+        val some = self.b.cmp(CcNe, p, self.b.null_ptr())
+        val back = self.b.cur
+        val i = self.b.if_op(some, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+
+        val size = self.b.load(self.m.int(64), n, 8, false)
+
+        self.host.release(&self.b, p, size)
+        self.b.store(self.b.null_ptr(), at, 8, false)
+        self.b.yields([])
+        self.b.at(back)
+    end empty
+
+    private empty_cells(*self, from: u32, n: u32)
+        for k in from..<from + n
+            val (at, size) = self.cell(k)
+
+            self.empty(at, size)
+
+    // Releases every buffer the function holds.
+    private empty_all(*self)
+        if self.held.is_none() then return
+
+        var by: Buf[ValueId] = buf()
+
+        by.push(self.i64_of(i64(self.cells)))
+
+        val all = self.b.addr(self.held.unwrap())
+        val loops = self.open(by)
+        val at = self.offset(all, self.times(loops.at[0], self.i64_of(16)))
+
+        self.empty(at, self.offset(at, self.i64_of(8)))
+        self.close(loops)
+    end empty_all
+
+    // -- failing ---------------------------------------------------------------------------------
+
+    // The first refusal of the function.
+    private refuse(*self, message: string)
+        val i = self.at_op.unwrap_or(InstId(0))
+
+        for e in self.errors
+            if e.func == self.f.name then return
+
+        self.errors.push(VerifyError(self.f.name, self.at_op, ArrayLevel.word(self.f.inst_at(i).op),
+            self.f.loc_at(self.f.first_place(self.b.loc)).place(), message))
+
+    // Ends the function: the buffers released, then the host's failure.
+    private fail(*self, why: Failure, operands: []const ValueId)
+        self.empty_all()
+        self.host.fail(&self.b, why, operands)
+
+        val ended = self.b.f.last(self.b.cur) match
+            Some(i) -> desc(self.b.f.inst_at(i).op).terminator
+            None -> false
+
+        if !ended then self.b.unreachable()
+
+    private fail_if(*self, c: ValueId, why: Failure, operands: []const ValueId)
+        val back = self.b.cur
+        val i = self.b.if_op(c, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+        self.fail(why, operands)
+        self.b.at(back)
+
+    // `fail.if` where a failing element does not end the map: it is kept if no point before it has failed, and the
+    // element ends.
+    private point(*self, i: InstId, c: ValueId, operands: Buf[ValueId], ps: Points)
+        val back = self.b.cur
+        val failed = self.b.if_op(c, [], false)
+
+        self.b.at(self.b.entry_of(failed, 0))
+
+        val within = self.b.cur
+        val k = self.b.int(64, i64(ps.ops.index_of(i).unwrap()))
+        val at = self.b.addr(ps.least)
+        val least = self.b.load(self.m.int(64), at, 8, false)
+        val sooner = self.b.cmp(CcUlt, k, least)
+        val keep = self.b.if_op(sooner, [], false)
+
+        self.b.at(self.b.entry_of(keep, 0))
+        self.b.store(k, at, 8, false)
+
+        val to = ps.kept[ps.ops.index_of(i).unwrap()]
+
+        for q in 0..<operands.len()
+            val p = self.b.addr(to[q])
+
+            self.b.store(operands[q], p, 1, false)
+
+        self.b.yields([])
+        self.b.at(within)
+        self.b.break_to(self.sink.unwrap().out, [])
+        self.b.at(back)
+    end point
+
+    // The failure points inside region `r`, in the order of the text.
+    private points_in(self, r: RegionId, out: Buf[InstId])
+        for b in self.f.region_at(r).blocks
+            for i in self.f.block_at(b).insts
+                val n = self.f.inst_at(i)
+
+                if n.op is AoFail(_) then out.push(i)
+
+                for k in 0..<n.nregions
+                    self.points_in(n.region(k), out)
+
+    // Readies the points of a body whose elements run in any order, before the first runs.
+    private begin_points(*self, r: RegionId) -> Option[Points]
+        var ops: Buf[InstId] = buf()
+        var kept: Buf[Buf[SlotId]] = buf()
+
+        self.points_in(r, ops)
+
+        if ops.is_empty() then return None
+
+        for i in ops
+            val a = self.f.args(i)
+            var ss: Buf[SlotId] = buf()
+
+            for v in a[1..<a.len]
+                val layout = elem_layout(self.m, elem_of(self.f.type_of(v)))
+
+                ss.push(self.b.f.slot("", layout.size, layout.align))
+
+            kept.push(ss)
+
+        val least = self.b.f.slot("", 8, 8)
+        val at = self.b.addr(least)
+
+        self.b.store(self.i64_of(i64(ops.len())), at, 8, false)
+        Some(Points(ops, kept, least))
+    end begin_points
+
+    // Fails at the earliest point that any element failed at, once all have run.
+    private end_points(*self, had: Option[Points])
+        val ps = had match
+            Some(p) -> p
+            None -> return
+        val at = self.b.addr(ps.least)
+        val least = self.b.load(self.m.int(64), at, 8, false)
+        val home = self.b.loc
+
+        for k in 0..<ps.ops.len()
+            val i = ps.ops[k]
+            val a = self.f.args(i)
+            val hit = self.b.cmp(CcEq, least, self.i64_of(i64(k)))
+            val back = self.b.cur
+            val ends = self.b.if_op(hit, [], false)
+            var operands: Buf[ValueId] = buf()
+
+            self.b.at(self.b.entry_of(ends, 0))
+            self.b.loc = self.f.inst_at(i).loc
+
+            for q in 0..<ps.kept[k].len()
+                val p = self.b.addr(ps.kept[k][q])
+
+                operands.push(self.b.load(elem_of(self.f.type_of(a[1 + q]))[0], p, 1, false))
+
+            self.f.inst_at(i).op match
+                AoFail(code) -> self.fail(FaCode(code), operands.view())
+                _ -> ()
+
+            self.b.at(back)
+            self.b.loc = home
+    end end_points
+
+    // -- bodies ----------------------------------------------------------------------------------
+
+    // One run of region `r` with parameters `given`: what it yields is stored to `to`, whose parts are `elems`'.
+    private element_body(*self, r: RegionId, given: Buf[ValueId], to: Buf[ValueId], elems: Buf[Elem])
+        val back = self.b.cur
+        val home = self.b.loc
+        val i = self.b.block_op("", [])
+        val out = self.b.region_of(i, 0)
+        val entry = self.f.block_at(self.f.region_at(r).entry())
+
+        for k in 0..<given.len()
+            var one: Buf[ValueId] = buf()
+
+            one.push(given[k])
+            self.vals[entry.param(u32(k)).ix()] = one
+
+            if self.b.f.value_at(given[k]).name == "" then self.b.f.name_value(given[k], name_of(self.f, entry.param(u32(k))))
+
+        self.sink = Some(Sink(r, out, to, elems))
+        self.region(r, out, self.b.entry_of(i, 0))
+        self.sink = None
+        self.b.at(back)
+        self.b.loc = home
+    end element_body
+
+    // The elements of `arrays` at `at`, after the indices where the body names them.
+    private element_params(*self, arrays: []const ValueId, at: Buf[ValueId], axes: u32) -> Buf[ValueId]
+        var given: Buf[ValueId] = buf()
+
+        if axes > 0 then given.extend(at.view())
+
+        for a in arrays
+            val p = self.element(self.held_of(a), at)
+
+            given.extend(self.load_element(p, elem_of(self.f.type_of(a))).view())
+
+        given
+
+    // -- copying the function --------------------------------------------------------------------
+
+    // The blocks of `r` control may reach from its entry, each before those it alone leads to.
+    private order(self, r: RegionId) -> Buf[BlockId]
+        val blocks = self.f.region_at(r).blocks
+        var seen: Buf[BlockId] = buf()
+        var post: Buf[BlockId] = buf()
+
+        self.visit(blocks[0], seen, post)
+
+        var out: Buf[BlockId] = buf()
+
+        for k in 0..<post.len()
+            out.push(post[post.len() - 1 - k])
+
+        out
+
+    private visit(self, b: BlockId, seen: Buf[BlockId], post: Buf[BlockId])
+        seen.push(b)
+
+        self.f.last(b) match
+            Some(i) ->
+                for k in 0..<self.f.inst_at(i).succ_len
+                    val t = self.f.succ(i, k).block
+
+                    if !seen.contains(t) then self.visit(t, seen, post)
+            None -> ()
+
+        post.push(b)
+
+    // Region `r` of `f` as region `to`, whose entry is `entry`. The parameters of a region that computes elements, and
+    // of the function, are bound already.
+    private region(*self, r: RegionId, to: RegionId, entry: BlockId)
+        self.regions[r.ix()] = u32(to)
+
+        val order = self.order(r)
+        val bound = r == self.f.body() || (self.sink match
+            Some(s) -> s.from == r
+            None -> false)
+
+        for k in 0..<order.len()
+            val blk = self.f.block_at(order[k])
+            var ts: Buf[TypeId] = buf()
+
+            for q in 0..<blk.nparams
+                ts.extend(self.types(self.f.type_of(blk.param(q))).view())
+
+            val made = if k == 0 then entry else self.b.f.block(to, ts.view(), blk.name)
+
+            self.blocks[order[k].ix()] = u32(made)
+
+            if k == 0 && bound then continue
+
+            var q: u32 = 0
+
+            for j in 0..<blk.nparams
+                var vs: Buf[ValueId] = buf()
+
+                for _ in self.types(self.f.type_of(blk.param(j)))
+                    vs.push(self.b.f.block_at(made).param(q))
+                    q += 1
+
+                self.vals[blk.param(j).ix()] = vs
+                self.name_parts(blk.param(j), vs)
+
+        for k in 0..<order.len()
+            self.b.at(BlockId(self.blocks[order[k].ix()]))
+
+            if k > 0 || !bound then self.keep_params(order[k])
+
+            for i in self.f.block_at(order[k]).insts
+                self.b.loc = self.f.inst_at(i).loc
+                self.at_op = Some(i)
+                self.operation(i)
+    end region
+
+    private name_parts(*self, v: ValueId, vs: Buf[ValueId])
+        self.b.f.name_value(vs[0], name_of(self.f, v))
+
+        for k in 1..<vs.len()
+            self.b.f.name_value(vs[k], stride_name(self.f, v, u32(k - 1)))
+
+    // Copies the arrays block `b` receives into buffers of its own: every copy is made before any buffer the block had
+    // is released, since one array may be in the buffer of another.
+    private keep_params(*self, b: BlockId)
+        val blk = self.f.block_at(b)
+        val first = self.block_cells[b.ix()]
+        var made: Buf[Held] = buf()
+        var whose: Buf[ValueId] = buf()
+
+        self.b.loc = NOWHERE
+
+        for q in 0..<blk.nparams
+            val v = blk.param(q)
+            val t = self.f.type_of(v)
+
+            if is_array(t)
+                val by = self.lengths(extents_of(t))
+                val to = self.buffer(first + u32(made.len()) * 2 + 1, by, elem_of(t))
+
+                self.copy(self.held_of(v), to, by, elem_of(t), false)
+                made.push(to)
+                whose.push(v)
+
+        for k in 0..<made.len()
+            val (at, n) = self.cell(first + u32(k) * 2)
+            val (from, from_n) = self.cell(first + u32(k) * 2 + 1)
+
+            self.empty(at, n)
+
+            val p = self.b.load(self.m.ptr(), from, 8, false)
+            val size = self.b.load_indet(self.m.int(64), from_n, 8, false)
+
+            self.b.store(p, at, 8, false)
+            self.b.store(size, n, 8, false)
+            self.b.store(self.b.null_ptr(), from, 8, false)
+            self.bind(whose[k], made[k])
+    end keep_params
+
+    // An operation of the IR's, on what stands for its operands.
+    private copied(*self, i: InstId, op: Op)
+        val n = self.f.inst_at(i)
+        val to = op match
+            OpBreak(t) -> OpBreak(RegionId(self.regions[t.ix()]))
+            OpContinue(t) -> OpContinue(RegionId(self.regions[t.ix()]))
+            x -> x
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+        var keep: Buf[Buf[ValueId]] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<n.succ_len
+            val s = self.f.succ(i, k)
+            val vs = self.scalars(self.f.succ_args(s))
+
+            keep.push(vs)
+            succs.push((BlockId(self.blocks[s.block.ix()]), vs.view()))
+
+        for k in 0..<n.nresults
+            ts.extend(self.types(self.f.type_of(n.result(k))).view())
+
+        val back = self.b.cur
+        val home = self.b.loc
+        val args = self.scalars(self.f.args(i))
+        val label = if n.nregions > 0 then self.f.region_at(n.region(0)).label else ""
+        val j = self.b.f.inst(back, to, args.view(), ts.view(), succs.view(), n.nregions, label, home)
+
+        self.b.f.keep_weights(j, self.f, i)
+
+        for k in 0..<n.nregions
+            val r = n.region(k)
+            val entry = self.f.block_at(self.f.region_at(r).entry())
+            var ps: Buf[TypeId] = buf()
+
+            for q in 0..<entry.nparams
+                ps.extend(self.types(self.f.type_of(entry.param(q))).view())
+
+            val made = self.b.f.block(self.b.region_of(j, k), ps.view(), entry.name)
+
+            self.region(r, self.b.region_of(j, k), made)
+
+        self.b.at(back)
+        self.b.loc = home
+
+        var q: u32 = 0
+
+        for k in 0..<n.nresults
+            var vs: Buf[ValueId] = buf()
+
+            for _ in self.types(self.f.type_of(n.result(k)))
+                vs.push(self.b.result(j, q))
+                q += 1
+
+            self.vals[n.result(k).ix()] = vs
+            self.name_parts(n.result(k), vs)
+    end copied
+
+    // -- operations ------------------------------------------------------------------------------
+
+    private operation(*self, i: InstId)
+        val a = self.f.args(i)
+        val n = self.f.inst_at(i)
+
+        // What it made when it last ran.
+        if self.held.is_some() then self.empty_cells(self.op_cells[i.ix()], self.cells_of(i))
+
+        n.op match
+            AoIr(op) -> self.of_ir(i, op)
+            AoSplat(parts) ->
+                val t = self.f.type_of(n.result(0))
+                val by = self.new_extents(extents_of(t))
+                val to = self.buffer(self.op_cells[i.ix()], by, elem_of(t))
+                val vs = self.scalars(a[0..<usize(parts)])
+                val loops = self.open(by)
+                val p = self.element(to, loops.at)
+
+                self.store_element(vs.view(), p, elem_of(t))
+                self.close(loops)
+                self.bind(n.result(0), to)
+            AoElements(parts) ->
+                val t = self.f.type_of(n.result(0))
+                val to = self.buffer(self.op_cells[i.ix()], self.lengths(extents_of(t)), elem_of(t))
+                val vs = self.scalars(a)
+
+                for k in 0..<a.len / usize(parts)
+                    var at: Buf[ValueId] = buf()
+
+                    at.push(self.i64_of(i64(k)))
+
+                    val p = self.element(to, at)
+
+                    self.store_element(vs.view()[k * usize(parts)..<(k + 1) * usize(parts)], p, elem_of(t))
+
+                self.bind(n.result(0), to)
+            AoUnwritten(e) ->
+                val by = self.new_extents(extents_of(self.f.type_of(n.result(0))))
+
+                self.bind(n.result(0), self.buffer(self.op_cells[i.ix()], by, e))
+            AoView(_, _) -> self.view(i)
+            AoMap(to, kind, axes, _, own) -> self.map(i, to, kind, axes, own)
+            AoFold(to, over, order, _, axes, _, own) -> self.fold(i, to, over, order, axes, own)
+            AoGet(part) ->
+                val p = self.checked(a[0], a[1..<a.len])
+                val e = elem_of(self.f.type_of(a[0]))
+                val k = usize(part.unwrap_or(0))
+                val at = self.part(p, elem_layout(self.m, e), k)
+                var one: Buf[ValueId] = buf()
+
+                one.push(self.b.load(e[k], at, 1, false))
+                self.vals[n.result(0).ix()] = one
+                self.name_parts(n.result(0), one)
+            AoPut(part) ->
+                val p = self.checked(a[1], a[2..<a.len])
+                val at = self.part(p, elem_layout(self.m, elem_of(self.f.type_of(a[1]))), usize(part.unwrap_or(0)))
+
+                self.b.store(self.scalar(a[0]), at, 1, false)
+            AoRead ->
+                val t = self.f.type_of(a[0])
+                val by = self.lengths(extents_of(t))
+                val to = self.buffer(self.op_cells[i.ix()], by, elem_of(t))
+
+                self.copy(self.held_of(a[0]), to, by, elem_of(t), false)
+                self.bind(n.result(0), to)
+            AoWrite ->
+                val t = self.f.type_of(a[0])
+
+                self.copy(self.held_of(a[1]), self.held_of(a[0]), self.lengths(extents_of(t)), elem_of(t), false)
+            AoPlace(_) ->
+                val t = self.f.type_of(n.result(0))
+                val rank = extents_of(t).len()
+
+                self.new_extents(extents_of(t))
+                self.bind(n.result(0), Held(self.scalar(a[0]), self.scalars(a[1 + rank..<a.len])))
+            AoPointer ->
+                var one: Buf[ValueId] = buf()
+
+                one.push(self.held_of(a[0]).base)
+                self.vals[n.result(0).ix()] = one
+            AoFail(code) ->
+                val c = self.scalar(a[0])
+                val vs = self.scalars(a[1..<a.len])
+
+                self.points match
+                    Some(ps) -> self.point(i, c, vs, ps)
+                    None -> self.fail_if(c, FaCode(code), vs.view())
+            AoCall(g) -> self.call(i, g)
+    end operation
+
+    // Extents an operation is the first to say.
+    private new_extents(*self, by: Buf[Extent]) -> Buf[ValueId]
+        val out = self.lengths(by)
+
+        for n in out
+            self.not_negative(n)
+
+        out
+
+    private of_ir(*self, i: InstId, op: Op)
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+
+        op match
+            OpYield ->
+                val sink = self.sink
+
+                sink match
+                    Some(s) if s.from == self.f.block_at(n.block).region ->
+                        val vs = self.scalars(a)
+                        var q: usize = 0
+
+                        for k in 0..<s.elems.len()
+                            self.store_element(vs.view()[q..<q + s.elems[k].len()], s.to[k], s.elems[k])
+                            q += s.elems[k].len()
+
+                        self.b.break_to(s.out, [])
+                    _ -> self.copied(i, op)
+            OpRet ->
+                self.empty_all()
+                self.copied(i, op)
+            OpTailCall(_) ->
+                self.empty_all()
+                self.copied(i, op)
+            OpFreeze if is_array(self.f.type_of(a[0])) ->
+                val t = self.f.type_of(a[0])
+                val by = self.lengths(extents_of(t))
+                val to = self.buffer(self.op_cells[i.ix()], by, elem_of(t))
+
+                self.copy(self.held_of(a[0]), to, by, elem_of(t), true)
+                self.bind(n.result(0), to)
+            OpSelect if !(self.f.type_of(a[1]) is AtIr(_)) ->
+                val c = self.scalar(a[0])
+                val x = self.held_vals(a[1])
+                val y = self.held_vals(a[2])
+                var vs: Buf[ValueId] = buf()
+
+                // An array has no poison but its elements', so choosing one by poison is undefined.
+                self.b.assume(self.either(c, self.b.bit_not(c)))
+
+                for k in 0..<x.len()
+                    vs.push(self.b.select(c, x[k], y[k]))
+
+                self.vals[n.result(0).ix()] = vs
+                self.name_parts(n.result(0), vs)
+            _ -> self.copied(i, op)
+    end of_ir
+
+    // The address of element `at` of `v`, each subscript inside its axis.
+    private checked(*self, v: ValueId, at: []const ValueId) -> ValueId
+        val by = self.lengths(extents_of(self.f.type_of(v)))
+        val idx = self.scalars(at)
+
+        for k in 0..<by.len()
+            val inside = self.b.cmp(CcUlt, idx[k], by[k])
+
+            self.b.assume(inside)
+
+        self.element(self.held_of(v), idx)
+
+    // A view: the base moved by the offsets, and along each new axis the strides of those that follow it. The first
+    // and the last subscript along each axis of the source are inside it, unless the view has no element.
+    private view(*self, i: InstId)
+        val n = self.f.inst_at(i)
+        val from = self.f.arg(i, 0)
+        val had = self.held_of(from)
+        val old = self.lengths(extents_of(self.f.type_of(from)))
+        val by = self.new_extents(extents_of(self.f.type_of(n.result(0))))
+        val none = self.is_empty(by)
+        val wide = self.m.int(128)
+        val zero = self.b.int(128, 0)
+        var strides = buf_filled(by.len(), self.i64_of(0))
+        var base = had.base
+        val subs = subscripts(self.f, i)
+
+        for k in 0..<subs.len()
+            val s = subs[k]
+            val offset = self.scalar(s.offset)
+            val lo = self.b.ext(true, wide, offset)
+            val end = self.b.ext(true, wide, old[k])
+            var inside = self.both(self.b.cmp(CcSge, lo, zero), self.b.cmp(CcSlt, lo, end))
+
+            s.axis match
+                Some(axis) ->
+                    val step = self.scalar(s.step.unwrap())
+                    val last = self.b.sub(OvWrap, self.b.ext(true, wide, by[usize(axis)]), self.b.int(128, 1))
+                    val hi = self.plus(lo, self.times(self.b.ext(true, wide, step), last))
+
+                    inside = self.both(inside, self.both(self.b.cmp(CcSge, hi, zero), self.b.cmp(CcSlt, hi, end)))
+                    strides[usize(axis)] = self.plus(strides[usize(axis)], self.times(step, had.strides[k]))
+                None -> ()
+
+            self.b.assume(self.either(none, inside))
+            base = self.offset(base, self.times(offset, had.strides[k]))
+
+        self.bind(n.result(0), Held(base, strides))
+    end view
+
+    // The extents and the arrays a map or a fold runs over.
+    private runs_over(*self, i: InstId, own: u32, arrays: usize) -> (Buf[ValueId], []const ValueId)
+        val a = self.f.args(i)
+
+        if own > 0 then return (self.new_extents(extents(self.m, self.f, a[0..<usize(own)])), [])
+
+        (self.lengths(extents_of(self.f.type_of(a[0]))), a[0..<arrays])
+
+    private map(*self, i: InstId, to: Buf[Elem], kind: MapKind, axes: u32, own: u32)
+        val n = self.f.inst_at(i)
+        val (by, arrays) = self.runs_over(i, own, self.f.args(i).len)
+        var made: Buf[Held] = buf()
+
+        for k in 0..<to.len()
+            made.push(self.buffer(self.op_cells[i.ix()] + u32(k), by, to[k]))
+
+        self.elements_of(n.region(0), by, arrays, axes, made, to, kind != MkInOrder)
+
+        for k in 0..<to.len()
+            self.bind(n.result(u32(k)), made[k])
+    end map
+
+    // Runs body `r` for each index of `by`, in element order, into `made`. With `free` every element runs, and then
+    // the earliest failure point that any failed at fails; else the first failure is at once.
+    private elements_of(*self, r: RegionId, by: Buf[ValueId], arrays: []const ValueId, axes: u32, made: Buf[Held], to: Buf[Elem], free: bool)
+        val ps = if free then self.begin_points(r) else None
+        val loops = self.open(by)
+        val given = self.element_params(arrays, loops.at, axes)
+        var where: Buf[ValueId] = buf()
+
+        for h in made
+            where.push(self.element(h, loops.at))
+
+        self.points = ps
+        self.element_body(r, given, where, to)
+        self.points = None
+        self.close(loops)
+        self.end_points(ps)
+    end elements_of
+
+    // Combines the elements at `x` and `y` by region `r` into `to`.
+    private combine(*self, r: RegionId, x: ValueId, y: ValueId, to: ValueId, e: Elem)
+        var given = self.load_element(x, e)
+        var where: Buf[ValueId] = buf()
+        var es: Buf[Elem] = buf()
+
+        given.extend(self.load_element(y, e).view())
+        where.push(to)
+        es.push(e)
+        self.element_body(r, given, where, es)
+
+    // A fold: every contribution first, as a map gives them; then each element of the result, in element order, from the
+    // contributions along the axes folded, in element order. One element is held in memory as it is made.
+    private fold(*self, i: InstId, to: Elem, over: Buf[u32], order: FoldOrder, axes: u32, own: u32)
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+        val cells = self.op_cells[i.ix()]
+        val (ident, init) = fold_tail(to, order)
+        val z = a.len - ident - init
+        val (by, arrays) = self.runs_over(i, own, z)
+        val some = self.buffer(cells, by, to)
+        var gives: Buf[Held] = buf()
+        var es: Buf[Elem] = buf()
+
+        gives.push(some)
+        es.push(to)
+        self.elements_of(n.region(0), by, arrays, axes, gives, es, true)
+
+        var kept: Buf[ValueId] = buf()
+        var folded: Buf[ValueId] = buf()
+
+        for k in 0..<by.len()
+            if over.is_empty() || over.contains(u32(k)) then folded.push(by[k]) else kept.push(by[k])
+
+        val layout = elem_layout(self.m, to)
+        val result = if over.is_empty() then Held(self.b.addr(self.b.f.slot("", layout.size, layout.align)), buf()) else self.buffer(cells + 2, kept, to)
+        val first = self.scalars(a[z + ident..<a.len])
+        val with = n.region(1)
+
+        order match
+            FoTree(block) ->
+                // How many are folded into one, and how many blocks they make: none where there is no element at all.
+                var count = folded[0]
+
+                for k in 1..<folded.len()
+                    count = self.times(count, folded[k])
+
+                count = self.b.select(self.is_empty(by), self.i64_of(0), count)
+
+                val size = self.i64_of(i64(block))
+                val rest = self.b.div(DvRemU, DmPoison, count, size)
+                val more = self.b.ext(false, self.m.int(64), self.b.cmp(CcNe, rest, self.i64_of(0)))
+                var blocks: Buf[ValueId] = buf()
+
+                blocks.push(self.plus(self.b.div(DvDivU, DmPoison, count, size), more))
+
+                val sums = self.buffer(cells + 1, blocks, to)
+                val identity = self.scalars(a[z..<z + ident])
+                val outer = self.open(kept)
+                val p = self.element(result, outer.at)
+
+                self.blocks_of(with, some, sums, by, over, folded, outer.at, size, identity, to)
+                self.pair(with, sums, blocks[0], to)
+                self.store_element(first.view(), p, to)
+
+                val any = self.b.cmp(CcNe, blocks[0], self.i64_of(0))
+                val back = self.b.cur
+                val adds = self.b.if_op(any, [], false)
+
+                self.b.at(self.b.entry_of(adds, 0))
+                self.combine(with, p, sums.base, p, to)
+                self.b.yields([])
+                self.b.at(back)
+                self.close(outer)
+            _ ->
+                val outer = self.open(kept)
+                val p = self.element(result, outer.at)
+
+                self.store_element(first.view(), p, to)
+
+                val inner = self.open(folded)
+                val q = self.element(some, self.merged(over, outer.at, inner.at))
+
+                self.combine(with, p, q, p, to)
+                self.close(inner)
+                self.close(outer)
+
+        if over.is_empty()
+            val vs = self.load_element(result.base, to)
+
+            for k in 0..<to.len()
+                var one: Buf[ValueId] = buf()
+
+                one.push(vs[k])
+                self.vals[n.result(u32(k)).ix()] = one
+                self.name_parts(n.result(u32(k)), one)
+        else
+            self.bind(n.result(0), result)
+
+        self.empty_cells(cells, 2)
+    end fold
+
+    // An index of the whole shape from one of the axes kept and one of those folded.
+    private merged(self, over: Buf[u32], kept: Buf[ValueId], folded: Buf[ValueId]) -> Buf[ValueId]
+        var at: Buf[ValueId] = buf()
+        var k: usize = 0
+        var q: usize = 0
+
+        for axis in 0..<kept.len() + folded.len()
+            if over.is_empty() || over.contains(u32(axis))
+                at.push(folded[q])
+                q += 1
+            else
+                at.push(kept[k])
+                k += 1
+
+        at
+    end merged
+
+    // Folds each `size` contributions in turn, those of result element `kept`, from the identity into `sums`.
+    private blocks_of(*self, with: RegionId, some: Held, sums: Held, by: Buf[ValueId], over: Buf[u32], folded: Buf[ValueId], kept: Buf[ValueId],
+            size: ValueId, identity: Buf[ValueId], e: Elem)
+        val loops = self.open(folded)
+        // Which of them this is: its place in element order.
+        val steps = self.dense(folded, 1)
+        var t = self.times(loops.at[0], steps[0])
+
+        for k in 1..<folded.len()
+            t = self.plus(t, self.times(loops.at[k], steps[k]))
+
+        var block: Buf[ValueId] = buf()
+
+        block.push(self.b.div(DvDivU, DmPoison, t, size))
+
+        val p = self.element(sums, block)
+        val begins = self.is_zero(self.b.div(DvRemU, DmPoison, t, size))
+        val back = self.b.cur
+        val i = self.b.if_op(begins, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+        self.store_element(identity.view(), p, e)
+        self.b.yields([])
+        self.b.at(back)
+
+        val q = self.element(some, self.merged(over, kept, loops.at))
+
+        self.combine(with, p, q, p, e)
+        self.close(loops)
+    end blocks_of
+
+    // Combines the first `n` of `sums` in rounds, each with its neighbour, an odd last one carried up, until one is left,
+    // the first.
+    private pair(*self, with: RegionId, sums: Held, n: ValueId, e: Elem)
+        val back = self.b.cur
+        val rounds = self.b.loop_op("", [n], [])
+
+        self.b.at(self.b.entry_of(rounds, 0))
+
+        val left = self.b.f.block_at(self.b.cur).param(0)
+        val done = self.b.cmp(CcSle, left, self.i64_of(1))
+
+        self.leave_if(done, self.b.region_of(rounds, 0))
+
+        val half = self.b.shift(ShShrU, AmMod, left, self.i64_of(1))
+        var pairs: Buf[ValueId] = buf()
+
+        pairs.push(half)
+
+        val loops = self.open(pairs)
+        val twice = self.times(loops.at[0], self.i64_of(2))
+        val x = self.sum_at(sums, twice)
+        val y = self.sum_at(sums, self.plus(twice, self.i64_of(1)))
+
+        self.combine(with, x, y, self.sum_at(sums, loops.at[0]), e)
+        self.close(loops)
+
+        val up = self.b.sub(OvWrap, left, half)
+        val odd = self.b.cmp(CcNe, up, half)
+        val within = self.b.cur
+        val i = self.b.if_op(odd, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+
+        val last = self.load_element(self.sum_at(sums, self.b.sub(OvWrap, left, self.i64_of(1))), e)
+
+        self.store_element(last.view(), self.sum_at(sums, half), e)
+        self.b.yields([])
+        self.b.at(within)
+        self.b.continue_to(self.b.region_of(rounds, 0), [up])
+        self.b.at(back)
+    end pair
+
+    private sum_at(*self, sums: Held, k: ValueId) -> ValueId
+        var at: Buf[ValueId] = buf()
+
+        at.push(k)
+        self.element(sums, at)
+
+    // A call of array function `g`, passing what `passing` says.
+    private call(*self, i: InstId, g: ArrayFuncId)
+        val callee = self.env.func_at(g)
+        val a = self.f.args(i)
+        val n = self.f.inst_at(i)
+        val by = bound_extents(self.m, self.f, a, callee, self.env.head(callee).listed)
+        var vs: Buf[ValueId] = buf()
+
+        for p in passing(self.env, callee)
+            vs.push(p match
+                PsScalar(k) -> self.scalar(a[usize(k)])
+                PsBase(k) -> self.held_of(a[usize(k)]).base
+                PsExtent(k) -> self.length(by[usize(k)].unwrap())
+                PsStride(k, axis) -> self.held_of(a[usize(k)]).strides[usize(axis)])
+
+        val j = self.b.call(self.ids[g.ix()], vs.view())
+
+        for k in 0..<n.nresults
+            var one: Buf[ValueId] = buf()
+
+            one.push(self.b.result(j, k))
+            self.vals[n.result(k).ix()] = one
+            self.name_parts(n.result(k), one)
+    end call
+end Plain
+
+// The lowering of function `g` of `env` into `m`, where `ids` says what each function has become.
+private plain(env: &ArrayEnv, m: &Module, host: &ArrayHost, g: usize, ids: Buf[FuncId], errors: Buf[VerifyError]) -> Plain
+    val f = env.fs[g]
+    var vals: Buf[Buf[ValueId]] = buf()
+
+    for _ in 0..<f.values.len()
+        vals.push(buf())
+
+    Plain(env, m, host, f, ids, errors, builder(m, ids[g]), vals, buf_filled(f.blocks.len(), 0), buf_filled(f.regions.len(), 0), buf(), buf())

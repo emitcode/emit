@@ -1,0 +1,32 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// What programs do, against values worked by hand. A place of an argument is `ptr`, then its extents, then its strides.
+
+// axpy, the first example of `docs/array.md § 2`.
+private val AXPY: string = raw"""
+    (%a: f64, %x: [f64; %n], %y: inout [f64; %n] noalias) order first {
+        %y0 = read %y
+        %r = map (%xe = %x, %ye = %y0) -> f64 {
+            %p = fmul %a, %xe
+            %s = fadd %p, %ye
+            yield %s
+        }
+        write %y, %r
+        ret
+    }
+    """
+
+@test
+run_axpy()
+    assert_eq(reals(AXPY, [real(2.0), f64s([1.0, 2.0, 3.0]), long(3), long(8), f64s([10.0, 20.0, 30.0]), long(8)]), "ret | 1 2 3 | 12 24 36")
+    // Backwards over `x`, and every second element of `y`.
+    assert_eq(reals(AXPY, [real(2.0), f64s([1.0, 2.0, 3.0]), long(1), long(-8), f64s([10.0, 20.0]), long(16)]), "ret | 1 2 3 | 12 20")
+    // Of nothing, at no address.
+    assert_eq(reals(AXPY, [real(2.0), nowhere(), long(0), long(8), nowhere(), long(8)]), "ret")
+end run_axpy

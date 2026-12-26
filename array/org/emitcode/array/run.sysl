@@ -1,0 +1,244 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// The reference interpreter (`docs/array.md § 3`): the plain lowering, run by EMIT IR's own interpreter.
+
+// A failure that ended a run: why, what `fail.if` reported, and where in which function.
+struct Failed
+    why: Failure
+    operands: Buf[IVal]
+    func: string
+    at: string
+
+// How a run of an array function ended.
+struct ArrayRun
+    // Why it could not begin: the program is not well formed, or cannot be lowered for this host. Else "".
+    refused: string
+    // The failure that ended it, if one did. The outcome is then the trap the failure was made of.
+    failed: Option[Failed]
+    outcome: Outcome
+    // The final bytes of the module's globals, then of each object among the arguments, in order.
+    images: Buf[MemImage]
+    // How many buffers nobody released.
+    left: u32
+
+    // `ret i32 7`, `fail 3 (i64 5, i64 4) at 3:5 in @f`, or what else the interpreter says of the outcome.
+    text(self) -> string
+        if self.refused != "" then return self.refused
+
+        self.failed match
+            None -> self.outcome.text()
+            Some(f) ->
+                var vs: Buf[string] = buf()
+
+                for v in f.operands
+                    vs.push(val_text(v, self.outcome.places.view()))
+
+                s"${failure_text(f.why)}${if vs.is_empty() then "" else s" (${vs.join(", ")})"} at ${f.at} in @${f.func}"
+    end text
+end ArrayRun
+
+failure_text(why: Failure) -> string = why match
+    FaCode(code) -> s"fail ${code}"
+    FaTooLarge -> "fail too large"
+    FaNoMemory -> "fail no memory"
+
+// Runs array function `name` of `env` with `args`, one for each parameter `passing` gives. `env` is left as it is.
+interpret(env: &ArrayEnv, name: string, args: Buf[RunArg], opts: Options) -> ArrayRun
+    val errors = verify_array(env)
+
+    if !errors.is_empty() then return refused_run(errors)
+
+    val m = env.m.copy()
+    val mine = defined_globals(m)
+    val taken = names_of(m)
+
+    for f in env.fs
+        taken.push(f.name)
+
+    val get = host_function(m, "malloc", m.sig([m.int(64)], [m.ptr()], false, CvC), taken)
+    val free = host_function(m, "free", m.sig([m.ptr()], [], false, CvC), taken)
+
+    if get.is_none() || free.is_none() then return refused_with("the program has a `malloc` or a `free` that is not the host's")
+
+    val site = m.global(scalar_global(fresh(taken, "array.failure"), m.int(64), Some(m.const_int(m.int(64), 0)), 8, false, LkInternal))
+    val host = RunHost(m, get.unwrap(), free.unwrap(), site, taken, buf())
+    val lowered = lower_plain(env, m, host)
+
+    if !lowered.is_empty() then return refused_run(lowered)
+
+    // The lowering of a program that is well formed is well formed.
+    val wrong = verify_module(m)
+
+    if !wrong.is_empty() then return refused_run(wrong)
+
+    val r = run_func_with(m, name, args, opts)
+
+    if r.images.is_empty() then return ArrayRun("", None, r.outcome, r.images, r.left)
+
+    var images: Buf[MemImage] = buf()
+    val failed = host.failed(r, mine)
+
+    for k in 0..<r.images.len()
+        if k < mine || k >= mine + 1 + host.kept() then images.push(r.images[k])
+
+    ArrayRun("", failed, r.outcome, images, r.left)
+end interpret
+
+private refused_with(message: string) -> ArrayRun = ArrayRun(message, None, Outcome(buf(), EError(message), buf()), buf(), 0)
+
+private refused_run(errors: Buf[VerifyError]) -> ArrayRun
+    var lines: Buf[string] = buf()
+
+    for e in errors
+        lines.push(error_text(e))
+
+    refused_with(lines.join("\n"))
+
+// How many globals a run gives the image of.
+private defined_globals(m: &Module) -> usize
+    var n: usize = 0
+
+    for g in m.globals
+        if !g.is_extern() && g.alias.is_none() then n += 1
+
+    n
+
+private names_of(m: &Module) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for f in m.funcs
+        out.push(f.name)
+
+    for g in m.globals
+        out.push(g.name)
+
+    out
+
+// `stem`, or it with a number, whichever nothing in the module has; it is then taken.
+private fresh(taken: Buf[string], stem: string) -> string
+    var name = stem
+    var k = 0
+
+    while taken.contains(name)
+        k += 1
+        name = s"${stem}.${k}"
+
+    taken.push(name)
+    name
+
+// The host function `name`, declared if the module does not; none where the name is something else.
+private host_function(m: &Module, name: string, sig: SigId, taken: Buf[string]) -> Option[FuncId]
+    for k in 0..<m.funcs.len()
+        if m.funcs[k].name == name then return if m.funcs[k].sig == sig && !m.funcs[k].is_defined() then Some(FuncId(u32(k))) else None
+
+    if taken.contains(name) then return None
+
+    taken.push(name)
+    Some(m.func(name, sig, LkInternal))
+end host_function
+
+// One place the lowered program fails: what it writes the operands to.
+private struct Site
+    why: Failure
+    func: string
+    at: string
+    operands: Buf[TypeId]
+
+// The host of a run: memory from the interpreter's own `malloc`, and a failure that leaves its number and its
+// operands in globals, and traps.
+private struct RunHost
+    m: &Module
+    get: FuncId
+    free: FuncId
+    site: GlobalId
+    taken: Buf[string]
+    sites: Buf[Site]
+
+    // How many globals hold operands.
+    kept(self) -> usize
+        var n: usize = 0
+
+        for s in self.sites
+            n += s.operands.len()
+
+        n
+
+    // The failure `r` ended by, if it did: `first` is its number among the images, and the operands follow.
+    failed(self, r: FuncRun, first: usize) -> Option[Failed]
+        val number = value_in(self.m, r.images[first], self.m.int(64)).w[0]
+
+        if number == 0 then return None
+
+        var at = first + 1
+
+        for k in 0..<usize(number) - 1
+            at += self.sites[k].operands.len()
+
+        val s = self.sites[usize(number) - 1]
+        var vs: Buf[IVal] = buf()
+
+        for t in s.operands
+            vs.push(value_in(self.m, r.images[at], t))
+            at += 1
+
+        Some(Failed(s.why, vs, s.func, s.at))
+    end failed
+end RunHost
+
+impl ArrayHost for RunHost
+    override allocate(self, b: *Builder, size: ValueId, align: u32) -> Option[ValueId] = Some(b.result(b.call(self.get, [size]), 0))
+
+    override release(self, b: *Builder, p: ValueId, size: ValueId)
+        b.call(self.free, [p])
+
+    override fail(self, b: *Builder, why: Failure, operands: []const ValueId)
+        var ts: Buf[TypeId] = buf()
+
+        for v in operands
+            val t = b.type_of(v)
+            val g = self.m.global(scalar_global(fresh(self.taken, "array.operand"), t, Some(self.m.poison(t)), 16, false, LkInternal))
+            val p = b.constant(self.m.address(SymGlobal(g), 0))
+
+            ts.push(t)
+            b.store(v, p, 1, false)
+
+        self.sites.push(Site(why, b.f.name, org.emitcode.interp.loc_text(self.m, b.f, b.loc), ts))
+
+        val p = b.constant(self.m.address(SymGlobal(self.site), 0))
+
+        b.store(b.int(64, i64(self.sites.len())), p, 8, false)
+        b.trap()
+    end fail
+end ArrayHost
+
+// The value of type `t` in the first bytes of `im`; one with a poison byte is poison.
+private value_in(m: &Module, im: MemImage, t: TypeId) -> IVal = value_at(m, im, t, 0)
+
+private value_at(m: &Module, im: MemImage, t: TypeId, from: usize) -> IVal
+    val size = usize(m.store_size(t))
+
+    if m.type_at(t) is TVec(n, e)
+        var lanes: Buf[IVal] = buf()
+
+        for k in 0..<usize(n)
+            lanes.push(value_at(m, im, e, from + k * (size / usize(n))))
+
+        return vec_val(lanes)
+
+    var ws: Buf[u64] = buf_filled((size + 7) / 8, 0)
+    var bad = false
+
+    for k in 0..<size
+        ws[k / 8] |= u64(im.data[from + k]) << u64(k % 8 * 8)
+
+        if im.poisoned[from + k] then bad = true
+
+    m.type_at(t) match
+        TInt(n) -> if bad then poison_val(n) else int_val(n, ws)
+        TFloat(f) -> if bad then poison_float(float_bits(f)) else float_val(float_bits(f), ws)
+        _ -> if bad then poison_ptr(64) else ptr_val(64, ws[0], 0)
+end value_at

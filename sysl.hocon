@@ -60,6 +60,10 @@
 //   test-suite's single-file programs and csmith — from a clone's path, against a list of known
 //   failures.
 //
+// - **`array/`**, the library `array` (module `org.emitcode.array`): the array layer (`docs/array.md`), a
+//   level above the IR for whole-array programs — its text, builder, verifier, plain lowering to the IR,
+//   and reference interpreter. No other member depends on it.
+//
 //     sysl test .
 
-workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite"]
+workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array"]
