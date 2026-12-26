@@ -308,6 +308,14 @@ buffers_of_a_fold_are_given_back()
     assert_eq(fold("all", "tree 2 i64 0"), "ret | 2 made | 0 left")
     assert_eq(fold("1", "tree 2 i64 0"), "ret | 3 made | 0 left")
 
+    // All but the result as soon as the fold is done: what is left when the program breaks off after it.
+    val cut_off = (over: string, order: string) -> hosted(s"() order first {\n    %r = fold at (%i: 2, %j: 3) -> i64 over(${over}) order(${order}) init i64 0 {\n        yield %j\n    } with (%s, %t) {\n        yield %t\n    }\n    unreachable\n}", [], true).split(" | ")[2]
+
+    assert_eq(cut_off("all", "seq"), "0 left")
+    assert_eq(cut_off("1", "seq"), "1 left")
+    assert_eq(cut_off("all", "tree 2 i64 0"), "0 left")
+    assert_eq(cut_off("1", "tree 2 i64 0"), "1 left")
+
 // Each trip gives back what the one before made: an operation's own, and a copy for each array a block receives.
 @test
 buffers_in_a_loop()

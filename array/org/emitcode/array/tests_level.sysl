@@ -1,0 +1,42 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// The first operation called `word` in the body of `@f`, which is `lines`.
+private op_of(lines: string, word: string) -> ArrayOp
+    val env = read_array(s"emit 1\n\narray func @f(%x: [i64; %n], %p: inout [i64; %n], %q: ptr) order first {\n${lines}\n    ret\n}\n\narray func @g() order first {\n    ret\n}\n").unwrap()
+    val f = env.fs[0]
+
+    for k in 0..<f.insts.len()
+        if ArrayLevel.word(f.insts[k].op) == word then return f.insts[k].op
+
+    panic(s"no `${word}`")
+end op_of
+
+// What passes may do with an operation hangs on what it is said to do.
+@test
+level_the_effects_of_each_operation()
+    val effects = (lines: string, word: string) -> ArrayLevel.desc(op_of(lines, word)).effects
+    val map = (kind: string) -> effects(s"    %m = map ${kind}(%e = %x) -> i64 {\n        yield %e\n    }", "map")
+
+    assert_eq(effects("    %a = splat i64 1, [2]", "splat"), Effects(0))
+    assert_eq(effects("    %a = elements i64 1", "elements"), Effects(0))
+    assert_eq(effects("    %a = unwritten [i64; 2]", "unwritten"), Effects(0))
+    assert_eq(effects("    %a = view %x (%i: %n) = [%i]", "view"), Effects(0))
+    assert_eq(effects("    %a = place %q, [i64; 2], strides [8]", "place"), Effects(0))
+    assert_eq(effects("    %a = pointer %p", "pointer"), Effects(0))
+    assert_eq(effects("    %a = read %p", "read"), EFF_READS)
+    assert_eq(effects("    %a = get %x[0]", "get"), EFF_READS)
+    assert_eq(effects("    write %p, %x", "write"), EFF_WRITES)
+    assert_eq(effects("    put i64 1, %p[0]", "put"), EFF_WRITES)
+    assert_eq(effects("    fail.if i1 0, 1", "fail.if"), EFF_TRAPS | EFF_CONTROL)
+    assert_eq(effects("    call @g()", "call"), EFF_ALL)
+    assert_eq(map(""), EFF_READS | EFF_TRAPS | EFF_CONTROL)
+    assert_eq(map("par "), EFF_READS | EFF_TRAPS | EFF_CONTROL)
+    assert_eq(map("inorder "), EFF_ALL)
+    assert_eq(effects("    %s = fold (%e = %x) -> i64 over(all) order(seq) init i64 0 {\n        yield %e\n    } with (%a, %b) {\n        yield %a\n    }", "fold"), EFF_READS | EFF_TRAPS | EFF_CONTROL)
+    assert_eq(effects("    store i64 1, %q, align 8", "store"), EFF_WRITES)
+end level_the_effects_of_each_operation

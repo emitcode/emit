@@ -144,11 +144,15 @@ end fold_over_some_axes
 
 @test
 fold_over_all_axes_in_element_order()
-    val text = (order: string) -> s"() -> i64 order ${order} {\n    %r = fold at (%i: 2, %j: 3) -> i64 over(all) order(seq) init i64 0 {\n        %x = mul.wrap %i, i64 3\n        %y = add.wrap %x, %j\n        %z = add.wrap %y, i64 1\n        yield %z\n    } with (%s, %t) {\n${DIGITS}    }\n    ret %r\n}"
+    val text = (order: string, how: string) -> s"() -> i64 order ${order} {\n    %r = fold at (%i: 2, %j: 3) -> i64 over(all) order(${how}) init i64 0 {\n        %x = mul.wrap %i, i64 3\n        %y = add.wrap %x, %j\n        %z = add.wrap %y, i64 1\n        yield %z\n    } with (%s, %t) {\n${DIGITS}    }\n    ret %r\n}"
 
     // The element at `[i, j]` is `3 * i + j + 1`.
-    assert_eq(longs(text("first"), []), "ret i64 142536")
-    assert_eq(longs(text("last"), []), "ret i64 123456")
+    assert_eq(longs(text("first", "seq"), []), "ret i64 142536")
+    assert_eq(longs(text("last", "seq"), []), "ret i64 123456")
+    // The blocks of a tree are of neighbours in that order: 14, 25 and 36 make 165 and then 1686, and 12, 34 and 56 make
+    // 154 and then 1596.
+    assert_eq(longs(text("first", "tree 2 i64 0"), []), "ret i64 1686")
+    assert_eq(longs(text("last", "tree 2 i64 0"), []), "ret i64 1596")
 
 // No element of the result, and no contribution to one: the first folds nothing, and each of the second is `init`.
 @test

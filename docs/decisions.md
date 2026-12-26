@@ -21014,3 +21014,117 @@ It is the skeleton's check, over `Level`, with defaults for a level whose types 
 **Alternatives:** *Leave it to each layer's `check`* — that sees operations, and the types of block and function parameters are on none. *Let `br ^b(%n, %a)` give `^b(%k: i64, %p: [f64; %k])`* —
 the argument's type would have to be compared after replacing `%k` by `%n`, at every branch and in every pass that edits one.
 **Revisit when:** a program needs an array whose length changes from trip to trip of a loop. The `loop` would carry the length and the array together, and need that comparison.
+
+## D2820. Two extents are equal when they are one value or one number, and a check changes nothing
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2820)*
+
+**Question:** D2766 says a `cmp.ne` and a `fail.if` make two extents one value. No pass renames values yet, so when does the verifier hold them equal?
+**Choice:** when they are the same value, or constants of the same number. After a check the program says what it learned with a view, `view %b (%i: %n) = [%i]`, which has the other extent and costs
+nothing. A constant extent is always its number, negative or poison included, and undefined only when it runs.
+**Alternatives:** *The verifier learns from checks that dominate a use* — validity would hang on control flow far away, and a pass that moved a check would break a program elsewhere. *The builder replaces
+one value by the other* — it can't for uses already written, and text could not say it.
+**Revisit when:** clients write so many such views that `tidy` spends its time on them.
+
+## D2821. An array has an axis, and a record two parts
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2821)*
+
+**Question:** are `[f64;]` and `{f64}` types? How does a record lie in memory?
+**Choice:** neither is. A record is laid out as C lays out the struct, each part aligned to the least power of two not below its size and 16 at most, so that a client's structs can be lent as they are.
+**Alternatives:** *Rank 0 as a place for one scalar* — `alloca`, `load` and `store` are that, and two types for one thing need conversions. *A layout given with each type* — no client needs it, and types would stop being equal by their parts.
+**Revisit when:** a client has packed records.
+
+## D2822. A lent array is `noalias` without saying so
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2822)*
+
+**Question:** a `read` parameter is an array value, and values don't change. What if its caller's memory is written during the call?
+**Choice:** the lowered pointer is always `noalias`, so a write another way makes later reads poison. Writing the word on such a parameter is refused, as it would seem to add something.
+**Alternatives:** *Copy it on entry* — every call would pay. *Leave it to the client to say* — an array without the word would be a value that changes, and `fuse` could move no read of it.
+
+## D2823. An array function's results are the IR's, and arrays leave through `out`
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2823)*
+
+**Question:** may `ret` give an array?
+**Choice:** no. The caller names the storage, in an `out` parameter, and always knows the extents.
+**Alternatives:** *Return a buffer the caller owns* — its extents may be known only inside, so the result type would name values the caller can't see; and who releases it is what `own` and `give` will say.
+**Revisit when:** `give` is built.
+
+## D2824. `over(all)` gives a scalar, and listing every axis is refused
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2824)*
+
+**Question:** the page's `over(0)` of a one-axis array would leave an array of rank 0, which D2821 has none of.
+**Choice:** `over(all)` gives a scalar for each part of the element; a list leaves at least one axis, and one that names all is refused with that advice.
+**Alternatives:** *A list of all axes gives scalars too* — the kind of the result would hang on counting, and `over(0)` would change meaning when an axis is added.
+
+## D2825. An `out` place begins as poison
+*2026-12-26 · `array.md` § 2, § 3 · Decided (Claude, 2026-12-26, D2825)*
+
+**Question:** the page refused a `read` of an `out` place "not yet written on every path". What of a loop of `put`s?
+**Choice:** reading where *no* path has written any of it is refused. Beyond that the elements are poison until written, and the plain lowering stores that poison on entry, so the interpreter sees a read of what was missed. After a failure the place is unspecified.
+**Alternatives:** *Every path* — it refuses correct programs whose loop might run no trip, and still accepts a `put` that fills one element of a million.
+
+## D2826. Values share memory, and only a block's parameter is copied
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2826)*
+
+**Question:** "every operation into a fresh buffer" would copy at each `view`, `select`, `if` and loop. Is that needed for the definition to be right?
+**Choice:** no. A value's memory is not written once its operation is done, so sharing can't be seen. The exception is a block's parameter: the operation its value came from may run again and release its buffer while the parameter lives, so it is copied, by way of a second buffer, since parameters may change places.
+Each buffer has a cell in the frame; an operation run again releases its last one, and every exit releases all.
+**Alternatives:** *Copy everywhere* — as right and far slower to interpret, with more places for a leak. *Count references* — a run-time mechanism for what the text decides.
+
+## D2827. A failure releases the failing function's buffers, not its callers'
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2827)*
+
+**Question:** `fail` does not return. Who releases what the callers hold?
+**Choice:** the client's runtime, which is also what unwinds. The function that fails releases its own first.
+**Alternatives:** *Every call answers whether it failed* — a branch after each call, and a convention forced on clients whose failures end the program. *EMIT unwinding* — there is none.
+**Revisit when:** nex step 1 shows how its caught traps find their buffers.
+
+## D2828. A fold makes its contributions first, and its combining steps have one order
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2828)*
+
+**Question:** both regions of a fold can fail. Which failure is it?
+**Choice:** the first region runs for all elements, as a map does, and fails as one. Then the steps run in a stated order and the first to fail is the failure. For `tree`: blocks, rounds left to right, `init` last. `any` is lowered as `seq`.
+**Alternatives:** *Interleave, as a loop would* — then a map fused into the first region would change which failure is seen, against D2768. *The earliest point in the text for steps too* — a step that fails gives no value for the next to use.
+
+## D2829. A buffer is asked for with a checked size, and null means none
+*2026-12-26 · `array.md` § 6 · Decided (Claude, 2026-12-26, D2829)*
+
+**Question:** what does `allocate` promise, and what is it asked?
+**Choice:** it is never asked for 0 bytes. It answers null where there is no memory, and the layer then releases what the function holds and calls `fail`. A size that overflows `i64` is a failure of its own, unless some extent is 0.
+**Alternatives:** *`allocate` fails by itself*, as the page had it — the hook can't know what the function holds, so those buffers would leak.
+
+## D2830. Undefined behaviour is an `assume` in the plain lowering
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2830)*
+
+**Question:** how does the interpreter report a negative extent or a subscript outside its axis?
+**Choice:** the lowering emits `assume` of the rule, at the operation's location. The interpreter reports EMIT's item 7, or item 3 for poison, and a compiled program may use the fact.
+**Alternatives:** *Calls of a reporting function* — the definition would then say "an error", where the design says undefined, and passes held to refine it could not use the promise.
+
+## D2831. A place promises no alignment
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2831)*
+
+**Question:** strides are in bytes and need be no multiple of the element. What alignment do loads and stores say?
+**Choice:** 1, in the plain lowering, for every place and buffer.
+**Alternatives:** *The element's* — a view of one field of a packed file would be undefined, for a promise the hardware rarely needs. A fast loop can test the base and strides once, before it.
+
+## D2832. A body computes elements, and its effects are stated
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2832)*
+
+**Question:** may a map's body hold a map?
+**Choice:** no. A body has scalars, `get`, `fail.if`, and calls whose stated effects are reads at most; `inorder` adds `put`, stores and any call. No operation of a body makes an array, and none leaves it but `yield` and `fail.if`.
+**Alternatives:** *Let bodies nest* — a buffer for each element of the outer map, and `fuse` would face regions within regions. A second axis says the same.
+**Revisit when:** `nest` is built, which is where work inside work belongs.
+
+## D2833. Failure points are ordered by the text, not by control flow
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2833)*
+
+**Question:** D2768 orders points by the text. In a body with branches, is that the order blocks are written in?
+**Choice:** yes: regions, blocks and operations as they are printed. It is one total order, the same for a reader and a pass, and no analysis is needed to find it.
+**Alternatives:** *Reverse postorder* — it depends on the order of a branch's targets, which passes swap.
+
+## D2834. No command yet; the lowering is a function
+*2026-12-26 · `array/` · Decided (Claude, 2026-12-26, D2834)*
+
+**Question:** should the member have a `bin/` that prints a program's lowering?
+**Choice:** no. Reading files needs the operating system, which the whole package would then require, and it now builds for anything. `parse_layer`, `lower_plain` and `print_module` do it in three calls.
+**Alternatives:** *A member of its own for the command* — worth it when there are passes to look at.
+**Revisit when:** `fuse` is built and its output wants reading.
