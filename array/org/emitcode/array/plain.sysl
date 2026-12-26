@@ -146,12 +146,12 @@ private declare(env: &ArrayEnv, m: &Module, f: &ArrayFunc) -> FuncId
             PsScalar(k) ->
                 g.name_value(v, name_of(f, entry.param(k)))
 
-                if f.is_noalias(k) then g.noalias.push(u32(q))
+                if f.is_defined() && f.is_noalias(k) then g.noalias.push(u32(q))
             PsBase(k) ->
                 g.name_value(v, name_of(f, entry.param(k)))
 
-                // Nothing writes a value that is lent.
-                if f.is_noalias(k) || h.modes[usize(k)] == PmRead then g.noalias.push(u32(q))
+                // Nothing writes a value that is lent. The promise is a body's, so a declaration has none.
+                if f.is_defined() && (f.is_noalias(k) || h.modes[usize(k)] == PmRead) then g.noalias.push(u32(q))
             PsExtent(k) -> g.name_value(v, name_of(f, entry.param(k)))
             PsStride(k, axis) -> g.name_value(v, stride_name(f, entry.param(k), axis))
 
@@ -470,15 +470,18 @@ private struct Plain
 
     // -- loops -----------------------------------------------------------------------------------
 
-    // Opens a loop for each axis of `by`, the slowest outermost; the builder is left in the innermost.
+    // Opens a loop for each axis of `by`, the slowest outermost; the builder is left in the innermost. A shape with
+    // no elements has no trips of any of them, however long its other axes are.
     private open(*self, by: Buf[ValueId]) -> Loops
         val n = by.len()
         var ops: Buf[InstId] = buf()
         var around: Buf[BlockId] = buf()
         var at = buf_filled(n, ValueId(0))
+        val none = if n > 1 then Some(self.is_empty(by)) else None
 
         for k in 0..<n
             val axis = if self.first() then n - 1 - k else k
+            val trips = if k == 0 && none.is_some() then self.b.select(none.unwrap(), self.i64_of(0), by[axis]) else by[axis]
 
             around.push(self.b.cur)
 
@@ -488,7 +491,7 @@ private struct Plain
             self.b.at(self.b.entry_of(l, 0))
             at[axis] = self.b.f.block_at(self.b.cur).param(0)
 
-            val done = self.b.cmp(CcSge, at[axis], by[axis])
+            val done = self.b.cmp(CcSge, at[axis], trips)
 
             self.leave_if(done, self.b.region_of(l, 0))
 
@@ -817,18 +820,21 @@ private struct Plain
             Some(s) -> s.from == r
             None -> false)
 
-        for k in 0..<order.len()
-            val blk = self.f.block_at(order[k])
+        // They stay in the order they were written in.
+        for id in self.f.region_at(r).blocks
+            if !order.contains(id) then continue
+
+            val blk = self.f.block_at(id)
             var ts: Buf[TypeId] = buf()
 
             for q in 0..<blk.nparams
                 ts.extend(self.types(self.f.type_of(blk.param(q))).view())
 
-            val made = if k == 0 then entry else self.b.f.block(to, ts.view(), blk.name)
+            val made = if id == order[0] then entry else self.b.f.block(to, ts.view(), blk.name)
 
-            self.blocks[order[k].ix()] = u32(made)
+            self.blocks[id.ix()] = u32(made)
 
-            if k == 0 && bound then continue
+            if id == order[0] && bound then continue
 
             var q: u32 = 0
 

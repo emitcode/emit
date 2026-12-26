@@ -45,6 +45,10 @@ same_body(lines: string)
 
 // -- running ---------------------------------------------------------------------------------------
 
+// What the interpreter says of a rule of the layer's that a program broke, and of one it could not decide.
+val BROKEN = "UB 7 (a broken promise) at nowhere in @f: assume: its condition is 0"
+val POISONED = "UB 3 (poison at a decision) at nowhere in @f: assume: its condition is poison"
+
 type Args = Buf[RunArg]
 
 // Bytes of memory holding `vs` one after another.
@@ -115,7 +119,8 @@ ran(text: string, xs: []const RunArg, size: usize, real: bool) -> string = read_
 
         lines.push(r.text())
 
-        if r.left > 0 then lines.push(s"${r.left} left")
+        // Undefined behaviour stops where it is.
+        if r.left > 0 && !r.text().starts_with("UB") then lines.push(s"${r.left} left")
 
         for im in r.images
             lines.push(image_as(im, size, real))

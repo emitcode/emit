@@ -1,0 +1,243 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// What the lowering writes, where a client can see it: the convention, the promises, the names and the places of the
+// source. And the functions that make a program.
+
+private lowered(func: string) -> string
+    val env = read_array(func).unwrap()
+
+    assert_eq(verify_array_text(env), "")
+
+    val errors = lower_plain(env, env.m, BareHost())
+
+    assert_eq(errors.len(), 0)
+    print_module(env.m)
+
+@test
+plain_the_convention()
+    val text = raw"""
+        emit 1
+
+        array decl @g(%x: [f64; %n, %m, %n], %k: i64, %y: inout [i8; %m, 3, %k], %p: ptr noalias, %z: out [{f32, f32}; %j] noalias) -> (f64, i1) order last effects(reads, writes) weak
+        """
+
+    assert_eq(lowered(text), raw"""
+        emit 1
+
+        decl @g(ptr, i64, i64, i64, i64, i64, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64) -> (f64, i1) weak effects(reads, writes)
+        """)
+
+    // A body has the promises: those said, and that of what is only lent. An extent known already is not passed.
+    assert_eq(lowered("emit 1\narray func @g(%n: i64, %x: [i8; %n], %y: inout [i8; %n], %z: inout [i8; %n] noalias, %p: ptr noalias, %q: ptr) order first export {\n    unreachable\n}\n"), raw"""
+        emit 1
+
+        func @g(%n: i64, %x: ptr noalias, %x.s0: i64, %y: ptr, %y.s0: i64, %z: ptr noalias, %z.s0: i64, %p: ptr noalias, %q: ptr) export {
+            %0 = cmp.sge %n, i64 0
+            assume %0
+            unreachable
+        }
+        """)
+
+    val env = read_array(text).unwrap()
+    var kinds: Buf[string] = buf()
+
+    for p in passing(env, env.fs[0])
+        kinds.push(p match
+            PsScalar(k) -> s"${k}"
+            PsBase(k) -> s"base ${k}"
+            PsExtent(k) -> s"extent ${k}"
+            PsStride(k, axis) -> s"stride ${k}.${axis}")
+
+    // `%n`, `%m` and `%j` are the parameters after the five listed.
+    assert_eq(kinds.join(", "), "base 0, extent 5, extent 6, stride 0.0, stride 0.1, stride 0.2, 1, base 2, stride 2.0, stride 2.1, stride 2.2, 3, base 4, extent 7, stride 4.0")
+end plain_the_convention
+
+// The names and the lines of the source are kept, a subscript is held to its axis, and no alignment is assumed.
+@test
+plain_a_get()
+    val text = raw"""
+        emit 1
+
+        array func @f(%a: [f64; %n], %i: i64) -> f64 order first {
+            %x = get %a[%i]  #3:4
+            ret %x  #5:6
+        }
+        """
+
+    assert_eq(lowered(text), raw"""
+        emit 1
+
+        func @f(%a: ptr noalias, %n: i64, %a.s0: i64, %i: i64) -> f64 {
+            %0 = cmp.sge %n, i64 0
+            assume %0
+            %1 = cmp.ult %i, %n  #3:4
+            assume %1  #3:4
+            %2 = mul.wrap %i, %a.s0  #3:4
+            %3 = ptr.add %a, %2  #3:4
+            %x = load f64, %3, align 1  #3:4
+            ret %x  #5:6
+        }
+        """)
+end plain_a_get
+
+// Slots, weights, labels and block names of the program's own are kept.
+@test
+plain_keeps_what_the_ir_has()
+    val text = raw"""
+        emit 1
+
+        array func @f(%c: i1) -> i64 order first {
+            slot $s : 8 align 8
+
+            %p = addr $s
+            store i64 5, %p, align 8
+            br.if %c, ^yes, ^no weights(3, 1)
+        ^yes:
+            %x = load i64, %p, align 8
+            ret %x
+        ^no:
+            loop 'l {
+                break 'l
+            }
+            ret i64 0
+        }
+        """
+
+    assert_eq(lowered(text), text.split("array func").join("func").split(" order first").join(""))
+
+// Every function is lowered beside those that call it, whatever their order, and one with no body is declared.
+@test
+plain_lowers_every_function()
+    val text = "emit 1\n\nfunc @h() {\n    ret\n}\n\narray func @f() order first {\n    call @g()\n    call @h()\n    call @k()\n    ret\n}\n\narray func @g() order first {\n    ret\n}\n\narray decl @k() order first\n"
+
+    assert_eq(lowered(text), "emit 1\n\nfunc @h() {\n    ret\n}\n\nfunc @f() {\n    call @g()\n    call @h()\n    call @k()\n    ret\n}\n\nfunc @g() {\n    ret\n}\n\ndecl @k()\n")
+
+// -- building -------------------------------------------------------------------------------------
+
+// Each operation through the builder, as the text says it.
+@test
+build_every_operation()
+    val m = new_module(64)
+    val env = array_env(m)
+    val f64t = m.float(F64)
+    val num = scalar(f64t)
+    val pair = record([f64t, f64t])
+    val f = array_func(env, "f", LkInternal, true,
+        [ArrayParam("a", array_ty(num, [implied(4, 0)])), ArrayParam("p", array_ty(num, [implied(4, 0)]), PmInOut, true),
+            ArrayParam("c", array_ty(pair, [implied(4, 1), ExNumber(3)])), ArrayParam("q", AtIr(m.ptr()))], ["n", "m"], [f64t])
+    val (a, p, c, q) = (f.param(0), f.param(1), f.param(2), f.param(3))
+    val n = f.param(4)
+    var b = array_builder(env, f)
+    val zero = b.int(64, 0)
+    val one = b.int(64, 1)
+    val x = emit_get(&b, a, [zero], None)
+    val y = emit_get(&b, c, [zero, one], Some(1))
+
+    emit_put(&b, x, p, [one], None)
+
+    val old = emit_read(&b, p)
+    val s = emit_splat(&b, [x, y], [n])
+    val e = emit_elements(&b, 2, [x, y, y, x])
+    val u = emit_unwritten(&b, num, [n])
+    val r = emit_view(&b, a, [n], [Subscript(Some(0), Some(b.int(64, -1)), n)])
+    val t = emit_view(&b, c, [one], [Subscript(Some(0), None, zero), Subscript(None, None, one)])
+    val i = open_map(&b, MkAny, [a, old], true, [num, pair])
+    val back = b.cur
+
+    b.at(b.entry_of(i, 0))
+
+    val (k, v, w) = (f.block_at(b.cur).param(0), f.block_at(b.cur).param(1), f.block_at(b.cur).param(2))
+
+    emit_fail_if(&b, b.cmp(CcEq, k, n), 3, [k])
+    b.yields([v, v, w])
+    b.at(back)
+    emit_write(&b, p, b.result(i, 0))
+
+    val j = open_map_over(&b, MkPar, [n, one], [num])
+
+    b.at(b.entry_of(j, 0))
+    b.yields([x])
+    b.at(back)
+
+    var over: Buf[u32] = buf()
+    var start: Buf[ValueId] = buf()
+
+    start.push(x)
+
+    val g = open_fold(&b, [a], false, num, Folding(over, FoTree(4096), start, start))
+
+    b.at(b.entry_of(g, 0))
+    b.yields([f.block_at(b.cur).param(0)])
+    b.at(b.entry_of(g, 1))
+    b.yields([f.block_at(b.cur).param(1)])
+    b.at(back)
+
+    var second: Buf[u32] = buf()
+
+    second.push(1)
+
+    val h = open_fold_over(&b, [n, one], num, Folding(second, FoAny, start, buf(), true))
+
+    b.at(b.entry_of(h, 0))
+    b.yields([x])
+    b.at(b.entry_of(h, 1))
+    b.yields([f.block_at(b.cur).param(0)])
+    b.at(back)
+
+    val l = emit_place(&b, q, num, [one], [b.int(64, 8)])
+
+    emit_pointer(&b, l)
+    emit_call(&b, ArrayFuncId(0), [a, p, c, q])
+    b.ret([b.result(g, 0)])
+
+    assert_eq(verify_array_text(env), "")
+
+    val text = print_layer[ArrayLevel](env)
+
+    assert_eq(text, raw"""
+        emit 1
+
+        array func @f(%a: [f64; %n], %p: inout [f64; %n] noalias, %c: [{f64, f64}; %m, 3], %q: ptr) -> f64 order first {
+            %0 = get %a[0]
+            %1 = get %c[0, 1].1
+            put %0, %p[1]
+            %2 = read %p
+            %3 = splat {%0, %1}, [%n]
+            %4 = elements {%0, %1}, {%1, %0}
+            %5 = unwritten [f64; %n]
+            %6 = view %a (%i: %n) = [-1 * %i + %n]
+            %7 = view %c (%i: 1) = [%i, 1]
+            %8, %9 = map at (%10) (%11 = %a, %12 = %2) -> (f64, {f64, f64}) {
+                %13 = cmp.eq %10, %n
+                fail.if %13, 3 (%10)
+                yield %11, %11, %12
+            }
+            write %p, %8
+            %14 = map par at (%15: %n, %16: 1) -> f64 {
+                yield %0
+            }
+            %17 = fold (%18 = %a) -> f64 over(all) order(tree 4096 %0) init %0 {
+                yield %18
+            } with (%19, %20) {
+                yield %20
+            }
+            %21 = fold par at (%22: %n, %23: 1) -> f64 over(1) order(any) init %0 {
+                yield %0
+            } with (%24, %25) {
+                yield %24
+            }
+            %26 = place %q, [f64; 1], strides [8]
+            %27 = pointer %26
+            %28 = call @f(%a, %p, %c, %q)
+            ret %17
+        }
+        """)
+    assert_eq(reprint(text), text)
+    // What was made and not used is still made.
+    assert(s != e && u != r && t != l)
+end build_every_operation

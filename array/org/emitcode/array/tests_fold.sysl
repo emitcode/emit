@@ -1,0 +1,251 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// Folds: every order, over any axes. Two ways of combining tell the orders apart: `10 * %s + %t` writes the
+// contributions down as digits in the order they come, and floating sums lose a 1 or not by what it is added to.
+
+// `%r` as the fold `head` of `%a`, whose contributions are its elements; `combine` is the second region's body.
+private folded(head: string, combine: string) -> string =
+    s"    %r = fold (%x = %a) -> i64 ${head} {\n        yield %x\n    } with (%s, %t) {\n${combine}    }\n"
+
+private val DIGITS = "        %u = mul.wrap %s, i64 10\n        %w = add.wrap %u, %t\n        yield %w\n"
+private val PAIRS = "        %u = mul.wrap %s, i64 100\n        %w = add.wrap %u, %t\n        yield %w\n"
+
+private digits(xs: []const i64, order: string) -> string =
+    longs(s"(%a: [i64; %n]) -> i64 order first {\n${folded(s"over(all) order(${order}) init i64 9", DIGITS)}    ret %r\n}", [i64s(xs), long(i64(xs.len)), long(8)])
+
+@test
+fold_in_element_order_from_init()
+    assert_eq(digits([1, 2, 3], "seq"), "ret i64 9123 | 1 2 3")
+    assert_eq(digits([1], "seq"), "ret i64 91 | 1")
+    // Any order is lowered as that one.
+    assert_eq(digits([1, 2, 3], "any"), "ret i64 9123 | 1 2 3")
+
+// A fold of nothing is `init`, whatever its order, and its identity is not seen.
+@test
+fold_of_nothing_is_init()
+    for order in ["seq", "any", "tree 2 i64 5", "tree 1 i64 5"]
+        assert_eq(digits([], order), "ret i64 9 | ")
+
+// What a tree does, written down: blocks of 2 from an identity, then neighbours in rounds, then `init` once, each step
+// `10 * left + right`.
+@test
+fold_tree_combines_blocks_and_then_neighbours()
+    // One block, 0 and 1: 1. Then 9 * 10 + 1.
+    assert_eq(digits([1], "tree 2 i64 0"), "ret i64 91 | 1")
+    assert_eq(digits([1, 2], "tree 2 i64 0"), "ret i64 102 | 1 2")
+    // 12 and 3: 123, and 90.
+    assert_eq(digits([1, 2, 3], "tree 2 i64 0"), "ret i64 213 | 1 2 3")
+    // 12, 34 and 5: 154, and 5 carried up: 1545, and 90.
+    assert_eq(digits([1, 2, 3, 4, 5], "tree 2 i64 0"), "ret i64 1635 | 1 2 3 4 5")
+    // 12, 34, 56 and 78: 154 and 638: 2178, and 90.
+    assert_eq(digits([1, 2, 3, 4, 5, 6, 7, 8], "tree 2 i64 0"), "ret i64 2268 | 1 2 3 4 5 6 7 8")
+    // Blocks of one: 12, 34, 56 and 7: 154 and 567: 2107, and 90.
+    assert_eq(digits([1, 2, 3, 4, 5, 6, 7], "tree 1 i64 0"), "ret i64 2197 | 1 2 3 4 5 6 7")
+    // The identity begins each block, and nothing else: 312 and 334: 3454, and 90.
+    assert_eq(digits([1, 2, 3, 4], "tree 2 i64 3"), "ret i64 3544 | 1 2 3 4")
+    // A block longer than there is.
+    assert_eq(digits([1, 2, 3], "tree 9223372036854775807 i64 0"), "ret i64 213 | 1 2 3")
+end fold_tree_combines_blocks_and_then_neighbours
+
+// The sum of products of `docs/array.md § 2`, of `n` elements whose first and last are not like the rest.
+private sum_of(order: string, n: usize, first: f64, last: f64) -> string
+    val text = s"(%x: [f64; %n], %y: [f64; %n]) -> f64 order first {\n    %s = fold (%xe = %x, %ye = %y) -> f64 over(all) order(${order}) init f64 0 {\n        %p = fmul %xe, %ye\n        yield %p\n    } with (%a, %b) {\n        %c = fadd %a, %b\n        yield %c\n    }\n    ret %s\n}"
+    var xs: Buf[f64] = buf()
+    var ys: Buf[f64] = buf()
+
+    for k in 0..<n
+        xs.push(if k == 0 then first else if k == n - 1 then last else 1.0)
+        ys.push(1.0)
+
+    var o = default_options()
+
+    o.max_steps = 100000000
+    interpret(read_array(s"emit 1\narray func @f${text}\n").unwrap(), "f", args([f64s(xs.view()), long(i64(n)), long(8), f64s(ys.view()), long(8)]), o).text()
+end sum_of
+
+// 2^53, the first number that a 1 added to is lost.
+private val BIG = 9007199254740992.0
+
+@test
+fold_tree_of_4096()
+    val tree = (n: usize) -> sum_of("tree 4096 f64 0", n, BIG, 1.0)
+
+    assert_eq(tree(0), "ret f64 0")
+    assert_eq(tree(1), "ret f64 9007199254740992")
+    // One block, in order: every 1 is lost.
+    assert_eq(tree(4095), "ret f64 9007199254740992")
+    assert_eq(tree(4096), "ret f64 9007199254740992")
+    // The second block is a 1, and is lost too.
+    assert_eq(tree(4097), "ret f64 9007199254740992")
+    // A second block of 2, and a whole one of 4096: neither is lost, since its ones met each other first.
+    assert_eq(tree(4098), "ret f64 9007199254740994")
+    assert_eq(tree(8192), "ret f64 9007199254745088")
+    // Three blocks: 2^53 + 4096, and then the third's 2.
+    assert_eq(tree(8194), "ret f64 9007199254745090")
+    // The same elements in order lose every 1.
+    assert_eq(sum_of("seq", 8194, BIG, 1.0), "ret f64 9007199254740992")
+end fold_tree_of_4096
+
+// An odd block goes up as it is and is combined on the right: (2^53 + 1) - 2^53 is 0, and 2^53 + (1 - 2^53) would be 1.
+@test
+fold_tree_carries_an_odd_block_up()
+    assert_eq(sum_of("tree 1 f64 0", 3, BIG, -BIG), "ret f64 0")
+    // ((2^53 + 1) + (1 + 1)) - 2^53.
+    assert_eq(sum_of("tree 1 f64 0", 5, BIG, -BIG), "ret f64 2")
+    assert_eq(sum_of("seq", 5, BIG, -BIG), "ret f64 0")
+
+// -- over some axes -------------------------------------------------------------------------------
+
+// `%a[i, j, k]` of 2 by 3 by 2 is `1 + i + 2 * j + 6 * k`, so 1 to 12 with the first axis fastest. The result of `shape`
+// is shown the same way, whatever the element order, and each step is `100 * left + right`.
+private cube(order: string, over: string, how: string, shape: []const i64) -> string
+    var zeros: Buf[i64] = buf()
+    var strides: Buf[i64] = buf()
+    var n: i64 = 1
+
+    for e in shape
+        strides.push(n * 8)
+        n *= e
+
+    for _ in 0..<n
+        zeros.push(0)
+
+    var all: Args = args([i64s([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), long(8), long(16), long(48), i64s(zeros.view())])
+
+    for s in strides
+        all.push(long(s))
+
+    val r = longs(s"(%a: [i64; 2, 3, 2], %o: out [i64; ${shape.join(", ")}]) order ${order} {\n${folded(s"over(${over}) order(${how}) init i64 0", PAIRS)}    write %o, %r\n    ret\n}", all.view())
+
+    r.split(" | ")[2]
+end cube
+
+@test
+fold_over_some_axes()
+    for order in ["first", "last"]
+        assert_eq(cube(order, "0", "seq", [3, 2]), "102 304 506 708 910 1112")
+        assert_eq(cube(order, "1", "seq", [2, 2]), "10305 20406 70911 81012")
+        assert_eq(cube(order, "2", "seq", [2, 3]), "107 208 309 410 511 612")
+
+    // Two axes at once are folded in element order.
+    assert_eq(cube("first", "0, 2", "seq", [3]), "1020708 3040910 5061112")
+    assert_eq(cube("last", "0, 2", "seq", [3]), "1070208 3090410 5110612")
+    assert_eq(cube("first", "1, 2", "seq", [2]), "10305070911 20406081012")
+    assert_eq(cube("last", "1, 2", "seq", [2]), "10703090511 20804100612")
+    // A tree for each element of the result: blocks of 2, 102 and 708 for the first, make 100 * 102 + 708.
+    assert_eq(cube("first", "0, 2", "tree 2 i64 0", [3]), "10908 31310 51712")
+end fold_over_some_axes
+
+@test
+fold_over_all_axes_in_element_order()
+    val text = (order: string) -> s"() -> i64 order ${order} {\n    %r = fold at (%i: 2, %j: 3) -> i64 over(all) order(seq) init i64 0 {\n        %x = mul.wrap %i, i64 3\n        %y = add.wrap %x, %j\n        %z = add.wrap %y, i64 1\n        yield %z\n    } with (%s, %t) {\n${DIGITS}    }\n    ret %r\n}"
+
+    // The element at `[i, j]` is `3 * i + j + 1`.
+    assert_eq(longs(text("first"), []), "ret i64 142536")
+    assert_eq(longs(text("last"), []), "ret i64 123456")
+
+// No element of the result, and no contribution to one: the first folds nothing, and each of the second is `init`.
+@test
+fold_with_an_axis_of_nothing()
+    val text = (shape: string, order: string) -> s"(%o: out [i64; 3], %m: i64) -> i64 order first {\n    %a = splat i64 1, [${shape}]\n${folded(s"over(1) order(${order}) init i64 9", DIGITS)}    %q = fold (%e = %r) -> i64 over(all) order(seq) init i64 0 {\n        yield %e\n    } with (%b, %c) {\n        %d = mul.wrap %b, i64 10\n        %f = add.wrap %d, %c\n        yield %f\n    }\n    ret %q\n}"
+
+    for order in ["seq", "any", "tree 2 i64 5"]
+        assert_eq(longs(text("0, 3", order), [i64s([0, 0, 0]), long(8), long(0)]), "ret i64 0 | _ _ _")
+        assert_eq(longs(text("3, 0", order), [i64s([0, 0, 0]), long(8), long(0)]), "ret i64 999 | _ _ _")
+        // An empty axis makes nothing of the rest, however long: the count of elements is not worked out from it.
+        assert_eq(longs(text("0, %m", order), [i64s([0, 0, 0]), long(8), long(9223372036854775807)]), "ret i64 0 | _ _ _")
+end fold_with_an_axis_of_nothing
+
+// -- what is folded -------------------------------------------------------------------------------
+
+// The least element and where the first such is: a record of two parts, and an index in the body.
+@test
+fold_of_records()
+    val text = raw"""
+        (%a: [i64; %n]) -> (i64, i64) order first {
+            %v, %at = fold at (%i) (%x = %a) -> {i64, i64} over(all) order(ORDER) init {i64 1000, i64 -1} {
+                yield %x, %i
+            } with ({%bv, %bi}, {%tv, %ti}) {
+                %less = cmp.slt %tv, %bv
+                %rv = select %less, %tv, %bv
+                %ri = select %less, %ti, %bi
+                yield %rv, %ri
+            }
+            ret %v, %at
+        }
+        """
+
+    for order in ["seq", "any", "tree 2 {i64 1000, i64 -1}"]
+        val f = text.split("ORDER").join(order)
+
+        assert_eq(longs(f, [i64s([5, 3, 8, 3, 4]), long(5), long(8)]), "ret i64 3, i64 1 | 5 3 8 3 4")
+        assert_eq(longs(f, [i64s([]), long(0), long(8)]), "ret i64 1000, i64 -1 | ")
+end fold_of_records
+
+// A product of complex numbers along one axis, into an array of them.
+@test
+fold_of_complex_numbers()
+    val text = raw"""
+        (%a: [{f64, f64}; 2, 2], %o: out [{f64, f64}; 2]) order first {
+            %r = fold ({%re, %im} = %a) -> {f64, f64} over(1) order(seq) init {f64 1, f64 0} {
+                yield %re, %im
+            } with ({%a0, %a1}, {%b0, %b1}) {
+                %p = fmul %a0, %b0
+                %q = fmul %a1, %b1
+                %x = fsub %p, %q
+                %s = fmul %a0, %b1
+                %t = fmul %a1, %b0
+                %y = fadd %s, %t
+                yield %x, %y
+            }
+            write %o, %r
+            ret
+        }
+        """
+
+    // (1 + 2i)(3 + 4i) is -5 + 10i, and i times i is -1.
+    assert_eq(reals(text, [f64s([1.0, 2.0, 0.0, 1.0, 3.0, 4.0, 0.0, 1.0]), long(16), long(32), f64s([0.0, 0.0, 0.0, 0.0]), long(16)]), "ret | 1 2 0 1 3 4 0 1 | -5 10 -1 0")
+
+// Over extents of its own, with no array.
+@test
+fold_of_indices()
+    val text = "(%n: i64) -> i64 order first {\n    %r = fold at (%i: %n) -> i64 over(all) order(seq) init i64 0 {\n        %q = mul.wrap %i, %i\n        yield %q\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}"
+
+    assert_eq(longs(text, [long(5)]), "ret i64 30")
+    assert_eq(longs(text, [long(0)]), "ret i64 0")
+
+// A fold in a loop makes its buffers again each trip, and gives them all back.
+@test
+fold_in_a_loop()
+    val text = raw"""
+        (%times: i64) -> i64 order first {
+            %r = loop 'top (%k = i64 0, %sum = i64 0) -> i64 {
+                %done = cmp.eq %k, %times
+                if %done {
+                    break 'top %sum
+                }
+                %j = add.wrap %k, i64 1
+                %f = fold at (%i: %j, %h: 2) -> i64 over(1) order(tree 1 i64 0) init i64 0 {
+                    %p = add.wrap %i, %h
+                    yield %p
+                } with (%s, %t) {
+                    %u = add.wrap %s, %t
+                    yield %u
+                }
+                %g = get %f[%k]
+                %next = add.wrap %sum, %g
+                continue 'top %j, %next
+            }
+            ret %r
+        }
+        """
+
+    // Each trip adds `k + (k + 1)`: 1, 3, 5, 7.
+    assert_eq(longs(text, [long(4)]), "ret i64 16")
+end fold_in_a_loop

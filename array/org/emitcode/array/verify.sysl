@@ -11,7 +11,14 @@ type ArrayChecker = Checker[ArrayLevel]
 verify_array(env: &ArrayEnv) -> Buf[VerifyError]
     val out = verify_module(env.m)
 
-    for f in env.fs
+    // An extent and a stride are `i64`s, and a stride is added to a pointer.
+    if env.m.ptr_bits != 64
+        out.push(VerifyError("", None, "", Loc(0, 0, 0), s"the array layer has pointers of 64 bits, and the module's are of ${env.m.ptr_bits}"))
+
+    for k in 0..<env.fs.len()
+        val f = env.fs[k]
+
+        check_name(env, k, out)
         check_head(env, f, out)
 
         if f.is_defined()
@@ -33,6 +40,24 @@ verify_array_text(env: &ArrayEnv) -> string
     lines.join("\n")
 
 // -- heads and types ------------------------------------------------------------------------------
+
+// Function `k` shares its name with no function before it and with nothing of the module beside: its lowering is there
+// too.
+private check_name(env: &ArrayEnv, k: usize, out: Buf[VerifyError])
+    val name = env.fs[k].name
+    var other = false
+
+    for q in 0..<k
+        if env.fs[q].name == name then other = true
+
+    for g in env.m.funcs
+        if g.name == name then other = true
+
+    for g in env.m.globals
+        if g.name == name then other = true
+
+    if other then out.push(VerifyError(name, None, "", Loc(0, 0, 0), "has the name of something else in the program"))
+end check_name
 
 // What is wrong with an element of parts `e`, or "".
 private bad_elem(m: &Module, e: Elem) -> string
@@ -64,6 +89,13 @@ private check_head(env: &ArrayEnv, f: &ArrayFunc, out: Buf[VerifyError])
         if k >= h.listed
             if t != AtIr(env.m.int(64)) then fail(s"${value_name(f, v)} is not listed, so it is an extent, and a `${ArrayLevel.ty_in(env, f, t)}` is none")
 
+            var named = false
+
+            for q in 0..<h.listed
+                if extents_of(f.type_of(entry.param(q))).contains(ExValue(v)) then named = true
+
+            if !named then fail(s"${value_name(f, v)} is not listed, and no parameter is that long")
+
             continue
 
         val mode = h.modes[usize(k)]
@@ -81,7 +113,12 @@ private check_head(env: &ArrayEnv, f: &ArrayFunc, out: Buf[VerifyError])
     for v in 0..<f.values.len()
         val t = f.values[v].ty
 
-        if t is AtIr(_) then continue
+        // What an operation of the layer's gives is its own rule to check.
+        val own = f.values[v].def match
+            DResult(i, _) -> !(f.inst_at(i).op is AoIr(_))
+            _ -> false
+
+        if own || t is AtIr(_) then continue
 
         val why = if extents_of(t).is_empty() then "has no extents" else bad_elem(env.m, elem_of(t))
 
@@ -272,7 +309,12 @@ private operands(c: *ArrayChecker, i: InstId, op: ArrayOp) -> bool
             if type_at(c, i, 0) != bit then return no(c, i, s"operand 0 is ${c.ty(type_at(c, i, 0))}, not ${c.ty(bit)}")
 
             for k in 1..<a.len
-                if !(type_at(c, i, k) is AtIr(_)) then return no(c, i, s"reports ${value_name(c.f, a[k])}, and a failure reports scalars")
+                type_at(c, i, k) match
+                    AtIr(t) ->
+                        val why = memory_form(c.env.m, t)
+
+                        if why != "" then return no(c, i, why)
+                    _ -> return no(c, i, s"reports ${value_name(c.f, a[k])}, and a failure reports scalars")
 
             true
         AoCall(g) -> call(c, i, c.env.func_at(g))

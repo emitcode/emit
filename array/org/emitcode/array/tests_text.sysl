@@ -16,7 +16,7 @@ text_heads()
     same("emit 1\n\narray decl @f(%a: [f64; %n], %n: i64) order last\n")
     same("emit 1\n\narray decl @f(%a: [f64; %n, %m, %n], %b: inout [{f64, f64}; %m, 3], %c: out [i8; 0, -1, poison]) -> f64 order last\n")
     same("emit 1\n\narray decl @f(%a: inout [f64; %n] noalias, %b: out [f64; %n] noalias, %p: ptr noalias) -> (f64, i64) order first\n")
-    same("emit 1\n\narray func @f(%a: [ptr; %n]) order first reads {\n    ret\n}\n")
+    same("emit 1\n\narray func @f(%a: [ptr; %n]) order first effects(reads) {\n    ret\n}\n")
     same("emit 1\n\narray func @f(%a: [ptr; %n]) order first weak {\n    ret\n}\n")
 end text_heads
 
@@ -225,7 +225,7 @@ text_refuses_the_simple_operations()
     assert_eq(body_refusal("    fail.if i1 1, -1\n"), "a failure's code must be a whole number that fits 64 bits | -1")
     assert_eq(body_refusal("    fail.if i1 1, 4294967296\n"), "a failure's code must fit 32 bits | 4294967296")
     assert_eq(body_refusal("    fail.if i1 1, 1 (%x\n"), "`)` expected, found `ret` | ret")
-    assert_eq(body_refusal("    %r = pointer\n"), "an operand expected, found `ret` | ret")
+    assert_eq(body_refusal("    %r = pointer\n"), "a type expected, found `ret` | ret")
 end text_refuses_the_simple_operations
 
 @test
@@ -283,7 +283,7 @@ text_refuses_a_fold()
     assert_eq(fold("f64 over(1) order(tree 8) init %x"), "a type expected, found `)` | )")
     assert_eq(fold("f64 over(1) order(tree 8 {%x, %x}) init %x"), "the identity has 2 parts, and `f64` has 1 | {")
     assert_eq(fold("{f64, f64} over(1) order(tree 8 {%x, %x}) init %x"), "`init` has 1 part, and `{f64, f64}` has 2 | %x")
-    assert_eq(fold("f64 over(1) order(seq) {"), "`init` expected, found `{` | {")
+    assert_eq(fold("f64 over(1) order(seq) %x"), "`init` expected, found `%x` | %x")
     assert_eq(fold("f64 over(1) order(seq) init %x {\n        yield %s\n    }"), "`with` expected, found `ret` | ret")
-    assert_eq(fold("f64 over(1) order(seq) init %x {\n        yield %s\n    } with (%u) {"), "`,` expected, found `)` | )")
+    assert_eq(fold("f64 over(1) order(seq) init %x {\n        yield %s\n    } with (%u)"),"`,` expected, found `)` | )")
 end text_refuses_a_fold
