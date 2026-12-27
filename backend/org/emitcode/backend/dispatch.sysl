@@ -74,7 +74,7 @@ private add_uses[L: Level](f: &Func[L], i: InstId, users: Buf[Buf[InstId]])
 private arrives[T: Stages](f: &Func[T::L], i: InstId) -> bool
     val n = f.inst_at(i)
 
-    n.nresults == 1 && n.args_len == 0 && n.succ_len == 0 && !T.is_call(n.op) && fixed_result[T](n.op)
+    n.nresults == 1 && n.args_len == 0 && !T.is_call(n.op) && fixed_result[T](n.op)
 
 // Whether operation `i` of the dispatch may be computed later as well: it makes one value, from its operands
 // alone, that something reads.

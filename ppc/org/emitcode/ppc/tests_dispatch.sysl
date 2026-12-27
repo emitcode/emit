@@ -2,7 +2,7 @@ module org.emitcode.ppc
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{Module, new_module, new_func, SigId, LkInternal, NOWHERE, BlockId, ValueId}
+import org.emitcode.ir.{SymFunc, FuncId, Module, new_module, new_func, SigId, LkInternal, NOWHERE, BlockId, ValueId}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, desc_func_text, imm_text, sink_dispatch}
@@ -94,3 +94,23 @@ ppc_dispatch_there_is_none_as_ppc_is_described()
 
     sink_dispatch[PpcT](f)
     assert_eq(text_of(f), before)
+
+// A call that takes nothing and answers in a register is no arrival: it may change the floating-point environment, and holds
+// every value where it is.
+@test
+ppc_dispatch_a_call_of_no_arguments_holds_a_dispatch()
+    for called in [false, true]
+        val f = dispatch((f, x, y) ->
+            val s = put(f, f.entry(), PAluR(AAdd, VD), [x, y], KG)
+            var r3: Buf[PReg] = buf()
+
+            r3.push(3)
+
+            if called then put(f, f.entry(), PCallV(SymFunc(FuncId(0)), buf(), r3, 0), [], KG)
+
+            s)
+        val before = f.block_at(f.entry()).insts.len()
+
+        sink_dispatch[PpcGoes](f)
+        assert_eq(before - f.block_at(f.entry()).insts.len(), if called then 0 else 1)
+        assert_eq(f.block_at(BlockId(1)).insts.len(), if called then 1 else 2)
