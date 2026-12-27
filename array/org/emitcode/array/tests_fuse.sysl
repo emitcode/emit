@@ -1,0 +1,576 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.text.replace_all
+import org.emitcode.ir.*
+
+// `fuse`: whole examples, and each condition of `docs/array.md § 4` where it holds and where it does not. `passed` runs
+// every function before and after.
+
+private val HEAD = "(%a: [f64; %n], %b: [f64; %n], %c: [f64; %m], %p: inout [f64; %n], %q: inout [f64; %n], %x: f64, %k: i64) order first {\n"
+
+// What becomes of a function with these lines.
+private lines(body: string) -> string
+    val out = fuse_text(s"${HEAD}${body}}")
+
+    if out.starts_with(HEAD) then out[HEAD.len..<out.len - 2] else out
+
+private kept(body: string)
+    assert_eq(lines(body), body)
+
+private val DOUBLED = raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fmul %e, f64 2
+                yield %t
+            }
+        """
+
+// -- whole examples -------------------------------------------------------------------------------
+
+// Six maps and five arrays between them come to one map.
+@test
+fuse_point_distance()
+    assert_eq(fuse_text(raw"""
+        (%x1: [f64; %n], %x2: [f64; %n], %y1: [f64; %n], %y2: [f64; %n], %o: out [f64; %n]) order first {
+            %dxs = map (%a = %x1, %b = %x2) -> f64 {
+                %dx = fsub %b, %a
+                yield %dx
+            }
+            %xxs = map (%c = %dxs) -> f64 {
+                %xx = fmul %c, %c
+                yield %xx
+            }
+            %dys = map (%d = %y1, %e = %y2) -> f64 {
+                %dy = fsub %e, %d
+                yield %dy
+            }
+            %yys = map (%f = %dys) -> f64 {
+                %yy = fmul %f, %f
+                yield %yy
+            }
+            %ss = map (%g = %xxs, %h = %yys) -> f64 {
+                %s = fadd %g, %h
+                yield %s
+            }
+            %rs = map (%i = %ss) -> f64 {
+                %r = fsqrt %i
+                yield %r
+            }
+            write %o, %rs
+            ret
+        }
+        """), raw"""
+        (%x1: [f64; %n], %x2: [f64; %n], %y1: [f64; %n], %y2: [f64; %n], %o: out [f64; %n]) order first {
+            %rs = map (%a = %x1, %b = %x2, %d = %y1, %e = %y2) -> f64 {
+                %dx = fsub %b, %a
+                %xx = fmul %dx, %dx
+                %dy = fsub %e, %d
+                %yy = fmul %dy, %dy
+                %s = fadd %xx, %yy
+                %r = fsqrt %s
+                yield %r
+            }
+            write %o, %rs
+            ret
+        }
+        """)
+end fuse_point_distance
+
+@test
+fuse_axpy()
+    assert_eq(fuse_text(raw"""
+        (%a: f64, %x: [f64; %n], %y: inout [f64; %n] noalias) order first {
+            %ps = map (%xe = %x) -> f64 {
+                %p = fmul %a, %xe
+                yield %p
+            }
+            %old = read %y
+            %new = map (%pe = %ps, %ye = %old) -> f64 {
+                %s = fadd %pe, %ye
+                yield %s
+            }
+            write %y, %new
+            ret
+        }
+        """), raw"""
+        (%a: f64, %x: [f64; %n], %y: inout [f64; %n] noalias) order first {
+            %old = read %y
+            %new = map (%xe = %x, %ye = %old) -> f64 {
+                %p = fmul %a, %xe
+                %s = fadd %p, %ye
+                yield %s
+            }
+            write %y, %new
+            ret
+        }
+        """)
+
+@test
+fuse_dot()
+    assert_eq(fuse_text(raw"""
+        (%x: [f64; %n], %y: [f64; %n]) -> f64 order first {
+            %ps = map (%a = %x, %b = %y) -> f64 {
+                %p = fmul %a, %b
+                yield %p
+            }
+            %s = fold (%c = %ps) -> f64 over(all) order(seq) init f64 0 {
+                yield %c
+            } with (%acc, %t) {
+                %r = fadd %acc, %t
+                yield %r
+            }
+            ret %s
+        }
+        """), raw"""
+        (%x: [f64; %n], %y: [f64; %n]) -> f64 order first {
+            %s = fold (%a = %x, %b = %y) -> f64 over(all) order(seq) init f64 0 {
+                %p = fmul %a, %b
+                yield %p
+            } with (%acc, %t) {
+                %r = fadd %acc, %t
+                yield %r
+            }
+            ret %s
+        }
+        """)
+
+// `a * 3 + b * 5`, each step checked for overflow: the points keep their order.
+@test
+fuse_three_failure_points()
+    assert_eq(fuse_text(raw"""
+        (%x: [i32; %n], %y: [i32; %n], %o: out [i32; %n]) order first {
+            %ts = map (%a = %x) -> i32 {
+                %t, %f1 = mul.flag.s %a, i32 3
+                fail.if %f1, 1 (%a)
+                yield %t
+            }
+            %us = map (%b = %y) -> i32 {
+                %u, %f2 = mul.flag.s %b, i32 5
+                fail.if %f2, 2 (%b)
+                yield %u
+            }
+            %rs = map (%c = %ts, %d = %us) -> i32 {
+                %r, %f3 = add.flag.s %c, %d
+                fail.if %f3, 3 (%c, %d)
+                yield %r
+            }
+            write %o, %rs
+            ret
+        }
+        """), raw"""
+        (%x: [i32; %n], %y: [i32; %n], %o: out [i32; %n]) order first {
+            %rs = map (%a = %x, %b = %y) -> i32 {
+                %t, %f1 = mul.flag.s %a, i32 3
+                fail.if %f1, 1 (%a)
+                %u, %f2 = mul.flag.s %b, i32 5
+                fail.if %f2, 2 (%b)
+                %r, %f3 = add.flag.s %t, %u
+                fail.if %f3, 3 (%t, %u)
+                yield %r
+            }
+            write %o, %rs
+            ret
+        }
+        """)
+end fuse_three_failure_points
+
+// -- how the consumer reads ------------------------------------------------------------------------
+
+private val SUM = raw"""
+            %w = map (%g = %V) -> f64 {
+                %u = fadd %g, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """
+
+private summed(v: string) -> string = replace_all(SUM, "%V", v)
+
+@test
+fuse_through_a_reversal()
+    assert_eq(lines(DOUBLED + raw"""
+            %l = sub.wrap %n, i64 1
+            %r = view %v (%i: %n) = [-1 * %i + %l]
+        """ + summed("%r")), raw"""
+            %l = sub.wrap %n, i64 1
+            %0 = view %a (%i: %n) = [-1 * %i + %l]
+            %w = map (%e = %0) -> f64 {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// Every other element, of a map that cannot fail.
+@test
+fuse_through_a_part()
+    assert_eq(lines(raw"""
+            %v = map (%e = %c) -> f64 {
+                %t = fmul %e, f64 2
+                yield %t
+            }
+            %r = view %v (%i: %n) = [2 * %i]
+        """ + summed("%r")), raw"""
+            %0 = view %c (%i: %n) = [2 * %i]
+            %w = map (%e = %0) -> f64 {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// The failure of an element nobody reads would be lost.
+@test
+fuse_keeps_a_failing_map_read_in_part()
+    kept(raw"""
+            %v = map (%e = %c) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 1
+                yield %e
+            }
+            %r = view %v (%i: %n) = [2 * %i]
+        """ + summed("%r"))
+
+private val FAILS = raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 1 (%e)
+                yield %e
+            }
+            %l = sub.wrap %n, i64 1
+            %r = view %v (%i: %n) = [-1 * %i + %l]
+        """
+
+// Backwards another element would fail first, and tell so by its operand.
+@test
+fuse_keeps_a_failing_map_read_backwards()
+    kept(FAILS + summed("%r"))
+
+// Where the operands are one for all elements nobody can tell.
+@test
+fuse_a_failing_map_read_backwards()
+    assert_eq(lines(replace_all(FAILS, "1 (%e)", "1 (%x)") + summed("%r")), raw"""
+            %l = sub.wrap %n, i64 1
+            %0 = view %a (%i: %n) = [-1 * %i + %l]
+            %w = map (%e = %0) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 1 (%x)
+                %u = fadd %e, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// One element read for all is worked out once for each unless that is cheaper than a load.
+@test
+fuse_keeps_a_broadcast()
+    kept(DOUBLED + raw"""
+            %r = view %v (%i: %n) = [0]
+        """ + summed("%r"))
+
+@test
+fuse_a_cheap_broadcast()
+    assert_eq(lines(raw"""
+            %v = map at (%j: %n) -> i64 {
+                %t = add.wrap %j, %k
+                yield %t
+            }
+            %r = view %v (%i: %n) = [0]
+            %w = map (%g = %r) -> f64 {
+                %u = itof.s f64, %g
+                yield %u
+            }
+            write %p, %w
+            ret
+        """), raw"""
+            %w = map at (%0: %n) -> f64 {
+                %t = add.wrap i64 0, %k
+                %u = itof.s f64, %t
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// -- what is between --------------------------------------------------------------------------------
+
+// The map would see what is written.
+@test
+fuse_keeps_a_get_of_a_place_before_a_write()
+    kept(raw"""
+            %v = map at (%i: %n) -> f64 {
+                %e = get %q[%i]
+                %t = fmul %e, f64 2
+                yield %t
+            }
+            write %q, %b
+        """ + summed("%v"))
+
+// What was read of the place is a value, which a write does not change.
+@test
+fuse_past_a_write_what_was_read_before_it()
+    assert_eq(lines(raw"""
+            %o = read %q
+            %v = map (%e = %o) -> f64 {
+                %t = fmul %e, f64 2
+                yield %t
+            }
+            write %q, %b
+        """ + summed("%v")), raw"""
+            %o = read %q
+            write %q, %b
+            %w = map (%e = %o) -> f64 {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+private val STRICT = raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 1 (%e)
+                yield %e
+            }
+        """
+
+// The write would happen though the map before it had failed.
+@test
+fuse_keeps_a_failure_before_a_write()
+    kept(STRICT + raw"""
+            write %q, %b
+        """ + summed("%v"))
+
+// Where the check fails, the map's failures are looked for first.
+@test
+fuse_past_a_check()
+    assert_eq(lines(STRICT + raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+        """ + summed("%v")), raw"""
+            %d = cmp.ne %n, %m
+            if %d weights(1, 2000) {
+                %v = map (%e = %a) -> f64 {
+                    %t = fcmp.olt %e, f64 0
+                    fail.if %t, 1 (%e)
+                    yield %e
+                }
+                yield
+            }
+            fail.if %d, 7 (%n, %m)
+            %w = map (%e.1 = %a) -> f64 {
+                %t.1 = fcmp.olt %e.1, f64 0
+                fail.if %t.1, 1 (%e.1)
+                %u = fadd %e.1, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// One that cannot fail passes the check as it is.
+@test
+fuse_a_map_that_cannot_fail_past_a_check()
+    assert_eq(lines(DOUBLED + raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+        """ + summed("%v")), raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+            %w = map (%e = %a) -> f64 {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// The consumer's access might be undefined for an element, and must not be where the producer fails.
+@test
+fuse_keeps_a_failure_before_what_may_be_undefined()
+    kept(STRICT + raw"""
+            %w = map (%g = %v) -> f64 {
+                %h = get %c[%k]
+                %u = fadd %g, %h
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// -- other readers ------------------------------------------------------------------------------------
+
+@test
+fuse_gives_an_array_others_read()
+    assert_eq(lines(DOUBLED + summed("%v")[0..<summed("%v").len - 8] + raw"""
+            write %q, %v
+            ret
+        """), raw"""
+            %w, %v = map (%e = %a) -> (f64, f64) {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u, %t
+            }
+            write %p, %w
+            write %q, %v
+            ret
+        """)
+
+// Its other reader is before the consumer.
+@test
+fuse_keeps_an_array_read_before()
+    kept(DOUBLED + raw"""
+            write %q, %v
+        """ + summed("%v"))
+
+// Two maps that read one array, neither the other's.
+@test
+fuse_siblings()
+    assert_eq(lines(DOUBLED + raw"""
+            %w = map (%g = %a, %h = %b) -> f64 {
+                %u = fadd %g, %h
+                yield %u
+            }
+            write %p, %v
+            write %q, %w
+            ret
+        """), raw"""
+            %w, %v = map (%e = %a, %h = %b) -> (f64, f64) {
+                %t = fmul %e, f64 2
+                %u = fadd %e, %h
+                yield %u, %t
+            }
+            write %p, %v
+            write %q, %w
+            ret
+        """)
+
+// They share nothing.
+@test
+fuse_keeps_strangers()
+    kept(DOUBLED + raw"""
+            %w = map (%h = %b) -> f64 {
+                %u = fadd %h, %x
+                yield %u
+            }
+            write %p, %v
+            write %q, %w
+            ret
+        """)
+
+// -- kinds and folds -----------------------------------------------------------------------------------
+
+@test
+fuse_keeps_kinds_apart()
+    kept(replace_all(DOUBLED, "map", "map par") + summed("%v"))
+    kept(DOUBLED + replace_all(summed("%v"), "map", "map par"))
+    kept(STRICT + replace_all(summed("%v"), "map", "map inorder"))
+    kept(replace_all(DOUBLED, "map", "map inorder") + summed("%v"))
+
+@test
+fuse_into_a_map_in_order()
+    assert_eq(lines(DOUBLED + replace_all(summed("%v"), "map", "map inorder")), raw"""
+            %w = map inorder (%e = %a) -> f64 {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// A fold's result is read by a map, which it is not fused into.
+@test
+fuse_keeps_a_fold_before_a_map()
+    kept(raw"""
+            %s = fold (%e = %a) -> f64 over(all) order(seq) init f64 0 {
+                yield %e
+            } with (%acc, %t) {
+                %r = fadd %acc, %t
+                yield %r
+            }
+            %w = map (%g = %b) -> f64 {
+                %u = fadd %g, %s
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// -- `get` ----------------------------------------------------------------------------------------------
+
+@test
+fuse_a_get_a_view_could_state()
+    assert_eq(lines(DOUBLED + raw"""
+            %l = sub.wrap %n, i64 1
+            %w = map at (%i: %n) -> f64 {
+                %j = sub.wrap %l, %i
+                %g = get %v[%j]
+                %u = fadd %g, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """), raw"""
+            %l = sub.wrap %n, i64 1
+            %0 = view %a (%i: %n) = [-1 * %i + %l]
+            %w = map (%e = %0) -> f64 {
+                %t = fmul %e, f64 2
+                %u = fadd %t, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// A subscript no view has.
+@test
+fuse_keeps_a_get_by_a_product()
+    kept(DOUBLED + raw"""
+            %w = map at (%i: %n) -> f64 {
+                %j = mul.wrap %i, %i
+                %h = rem.u.poison %j, %n
+                %g = get %v[%h]
+                %u = fadd %g, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// -- the machine ------------------------------------------------------------------------------------------
+
+// With room for two arrays, one read and one written, the sum of two is not fused into.
+@test
+fuse_keeps_to_the_arrays_a_loop_may_follow()
+    val body = s"${HEAD}${DOUBLED}" + raw"""
+            %w = map (%g = %v, %h = %b) -> f64 {
+                %u = fadd %g, %h
+                yield %u
+            }
+            write %p, %w
+            ret
+        }
+        """
+    val on = (n: u32) -> passed(body, "fuse", env -> fuse(env, Machine(n, 26, 32, 4, 100)))
+
+    assert_eq(on(2), body)
+    assert(on(3) != body)
+
+@test
+fuse_keeps_to_the_registers()
+    val body = s"${HEAD}${DOUBLED}${summed("%v")}}\n"
+    val on = (n: u32) -> passed(body, "fuse", env -> fuse(env, Machine(16, 26, n, 4, 100)))
+
+    assert_eq(on(1), body)
+    assert(on(4) != body)

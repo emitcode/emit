@@ -39,6 +39,9 @@ fused(env: &ArrayEnv, given: &ArrayFunc, on: Machine) -> &ArrayFunc
 
             k += 1
 
+    // An index only a `get` used is used no more, and an array the two read is read once.
+    trim_bodies(env, f)
+
     while sweep(env, f)
         ()
 

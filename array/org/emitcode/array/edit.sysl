@@ -312,13 +312,24 @@ struct Pen
         (_, ExNumber(1)) -> x
         (ExNumber(0), _) -> x
         (_, ExNumber(0)) -> y
+        (ExNumber(-1), _) -> self.minus(self.number(0), y)
+        (_, ExNumber(-1)) -> self.minus(self.number(0), x)
         _ -> self.value(AoIr(OpArith(ArMul, OvWrap)), [x, y])
 
     plus(*self, x: ValueId, y: ValueId) -> ValueId = (extent(self.env.m, self.f, x), extent(self.env.m, self.f, y)) match
         (ExNumber(a), ExNumber(b)) -> self.number(a +% b)
         (ExNumber(0), _) -> y
         (_, ExNumber(0)) -> x
-        _ -> self.value(AoIr(OpArith(ArAdd, OvWrap)), [x, y])
+        _ ->
+            if self.is_minus(x, y) || self.is_minus(y, x) then self.number(0)
+            else self.value(AoIr(OpArith(ArAdd, OvWrap)), [x, y])
+
+    // Whether `x` is `0 - y`.
+    private is_minus(self, x: ValueId, y: ValueId) -> bool = self.f.value_at(x).def match
+        DResult(i, _) ->
+            self.f.inst_at(i).op == AoIr(OpArith(ArSub, OvWrap)) && self.f.arg(i, 1) == y &&
+                extent(self.env.m, self.f, self.f.arg(i, 0)) == ExNumber(0)
+        _ -> false
 
     minus(*self, x: ValueId, y: ValueId) -> ValueId = (extent(self.env.m, self.f, x), extent(self.env.m, self.f, y)) match
         (ExNumber(a), ExNumber(b)) -> self.number(a -% b)

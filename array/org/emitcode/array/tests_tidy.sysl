@@ -2,8 +2,23 @@ module org.emitcode.array
 
 @tests
 
-import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
 import org.emitcode.ir.*
+
+// `tidy`, a rule at a time: the text after it, of a function that `passed` has run before and after.
+
+private val HEAD = "(%a: [f64; %n], %b: [f64; %n], %c: [f64; %m], %p: inout [f64; %n], %q: inout [f64; %m], %x: f64, %k: i64) order first {\n"
+
+// What becomes of a function with these lines.
+private lines(body: string) -> string
+    val out = tidy_text(s"${HEAD}${body}}")
+
+    if out.starts_with(HEAD) then out[HEAD.len..<out.len - 2] else out
+
+private kept(body: string)
+    assert_eq(lines(body), body)
+
+// -- views ----------------------------------------------------------------------------------------
 
 @test
 tidy_joins_a_view_of_a_view()
@@ -17,8 +32,382 @@ tidy_joins_a_view_of_a_view()
         }
         """), raw"""
         (%a: [f64; %n], %p: inout [f64; %m], %m: i64) order first {
-            %z = view %a (%i: %m) = [2 * %i + 3]
-            write %p, %z
+            %w = view %a (%i: %m) = [2 * %i + 3]
+            write %p, %w
             ret
         }
+        """)
+
+// 2(3i + 1) + 5 is 6i + 7.
+@test
+tidy_multiplies_steps()
+    assert_eq(lines(raw"""
+            %v = view %c (%i: %n) = [2 * %i + 5]
+            %w = view %v (%i: %n) = [3 * %i + 1]
+            write %p, %w
+            ret
+        """), raw"""
+            %w = view %c (%i: %n) = [6 * %i + 7]
+            write %p, %w
+            ret
+        """)
+
+// Reversed twice is as it was.
+@test
+tidy_drops_two_reversals()
+    assert_eq(lines(raw"""
+            %l = sub.wrap %n, i64 1
+            %v = view %a (%i: %n) = [-1 * %i + %l]
+            %w = view %v (%i: %n) = [-1 * %i + %l]
+            write %p, %w
+            ret
+        """), raw"""
+            write %p, %a
+            ret
+        """)
+
+@test
+tidy_joins_transposes()
+    assert_eq(tidy_text(raw"""
+        (%a: [f64; %n, %m], %p: inout [f64; %n, %m]) order first {
+            %t = view %a (%i: %m, %j: %n) = [%j, %i]
+            %u = view %t (%i: %n, %j: %m) = [%j, %i]
+            write %p, %u
+            ret
+        }
+        """), raw"""
+        (%a: [f64; %n, %m], %p: inout [f64; %n, %m]) order first {
+            write %p, %a
+            ret
+        }
+        """)
+
+@test
+tidy_drops_a_view_of_a_place()
+    assert_eq(lines(raw"""
+            %v = view %p (%i: %n) = [%i]
+            write %v, %a
+            ret
+        """), raw"""
+            write %p, %a
+            ret
+        """)
+
+// Every other element is another array.
+@test
+tidy_keeps_a_view_that_steps()
+    kept(raw"""
+            %v = view %c (%i: %n) = [2 * %i]
+            write %p, %v
+            ret
+        """)
+
+// -- what is computed twice -----------------------------------------------------------------------
+
+@test
+tidy_numbers_scalars()
+    assert_eq(tidy_text(raw"""
+        (%k: i64) -> (i64, i64) order first {
+            %s = add.wrap %k, i64 1
+            %t = add.wrap %k, i64 1
+            %u = mul.wrap %s, %t
+            %v = mul.wrap %t, %s
+            ret %u, %v
+        }
+        """), raw"""
+        (%k: i64) -> (i64, i64) order first {
+            %s = add.wrap %k, i64 1
+            %u = mul.wrap %s, %s
+            ret %u, %u
+        }
+        """)
+
+private val TWICE = raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fmul %e, %x
+                yield %t
+            }
+            %w = map (%g = %a) -> f64 {
+                %u = fmul %g, %x
+                yield %u
+            }
+            write %p, %v
+            write %p, %w
+            ret
+        """
+
+@test
+tidy_numbers_maps()
+    assert_eq(lines(TWICE), raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fmul %e, %x
+                yield %t
+            }
+            write %p, %v
+            write %p, %v
+            ret
+        """)
+
+@test
+tidy_keeps_maps_that_differ_inside()
+    kept(replace_all(TWICE, "fmul %g, %x", "fadd %g, %x"))
+    kept(replace_all(TWICE, "fmul %g, %x", "fmul %x, %g"))
+
+// Two maps that may fail at one point, with a code for each.
+private failing_twice(code: string) -> string = replace_all(raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 4 (%e)
+                yield %e
+            }
+            %w = map (%g = %a) -> f64 {
+                %u = fcmp.olt %g, f64 0
+                fail.if %u, CODE (%g)
+                yield %g
+            }
+            write %p, %v
+            write %p, %w
+            ret
+        """, "CODE", code)
+
+// The second fails only where the first has.
+@test
+tidy_numbers_maps_that_fail()
+    assert_eq(lines(failing_twice("4")), raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 4 (%e)
+                yield %e
+            }
+            write %p, %v
+            write %p, %v
+            ret
+        """)
+
+@test
+tidy_keeps_maps_that_fail_otherwise()
+    kept(failing_twice("5"))
+
+@test
+tidy_numbers_reads()
+    assert_eq(tidy_text(raw"""
+        (%p: inout [f64; %n]) -> (f64, f64) order first {
+            %s = get %p[0]
+            %t = get %p[0]
+            put f64 5, %p[0]
+            %u = get %p[0]
+            %v = fadd %s, %t
+            ret %v, %u
+        }
+        """), raw"""
+        (%p: inout [f64; %n]) -> (f64, f64) order first {
+            %s = get %p[0]
+            put f64 5, %p[0]
+            %u = get %p[0]
+            %v = fadd %s, %s
+            ret %v, %u
+        }
+        """)
+
+@test
+tidy_folds_constants()
+    assert_eq(tidy_text(raw"""
+        (%k: i64) -> (i64, i1) order first {
+            %s = add.wrap i64 3, i64 4
+            %t = mul.wrap %s, i64 2
+            %u = cmp.eq %k, %k
+            %v = cmp.slt %t, i64 14
+            %w = or %u, %v
+            ret %t, %w
+        }
+        """), raw"""
+        (%k: i64) -> (i64, i1) order first {
+            ret i64 14, i1 1
+        }
+        """)
+
+// -- what a check proves --------------------------------------------------------------------------
+
+@test
+tidy_uses_a_check_once()
+    assert_eq(lines(raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+            %v = map at (%i: %n) -> f64 {
+                yield %x
+            }
+            %e = cmp.ne %n, %m
+            fail.if %e, 8 (%n, %m)
+            write %p, %v
+            ret
+        """), raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+            %v = map at (%i: %n) -> f64 {
+                yield %x
+            }
+            write %p, %v
+            ret
+        """)
+
+// The other way round is the same check.
+@test
+tidy_uses_a_check_turned_round()
+    assert_eq(lines(raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7
+            %e = cmp.ne %m, %n
+            fail.if %e, 8
+            ret
+        """), raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7
+            ret
+        """)
+
+// A check in one arm says nothing after it.
+@test
+tidy_keeps_a_check_not_passed_before()
+    kept(raw"""
+            %s = cmp.slt %k, i64 0
+            if %s {
+                %d = cmp.ne %n, %m
+                fail.if %d, 7
+                yield
+            }
+            %e = cmp.ne %n, %m
+            fail.if %e, 8
+            ret
+        """)
+
+// The failure's operands are from before the check holds, where the two may differ.
+@test
+tidy_puts_one_extent_for_another_in_types()
+    assert_eq(lines(raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+            %v = map at (%i: %m) -> f64 {
+                yield %x
+            }
+            %w = view %v (%i: %n) = [%i]
+            write %p, %w
+            write %q, %v
+            ret
+        """), raw"""
+            %d = cmp.ne %n, %m
+            fail.if %d, 7 (%n, %m)
+            %0 = view %q (%i: %n) = [%i]
+            %v = map at (%i: %n) -> f64 {
+                yield %x
+            }
+            write %p, %v
+            write %0, %v
+            ret
+        """)
+
+@test
+tidy_drops_checks_known_to_hold()
+    assert_eq(lines(raw"""
+            %d = cmp.ne %n, %n
+            fail.if %d, 7
+            fail.if i1 0, 8
+            ret
+        """), raw"""
+            ret
+        """)
+
+@test
+tidy_keeps_a_check_known_to_fail()
+    kept(raw"""
+            fail.if i1 1, 8
+            ret
+        """)
+
+// -- what nobody uses -----------------------------------------------------------------------------
+
+@test
+tidy_drops_what_nobody_reads()
+    assert_eq(lines(raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fmul %e, %x
+                yield %t
+            }
+            %w = map (%g = %v) -> f64 {
+                %u = fmul %g, %x
+                yield %u
+            }
+            %r = read %p
+            ret
+        """), raw"""
+            ret
+        """)
+
+@test
+tidy_keeps_what_may_fail()
+    kept(raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                fail.if %t, 4
+                yield %e
+            }
+            ret
+        """)
+
+// -- bodies ---------------------------------------------------------------------------------------
+
+@test
+tidy_gives_a_body_only_what_it_uses()
+    assert_eq(lines(raw"""
+            %v = map at (%i) (%e = %a, %g = %b, %h = %a) -> f64 {
+                %t = fmul %e, %h
+                yield %t
+            }
+            write %p, %v
+            ret
+        """), raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fmul %e, %e
+                yield %t
+            }
+            write %p, %v
+            ret
+        """)
+
+@test
+tidy_puts_a_scalar_for_a_splat()
+    assert_eq(lines(raw"""
+            %s = splat %x, [%n]
+            %v = map (%e = %a, %g = %s) -> f64 {
+                %t = fmul %e, %g
+                yield %t
+            }
+            write %p, %v
+            ret
+        """), raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fmul %e, %x
+                yield %t
+            }
+            write %p, %v
+            ret
+        """)
+
+// With no array left it has the extents itself.
+@test
+tidy_leaves_a_map_of_no_arrays()
+    assert_eq(lines(raw"""
+            %s = splat %x, [%n]
+            %v = map (%g = %s) -> f64 {
+                %t = fmul %g, %g
+                yield %t
+            }
+            write %p, %v
+            ret
+        """), raw"""
+            %v = map at (%0: %n) -> f64 {
+                %t = fmul %x, %x
+                yield %t
+            }
+            write %p, %v
+            ret
         """)
