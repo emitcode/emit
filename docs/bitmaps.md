@@ -1,7 +1,7 @@
 # EMIT — bit maps
 
-**Status: the design of step 2 of [`places.md`](places.md) (Claude, 2026-12-27, D3030–D3042). It was written before the code. § As built says
-what differs.**
+**Status: step 2 of [`places.md`](places.md), built for the targets of the shared selector (Claude, 2026-12-27, D3030–D3044). AArch64 has not got it yet. The design was written
+before the code, and § As built says what differs.**
 
 ## In one paragraph
 
@@ -46,7 +46,8 @@ No description says which forms move bits, and none has to be changed.
 **Reading the immediates back.** The wanted map is known and the immediates are not. A map has a few **features**, each one a number: how far a piece
 moved, where its mask starts and ends, which bit it copies, where the flipped bit is, and the masks themselves. In every mover, each
 immediate shifts some feature by one step a step, or *is* a mask. Which ones is found by running the semantics at a base point and one step along each immediate, when the
-target's rules are made. Selection then solves for the immediates, one after another, from the wanted map's features.
+target's rules are made. That is done from several base points, since a form may be like one thing in one part of what an immediate takes and like another in the next: a mask
+whose end is before its start is a hole. Selection then solves for the immediates, one after another, from the wanted map's features.
 
 **The solution is a guess, and is proved each time.** The form's map is computed again at the immediates read back, and compared with the wanted map on the bits that are
 demanded. So a feature fitted wrongly can lose an instruction and never make a wrong one. A test walks every mover of every target over its
@@ -126,8 +127,8 @@ A register wider than its value (PowerPC's words in doublewords) keeps both name
   hold. An IR `shl.poison` whose amount is demanded in its low bits only is a shift by those bits, which is right wherever the IR defines it.
 - **`freeze`** answers its operand, so it is looked through. Two readers of one `freeze` read one register, as nothing is computed twice from an unspecified value.
 - **An `i1`** is exactly 0 or 1 in its register (D1325). Every bit of the register is demanded, whatever the readers read.
-- **A value with several readers** is selected once, for all of them, so its demand is their union. A reader may still look through it to its source: the
-  value is made in any case, and the reader then costs what it costs over the source. If in the end nobody reads it, it is swept (D3041).
+- **A value with several readers** is selected once, for all of them, so its demand is their union, and a chain is cut there. So nothing is ever made that nobody reads, and there is
+  nothing to sweep (D3041).
 - **Another block.** A chain is followed inside one block. Past that a live range would grow where nothing prices it.
 - **A `volatile` or atomic access** is left as it is, but for how it extends.
 - **Wider than 64 bits** nothing is claimed.
@@ -148,6 +149,56 @@ A register wider than its value (PowerPC's words in doublewords) keeps both name
 - **`extend.sysl` cannot go** once AArch64's integers select this way (step 7). Then an operand extended by its reader is not the pattern this page takes it for.
 - **Compile cost over 3 %.**
 
+## As built
+
+`bitmap.sysl` is the map, `known.sysl` the facts, `movers.sysl` the forms, `demand.sysl` the demands and `select_bits.sysl` the selector's part of it. No form and no target is named in
+them, and no description was changed for them.
+
+| target | movers found | maps checked against the semantics | maps asked back |
+|---|---|---|---|
+| RISC-V, every extension | MOVERS_RV |
+| PowerPC | MOVERS_PPC |
+| Hexagon | MOVERS_HEX |
+
+Every map asked for was read back, but for one kind: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
+register holding a word twice, and the low half of that map, which is a rotate of a word, is found.
+
+**What differs from the design:**
+
+- A value with several readers is not looked through (D3041).
+- A field may be extended with no shift: `(v ^ top) − top`. That sum carries, and is a map all the same, so the map of a sum knows it. Hexagon's `extract` is described that way.
+- A rule and a mover of one price: the rule is taken. A rule that also leaves the extension some reader wants is taken before one that does not.
+
+**Three questions the design had to answer:**
+
+1. *Does a fact outlive the allocator?* A spill, a reload and a copy move a value at the width of its class. So a fact is claimed only of the bits the class's own forms in those roles
+   keep, read from their semantics (`kept_bits`, D3043), and a fact about more is the wide register's behind the value (D3040). Rematerialisation runs the same instruction again.
+   Bitty8 is the one target of this selector that allocates: a value whose extension was left out is kept across a call there, and is spilled and loaded back whole.
+   RISC-V with its spills made word stores and its reloads `lwu` is the case where a class loses bits. Selected for that description the extension stays, and code selected
+   for the real one is shown wrong by the check, which passes each value of such a class through the moves.
+2. *Would a fact claimed without cause be seen?* The check fills with noise every bit nobody was promised: above an unmarked parameter, above an unmarked call result, and in any
+   register the bits that no reader asked for and nothing was left out for (D3044). It also holds the bits above a result to its mark, zeros where it has none. Each target runs functions made at random of masks, shifts, extensions, sums
+   and joins this way.
+3. *Is a rule that is right on its low bits proved so?* By the check of a derived rule, with only those bits compared (D3036). Given words, the wide forms of these are refused by it, each by a
+   test: both right shifts, both quotients and remainders, the four minima and maxima, both high products, both rotates, and the counts of leading zeros, trailing zeros and ones.
+   Sums, differences, products, the three bitwise operations and the left shift pass.
+
+**What it gave**, and what is left, is in the tables of [`riscv.md`](riscv.md), [`ppc.md`](ppc.md) and [`hexagon.md`](hexagon.md).
+
 ## AArch64
 
-It has its own selector, which asks none of this. What it still needs is at the end of this page once the three data-only targets are done.
+It has its own selector, which asks none of this, so `a64/extend.sysl` stands as it was (D3042). The parts below the selector need nothing new: its forms carry semantics, so
+A64MOVERS. What is missing is the selector that asks. By what the file does:
+
+| `extend.sysl` | what takes it over |
+|---|---|
+| an unsigned extension of what a `w` instruction wrote (`upper_clear`) | the facts of the wide register behind the value (D3040). A64's descriptions write a `w` result as 32 bits of class `W`, so the form must say what it leaves above, as PowerPC's do with their 64-bit results |
+| `sbfx` of a shift left and back (`sign_shifts`, `sign_extension`) | a mover, found |
+| a load that extends for its one reader (`load_signed`, `read_by_another`) | the reader's wish, as the other targets' loads do it |
+| an extended and shifted operand of `add`, `sub`, `cmp` (`extended`, `shifted_left`) | derived rules already cover the patterns. What is missing is that the price sees that an extension is free anyhow, which `expected` does |
+| an index that an address extends and scales (`scaled_apart`) | address shapes with an index: step 5 |
+| a shifted operand (`shifted_operand`) | derived rules |
+| the source locations of what was folded (`loaded_as`) | the shared selector joins them already |
+
+The field rules of `rules.sysl` (`ubfx`, `sbfx`, `bfi`, `bfxil`) are movers of one and two sources. All of this is asked by `DSel`, so it comes to A64 when its integers are selected by it, which is
+step 7, with step 5 before it for the addresses. Asking for it from the present selector would take an adapter inside the target.

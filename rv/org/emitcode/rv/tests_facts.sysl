@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import org.emitcode.opt.{umax_of}
 import org.emitcode.ir.{Module, SlotId, parse_module}
 import org.emitcode.backend.{pipeline_compile, checked, desc_func_text, TargetDesc, SelectBy, select_by, select_desc, kept_bits, through_moves, slot_role, check_selected,
-    mark_crossings, moving_func}
+    mark_crossings, moving_func, BitMap, map_source, map_const, map_and, map_lshr, map_ashr, map_shl, plan_moves, plan_text}
 
 // What lets an extension or a mask go on RV64 (`docs/bitmaps.md`, D3032–D3037), and each way the fact it goes by can
 // fail to hold, where it stays. Every function here that calls nothing is run as well, with the bits nobody promised
@@ -224,3 +224,77 @@ facts_functions_made_at_random_are_right()
     val r = rv_run(RV64, 64, texts)
 
     assert_eq((r.errors.join("\n"), r.refused, r.exhaustive + r.boundary), ("", 0, 150))
+
+// `text` selected, and checked against `against` with `extra` of the first value it computes said to be loose as well.
+private held(text: string, against: string, extra: u64) -> string
+    rv_use(RV64).unwrap()
+
+    val mm = pipeline_compile[RvT](parse_module(text, 64).unwrap(), checked[RvT]()).unwrap()
+    val sel = rv_selected(mm.m).unwrap()
+    val f = sel.funcs[0]
+    val own = parse_module(against, 64).unwrap()
+    var ir: Buf[&Module] = buf()
+
+    for k in 0..<f.values.len()
+        if f.values[k].name == "s" then sel.loose[0][k] |= extra
+
+    ir.push(own)
+    check_selected(rv_desc(), sel.funcs, ir, sel.loose).errors.join("\n")
+
+// The check sees what it is there to see: a bit somebody reads that is said to be anybody's, and a result returned as its
+// mark does not say.
+@test
+facts_a_false_one_is_seen()
+    val sum = rv_func("%a: i64, %b: i64", "i64", "%s = add.wrap %a, %b\n%r = shr.u.mod %s, i64 8\nret %r")
+
+    assert_eq((held(sum, sum, 0), held(sum, sum, 255)), ("", ""))
+    assert(held(sum, sum, 256).contains("is no refinement"), held(sum, sum, 256))
+    assert(held(sum, sum, u64(1) << 63).contains("is no refinement"))
+
+    val byte = (ext: string) -> rv_func("%a: i64", s"i8${ext}", "%r = trunc.wrap i8, %a\nret %r")
+
+    assert_eq((held(byte(" sext"), byte(" sext"), 0), held(byte(" zext"), byte(" zext"), 0)), ("", ""))
+    assert(held(byte(" zext"), byte(" sext"), 0).contains("result 0 of 8 bits is returned as 0x"))
+    assert(held(byte(" sext"), byte(" zext"), 0).contains("whose bits above it are not its extension"))
+
+// A function of three frame objects, checked with nothing said to be loose: each is its own.
+@test
+facts_every_frame_object_is_there_with_nothing_loose()
+    rv_use(RV64).unwrap()
+
+    val text = rv_func("%a: i64, %b: i64", "i64", "slot $x : 8 align 8\nslot $y : 8 align 8\nslot $z : 8 align 8\n%p = addr $x\n%q = addr $y\n%o = addr $z\nstore %a, %p, align 8\n" +
+        "store %b, %q, align 8\nstore i64 7, %o, align 8\n%u = load i64, %p, align 8\n%v = load i64, %q, align 8\n%w = load i64, %o, align 8\n%s = sub.wrap %u, %v\n%r = xor %s, %w\nret %r")
+    val mm = pipeline_compile[RvT](parse_module(text, 64).unwrap(), checked[RvT]()).unwrap()
+    var ir: Buf[&Module] = buf()
+
+    ir.push(parse_module(text, 64).unwrap())
+    assert_eq(check_selected(rv_desc(), rv_selected(mm.m).unwrap().funcs, ir).errors.join("\n"), "")
+
+// How RISC-V's movers make a map of one register, read on the bits `on`, for less than `below`.
+private planned(m: BitMap, on: u64, below: u64 = 1000) -> string
+    val mvs = rv_select_by().movers
+    var widths: Buf[u32] = buf()
+
+    widths.push(64)
+    plan_moves(mvs, m, on, 64, widths, (s: u32, w: u32) -> w == 64, below) match
+        Some(p) -> plan_text(mvs, p)
+        None -> "none"
+
+@test
+facts_two_movers_in_a_row()
+    rv_use(["rv64"]).unwrap()
+
+    val x = map_source(0, 64)
+    val all = ~u64(0)
+    val field = map_and(map_lshr(x, 7), map_const(0xffff, 64)).unwrap()
+    val made = planned(field, all)
+
+    assert_eq(made, "")
+    // Read on its low 16 bits only it is one shift; and what costs as much as another way is not made.
+    val cost = 2 * rv_select_by().movers[0].cost
+
+    assert_eq(planned(field, 0xffff), "")
+    assert_eq((planned(field, all, cost), planned(field, all, cost + 1)), ("none", made))
+    // The sign of a field the same way, a mask no pair makes, and a constant, which is no map of a register.
+    assert_eq(planned(map_ashr(map_shl(x, 40), 48), all), "")
+    assert_eq((planned(map_and(x, map_const(0xff0ff0ff00, 64)).unwrap(), all), planned(map_const(5, 64), all)), ("none", "none"))

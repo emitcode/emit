@@ -1,0 +1,111 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, umax_of}
+
+// The shared selector's readings of a rule's pattern, of a map and of a signature, apart from any target
+// (`docs/bitmaps.md`, D3032–D3036). What it selects is held in the targets' tests.
+
+private list[T](xs: []const T) -> Buf[T]
+    var out: Buf[T] = buf()
+
+    for x in xs
+        out.push(x)
+
+    out
+
+private op(o: Op, w: u32, xs: []const MPat) -> MPat = MpOp(o, w, list(xs))
+
+// What a pattern extends, as text; "" where it is no extension.
+private said(p: MPat) -> string = pat_extends(p) match
+    Some((MpReg(k, _), n, s)) -> s"%${k} ${if s then "s" else "u"}${n}"
+    Some((_, n, s)) -> s"? ${if s then "s" else "u"}${n}"
+    None -> ""
+
+@test
+an_extension_in_a_pattern_however_it_is_spelled()
+    val (x, y) = (MpReg(0, 64), MpReg(0, 32))
+    val lit = (v: u64) -> MpLit(v, 64)
+    val shl = (n: u64) -> op(OpShift(ShShl, AmMod), 64, [x, lit(n)])
+    val back = (k: ShiftOp, a: u64, b: u64) -> op(OpShift(k, AmMod), 64, [shl(a), lit(b)])
+
+    assert_eq((said(op(OpExt(true, TypeId(0)), 64, [y])), said(op(OpExt(false, TypeId(0)), 64, [y]))), ("%0 s32", "%0 u32"))
+    assert_eq((said(back(ShShrS, 32, 32)), said(back(ShShrU, 56, 56)), said(back(ShShrS, 63, 63))), ("%0 s32", "%0 u8", "%0 s1"))
+    assert_eq((said(op(OpBit(BwAnd), 64, [x, lit(0xffffffff)])), said(op(OpBit(BwAnd), 64, [x, lit(1)]))), ("%0 u32", "%0 u1"))
+
+    // No bits, all of them, bits that are not the lowest, and another operation keep nothing apart.
+    for p in [op(OpBit(BwAnd), 64, [x, lit(0)]), op(OpBit(BwAnd), 64, [x, lit(umax_of(64))]), op(OpBit(BwAnd), 64, [x, lit(0xff00)]), op(OpBit(BwOr), 64, [x, lit(0xff)]), x]
+        assert_eq(said(p), "")
+
+    // Two distances, none, one shift alone, two the wrong way round, and what is no constant.
+    for p in [back(ShShrS, 32, 31), back(ShShrU, 0, 0), op(OpShift(ShShrS, AmMod), 64, [x, lit(32)]), back(ShShl, 32, 32),
+            op(OpShift(ShShrS, AmMod), 64, [shl(32), MpImm(1, 64)]), op(OpBit(BwAnd), 64, [x, MpReg(1, 64)])]
+        assert_eq(said(p), "")
+
+@test
+what_a_map_extends_its_source_from()
+    val x = map_source(0, 64)
+    val from = (m: BitMap) -> (extended_from(m, true), extended_from(m, false))
+
+    for n in [1u32, 8, 32, 63]
+        assert_eq((from(map_ext(map_low(x, n), 64, true)), from(map_ext(map_low(x, n), 64, false))), ((n, 0u32), (0u32, n)))
+
+    // The register itself, a field, a mask of the middle, and one turned over.
+    for m in [x, map_lshr(x, 8), map_and(x, map_const(0xff0, 64)).unwrap(), map_not(map_ext(map_low(x, 8), 64, true)), map_ashr(x, 8)]
+        assert_eq(from(m), (0u32, 0u32))
+
+    // Eight bits below copies of the seventh.
+    val low = map_and(x, map_const(0xff, 64)).unwrap()
+    val copies = map_and(map_ext(map_low(x, 7), 64, true), map_const(~u64(0xff), 64)).unwrap()
+    var both = low
+
+    both.pieces.push(copies.pieces[copies.pieces.len() - 1])
+    assert_eq(from(both), (0u32, 0u32))
+
+@test
+what_a_mark_says_of_a_register()
+    val text = (a: PAttr) ->
+        val k = known_marked(a, 16, 64)
+
+        (known_extended(k, 16, true), known_extended(k, 16, false), known_extended(k, 8, true), known_extended(k, 8, false))
+
+    assert_eq((text(PaSext), text(PaZext)), ((true, false, false, false), (false, true, false, false)))
+    // From fewer bits is from more too, and zeros above eight are the sign of sixteen.
+    assert_eq((text(PaSextFrom(8)), text(PaZextFrom(8))), ((true, false, true, false), (true, true, false, true)))
+    assert_eq((text(PaNone), text(PaNoalias)), ((false, false, false, false), (false, false, false, false)))
+
+private crossings(text: string, n: u32) -> string
+    val m = parse_module(text, 64).unwrap()
+
+    mark_crossings(m, n)
+    print_module(m)
+
+@test
+only_what_the_convention_extends_is_marked()
+    val text = "emit 1\nfunc @main(%a: i32, %b: i32 zext, %c: i64, %d: i8, %f: ptr) -> i32 {\n    %r = call.indirect (i32, i16) -> i32, %f(%a, i16 1)\n    ret %r\n}\n"
+    val out = crossings(text, 32)
+
+    // Each unmarked word, of the function and of the call through a pointer; not one that is marked, nor another width.
+    assert(out.contains("%a: i32 sext, %b: i32 zext, %c: i64, %d: i8, %f: ptr) -> i32 sext"), out)
+    assert(out.contains("(i32 sext, i16) -> i32 sext"), out)
+    // A target that extends none leaves the module as it was.
+    assert_eq(crossings(text, 0), print_module(parse_module(text, 64).unwrap()))
+
+@test
+a_constant_a_piece_would_have_moved_there()
+    val x = map_source(0, 64)
+    val low = map_ext(map_low(x, 8), 64, false)
+
+    // Zeros that are the source's own anyway: a shorter mask, or none.
+    assert_eq(map_text(map_filled(low, known_ext(8, 64, false))), map_text(x))
+    assert_eq(map_text(map_filled(low, known_ext(16, 64, false))), "%0<<0 & 0xffffffffffff00ff :64")
+    assert_eq(map_text(map_filled(low, known_any(64))), map_text(low))
+    // Ones where the source has ones, and a moved piece's own where it goes.
+    assert_eq(map_text(map_filled(map_or(low, map_const(0x300, 64)).unwrap(), known_const(0x100, 64))), "%0<<0 & 0xfffffffffffffdff ^ 0x200 :64")
+    assert_eq(map_text(map_filled(map_shl(low, 4), known_ext(8, 64, false))), "%0<<4 & 0xffffffffffffffff :64")
+    // A copy moves nothing.
+    val sign = map_ashr(x, 63)
+
+    assert_eq(map_text(map_filled(sign, known_ext(8, 64, false))), map_text(sign))

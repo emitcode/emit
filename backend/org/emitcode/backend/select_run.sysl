@@ -101,7 +101,7 @@ mir_rule_code[L: Level](t: TargetDesc[L::Op, L::Ty], f: &Func[L], loose: Buf[u64
     for s in f.slots
         slots.push(s.size)
 
-        if loose.is_empty() then return Ok(RuleCode(blocks, widths, inputs, slots))
+    if loose.is_empty() then return Ok(RuleCode(blocks, widths, inputs, slots))
 
     // Moving a value is worth running only where a class's moves lose something of it.
     var lossy = false

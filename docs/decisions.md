@@ -21998,3 +21998,108 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 **Question:** authored rules and hooks hold no program. Can a choice come in by them?
 **Choice:** yes, so both are listed. A file with a table that `authored_rules` is called with is counted whole, and each default a target replaces needs a row with the fact it states. A generated level-1 table is not listed: its own test searches again.
 **Alternatives:** *Leave authored rules out, being checked* — the check says a rule is right and not that the search should have found it.
+
+## D3030. A value that only moves bits is a map of pieces and a flip
+*2026-12-27 · `backend/…/bitmap.sysl` · Decided (Claude, 2026-12-27, D3030)*
+
+**Question:** How is it said which bit of what each bit of a value is, so that chains of shifts, masks, extensions and joins compose?
+**Choice:** Up to 64 bits as disjoint pieces, each a rotated source under a mask or one source bit copied, and a mask of the bits turned over. Rotation makes a shift either way one kind of piece, and the flip makes `not`, a constant and `or` with one need no kind of their own. A sum is a map where nothing carries, and where a field's top bit is taken away from it, which is how a sign is spread without a shift.
+**Alternatives:** *An array of 64 bit sources* — simple, and slow to compare and to read immediates from. *Shift, mask and sign as three fields* — it cannot say a rotate of a word, an insertion or a byte swap.
+
+## D3031. A form's map is found from its semantics, and its immediates are read back from the wanted one
+*2026-12-27 · `backend/…/movers.sysl` · Decided (Claude, 2026-12-27, D3031)*
+
+**Question:** How are `rlwinm`, `extractu`, `insert` and `bseti` found with none of them named?
+**Choice:** The semantics is run over maps, and each immediate is fitted to a feature of the map it moves one for one, or that it is. A form may be like one thing in one part of what an immediate takes and like another in the next (a mask that wraps is a hole), so it is fitted in each part and every fit is tried. The immediates read back are a guess: the map is computed again from them and must be the wanted one. A test asks for every map of every mover back.
+**Alternatives:** *An inverse written for each form* — an optimisation in the target. *Trying every immediate* — 32,768 for `rlwinm`, for each value. *A solver* — far more than a rotate and two bounds need.
+
+## D3032. What is known of a register comes from the instruction that wrote it
+*2026-12-27 · `backend/…/known.sysl`, `select_bits.sysl` · Decided (Claude, 2026-12-27, D3032)*
+
+**Question:** When does an extension change nothing?
+**Choice:** Known bits and a signed range by the optimiser's own transfer functions, run over the bound semantics of selected code, and asked again after the operand is selected. Whoever leaves something out says so (`rely`), and those bits are then promised to somebody.
+**Alternatives:** *Facts of IR values* — wrong, as selection puts what it likes above a value. *A flag on each form, 'clears the upper half'* — one bit of what the semantics says already, and one more thing to keep true.
+
+## D3033. What readers demand is one pass backwards over the IR
+*2026-12-27 · `backend/…/demand.sysl` · Decided (Claude, 2026-12-27, D3033)*
+
+**Question:** Which bits of a value does anybody read?
+**Choice:** A mask a value, from what each operation reads of its operands given what is read of it; a block parameter on a back edge is read whole. Beside it goes which extension each reader would like, for the load or rule that can give it at no price.
+**Alternatives:** *A fixed point over loops* — the gain is a mask on a loop's counter, which the optimiser finds. *Asking each reader while selecting* — they are selected first, but not when a price is made.
+
+## D3034. A block parameter's upper bits are a contract
+*2026-12-27 · `backend/…/demand.sysl` · Decided (Claude, 2026-12-27, D3034)*
+
+**Question:** Its readers want it extended, and nothing is known at a join. Is it inferred?
+**Choice:** It is chosen. The parameter is declared to arrive extended where fewer edges pay than readers gain, and each edge makes it so, at no price where its argument is extended already.
+**Alternatives:** *Meet the facts of the edges* — a fixed point, and one edge that lacks the fact loses it for all.
+
+## D3035. What a convention always extends is marked in the signature
+*2026-12-27 · `backend/…/select_bits.sysl` `mark_crossings` · Decided (Claude, 2026-12-27, D3035)*
+
+**Question:** RV64 extends every word that crosses a call by its sign, whatever its type. Where is that a fact?
+**Choice:** In the signature, before legalisation: each unmarked parameter and result of `crosses_signed` bits is marked `sext`. Facts then have one source, and a call's result and a parameter the same rule.
+**Alternatives:** *A special case where a parameter arrives* — and another for a call's result, and for the check.
+
+## D3036. A narrow rule is a wide operation to who reads its low bits
+*2026-12-27 · `backend/…/select_bits.sysl` `low_rules` · Decided (Claude, 2026-12-27, D3036)*
+
+**Question:** `addw` is `sext(add)`. Must an addition of which only a word is read be another rule?
+**Choice:** Each rule whose pattern is an extension of an operation is kept a second time as that operation, right on its low bits, and is used where no more are read. Each such claim is run against the IR as a derived rule is, the low bits alone compared. Right shifts, quotients, remainders, minimum, maximum, high products, rotates and counts are refused by that check when words are given to the wide form.
+**Alternatives:** *A list of operations whose low bits come of low bits* — true, but a list; the check needs none. *A width on every form* — see gap 18 of `ppc.md`; it asks more, and is a step of its own.
+
+## D3037. A comparison takes whichever extension both sides have
+*2026-12-27 · `backend/…/select_bits.sysl` `align` · Decided (Claude, 2026-12-27, D3037)*
+
+**Question:** An unsigned comparison of two words that are extended by their signs: are both extended again?
+**Choice:** No. Extending both alike keeps an unsigned order whichever way it is done, and equality needs only that they are alike. So where both registers hold the words extended by the sign already, an unsigned order reads them as they are, and an equality takes whichever extension both have. A signed order needs the sign.
+**Alternatives:** *Zero-extend always* — two instructions for each comparison on RV64.
+
+## D3038. Two movers in a row, and no more
+*2026-12-27 · `backend/…/movers.sysl` `plan_moves` · Decided (Claude, 2026-12-27, D3038)*
+
+**Question:** RISC-V has no field instruction. How is a field two shifts?
+**Choice:** Where no one form has the map, the last form is read from the features that do not hang on the first, run backwards to what it needs of its operand, and the first is found for that. The plan is kept by map, so it is searched once a function.
+**Alternatives:** *Search of any length* — two shifts make every field, and three cost what a constant does.
+
+## D3039. A result over one of its operands is a mover of two registers
+*2026-12-27 · `backend/…/movers.sysl` · Decided (Claude, 2026-12-27, D3039)*
+
+**Question:** `rlwimi` and `insert` write a register they read. Does selection need a tied operand?
+**Choice:** No more than descriptions say already: the operand is read and tied, allocation keeps the tie, and the mover has two sources. A copy, where the old value lives on, is the allocator's. A64's `bfi` is described the same way.
+**Alternatives:** *An operand kind for it in rules* — nothing would read it.
+
+## D3040. A narrow value and the wide register behind it are both kept
+*2026-12-27 · `backend/…/select_bits.sysl` · Decided (Claude, 2026-12-27, D3040)*
+
+**Question:** PowerPC's words are the low parts of doublewords. An extension of a word reads which?
+**Choice:** The wide register is remembered beside its low part, with its own facts, and an extension, a map or a return reads that where its facts allow. The part itself has only the word's.
+**Alternatives:** *Words in the wide class* — then every form is described at one width and most facts are lost. *Facts of a class's register beyond its width* — a spill of a word loses them (D3043).
+
+## D3041. Nothing is swept after selection
+*2026-12-27 · `backend/…/select_bits.sysl` · Decided (Claude, 2026-12-27, D3041)*
+
+**Question:** A reader that looks through a value to its source may leave the value read by nobody. Is there a sweep?
+**Choice:** None is needed. A value is only looked through where that reader is its one reader, and is then covered and never made. What is left unread is a `low` part, which is no instruction.
+**Alternatives:** *Look through values with several readers, then sweep* — it shortens a chain and lengthens a live range; places.md's prices are where that is weighed.
+
+## D3042. AArch64 waits for its selector
+*2026-12-27 · `bitmaps.md` § AArch64 · Decided (Claude, 2026-12-27, D3042)*
+
+**Question:** `a64/extend.sysl` and the field rules should go. Do they go now?
+**Choice:** No. The ability is a part of the shared selector, and AArch64's selector is another program with its own patterns, prices and pending values. To ask one from the other needs an adapter in the target, which is the kind of code the rule is against. The page lists what each part of the file does and what takes it over.
+**Alternatives:** *An adapter* — some hundreds of lines in `a64/` that step 7 deletes.
+
+## D3043. A fact is claimed only of bits that a class's own moves keep
+*2026-12-27 · `backend/…/select_bits.sysl` `kept_bits` · Decided (Claude, 2026-12-27, D3043)*
+
+**Question:** After selection a value is spilled, reloaded, copied and made again, at the width of its class. Which facts are still true?
+**Choice:** Those of the bits that the class's copy, spill and reload each keep, read from the semantics of the forms in the copy, spill and reload roles. A fact about more belongs to a value of a wider class. The check of a selected function passes each value of a class that loses bits through those moves.
+**Alternatives:** *The class's width* — true of all five descriptions today, and nothing would notice the first where it is not. *A fact on the allocator's side* — it would have to know who relied on what.
+
+## D3044. Bits nobody was promised are hostile in the check
+*2026-12-27 · `backend/…/select_run.sysl`, `verify_rules.sysl` · Decided (Claude, 2026-12-27, D3044)*
+
+**Question:** A fact claimed without cause gives a wrong answer only if the bits are wrong, and an interpreter's registers are tidy. How is it seen?
+**Choice:** Selection says, for each register, which bits no reader asked for and nothing relied on; the check fills them with noise, as it does what is above an unmarked parameter and an unmarked call result, and holds the bits above a result to its mark, zeros where it has none. Functions made at random of masks, shifts, extensions and joins are held to the interpreter this way on each target.
+**Alternatives:** *Run with zeros above* — every wrong zero extension would pass.
