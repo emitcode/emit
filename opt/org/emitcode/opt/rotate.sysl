@@ -41,8 +41,9 @@ import org.emitcode.ir.*
 // what the test knew, and the test at the bottom is what a recurrence's exit is read from.
 
 // The most operations a rotated loop's test may take before its `if`, and the most copies of them the
-// `continue`s of one loop may make.
-val ROTATE_PREFIX: usize = 4
+// `continue`s of one loop may make. Two comparisons, a product, the `select` that joins them and a `not` are
+// a test as a front end writes it (D2885).
+val ROTATE_PREFIX: usize = 8
 val ROTATE_COPIES: usize = 16
 
 // The `if` that ends the test at the top of `loop` operation `i`, as a number, or `NONE` where the

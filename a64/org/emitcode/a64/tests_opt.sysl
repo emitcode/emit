@@ -3,7 +3,7 @@ module org.emitcode.a64
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Module, parse_module, OpRet, OpYield}
-import org.emitcode.backend.{Backend, CodegenOptions, Stage, StInput, StPromoted, StLooped, StRotated, StCarried, StUnrolled, StVectorised, StSpread, StRewritten,
+import org.emitcode.backend.{Backend, CodegenOptions, Stage, StInput, StPromoted, StLooped, StThreaded, StRotated, StExited, StCarried, StUnrolled, StVectorised, StSpread, StRewritten,
     stage_code, stage_after}
 import org.emitcode.opt.{OptLevel, O0, O1, O2}
 
@@ -161,7 +161,9 @@ opt_o1_reaches_the_stage_of_each_pass_in_order()
     val h: Hook = (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> s match
         StPromoted -> seen = seen + "promoted "
         StLooped -> seen = seen + "looped "
+        StThreaded -> seen = seen + "threaded "
         StRotated -> seen = seen + "rotated "
+        StExited -> seen = seen + "rethreaded "
         StCarried -> seen = seen + "carried "
         StUnrolled -> seen = seen + "unrolled "
         StSpread -> seen = seen + "spread "
@@ -169,7 +171,7 @@ opt_o1_reaches_the_stage_of_each_pass_in_order()
         _ -> ()
 
     macho_object_with(parsed(SLOT), Checks(true, Some(h), O1)).unwrap()
-    assert_eq(seen, "promoted looped rotated carried unrolled rewritten ")
+    assert_eq(seen, "promoted looped threaded rotated rethreaded carried unrolled rewritten ")
 
 // What the verifier says where every `ret` of `SLOT` is a `yield` from stage `at` of level `l`.
 private refused_from(at: Stage, l: OptLevel) -> string
@@ -194,6 +196,11 @@ end refused_from
 @test
 opt_the_ir_verifier_refuses_the_looped_ir()
     assert_eq(refused_from(StLooped, O1), HEAD + "IR verifier refuses the looped IR:\n@main: yield: is outside any region")
+
+@test
+opt_the_ir_verifier_refuses_the_threaded_ir_before_and_after_rotation()
+    assert_eq(refused_from(StThreaded, O1), HEAD + "IR verifier refuses the threaded IR:\n@main: yield: is outside any region")
+    assert_eq(refused_from(StExited, O1), HEAD + "IR verifier refuses the rethreaded IR:\n@main: yield: is outside any region")
 
 @test
 opt_the_ir_verifier_refuses_the_spread_ir()

@@ -103,6 +103,25 @@ graph_constants_fold_at_any_width()
 graph_a_rule_fires_where_it_is_proved()
     assert_eq(body("%x = add.wrap %a, i8 0\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; ret %a; }; ")
 
+// A `select` with the constant poison on a side is its other side, and one whose sides are both values is not (D2888).
+@test
+graph_a_select_of_poison_is_its_other_side()
+    assert_eq(body("%c = cmp.slt %a, %b\n%x = select %c, %a, poison i8\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; ret %a; }; ")
+    assert_eq(body("%c = cmp.slt %a, %b\n%x = select %c, poison i8, %b\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; ret %b; }; ")
+    assert_eq(body("%c = cmp.slt %a, %b\n%x = select %c, i8 0, %b\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; %c = cmp.slt %a, %b; %x = select %c, i8 0, %b; ret %x; }; ")
+
+// `a mod b = 0`, the `mod` of mathematics, needs only the remainder (D2887); `a mod b < 2` needs it raised.
+@test
+graph_a_mod_tested_for_0_is_the_remainder_tested()
+    val mod = (add: string, test: string) -> body(s"%r = rem.s.poison %a, %b\n%n = cmp.slt %r, i8 0\n%s = add.${add} %r, %b\n%m = select %n, %s, %r\n%c = ${test}\n%x = ext.u i8, %c\nret %x\n")
+
+    for add in ["wrap", "poison.s"]
+        for cc in ["eq", "ne"]
+            assert_eq(mod(add, s"cmp.${cc} %m, i8 0"), s"func @main(%a: i8, %b: i8) -> i8 {; %r = rem.s.poison %a, %b; %c = cmp.${cc} %r, i8 0; %x = ext.u i8, %c; ret %x; }; ")
+
+        assert(mod(add, "cmp.slt %m, i8 2").contains("select"))
+        assert(mod(add, "cmp.eq %m, i8 1").contains("select"))
+
 @test
 graph_a_rule_does_not_fire_at_a_width_it_is_not_proved_at()
     // Division is outside the generic tier: `i8` and `i32` fire, `i9`, `i13` and `i128` do not.

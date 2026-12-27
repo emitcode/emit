@@ -1,0 +1,1091 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// Conditions that skip (`docs/optimizer.md § (c) Conditions that skip`, D2880–D2886). A front end writes
+// `a && b` as an `if` that gives an `i1`, and what is decided by it as an `if` on that:
+//
+//     %c = if %a -> i1 {                      if (not %a) {
+//         ...B...                                 break 'l
+//         yield %b                            }
+//     } else {                                ...B...
+//         yield i1 0                =>        if (not %b) {
+//     }                                           break 'l
+//     if (not %c) {                           }
+//         break 'l
+//     }
+//
+// Two things are done with it.
+//
+// **Joining** (D2881). Where what the second side computes is cheap and has no effect, both sides are computed
+// and the `if` is a `select`, which a target with conditional compares makes no branch of. Only a target whose
+// `Costs.choose` says it has a `select` is given these.
+//
+// **Threading** (D2880). Elsewhere, an `if` whose condition is known on some ways out of the structured operation
+// before it is decided on those ways: each goes straight to the arm it takes. Only the ways on which the
+// condition is not known test it. The operation before is an `if`, a `block` or a `loop`; between the two stand
+// only pure operations that compute the condition and nothing else, and these are copied to each way that tests.
+//
+// **What is known** on a way out (D2882): the constants it passes, and what the branches around it say of what
+// it passes — a value tested where the way is reached only by one side of the test, and a comparison made again
+// of the same values. A way reached is one no branch on poison was taken to, so what a branch says holds.
+//
+// **How it is written** (D2883). Of the two arms, one is what the ways out **fall** to: it is written after the
+// operation. The other is written at each way that takes it, where it is small or only one does, and otherwise
+// once, after a `block` those ways leave. A `block` around it all is left by an arm that must pass the other.
+// Every jump is a `break` outwards, so no loop gains an entry. An `if` with an arm that never falls is written
+// with that arm alone, and the other in line after it, which is the form rotation takes a loop's test in.
+//
+// **Loops** (D2884). A loop's ways out are threaded after rotation, and the way its test at the bottom leaves by
+// is always the one that falls, so it stays the plain `break` the loop passes look for.
+//
+// **Chains.** The arms of one `if` may be the ways out that decide the next, as in `a && b || c`, so each run of
+// them is written at once, from the last back.
+
+// The most a second side may cost to be computed always, and the most conditions joined to a first: eight in all,
+// which are as many as a target chains.
+val JOIN_COST: u32 = 3
+val JOIN_MOST: u32 = 7
+// The most operations between the two, and copies of them.
+val THREAD_BETWEEN: usize = 6
+val THREAD_COPIES: usize = 16
+// The most operations the copies of an arm beyond its first may add, and what a `ret` or a `continue` counts as:
+// a function keeps one of each `ret`, and a loop the `continue`s it has.
+val THREAD_ARM: u32 = 2
+private val LAST: u32 = 3
+// How many operations before a way out are looked through for a branch that says something of it, a block.
+private val LOOK_BACK: usize = 64
+// The most times a function is gone over: one round's ways out are what the next knows more of.
+val THREAD_ROUNDS: u32 = 4
+
+// An arm no way out is known to take: the condition is tested there.
+private val TESTS: u32 = 2
+
+// `if` operation `c`, decided on the ways out of the operation before it in its chain.
+private struct Pair
+    c: InstId
+    // What computes its condition from the results of the one before, in order.
+    mids: Buf[InstId]
+    // The arm the ways out do not fall to: 0 the first, 1 the second, or what follows where there is none.
+    other: u32
+    // Whether that arm is written once, after a `block`, and whether a `block` is left past the arms.
+    label: bool = false
+    done: bool = false
+    // Those blocks' regions, where they are being written.
+    to_other: RegionId = RegionId(NONE)
+    to_done: RegionId = RegionId(NONE)
+
+// A structured operation and the `if`s after it, each decided on the ways out of the one before.
+private struct Chain
+    base: InstId
+    pairs: Buf[&Pair]
+    // By operation of the chain, the results of it and those before it that something later reads.
+    live: Buf[Buf[ValueId]] = buf()
+
+    op(self, i: usize) -> InstId = if i == 0 then self.base else self.pairs[i - 1].c
+
+// Where a way out that falls goes.
+private enum Fall
+    // On, in the block being written.
+    FaOn
+    // Out of the region of a `block` made for it.
+    FaOut(r: RegionId)
+    // Out of the chain's first operation, as it did.
+    FaOwn
+
+// The region being written is an arm of operation `i` of `chain`, or the region of its first.
+private struct Sink
+    chain: &Chain
+    i: usize
+    fall: Fall
+
+// What `thread_func` found to do in a function, and where the copy that does it is.
+struct Threads
+    private chains: Buf[&Chain]
+    // By operation, the chain it begins, or `NONE`; whether a chain it does not begin writes it; and whether
+    // it is an `if` written as a `select`.
+    begins: Buf[u32]
+    within: Buf[bool]
+    joined: Buf[bool]
+    // By way out, a `yield` or a `break`: the arm it takes of the `if` it decides, `TESTS`, or `NONE`.
+    takes: Buf[u32]
+    // By region, its reached ways out.
+    exits: Buf[Buf[InstId]]
+    // By region of the function copied, where its ways out go while it is written as one of a chain.
+    private sinks: Buf[Option[Sink]]
+
+    // Writes operation `i` of the function `p` copies where this pass writes it, and says whether it did.
+    hook(*self, p: *Folder, i: InstId) -> bool
+        if self.joined[i.ix()]
+            self.join(p, i)
+            return true
+
+        if self.within[i.ix()] then return true
+
+        if self.begins[i.ix()] != NONE
+            val ch = self.chains[usize(self.begins[i.ix()])]
+
+            self.emit(p, ch, ch.pairs.len())
+
+            for q in ch.pairs
+                p.g.drop_loc(p.f.inst_at(q.c).loc)
+
+                for j in q.mids
+                    p.g.drop_loc(p.f.inst_at(j).loc)
+
+            return true
+
+        val x = p.f.inst_at(i)
+        val r = x.op match
+            OpYield -> p.f.block_at(x.block).region
+            OpBreak(r) -> r
+            _ -> return false
+
+        self.sinks[r.ix()] match
+            Some(s) ->
+                self.leave(p, s, i)
+                true
+            None -> false
+    end hook
+
+    // `if` operation `i` with both sides computed: a `select` between what they yield.
+    private join(*self, p: *Folder, i: InstId)
+        val x = p.f.inst_at(i)
+        val c = p.value(p.f.arg(i, 0))
+        var sides: Buf[ValueId] = buf()
+
+        sides.push(c)
+
+        for k in 0..<2u32
+            for j in p.f.block_at(p.f.region_at(x.region(k)).entry()).insts
+                if p.f.inst_at(j).op == OpYield
+                    sides.push(p.value(p.f.arg(j, 0)))
+                    p.g.drop_loc(p.f.inst_at(j).loc)
+                else p.inst(j)
+
+        p.bind(x.result(0), p.g.inst_at(p.g.inst(p.at, OpSelect, sides.view(), [p.m.int(1)], [], 0, "", x.loc)).result(0))
+    end join
+
+    // The types of the values live past operation `i` of `ch`, and those values as they stand.
+    private types(self, p: *Folder, ch: &Chain, i: usize) -> Buf[TypeId]
+        var ts: Buf[TypeId] = buf()
+
+        for v in ch.live[i]
+            ts.push(p.f.type_of(v))
+
+        ts
+
+    // Binds the values live past operation `i` of `ch` to the results of `j`, a structured operation just written.
+    private land(*self, p: *Folder, ch: &Chain, i: usize, j: InstId)
+        for k in 0..<ch.live[i].len()
+            p.bind(ch.live[i][k], p.g.inst_at(j).result(u32(k)))
+
+        p.ended = false
+
+    // A `block` at the end of the block being written that gives what is live past operation `i` of `ch`.
+    private around(*self, p: *Folder, ch: &Chain, i: usize, name: string) -> InstId
+        val ts = self.types(p, ch, i)
+
+        p.g.inst(p.at, OpBlock, [], ts.view(), [], 1, name, p.f.inst_at(ch.op(i)).loc)
+
+    // The same, and what is written next is in it.
+    private open(*self, p: *Folder, ch: &Chain, i: usize, name: string) -> InstId
+        val j = self.around(p, ch, i, name)
+
+        p.at = p.g.block(p.g.inst_at(j).region(0), [], "")
+        j
+
+    // Leaves operation `i` of `ch` the way `fall` says, with what is live past it.
+    private go(*self, p: *Folder, ch: &Chain, i: usize, fall: Fall, loc: LocId)
+        val op = fall match
+            FaOn -> return
+            FaOut(r) -> OpBreak(r)
+            FaOwn ->
+                val b = p.f.inst_at(ch.base)
+
+                if b.op == OpIf then OpYield else OpBreak(RegionId(p.regions[b.region(0).ix()]))
+
+        p.g.inst(p.at, op, p.values(ch.live[i].view()).view(), [], [], 0, "", loc)
+        p.ended = true
+    end go
+
+    // Writes operation `i` of `ch` and those before it, so that what falls out of it is in the block being
+    // written, with what is live past it bound; `ended` where nothing does.
+    private emit(*self, p: *Folder, ch: &Chain, i: usize)
+        if i == 0
+            self.first(p, ch)
+            return
+
+        val q = ch.pairs[i - 1]
+        val at = p.at
+        val loc = p.f.inst_at(q.c).loc
+        var whole: Option[InstId] = None
+        var apart: Option[InstId] = None
+
+        if q.done
+            val j = self.open(p, ch, i, "done")
+
+            q.to_done = p.g.inst_at(j).region(0)
+            whole = Some(j)
+
+        val inner = p.at
+
+        if q.label
+            val j = self.open(p, ch, i - 1, "other")
+
+            q.to_other = p.g.inst_at(j).region(0)
+            apart = Some(j)
+
+        self.emit(p, ch, i - 1)
+
+        if !p.ended then self.arm(p, ch, i, 1 - q.other, if q.label && q.done then FaOut(q.to_done) else FaOn)
+
+        apart match
+            Some(j) ->
+                // Nothing falls out of the arm in the `block` where there is no way past the other.
+                if !p.ended then p.g.inst(p.at, OpUnreachable, [], [], [], 0, "", loc)
+
+                p.at = inner
+                self.land(p, ch, i - 1, j)
+                self.arm(p, ch, i, q.other, FaOn)
+            None -> ()
+
+        whole match
+            Some(j) ->
+                if !p.ended then self.go(p, ch, i, FaOut(q.to_done), loc)
+
+                p.at = at
+                self.land(p, ch, i, j)
+            None -> ()
+    end emit
+
+    // The chain's first operation: as it was, but for its ways out; or, where it is an `if` one arm of which never
+    // falls, that arm alone and the other after it.
+    private first(*self, p: *Folder, ch: &Chain)
+        val i = ch.base
+        val x = p.f.inst_at(i)
+
+        if x.op == OpIf
+            for k in 0..<2u32
+                if !way_falls(self, ch, 0, x.region(k)) && single(p.f, x.region(1 - k))
+                    val at = p.at
+                    val j = self.when(p, p.value(p.f.arg(i, 0)), k == 0, p.f.weights_of(i), x.loc)
+
+                    self.within_arm(p, x.region(k), Sink(ch, 0, FaOwn), p.g.inst_at(j).region(0))
+                    p.at = at
+                    p.ended = false
+                    self.arm(p, ch, 0, 1 - k, FaOn)
+                    return
+
+        val at = p.at
+        val args = p.values(p.f.args(i))
+        val ts = self.types(p, ch, 0)
+        val j = p.g.inst(at, x.op, args.view(), ts.view(), [], x.nregions, p.f.region_at(x.region(0)).label, x.loc)
+
+        p.g.keep_weights(j, p.f, i)
+
+        for k in 0..<x.nregions
+            self.within_arm(p, x.region(k), Sink(ch, 0, FaOwn), p.g.inst_at(j).region(k))
+
+        p.at = at
+        self.land(p, ch, 0, j)
+    end first
+
+    // Region `r` written into `to`, its ways out as `sink` says.
+    private within_arm(*self, p: *Folder, r: RegionId, sink: Sink, to: RegionId)
+        self.sinks[r.ix()] = Some(sink)
+        p.region(r, to)
+        self.sinks[r.ix()] = None
+
+    // An `if` with one arm, run where `c` is `on`, at the end of the block being written; `ws` is what a test of
+    // `c` weighs its two ways. A `not` is a test of its operand.
+    private when(*self, p: *Folder, c: ValueId, on: bool, ws: []const u32, loc: LocId) -> InstId
+        var v = c
+        var want = on
+
+        loop
+            negated(p.m, p.g, v) match
+                Some(w) ->
+                    v = w
+                    want = !want
+                None -> break
+
+        if !want then v = p.g.inst_at(p.g.inst(p.at, OpNot, [v], [p.m.int(1)], [], 0, "", loc)).result(0)
+
+        val j = p.g.inst(p.at, OpIf, [v], [], [], 1, "", loc)
+
+        if ws.len == 2 then p.g.weigh(j, if on then [ws[0], ws[1]] else [ws[1], ws[0]])
+
+        j
+    end when
+
+    // Arm `k` of operation `i` of `ch`, written in the block being written; what falls out of it goes `fall`.
+    private arm(*self, p: *Folder, ch: &Chain, i: usize, k: u32, fall: Fall)
+        val x = p.f.inst_at(ch.op(i))
+
+        if k == x.nregions
+            self.go(p, ch, i, fall, x.loc)
+            return
+
+        val r = x.region(k)
+
+        if !single(p.f, r)
+            val at = p.at
+            val j = self.around(p, ch, i, "arm")
+            val to = p.g.inst_at(j).region(0)
+
+            self.within_arm(p, r, Sink(ch, i, FaOut(to)), to)
+            p.at = at
+            self.land(p, ch, i, j)
+            self.go(p, ch, i, fall, x.loc)
+            return
+
+        val is = p.f.block_at(p.f.region_at(r).entry()).insts
+        var left = false
+
+        self.sinks[r.ix()] = Some(Sink(ch, i, fall))
+
+        for j in is
+            if p.ended
+                drop_inst_locs(p.g, p.f, j)
+                continue
+
+            p.inst(j)
+
+            if p.f.inst_at(j).op == OpYield then left = true
+
+        self.sinks[r.ix()] = None
+
+        // It ended in something that goes elsewhere.
+        if !left then p.ended = true
+    end arm
+
+    // Way out `e` of an arm of operation `s.i` of its chain: on to what it decides, or falling out of the chain.
+    private leave(*self, p: *Folder, s: Sink, e: InstId)
+        val ch = s.chain
+        val x = p.f.inst_at(e)
+        val o = p.f.inst_at(ch.op(s.i))
+        val given = p.values(p.f.args(e))
+
+        p.g.drop_loc(x.loc)
+
+        for k in 0..<o.nresults
+            p.vals[o.result(k).ix()] = u32(given[usize(k)])
+
+        if s.i == ch.pairs.len()
+            self.go(p, ch, s.i, s.fall, x.loc)
+            return
+
+        val q = ch.pairs[s.i]
+        val takes = self.takes[e.ix()]
+
+        if takes == NONE
+            // No path reaches it.
+            p.g.inst(p.at, OpUnreachable, [], [], [], 0, "", x.loc)
+            p.ended = true
+            return
+
+        if takes == q.other
+            self.other(p, ch, s.i, x.loc)
+            return
+
+        if takes == TESTS
+            val at = p.at
+
+            for j in q.mids
+                p.write(j)
+
+            val j = self.when(p, p.value(p.f.arg(q.c, 0)), q.other == 0, p.f.weights_of(q.c), p.f.inst_at(q.c).loc)
+
+            p.at = p.g.block(p.g.inst_at(j).region(0), [], "")
+            self.other(p, ch, s.i, x.loc)
+
+            p.at = at
+            p.ended = false
+
+        self.go(p, ch, s.i, s.fall, x.loc)
+    end leave
+
+    // A way out of operation `i` of `ch` to the arm of the next that ways out do not fall to.
+    private other(*self, p: *Folder, ch: &Chain, i: usize, loc: LocId)
+        val q = ch.pairs[i]
+
+        if q.label then self.go(p, ch, i, FaOut(q.to_other), loc) else self.arm(p, ch, i + 1, q.other, FaOut(q.to_done))
+end Threads
+
+// Whether region `r` is one block.
+private single(f: &Function, r: RegionId) -> bool = f.region_at(r).blocks.len() == 1
+
+// The value `v` of `f` is the opposite of, where it is one's opposite.
+private negated(m: &Module, f: &Function, v: ValueId) -> Option[ValueId] = f.value_at(v).def match
+    DResult(i, _) -> f.inst_at(i).op match
+        OpNot -> if m.int_bits(f.type_of(v)) == 1 then Some(f.arg(i, 0)) else None
+        OpBit(BwXor) -> if m.int_bits(f.type_of(v)) == 1 && number(m, f, f.arg(i, 1)) == Some(1u64) then Some(f.arg(i, 0)) else None
+        _ -> None
+    _ -> None
+
+// The number `v` is a constant of, where it has at most 64 bits.
+private number(m: &Module, f: &Function, v: ValueId) -> Option[u64]
+    val c = f.constant_at(v)?
+
+    m.const_at(c) match
+        CInt(t, w) -> if m.int_bits(t) <= 64 then Some(w[0]) else None
+        _ -> None
+
+// Whether a way out of region `r`, an arm of operation `i` of `ch` or the region of its first, may fall out of it.
+private way_falls(t: *Threads, ch: &Chain, i: usize, r: RegionId) -> bool
+    for e in t.exits[r.ix()]
+        if i == ch.pairs.len() || t.takes[e.ix()] != ch.pairs[i].other then return true
+
+    false
+
+// -- what is known on a way out ------------------------------------------------------------------------
+
+// What is known where a branch was taken: value `v` is constant `c`; or, where `at` is one, comparison `at` holds,
+// or fails.
+private struct Known
+    v: ValueId
+    c: ConstId
+    at: Option[InstId]
+    holds: bool
+
+private struct Planner
+    m: &Module
+    f: &Function
+    flow: Flow
+    dom: DomTree
+    costs: Costs
+    loops: bool
+    t: Threads
+    // How often each value is read, counted when first asked.
+    uses: Buf[u32]
+
+    // Adds to `out` what a branch on `v` that found it `truth` says.
+    private says(self, out: *Buf[Known], v: ValueId, truth: bool)
+        if self.f.constant_at(v).is_some() then return
+
+        out.push(Known(v, self.m.const_int(self.f.type_of(v), i64(truth)), None, truth))
+
+        val i = self.f.value_at(v).def match
+            DResult(i, _) -> i
+            _ -> return
+        val x = self.f.inst_at(i)
+
+        negated(self.m, self.f, v) match
+            Some(w) ->
+                self.says(out, w, !truth)
+                return
+            None -> ()
+
+        x.op match
+            OpCmp(cc) ->
+                out.push(Known(v, ConstId(0), Some(i), truth))
+
+                // The value a comparison for equality found: of a condition either outcome says it.
+                val equal = cc == CcEq && truth || cc == CcNe && !truth
+
+                if self.m.int_bits(self.f.type_of(self.f.arg(i, 0))) == 1 && (cc == CcEq || cc == CcNe)
+                    number(self.m, self.f, self.f.arg(i, 1)) match
+                        Some(n) -> self.says(out, self.f.arg(i, 0), (n != 0) == equal)
+                        None -> ()
+                else if equal
+                    self.f.constant_at(self.f.arg(i, 1)) match
+                        Some(c) -> self.is_value(out, self.f.arg(i, 0), c)
+                        None -> ()
+            OpTrunc(TrPoisonU, _) -> self.is_value(out, self.f.arg(i, 0), self.m.const_int(self.f.type_of(self.f.arg(i, 0)), i64(truth)))
+            OpSelect ->
+                // `a && b` that holds, and `a || b` that fails: both are what it is.
+                if number(self.m, self.f, self.f.arg(i, if truth then 2 else 1)) == Some(u64(!truth))
+                    self.says(out, self.f.arg(i, 0), truth)
+                    self.says(out, self.f.arg(i, if truth then 1 else 2), truth)
+            _ -> ()
+    end says
+
+    // Adds to `out` that `v` is `c`, and what that says of what it was extended from.
+    private is_value(self, out: *Buf[Known], v: ValueId, c: ConstId)
+        if self.f.constant_at(v).is_some() then return
+
+        out.push(Known(v, c, None, true))
+
+        self.f.value_at(v).def match
+            DResult(i, _) ->
+                if self.f.inst_at(i).op is OpExt(false, _) && self.m.int_bits(self.f.type_of(self.f.arg(i, 0))) == 1
+                    self.m.const_at(c) match
+                        CInt(_, w) -> self.says(out, self.f.arg(i, 0), w[0] != 0)
+                        _ -> ()
+            _ -> ()
+
+    // What the branches a path to way out `e` took say.
+    private known_at(self, e: InstId) -> Buf[Known]
+        var out: Buf[Known] = buf()
+        var i = e
+
+        loop
+            val b = self.f.inst_at(i).block
+            val is = self.f.block_at(b).insts
+            var k = is.len()
+            var seen: usize = 0
+
+            while k > 0 && is[k - 1] != i
+                k -= 1
+
+            // An `if` before it that only one side leaves.
+            while k > 0 && seen < LOOK_BACK
+                k -= 1
+                seen += 1
+
+                val x = self.f.inst_at(is[k])
+
+                if x.op == OpIf
+                    val a = self.t.exits[x.region(0).ix()].is_empty()
+                    val b = x.nregions == 2 && self.t.exits[x.region(1).ix()].is_empty()
+
+                    if a != b then self.says(&out, self.f.arg(is[k], 0), b)
+
+            val r = self.f.block_at(b).region
+
+            self.f.region_at(r).parent match
+                Some(up) ->
+                    val x = self.f.inst_at(up)
+
+                    // A plain block inside an arm is reached through its entry, so the arm's side holds there too.
+                    if x.op == OpIf then self.says(&out, self.f.arg(up, 0), r == x.region(0))
+
+                    i = up
+                None -> return out
+    end known_at
+
+    // The arm way out `e` of operation `s` takes of `if` `c`, whose condition `mids` compute, or `TESTS`.
+    private taken(self, s: InstId, mids: Buf[InstId], c: InstId, e: InstId) -> u32
+        val known = self.known_at(e)
+        val x = self.f.inst_at(s)
+        var names: Buf[ValueId] = buf()
+        var stands: Buf[ValueId] = buf()
+        var consts: Buf[Option[ConstId]] = buf()
+
+        for k in 0..<x.nresults
+            val v = self.f.arg(e, k)
+
+            names.push(x.result(k))
+            stands.push(v)
+            consts.push(self.constant_of(known, v))
+
+        for j in mids
+            val y = self.f.inst_at(j)
+            var args: Buf[ConstId] = buf()
+            var vs: Buf[ValueId] = buf()
+
+            for a in self.f.args(j)
+                var v = a
+                var got = self.constant_of(known, a)
+
+                for k in 0..<names.len()
+                    if names[k] == a
+                        v = stands[k]
+                        got = consts[k]
+
+                vs.push(v)
+
+                got match
+                    Some(q) -> args.push(q)
+                    None -> ()
+
+            var got: Option[ConstId] = None
+
+            if args.len() == vs.len() then got = folded(self.m, y.op, args, self.f.type_of(y.result(0)))
+            else
+                y.op match
+                    OpCmp(cc) -> got = self.compared(known, cc, vs)
+                    _ -> ()
+
+            // It stands for itself: a value of this copy, which nothing said anything of.
+            names.push(y.result(0))
+            stands.push(y.result(0))
+            consts.push(got)
+
+        val v = self.f.arg(c, 0)
+
+        for k in 0..<names.len()
+            if names[k] == v
+                consts[k] match
+                    Some(q) -> self.m.const_at(q) match
+                        CInt(_, w) -> return if w[0] != 0 then 0 else 1
+                        _ -> return TESTS
+                    None -> return TESTS
+
+        TESTS
+    end taken
+
+    // The constant `v` is, itself or as `known` says.
+    private constant_of(self, known: Buf[Known], v: ValueId) -> Option[ConstId]
+        val c = self.f.constant_at(v)
+
+        if c.is_some() then return c
+
+        for k in known
+            if k.at.is_none() && k.v == v then return Some(k.c)
+
+        None
+
+    // What comparison `cc` of `vs` gives where `known` says of the same comparison, or its opposite.
+    private compared(self, known: Buf[Known], cc: Cc, vs: Buf[ValueId]) -> Option[ConstId]
+        for k in known
+            k.at match
+                Some(i) ->
+                    if self.f.arg(i, 0) == vs[0] && self.f.arg(i, 1) == vs[1]
+                        self.f.inst_at(i).op match
+                            OpCmp(d) ->
+                                if d == cc then return Some(self.m.const_int(self.m.int(1), i64(k.holds)))
+
+                                if d == inverse_cc(cc) then return Some(self.m.const_int(self.m.int(1), i64(!k.holds)))
+                            _ -> ()
+                None -> ()
+
+        None
+
+    // -- joining ------------------------------------------------------------------------------------------
+
+    // What pure operation `i` costs in a side that is always computed, or `NONE` where none may hold it. A
+    // condition made a number and tested again is that condition.
+    private cost(self, i: InstId) -> u32
+        val x = self.f.inst_at(i)
+
+        x.op match
+            OpFCmp(_, _, _) -> 1
+            OpExt(_, _) -> if self.m.int_bits(self.f.type_of(self.f.arg(i, 0))) == 1 then 0 else 1
+            OpCmp(CcNe) -> if self.is_truth(self.f.arg(i, 0)) && number(self.m, self.f, self.f.arg(i, 1)) == Some(0u64) then 0 else 1
+            o -> if negated(self.m, self.f, x.result(0)).is_some() then 0 else side_cost(o)
+
+    // Whether `v` is a condition, or one made a number.
+    private is_truth(self, v: ValueId) -> bool
+        if self.m.int_bits(self.f.type_of(v)) == 1 then return true
+
+        self.f.value_at(v).def match
+            DResult(i, _) -> self.f.inst_at(i).op is OpExt(false, _) && self.m.int_bits(self.f.type_of(self.f.arg(i, 0))) == 1
+            _ -> false
+
+    // What the sides of `if` `i` cost where it may be a `select`, or `NONE`: it gives an `i1`, one side does nothing
+    // and passes a constant, and the other is one block of cheap pure operations and `if`s that may be `select`s.
+    private sides(self, i: InstId) -> u32
+        val x = self.f.inst_at(i)
+
+        if x.op != OpIf || x.nregions != 2 || x.nresults != 1 || self.t.within[i.ix()] || self.m.int_bits(self.f.type_of(x.result(0))) != 1 then return NONE
+
+        var decided = false
+        var cost: u32 = 0
+
+        for k in 0..<2u32
+            if !single(self.f, x.region(k)) then return NONE
+
+            val is = self.f.block_at(self.f.region_at(x.region(k)).entry()).insts
+
+            for j in is
+                val y = self.f.inst_at(j)
+                val c = if y.op == OpYield then 0 else if y.op == OpIf then self.sides(j) else if pure_op(self.m, self.f, j) then self.cost(j) else NONE
+
+                if c == NONE then return NONE
+
+                cost += if y.op == OpIf then c + 1 else c
+
+            // The side's last operation is its `yield`: any other would have been refused.
+            if is.len() == 1 && self.f.constant_at(self.f.arg(is[0], 0)).is_some() then decided = true
+
+        if decided then cost else NONE
+    end sides
+
+    // Marks `if` `i`, and those in its sides, as `select`s.
+    private joins(*self, i: InstId)
+        val x = self.f.inst_at(i)
+
+        self.t.joined[i.ix()] = true
+
+        for k in 0..<x.nregions
+            for j in self.f.block_at(self.f.region_at(x.region(k)).entry()).insts
+                if self.f.inst_at(j).op == OpIf then self.joins(j)
+
+    // How many conditions are joined to the first in condition `v`, counted no further than `most`: an `if` that is
+    // to be a `select`, or one that is `i`, and a `select` between conditions, each join one.
+    private links(self, v: ValueId, i: InstId, most: u32) -> u32
+        val j = self.f.value_at(v).def match
+            DResult(j, _) -> j
+            _ -> return 0
+
+        if most == 0 || self.m.int_bits(self.f.type_of(v)) != 1 then return 0
+
+        val x = self.f.inst_at(j)
+
+        negated(self.m, self.f, v) match
+            Some(w) -> return self.links(w, i, most)
+            None -> ()
+
+        var n: u32 = 0
+
+        if x.op == OpSelect
+            n = 1
+
+            for a in self.f.args(j)
+                if n < most then n += self.links(a, i, most - n)
+        else if x.op == OpIf && (j == i || self.t.joined[j.ix()] || self.sides(j) != NONE)
+            n = 1 + self.links(self.f.arg(j, 0), i, most - 1)
+
+            for k in 0..<x.nregions
+                val is = self.f.block_at(self.f.region_at(x.region(k)).entry()).insts
+
+                if n < most then n += self.links(self.f.arg(is[is.len() - 1], 0), i, most - n)
+        else if x.op is OpCmp(CcNe) && self.is_truth(self.f.arg(j, 0))
+            // A condition made a number and tested again is that condition.
+            self.f.value_at(self.f.arg(j, 0)).def match
+                DResult(q, _) -> return self.links(if self.f.inst_at(q).op is OpExt(_, _) then self.f.arg(q, 0) else self.f.arg(j, 0), i, most)
+                _ -> ()
+
+        n
+    end links
+
+    // -- threading ----------------------------------------------------------------------------------------
+
+    // Counts the uses of every value, once.
+    private count(*self)
+        if !self.uses.is_empty() then return
+
+        self.uses = buf_filled(self.f.values.len(), 0)
+
+        for b in self.f.blocks
+            for i in b.insts
+                for v in self.f.args(i)
+                    self.uses[v.ix()] += 1
+
+                for k in 0..<self.f.inst_at(i).succ_len
+                    for v in self.f.succ_args(self.f.succ(i, k))
+                        self.uses[v.ix()] += 1
+
+    // The way out of loop region `r` by the test at its bottom: the bare `break` of an `if` just before its one
+    // `continue`.
+    private bottom(self, r: RegionId) -> Option[InstId]
+        var found: Option[InstId] = None
+
+        for n in self.dom.order
+            val node = self.flow.nodes[usize(n)]
+            val is = self.f.block_at(node.block).insts
+
+            if usize(node.last) < is.len() && self.f.inst_at(is[usize(node.last)]).op == OpContinue(r)
+                if found.is_some() || node.last == 0 then return None
+
+                val x = self.f.inst_at(is[usize(node.last) - 1])
+
+                if x.op != OpIf || x.nregions != 1 || !single(self.f, x.region(0)) then return None
+
+                val e = self.f.block_at(self.f.region_at(x.region(0)).entry()).insts[0]
+
+                if self.f.inst_at(e).op != OpBreak(r) then return None
+
+                found = Some(e)
+
+        found
+    end bottom
+
+    // The ways out of structured operation `s`.
+    private ways(self, s: InstId) -> Buf[InstId]
+        val x = self.f.inst_at(s)
+        var out: Buf[InstId] = buf()
+
+        for k in 0..<x.nregions
+            for e in self.t.exits[x.region(k).ix()]
+                out.push(e)
+
+        out
+
+    // The operation that decides `if` operation `p` of block `b` on some of its ways out, and the pair they make;
+    // `takes` then says which way decides what.
+    private pair(*self, b: BlockId, p: usize) -> Option[(InstId, &Pair)]
+        val is = self.f.block_at(b).insts
+        val c = is[p]
+        var q = p
+
+        while q > 0 && p - q < THREAD_BETWEEN && pure_op(self.m, self.f, is[q - 1])
+            q -= 1
+
+        if q == 0 then return None
+
+        val s = is[q - 1]
+        val x = self.f.inst_at(s)
+
+        if !is_structured(x.op) || x.nresults == 0 || self.t.joined[s.ix()] || x.op == OpLoop && !self.loops then return None
+
+        // Where nothing falls out of the `if`, what stands after it is not written: it may only end the block.
+        if !self.dom.reached(self.flow.op_node[c.ix()] + 1)
+            if p + 2 != is.len() || self.f.inst_at(is[p + 1]).succ_len != 0 then return None
+
+        self.count()
+
+        var mids: Buf[InstId] = buf()
+
+        for k in q..<p
+            mids.push(is[k])
+
+        for j in mids
+            val v = self.f.inst_at(j).result(0)
+            var here: u32 = u32(self.f.arg(c, 0) == v)
+
+            for l in mids
+                for a in self.f.args(l)
+                    here += u32(a == v)
+
+            if here != self.uses[v.ix()] then return None
+
+        val ways = self.ways(s)
+        var took: Buf[u32] = buf()
+        var n = [0usize, 0, 0]
+
+        for e in ways
+            val t = self.taken(s, mids, c, e)
+
+            took.push(t)
+            n[usize(t)] += 1
+
+        // Some way must know, and not every way the same.
+        if n[0] + n[1] == 0 || n[0] == ways.len() || n[1] == ways.len() || n[2] * mids.len() > THREAD_COPIES then return None
+
+        var other = NONE
+
+        if x.op == OpLoop
+            self.bottom(x.region(0)) match
+                Some(e) ->
+                    for k in 0..<ways.len()
+                        if ways[k] == e
+                            if took[k] == TESTS then return None
+
+                            other = 1 - took[k]
+                None -> ()
+
+        for k in 0..<ways.len()
+            self.t.takes[ways[k].ix()] = took[k]
+
+        Some((s, Pair(c, mids, other)))
+    end pair
+
+    // What a copy of arm `k` of `if` `c` adds, or `NONE` where it may not be copied: pure operations and a jump.
+    private copied(self, c: InstId, k: u32) -> u32
+        val x = self.f.inst_at(c)
+
+        if k == x.nregions then return 0
+
+        if !single(self.f, x.region(k)) then return NONE
+
+        var cost: u32 = 0
+
+        for j in self.f.block_at(self.f.region_at(x.region(k)).entry()).insts
+            cost += self.f.inst_at(j).op match
+                OpYield -> 0
+                OpBreak(_) -> 0
+                OpContinue(_) -> LAST
+                OpRet -> LAST
+                OpUnreachable -> LAST
+                _ -> if pure_op(self.m, self.f, j) then 1 else return NONE
+
+        cost
+    end copied
+
+    // Whether something falls out of operation `i` of `ch` by its arm `k`.
+    private arm_falls(self, ch: &Chain, i: usize, k: u32) -> bool
+        val x = self.f.inst_at(ch.op(i))
+
+        k == x.nregions || way_falls(&self.t, ch, i, x.region(k))
+
+    // Settles how each pair of `ch` is written: which arm its ways out fall to, from the last back, since that says
+    // which arms of the one before fall; and then where the other is written, from the first on, since that says
+    // how many times.
+    private settle(*self, ch: &Chain)
+        val n = ch.pairs.len()
+
+        for back in 0..<n
+            val i = n - 1 - back
+            val q = ch.pairs[i]
+
+            if q.other == NONE
+                val small = [self.copied(q.c, 0) <= THREAD_ARM, self.copied(q.c, 1) <= THREAD_ARM]
+                val on = [self.arm_falls(ch, i + 1, 0), self.arm_falls(ch, i + 1, 1)]
+
+                q.other = if small[0] && !on[0] then 0 else if small[1] then 1 else if small[0] || self.copied(q.c, 0) != NONE && !on[0] then 0 else 1
+
+        // How many times each arm of the operation before is written.
+        var times = [1u32, 1]
+
+        for i in 0..<n
+            val q = ch.pairs[i]
+            val x = self.f.inst_at(ch.op(i))
+            var to: u32 = 0
+
+            for k in 0..<x.nregions
+                for e in self.t.exits[x.region(k).ix()]
+                    if self.t.takes[e.ix()] == q.other || self.t.takes[e.ix()] == TESTS then to += times[usize(k)]
+
+            val cost = self.copied(q.c, q.other)
+            val y = self.f.inst_at(q.c)
+            val one = q.other == y.nregions || single(self.f, y.region(q.other))
+            val here = one && (to == 1 && (x.op != OpLoop || cost <= LAST) || cost != NONE && (to - 1) * cost <= THREAD_ARM && (x.op != OpLoop || cost <= THREAD_ARM))
+
+            q.label = !here
+            q.done = if q.label then self.arm_falls(ch, i + 1, 1 - q.other) else self.arm_falls(ch, i + 1, q.other)
+            times[usize(1 - q.other)] = 1
+            times[usize(q.other)] = if q.label then 1 else to
+    end settle
+
+    // Takes from `left` the uses of each value in region `r` and the regions in it.
+    private spend(self, left: *Buf[u32], vs: Buf[ValueId], r: RegionId)
+        for b in self.f.region_at(r).blocks
+            for i in self.f.block_at(b).insts
+                self.spend_at(left, vs, i)
+
+    private spend_at(self, left: *Buf[u32], vs: Buf[ValueId], i: InstId)
+        val x = self.f.inst_at(i)
+
+        for k in 0..<vs.len()
+            for a in self.f.args(i)
+                if a == vs[k] then (*left)[k] -= 1
+
+            for j in 0..<x.succ_len
+                for a in self.f.succ_args(self.f.succ(i, j))
+                    if a == vs[k] then (*left)[k] -= 1
+
+        for k in 0..<x.nregions
+            self.spend(left, vs, x.region(k))
+
+    // What is live past each operation of `ch`: of the results so far, those with a use after it that is not
+    // made at the ways out, where the next condition is decided.
+    private lives(self, ch: &Chain)
+        var vs: Buf[ValueId] = buf()
+        var left: Buf[u32] = buf()
+
+        for i in 0..<ch.pairs.len() + 1
+            val x = self.f.inst_at(ch.op(i))
+
+            // The uses in this operation's arms are made before what falls out of it.
+            if i > 0
+                for k in 0..<x.nregions
+                    self.spend(&left, vs, x.region(k))
+
+            for k in 0..<x.nresults
+                vs.push(x.result(k))
+                left.push(self.uses[x.result(k).ix()])
+
+            if i < ch.pairs.len()
+                for j in ch.pairs[i].mids
+                    self.spend_at(&left, vs, j)
+
+                for k in 0..<vs.len()
+                    if vs[k] == self.f.arg(ch.pairs[i].c, 0) then left[k] -= 1
+
+            var live: Buf[ValueId] = buf()
+
+            for k in 0..<vs.len()
+                if left[k] != 0 then live.push(vs[k])
+
+            ch.live.push(live)
+    end lives
+
+    // Everything there is to do, or `None`.
+    plan(*self) -> Option[&Threads]
+        val f = self.f
+        val n = f.insts.len()
+        // By operation, the pair it decides and whether a pair is of it.
+        var next: Buf[Option[&Pair]] = buf()
+        var any = false
+
+        for b in 0..<f.blocks.len()
+            val id = BlockId(u32(b))
+
+            if !self.dom.reached(self.flow.first_node[b]) then continue
+
+            val is = f.blocks[b].insts
+
+            for p in 0..<is.len()
+                val i = is[p]
+
+                if f.inst_at(i).op != OpIf || !self.dom.reached(self.flow.op_node[i.ix()]) || self.t.joined[i.ix()] then continue
+
+                if next.is_empty() then next = buf_filled(n, None)
+
+                self.pair(id, p) match
+                    Some((s, q)) ->
+                        next[s.ix()] = Some(q)
+                        self.t.within[i.ix()] = true
+
+                        for j in q.mids
+                            self.t.within[j.ix()] = true
+
+                        any = true
+                    None ->
+                        if self.costs.choose != 0
+                            val c = self.sides(i)
+
+                            if c <= JOIN_COST && self.links(f.inst_at(i).result(0), i, JOIN_MOST + 1) <= JOIN_MOST
+                                self.joins(i)
+                                any = true
+
+        if !any then return None
+
+        for b in f.blocks
+            for i in b.insts
+                if next[i.ix()].is_none() || self.t.within[i.ix()] then continue
+
+                val ch: &Chain = Chain(i, buf())
+                var at = i
+
+                while next[at.ix()].is_some()
+                    val q = next[at.ix()].unwrap()
+
+                    ch.pairs.push(q)
+                    at = q.c
+
+                self.settle(ch)
+                self.lives(ch)
+                self.t.begins[i.ix()] = u32(self.t.chains.len())
+                self.t.chains.push(ch)
+
+        val out: &Threads = self.t
+
+        Some(out)
+    end plan
+end Planner
+
+// Function `k` of `pm`'s module with the conditions that skip joined or threaded, those a loop decides among them
+// where `loops`; `None` when there is none.
+thread_func(pm: &Manager, k: usize, loops: bool) -> Option[&Function]
+    val m = pm.m
+    val f = pm.func(k)
+    var ifs = false
+
+    for x in f.insts
+        // A region-holding operation this pass does not know could hold a way out it cannot see.
+        if x.nregions != 0 && !is_structured(x.op) then return None
+
+        if x.op == OpIf then ifs = true
+
+    if !ifs then return None
+
+    val flow = pm.flow(k)
+    val dom = pm.dom(k)
+    var exits: Buf[Buf[InstId]] = buf()
+
+    for _ in 0..<f.regions.len()
+        exits.push(buf())
+
+    for n in dom.order
+        val node = flow.nodes[usize(n)]
+        val is = f.block_at(node.block).insts
+
+        if usize(node.last) < is.len()
+            val e = is[usize(node.last)]
+
+            f.inst_at(e).op match
+                OpYield -> exits[f.block_at(node.block).region.ix()].push(e)
+                OpBreak(r) -> exits[r.ix()].push(e)
+                _ -> ()
+
+    val n = f.insts.len()
+    val t = Threads(buf(), buf_filled(n, NONE), buf_filled(n, false), buf_filled(n, false), buf_filled(n, NONE), exits, buf_filled(f.regions.len(), None))
+    var plan = Planner(m, f, flow, dom, pm.costs, loops, t, buf())
+
+    Some(threaded_copy(m, f, plan.plan()?))
+end thread_func

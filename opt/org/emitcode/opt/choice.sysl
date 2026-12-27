@@ -24,7 +24,7 @@ val CHOICE_RESULTS: u32 = 2
 
 // What pure operation `op` costs in a side, or `NONE` where no side may hold it: a division, whose time no `select`
 // repays, and floating point, whose operations take several cycles each.
-private side_cost(op: Op) -> u32 = op match
+side_cost(op: Op) -> u32 = op match
     OpArith(k, _) -> if k == ArMul then 2 else 1
     OpNeg(_) -> 1
     OpAbs(_) -> 2

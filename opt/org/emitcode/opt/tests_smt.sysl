@@ -162,6 +162,17 @@ smt_each_fact_is_asserted_where_the_value_is_not_poison()
     val sound = rule_if("r", XVar(0), XVar(0), CSound(0), 1, 0)
 
     assert_eq(rule_query(sound, ws([1])), "(push)\n(declare-const x0 (_ BitVec 1))\n(declare-const p0 Bool)\n(assert (not p0))\n(assert (not p0))\n(assert (or p0 (distinct x0 x0)))\n(check-sat)\n(pop)\n")
+
+    // A variable said to be poison is, so what is left to prove is the other side's.
+    var arms: Buf[Term] = buf()
+
+    arms.push(XVar(2))
+    arms.push(XVar(0))
+    arms.push(XVar(1))
+
+    val ill = rule_if("r", XOp(OpSelect, arms), XVar(0), CIll(1), 3, 0)
+
+    assert_eq(rule_query(ill, ws([1, 1, 1])), "(push)\n(declare-const x0 (_ BitVec 1))\n(declare-const p0 Bool)\n(declare-const x1 (_ BitVec 1))\n(declare-const p1 Bool)\n(declare-const x2 (_ BitVec 1))\n(declare-const p2 Bool)\n(assert p1)\n(assert (not (or p2 (ite (= x2 #b1) p0 p1))))\n(assert (or p0 (distinct (ite (= x2 #b1) x0 x1) x0)))\n(check-sat)\n(pop)\n")
     // A mask of another width than the variable's, or a comparison of two widths, has no query.
     assert_eq(rule_query(rule_if("r", XVar(0), XVar(0), CDisjoint(0, 1), 2, 0), ws([2, 4])), "")
 

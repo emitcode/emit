@@ -646,6 +646,10 @@ struct Folder
     vector: Option[VecCosts] = None
     // The blocks to write with vectors for their groups of scalars (`slp.sysl`, D2713).
     packs: Buf[&Packing] = buf()
+    // The conditions to join and to thread (`thread.sysl`, D2880), and whether nothing goes on to what is next in
+    // the block being written.
+    threads: Option[&Threads] = None
+    ended: bool = false
 
     value(*self, v: ValueId) -> ValueId
         if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
@@ -886,9 +890,17 @@ struct Folder
         for sb in order
             if self.packed(sb) then continue
 
+            self.ended = false
+
             for i in self.f.block_at(sb).insts
+                if self.ended
+                    drop_inst_locs(self.g, self.f, i)
+                    continue
+
                 self.at = BlockId(self.blocks[sb.ix()])
                 self.inst(i)
+
+        self.ended = false
     end region
 
     // Whether original block `sb` is one of `packs`, and then it is written as that says.
@@ -901,8 +913,16 @@ struct Folder
 
         false
 
-    // Original operation `i` written at the end of the block being written, or its constant bound.
+    // Original operation `i` written at the end of the block being written, by `threads` where that has it.
     inst(*self, i: InstId)
+        self.threads match
+            Some(t) -> if t.hook(self, i) then return
+            None -> ()
+
+        self.write(i)
+
+    // Original operation `i` written at the end of the block being written, or its constant bound.
+    write(*self, i: InstId)
         val x = self.f.inst_at(i)
 
         if self.folds[i.ix()] != NONE
@@ -966,7 +986,7 @@ struct Folder
             self.region(x.region(k), self.g.inst_at(j).region(k))
 
         self.at = at
-    end inst
+    end write
 end Folder
 
 // `f` written again, every load `folds` names (by operation, a `ConstId` or `NONE`) replaced by that
@@ -1004,9 +1024,13 @@ widened_copy(m: &Module, f: &Function, loops: Buf[&Widening], costs: VecCosts) -
 packed_copy(m: &Module, f: &Function, packs: Buf[&Packing]) -> &Function =
     copied_with(m, f, buf_filled(f.insts.len(), NONE), NONE, 0, packs = packs).0
 
+// `f` written again with the conditions `threads` has joined or threaded (D2880).
+threaded_copy(m: &Module, f: &Function, threads: &Threads) -> &Function =
+    copied_with(m, f, buf_filled(f.insts.len(), NONE), NONE, 0, threads = Some(threads)).0
+
 private copied_with(m: &Module, f: &Function, folds: Buf[u32], peel: u32, trips: u32, listed: Buf[bool] = buf(), gone: Buf[bool] = buf(),
     forms: Buf[LoopForm] = buf(), marked: bool = false, loops: Buf[&Widening] = buf(),
-    vector: Option[VecCosts] = None, packs: Buf[&Packing] = buf()) -> (&Function, Buf[InstId])
+    vector: Option[VecCosts] = None, packs: Buf[&Packing] = buf(), threads: Option[&Threads] = None) -> (&Function, Buf[InstId])
     val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
 
     g.inherit(f)
@@ -1023,6 +1047,7 @@ private copied_with(m: &Module, f: &Function, folds: Buf[u32], peel: u32, trips:
     p.widened = loops
     p.vector = vector
     p.packs = packs
+    p.threads = threads
     p.region(f.body(), g.body())
     (g, p.copied)
 end copied_with

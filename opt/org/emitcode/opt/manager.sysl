@@ -154,7 +154,9 @@ passes_of(level: OptLevel) -> Buf[string]
     if level != O0
         out.push("promote")
         out.push("selfcalls")
+        out.push("thread")
         out.push("rotate")
+        out.push("exits")
         out.push("carry")
         out.push("unroll")
 
@@ -224,6 +226,8 @@ run_pass_on(pm: &Manager, name: string, k: usize, globals: Buf[bool]) -> string
             self_calls_func(pm, k) match
                 Some(g) -> return pm.rewrite(k, g, name)
                 None -> ()
+        "thread" -> return thread_rounds(pm, k, false)
+        "exits" -> return thread_rounds(pm, k, true)
         "rotate" ->
             rotate_func(pm, k) match
                 Some(g) -> return pm.rewrite(k, g, name)
@@ -275,6 +279,19 @@ private promote_layers(pm: &Manager, k: usize) -> (bool, string)
             None -> return (moved, "")
 
     (moved, "")
+
+// The conditions of function `k` that skip joined and threaded (D2880), again while that finds any, those that
+// loops decide among them where `loops`; what a check refused, or "".
+private thread_rounds(pm: &Manager, k: usize, loops: bool) -> string
+    for _ in 0..<THREAD_ROUNDS
+        thread_func(pm, k, loops) match
+            Some(g) ->
+                val refused = pm.rewrite(k, g, if loops then "exits" else "thread")
+
+                if refused != "" then return refused
+            None -> return ""
+
+    ""
 
 // The `egraph` pass: a session over function `k`, and where `promote` ran before it and the session left a
 // slot that splits — an address that escaped only in an arm it folded away, was only compared, or was
