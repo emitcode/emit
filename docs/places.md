@@ -80,8 +80,9 @@ A form whose semantics computes one place from others is a **production**. On AA
 `a && b` is `select(a, b, false)`, and the production covers it.
 
 **A condition is a testable fact, wherever it is kept.** Machines keep it in different places: AArch64 in one set of flags, RISC-V in a whole
-register, Hexagon in one of several predicates, and Motorola's 88000 in one bit of an ordinary register, whose other bits hold
-the other relations of the same comparison. So `State(units, p)` is one case of "predicate `p` of some storage", and the storage may be a register that is
+register, Hexagon in one of four predicates, and PowerPC in one bit of one of eight fields, whose other bits hold the other relations of the same
+comparison. (Motorola's 88000 kept them so in an ordinary register. It is no target here, having neither a compiler to compare with nor an
+emulator, but the notion should cover it on paper.) So `State(units, p)` is one case of "predicate `p` of some storage", and the storage may be a register that is
 allocated like any other. If one of the four needs
 code of its own in the engine, the notion is wrong.
 
@@ -215,9 +216,6 @@ operand bind the allocator. clang compiles for it, so the code can be compared. 
 **PowerPC, now.** Eight condition fields where AArch64 has one set of flags. A comparison writes less, greater and equal at once into the field it names, so one
 answers several questions, and conditions are allocated. There are instructions that combine single conditions, `rlwinm` (a rotate and a mask in one), accesses that move their
 base, and big-endian memory. clang compiles for it and QEMU runs it.
-
-**The Motorola 88000, now.** For its conditions (§ Places), its bit fields, and big-endian memory. It has no compiler here to compare with, so its code is judged against
-the best that can be written by hand.
 
 **An invented machine, when these leave a question open (user, 2026-12-26).** It was to come first, with predicates and most of the table above, until Hexagon turned out to have
 them and a compiler to compare with. What only an invented one gives is properties **drawn at random**: more or fewer predicates, registers and fused
