@@ -21513,7 +21513,7 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 *2026-12-26 · `rv/…/compressed.sysl`, `backend/…/verify.sysl` · Decided (Claude, 2026-12-26, D2934)*
 
 **Question:** the C extension writes about thirty instructions in sixteen bits: where the destination is a source, where the immediate is small, where the registers are x8 to x15.
-**Choice:** every one is an encoding of a form that exists (D1000), and no form is added: selection, the rules and the semantics do not know. The only thing missing was a guard that a register is in a run, so `within` takes a register operand too, each number of the run in its class. `mv` is `addi`'s alone, the copy: one word is one form's (D1052), and selection never writes an `add` with x0. LLVM shortens that `add` too; here it stays four bytes, a difference the table test names.
+**Choice:** every one is an encoding of a form that exists (D1000), and no form is added: selection, the rules and the semantics do not know. The only thing missing was a guard that a register is in a run, so `within` takes a register operand too, each number of the run in its class. `mv` is `addi`'s alone, the copy, as `li` is: one word is one form's (D1052). LLVM shortens an `add` with x0 too; here it stays four bytes, a difference the table test names.
 **Alternatives:** *Forms of their own, and a pass that shrinks* — LLVM's way: the instructions twice, and a table between them.
 
 ## D2935. A match costs its whole tree

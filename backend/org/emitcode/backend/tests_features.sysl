@@ -152,3 +152,16 @@ feature_descriptions_are_checked()
         "feature `f` implies `nothing`, which is not described\n" +
         "features `narrow` and `medium` are both the default of `width`\n" +
         "feature `always` is a default of no group; a switch is off until asked for")
+
+// A form that requires a feature the target does not describe, and a role filled by one that is off (D2921).
+@test
+a_role_s_form_must_be_the_target_s()
+    val t = toy_with(T_MOV, shape_of(T_MOV).needing(["fast"]))
+
+    t.roles.copies.push(copy_role(None, None, TMov))
+
+    val got = lines(verify_target(t))
+
+    assert(got.contains("form 'TMov': requires feature `fast`, which the target does not describe\n"), got)
+    assert(got.contains("a copy, form 'TMov', needs feature `fast`, which is off\n"), got)
+    assert_eq(lines(verify_target(toy_with(T_MOV, shape_of(T_MOV)))), "")

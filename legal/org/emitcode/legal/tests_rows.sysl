@@ -485,3 +485,24 @@ the_optional_families_by_name()
         bitrev true true false
         abs true true false
         overflow flag true true false""")
+
+// The one width a table says always crosses sign-extended does so unmarked, as a result and as an argument, and the
+// others as they did (D2926).
+@test
+a_width_that_crosses_signed()
+    var t = wide64_table()
+
+    t.regs = widths([64])
+    t.crosses_signed = 32
+
+    val b = Bench(t, "", 64)
+    val back = (n: string) -> legalised_on(b, s"emit 1\nfunc @main(%a: i64) -> ${n} {\n    %r = trunc.wrap ${n}, %a  #2:5\n    ret %r\n}\n")
+
+    assert(back("i32").contains("shl.mod %a, i64 32") && back("i32").contains("shr.s.mod"), back("i32"))
+    assert(!back("i16").contains("shr.s.mod"), back("i16"))
+    assert(!back("i8").contains("shr.s.mod"), back("i8"))
+    t.crosses_signed = 0
+
+    val plain = legalised_on(Bench(t, "", 64), "emit 1\nfunc @main(%a: i64) -> i32 {\n    %r = trunc.wrap i32, %a  #2:5\n    ret %r\n}\n")
+
+    assert(!plain.contains("shr.s.mod"), plain)

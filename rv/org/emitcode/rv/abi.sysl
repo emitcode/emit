@@ -45,7 +45,8 @@ arg_regs() -> Buf[PReg]
 // passes first. A float travels as an integer of its size: the convention is the soft one, whatever
 // extension computes on floats. The stack stays 16-byte aligned.
 //
-// Two of the psABI's rules have no rule here (`docs/riscv.md`): a value of two registers that finds one
+// Three of the psABI's rules have no rule here (`docs/riscv.md`): a scalar of more than two registers goes by the
+// address of a copy, as a struct does, and here on the stack; a value of two registers that finds one
 // left is split between it and the stack, and a variadic one aligned to two registers starts at an even
 // one. A pool gives all of a value or none of it.
 rv_c(x: u32) -> CallConv[RvCls]

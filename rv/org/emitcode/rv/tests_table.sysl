@@ -106,8 +106,8 @@ rv32_every_case_is_the_assemblers()
 
 @test
 rv64_every_case_with_c_is_the_assemblers()
-    check("rv64", true, RV64C_TABLE, RV64C_TABLE_ROWS)
+    check("rv64", true, RV64C_TABLE, RV64C_TABLE_ROWS, "RAlu(AAdd) as RAluI(IAddi), RAddiw as RAluI(IAddi)")
 
 @test
 rv32_every_case_with_c_is_the_assemblers()
-    check("rv32", true, RV32C_TABLE, RV32C_TABLE_ROWS)
+    check("rv32", true, RV32C_TABLE, RV32C_TABLE_ROWS, "RAlu(AAdd) as RAluI(IAddi)")

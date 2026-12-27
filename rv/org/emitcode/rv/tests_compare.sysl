@@ -5,8 +5,11 @@ import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{parse_module}
 import org.emitcode.opt.{optimise, O2}
 import org.emitcode.backend.{pipeline_compile, checked, desc_func_text}
-import sysl.fs.write_text
 
+// The table of `docs/riscv.md § Beside clang`: small functions at `-O2` with M, Zba, Zbb, Zbs and Zicond on, through EMIT's
+// optimiser and the shared selector, and how many instructions each comes to. Counted alike on both sides: every
+// instruction but the return, jumps included, before allocation, so no copy it might add is here. `x0` named as a
+// value is no instruction. What clang 23.1.8 gives at `-O2` for the same C is beside each.
 private val COMPARED: []const (string, string, string, string) = [
     ("satu", "%a: i64, %b: i64", "i64", "%s = add.wrap %a, %b\n%c = cmp.ult %s, %a\n%r = select %c, i64 -1, %s\nret %r"),
     ("mid", "%p: ptr, %i: i64, %j: i64", "i64", "%s = add.poison.s %i, %j\n%h = div.s.poison %s, i64 2\n%o = mul.wrap %h, i64 8\n%q = ptr.add %p, %o\n%x = load i64, %q, align 8\nret %x"),
@@ -42,15 +45,43 @@ private optimised_body(asked: []const string, text: string) -> string
         Ok(mm) -> desc_func_text(rv_desc(), mm.m, mm.funcs[0], (v: i128, f: string) -> rv_imm_text(i64(v), f))
         Err(e) -> "refused: " + e
 
-@test(timeout: 1700)
-compare_probe()
-    var out: Buf[string] = buf()
+// The instructions of selected text `body`.
+private counted(body: string) -> int
+    var n = 0
+
+    for l in body.lines()
+        val x = l.trim()
+
+        if x == "" || x == "}" || x.starts_with("func ") || x.starts_with("^") || x.starts_with("ret") || x.contains(" = arg ") || x.ends_with(" = zero") then continue
+
+        n += 1
+
+    n
+
+private val COUNTS: []const (string, int, int) = [
+    ("satu", 6, 3), ("mid", 7, 6), ("field", 4, 2), ("rgb", 7, 4), ("isdig", 11, 2), ("low1", 2, 2), ("clamp", 4, 3), ("avgu", 4, 4), ("hash", 6, 4),
+    ("i32mix", 5, 4), ("abs", 5, 2), ("max", 1, 1), ("rot", 3, 1), ("bseti", 3, 1), ("divw", 1, 1), ("x3", 2, 1), ("div10", 10, 6)
+]
+
+@test
+small_functions_beside_clang_s()
+    var k: usize = 0
 
     for (n, p, r, b) in COMPARED
-        for on in [true, false]
-            out.push(s"PS ${n} ${if on then "all" else "base"}")
+        val (name, ours, clangs) = COUNTS[k]
+        val got = optimised_body(EVERY, rv_func(p, r, b))
 
-            for l in optimised_body((if on then EVERY else ["rv64"]), rv_func(p, r, b)).lines()
-                out.push(s"PS     ${l.trim()}")
+        assert_eq(s"${n}: ${counted(got)}\n${got}", s"${name}: ${ours}\n${got}")
+        // None is better than clang's, which the page says too.
+        assert(ours >= clangs)
+        k += 1
 
-    write_text("/Users/ed/.claude/tmp/claude-501/s/613184937183/scratchpad/riscv/cmp.txt", out.join("\n")).unwrap()
+    assert_eq(k, COUNTS.len)
+
+// The ones that are one instruction are the ones they should be.
+@test
+one_instruction_functions()
+    for (at, want) in [(usize(11), "max"), (usize(14), "divw")]
+        val (_, p, r, b) = COMPARED[at]
+
+        assert(optimised_body(EVERY, rv_func(p, r, b)).contains(s" = ${want} "))
