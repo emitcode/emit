@@ -683,7 +683,7 @@ exceptions_what_is_gone_leaves_the_list()
 @test
 exceptions_a_hook_is_a_default_a_target_replaces()
     assert_eq(hooks_in("impl Stages for T\n    a() = 1\n\n    // Why.\n    override b(x: u32) = 2\n    override c() -> u32\n        3\nend Stages\n\noverride d() = 4\n").join(","), "b,c")
-    assert_eq(hooks_in("impl Other for T\n    override b() = 2\nimpl Target for T\n    override b() = 2\n    // override e() = 1\nimpl Backend for T\n    override b() = 2\n").join(","), "b")
+    assert_eq(hooks_in("impl Other for T\n    override b() = 2\nimpl Target for T\n    override b() = 2\n    // override e() = 1\nimpl Backend for T\n    override b() = 2\n    override g() = 2\n").join(","), "b,g")
     assert_eq(hooks_in("impl Level for T\n    override f() = 2\n").join(","), "f")
     assert_eq(hooks_in("").join(","), "")
 

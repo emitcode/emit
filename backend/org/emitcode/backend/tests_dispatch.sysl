@@ -160,6 +160,17 @@ dispatch_the_floating_point_environment_holds_a_dispatch()
 
     assert_eq(sunk(f), "b0: v0 = ld; v1 = add v0 v0; call; go v0 b1 b2\nb1: st v1; ret\nb2: st v1; ret")
 
+// What answers in a fixed register is an arrival only where it reads nothing: what it reads may tell it to do anything.
+@test
+dispatch_an_answer_to_a_value_is_no_arrival()
+    val f = two((f, p) ->
+        val v = op1(f, entry(f), HAdd, [p, p])
+
+        op1(f, entry(f), HAsk, [p])
+        v)
+
+    assert_eq(sunk(f), "b0: v0 = ld; v1 = add v0 v0; v2 = ask v0; go v0 b1 b2\nb1: st v1; ret\nb2: st v1; ret")
+
 // A value nothing reads is left to whoever deletes it.
 @test
 dispatch_a_value_nothing_reads_stays()
