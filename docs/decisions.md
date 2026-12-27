@@ -21410,3 +21410,94 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
 **Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
 **Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
+
+## D2990. PowerPC's condition fields are registers made of bits
+*2026-12-27 · `ppc/…/describe.sysl` `ppc_banks` · Decided (Claude, 2026-12-27, D2990)*
+
+**Question:** the condition register is eight fields of four bits. State, as the flags of the other targets, or registers?
+**Choice:** registers: a bank of 32 bits and eight fields, each field with its four bits as parts. An `i1` is then held in a bit, and a field can be allocated, kept across a call and copied like any register.
+**Alternatives:** *Eight states* — today's engine would select more, with conditions in general registers, but an instruction cannot choose a state by an operand, so no field could be allocated and `crand` would be a form for every triple of bits.
+
+## D2991. An instruction right at two widths has a word view with no encoding
+*2026-12-27 · `ppc/…/ops.sysl` `PWidth` · Decided (Claude, 2026-12-27, D2991)*
+
+**Question:** `add` computes 64 bits, and its low 32 are the sum of the low 32. The engine asks for a form at each width.
+**Choice:** the instruction's own form has the encoding and all 64 bits; a view repeats it over the low halves. Final code would write the first for the second.
+**Alternatives:** *One form of 32 bits and one of 64, both encoded* — `verify_target` refuses two forms of one word, rightly. The repetition is recorded as a gap of the engine.
+
+## D2992. A rotate's mask is also given as the number it is
+*2026-12-27 · `ppc/…/ops.sysl` `PRotMaskW` · Decided (Claude, 2026-12-27, D2992)*
+
+**Question:** `rlwinm` names its mask by the numbers of its first and last bits, and derivation refuses a form that computes on its immediates alone. How does an `and` with a constant find it?
+**Choice:** a view with the mask as one immediate under a predicate, "a run of ones". A test holds it to the instruction at every pair of bounds.
+**Alternatives:** *Leave every mask to the gap* — then most selected code could not be run, and the rest of the engine would go untested. The right answer is an operand that stands for two fields (`docs/ppc.md`), and the view goes when that is built.
+
+## D2993. r0 read as 0 is another form, and its operand's class leaves r0 out
+*2026-12-27 · `ppc/…/describe.sysl` `KGb` · Decided (Claude, 2026-12-27, D2993)*
+
+**Question:** r0 reads as 0 in an address's base, in `addi` and in `isel`'s first operand, and as a register elsewhere.
+**Choice:** those operands take a class without r0, and the reading of 0 is a form with no such operand: `li`, `lis`, `isel d, 0, b, c`. No semantics then depends on which register was given.
+**Alternatives:** *A zero register, as AArch64's* — r0 is an ordinary register in most positions.
+
+## D2994. The carry is a state, the count register a class of one
+*2026-12-27 · `ppc/…/describe.sysl` `ppc_states` · Decided (Claude, 2026-12-27, D2994)*
+
+**Question:** where do CA, SO, LR and CTR belong?
+**Choice:** CA is a state of one bit, since nothing names it. SO and LR are states the function starts with. CTR is a bank and class of one register, outside the integers, so that a loop's counter could be allocated there.
+**Alternatives:** *CTR a state* — `bdnz` would then be a loop form no allocator sees.
+
+## D2995. PowerPC is 64-bit alone
+*2026-12-27 · `ppc/` · Decided (Claude, 2026-12-27, D2995)*
+
+**Question:** is 32-bit PowerPC a parameter?
+**Choice:** no. The class widths, the views, the recording forms' comparison, the convention and the legal table would all change, which is a second description and tests nothing new in the engine.
+**Alternatives:** *A flag through every form* — each semantics would be read twice to be believed.
+
+## D2996. An undefined quotient is described as 0
+*2026-12-27 · `ppc/…/semantics.sysl` `quotient` · Decided (Claude, 2026-12-27, D2996)*
+
+**Question:** the manual leaves a division by 0, and the quotient that does not fit, undefined. What does the semantics say?
+**Choice:** 0, which is one of the values it may be. Derivation reads a division's guard only where it picks a constant, and with an unspecified value there the divisions gave no rule. The rules made are for `poison` division alone, so none relies on the 0.
+**Alternatives:** *Unspecified* — the truth, and what this returns to when derivation reads it.
+
+## D2997. PowerPC's accesses are described in the vocabulary's byte order
+*2026-12-27 · `ppc/…/semantics.sysl` `loaded` · Decided (Claude, 2026-12-27, D2997)*
+
+**Question:** the machine is big-endian, and the vocabulary's `load` and the IR's memory are little-endian, with no field that says otherwise.
+**Choice:** `lwz` is described as `load`, meaning memory in the machine's own order, and `lwbrx` as `load` with its bytes reversed. The checks run both the wrong way round until the byte order is a fact of the layout, which `docs/ppc.md` asks for.
+**Alternatives:** *Describe `lwz` as a reversed little-endian `load`* — true to today's words, and every ordinary access would then select `lwbrx`.
+
+## D2998. PowerPC's legal table: words and doublewords, floating point in software
+*2026-12-27 · `ppc/…/table.sysl` · Decided (Claude, 2026-12-27, D2998)*
+
+**Question:** what is native?
+**Choice:** 32 and 64 bits in registers, and products, quotients, shifts, `clz` and `popcnt` at both. `ctz` is expanded, since its instruction came with Power ISA 3.0. Floating point goes to libgcc's routines while no floating-point register is described.
+**Alternatives:** *Claim floating point native* — selection would refuse all of it.
+
+## D2999. ELFv2 as far as the engine has words for it
+*2026-12-27 · `ppc/…/abi.sysl` · Decided (Claude, 2026-12-27, D2999)*
+
+**Question:** the ABI splits a struct between registers and the stack, gives register arguments stack slots too, and has the caller extend a narrow integer by its type.
+**Choice:** state the registers, results and hidden address exactly, and place the rest as the engine can: a struct whole on the stack, slots counted from 0, zeros above a narrow value. The page lists the three. No object is written, so nothing links with code that would disagree.
+**Alternatives:** *New words in the shared convention* — shared code, which this branch leaves alone.
+
+## D3000. PowerPC's authored rules are eleven, and none is an optimisation
+*2026-12-27 · `ppc/…/authored.sysl` · Decided (Claude, 2026-12-27, D3000)*
+
+**Question:** which keys does a person write?
+**Choice:** six shifts by a register with the count masked (the search tries no mask but 0, 1 and all ones), four remainders (three steps, one past the search), and the truncation the part role already says. What only makes code better is left in the table of gaps.
+**Alternatives:** *Author the fused forms too* — the code would look right, and the page would have nothing to say.
+
+## D3001. Every register argument arrives before any is narrowed
+*2026-12-27 · `backend/…/select_desc.sysl` `prologue` · Decided (Claude, 2026-12-27, D3001)*
+
+**Question:** the MIR verifier says an argument follows nothing but arguments, and the shared selector narrowed each as it came, so a function of two words on a machine of doublewords was refused.
+**Choice:** the verifier is right: a register is safe from later operations only if all are read first. The selector takes them all, then narrows and loads.
+**Alternatives:** *Let the verifier pass a narrowing* — a load of a stack argument would come between them as well, and could take an argument's register.
+
+## D3002. PowerPC is held to `llvm-mc`, and its corpus is code that can be run again
+*2026-12-27 · `tools/ppc-oracle`, `tools/ppc-corpus` · Decided (Claude, 2026-12-27, D3002)*
+
+**Question:** where do the expected bytes and clang's counts come from?
+**Choice:** two tools outside the workspace. One writes the table of words from `llvm-mc`, so the suite needs no LLVM; the other prints EMIT's code beside clang's for each function of the corpus.
+**Alternatives:** *Counts in the page alone* — nobody could check them after the engine changes.
