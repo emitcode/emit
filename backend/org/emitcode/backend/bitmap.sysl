@@ -1,0 +1,241 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import org.emitcode.opt.{umax_of}
+
+// Bit maps (`docs/bitmaps.md`, D3030). Many operations only move bits: each bit of the result is a known bit of
+// some register, a 0, a 1, or a copy of one bit. A map says which, for a value of up to 64 bits, and a chain of
+// such operations has one map however long it is. A source is a number the caller gives a meaning to: a value of
+// the IR, or an operand of a form.
+
+// Bits of one source: those of `mask`, each the source's bit `by` places below it (modulo 64); or, for a `copy`,
+// each the source's bit `by` itself.
+struct MapPiece
+    src: u32
+    copy: bool
+    by: u32
+    mask: u64
+
+// A value of `w` bits: each bit is a piece's, the masks having none in common, and 0 where no piece has it; and
+// then the bits of `flip` turned over.
+struct BitMap
+    w: u32
+    pieces: Buf[MapPiece]
+    flip: u64
+
+    // The bits some piece gives.
+    cover(self) -> u64
+        var m: u64 = 0
+
+        for p in self.pieces
+            m |= p.mask
+
+        m
+
+    // The bits that are 0, and those that are 1, whatever the sources hold.
+    zeros(self) -> u64 = umax_of(self.w) & ~self.cover() & ~self.flip
+    ones(self) -> u64 = ~self.cover() & self.flip
+
+// `x` rotated left by `n`, modulo 64.
+rot64(x: u64, n: u32) -> u64
+    val k = u64(n & 63)
+
+    if k == 0 then x else (x << k) | (x >> (64 - k))
+
+// The constant `v` of `w` bits, and source `src` of `w` bits as it is.
+map_const(v: u64, w: u32) -> BitMap = BitMap(w, buf(), v & umax_of(w))
+
+map_source(src: u32, w: u32) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+
+    ps.push(MapPiece(src, false, 0, umax_of(w)))
+    BitMap(w, ps, 0)
+
+// The source bit that bit `i` of `m` is, and whether it is turned over; `None` where it is a constant.
+map_bit(m: BitMap, i: u32) -> Option[(u32, u32)]
+    for p in m.pieces
+        if (p.mask >> u64(i)) & 1 == 1 then return Some((p.src, if p.copy then p.by else (i -% p.by) & 63))
+
+    None
+
+// Adds `p` to `ps`, as part of a piece that reads the same bits where there is one.
+private add_piece(ps: Buf[MapPiece], p: MapPiece)
+    if p.mask == 0 then return
+
+    for k in 0..<ps.len()
+        val q = ps[k]
+
+        if q.src == p.src && q.copy == p.copy && q.by == p.by
+            ps[k] = MapPiece(q.src, q.copy, q.by, q.mask | p.mask)
+            return
+
+    ps.push(p)
+
+// `m` with each piece's mask turned by `turn` and moved `n` places up (modulo 64), at `w` bits.
+private moved(m: BitMap, n: u32, w: u32, turn: &Fn(u64) -> u64) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+
+    for p in m.pieces
+        add_piece(ps, MapPiece(p.src, p.copy, if p.copy then p.by else (p.by +% n) & 63, turn(p.mask) & umax_of(w)))
+
+    BitMap(w, ps, turn(m.flip) & umax_of(w))
+
+// `m` shifted left, and right with zeros, by `n`, below its width.
+map_shl(m: BitMap, n: u32) -> BitMap = moved(m, n, m.w, x -> x << u64(n))
+
+map_lshr(m: BitMap, n: u32) -> BitMap = moved(m, 64 -% n, m.w, x -> x >> u64(n))
+
+// `m`, whose bits from `from` up are none, with each of them up to `w` a copy of bit `from` − 1.
+private spread(m: BitMap, from: u32, w: u32, top: Option[(u32, u32)], turned: bool) -> BitMap
+    val fill = umax_of(w) & ~umax_of(from)
+    val ps = m.pieces.copy()
+
+    top match
+        Some((src, b)) -> add_piece(ps, MapPiece(src, true, b, fill))
+        None -> ()
+
+    BitMap(w, ps, m.flip | (if turned then fill else 0))
+
+private bit_at_of(x: u64, i: u32) -> bool = (x >> u64(i)) & 1 == 1
+
+// `m` shifted right by `n`, below its width, its top bit copied.
+map_ashr(m: BitMap, n: u32) -> BitMap = if n == 0 then m else spread(map_lshr(m, n), m.w - n, m.w, map_bit(m, m.w - 1), bit_at_of(m.flip, m.w - 1))
+
+// `m` extended to `w` bits, by its sign or by zeros; and its low `w` bits.
+map_ext(m: BitMap, w: u32, signed: bool) -> BitMap =
+    if signed && w > m.w then spread(m, m.w, w, map_bit(m, m.w - 1), bit_at_of(m.flip, m.w - 1)) else BitMap(w, m.pieces, m.flip)
+
+map_low(m: BitMap, w: u32) -> BitMap = moved(m, 0, w, x -> x)
+
+map_not(m: BitMap) -> BitMap = BitMap(m.w, m.pieces, m.flip ^ umax_of(m.w))
+
+// The pieces of `a` on the bits `on` and of `b` on the bits `bn`, which have none in common.
+private joined(a: BitMap, on: u64, b: BitMap, bn: u64, flip: u64) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+
+    for p in a.pieces
+        add_piece(ps, MapPiece(p.src, p.copy, p.by, p.mask & on))
+
+    for p in b.pieces
+        add_piece(ps, MapPiece(p.src, p.copy, p.by, p.mask & bn))
+
+    BitMap(a.w, ps, flip & umax_of(a.w))
+
+// `a` and `b` of one width under `xor`, `and` and `or`: a map where at every bit one of them settles the answer or
+// leaves the other's; `None` where a bit is of two sources at once.
+map_xor(a: BitMap, b: BitMap) -> Option[BitMap]
+    if (a.cover() & b.cover()) != 0 then return None
+
+    Some(joined(a, ~u64(0), b, ~u64(0), a.flip ^ b.flip))
+
+map_and(a: BitMap, b: BitMap) -> Option[BitMap]
+    // Where one is 0 the answer is, whatever the other is.
+    val live = umax_of(a.w) & ~a.zeros() & ~b.zeros()
+
+    if (a.cover() & b.cover() & live) != 0 then return None
+
+    // Elsewhere one of them is 1 and the other is the answer.
+    Some(joined(a, live, b, live, live & ((a.flip & a.cover()) | (b.flip & b.cover()) | (a.ones() & b.ones()))))
+
+map_or(a: BitMap, b: BitMap) -> Option[BitMap] = map_and(map_not(a), map_not(b)).map(m -> map_not(m))
+
+// `a` plus `b` where no bit can be 1 in both, so that nothing is carried.
+map_add(a: BitMap, b: BitMap) -> Option[BitMap] =
+    if (umax_of(a.w) & ~a.zeros() & ~b.zeros()) != 0 then None else map_or(a, b)
+
+// `m` rotated left by `n`, below its width; and its bytes reversed, its width whole bytes.
+map_rotl(m: BitMap, n: u32) -> BitMap = if n == 0 then m else map_or(map_shl(m, n), map_lshr(m, m.w - n)).unwrap()
+
+map_bswap(m: BitMap) -> BitMap
+    var out = map_const(0, m.w)
+
+    for k in 0..<m.w / 8
+        val byte = map_and(map_lshr(m, 8 * k), map_const(0xff, m.w)).unwrap()
+
+        out = map_or(out, map_shl(byte, m.w - 8 * (k + 1))).unwrap()
+
+    out
+
+// Whether `a` and `b` are the same on every bit of `on`: the same source's same bit or the same constant, and
+// turned over in both or in neither.
+map_agrees(a: BitMap, b: BitMap, on: u64) -> bool
+    val ca = a.cover()
+
+    if ((ca ^ b.cover()) & on) != 0 || ((a.flip ^ b.flip) & on) != 0 then return false
+
+    for p in a.pieces
+        for q in b.pieces
+            val both = p.mask & q.mask & on
+
+            if both == 0 then continue
+
+            if p.src != q.src then return false
+
+            if p.copy == q.copy
+                if p.by != q.by then return false
+
+                continue
+
+            // A moved bit and a copied one are the same at the one place where the first is the second's.
+            val (at, bit) = if p.copy then (q.by, p.by) else (p.by, q.by)
+
+            if both != u64(1) << u64((bit +% at) & 63) then return false
+
+    true
+end map_agrees
+
+// `outer`, a map over one source, with that source being `inner`: `outer` after `inner`.
+map_after(outer: BitMap, inner: BitMap) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+    var flip = outer.flip
+
+    for p in outer.pieces
+        if p.copy
+            map_bit(inner, p.by) match
+                Some((s, b)) -> add_piece(ps, MapPiece(s, true, b, p.mask))
+                None -> ()
+
+            if bit_at_of(inner.flip, p.by) then flip ^= p.mask
+            continue
+
+        for q in inner.pieces
+            add_piece(ps, MapPiece(q.src, q.copy, if q.copy then q.by else (q.by +% p.by) & 63, rot64(q.mask, p.by) & p.mask))
+
+        flip ^= rot64(inner.flip, p.by) & p.mask
+
+    BitMap(outer.w, ps, flip)
+end map_after
+
+// `m` with each source `s` renamed `names[s]`.
+map_renamed(m: BitMap, names: Buf[u32]) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+
+    for p in m.pieces
+        add_piece(ps, MapPiece(names[usize(p.src)], p.copy, p.by, p.mask))
+
+    BitMap(m.w, ps, m.flip)
+
+// What `m` is where source `k` holds `ins[k]`.
+map_value(m: BitMap, ins: Buf[u64]) -> u64
+    var v = m.flip
+
+    for p in m.pieces
+        val x = ins[usize(p.src)]
+
+        v ^= if p.copy then (if bit_at_of(x, p.by) then p.mask else 0) else rot64(x, p.by) & p.mask
+
+    v & umax_of(m.w)
+
+private hex_of(x: u64) -> string = "0x" + fmt.hex(x)
+
+// `m` as text: `%0<<5 & 0xffe0 | %0[31] & 0xff0000 ^ 0x1 :64`.
+map_text(m: BitMap) -> string
+    var out: Buf[string] = buf()
+
+    for p in m.pieces
+        out.push(if p.copy then s"%${p.src}[${p.by}] & ${hex_of(p.mask)}" else s"%${p.src}<<${p.by} & ${hex_of(p.mask)}")
+
+    val body = if out.is_empty() then "0" else out.join(" | ")
+
+    body + (if m.flip == 0 then "" else s" ^ ${hex_of(m.flip)}") + s" :${m.w}"

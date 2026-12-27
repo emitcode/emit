@@ -1,0 +1,199 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.opt.{umax_of}
+
+// Bit maps against arithmetic (D3030): what a map says a chain of operations gives is what the operations give.
+
+private one(x: u64) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    out.push(x)
+    out
+
+private two(x: u64, y: u64) -> Buf[u64]
+    val out = one(x)
+
+    out.push(y)
+    out
+
+private val INPUTS: []const u64 = [0, 1, 0x80, 0xff, 0x8000, 0x12345678, 0x80000000, 0xffffffff, 0x123456789abcdef0, 0x8000000000000000, 0xffffffffffffffff,
+    0xa5a5a5a55a5a5a5a]
+
+private signed(x: u64, w: u32) -> i64 = i64.wrap(x << u64(64 - w)) >> i64(64 - w)
+
+private next(seed: *u64) -> u64
+    *seed = *seed *% 6364136223846793005 +% 1442695040888963407
+    *seed >> 33
+
+// A step of a chain, chosen by `r`, on the map `m` and on the value `v` it is of: both after it.
+private step(m: BitMap, v: Buf[u64], r: u64, c: u64) -> (BitMap, Buf[u64])
+    val w = m.w
+    val n = u32((r >> 8) % u64(w))
+    var out: Buf[u64] = buf()
+    var made = m
+    val k = c & umax_of(w)
+    val each = (f: &Fn(u64) -> u64) ->
+        for x in v
+            out.push(f(x))
+
+    r % 11 match
+        0 ->
+            made = map_shl(m, n)
+            each(x -> (x << u64(n)) & umax_of(w))
+        1 ->
+            made = map_lshr(m, n)
+            each(x -> x >> u64(n))
+        2 ->
+            made = map_ashr(m, n)
+            each(x -> u64.wrap(signed(x, w) >> i64(n)) & umax_of(w))
+        3 ->
+            made = map_rotl(m, n)
+            each(x -> if n == 0 then x else ((x << u64(n)) | (x >> u64(w - n))) & umax_of(w))
+        4 ->
+            made = map_and(m, map_const(k, w)).unwrap()
+            each(x -> x & k)
+        5 ->
+            made = map_or(m, map_const(k, w)).unwrap()
+            each(x -> x | k)
+        6 ->
+            made = map_xor(m, map_const(k, w)).unwrap()
+            each(x -> x ^ k)
+        7 ->
+            made = map_not(m)
+            each(x -> ~x & umax_of(w))
+        8 ->
+            made = map_ext(m, 64, true)
+            each(x -> u64.wrap(signed(x, w)))
+        9 ->
+            made = map_low(m, 32)
+            each(x -> x & umax_of(if w < 32 then w else 32))
+        _ ->
+            made = map_bswap(m)
+            each(x ->
+                var y: u64 = 0
+
+                for b in 0..<w / 8
+                    y |= ((x >> u64(8 * b)) & 0xff) << u64(w - 8 * (b + 1))
+
+                y)
+
+    if r % 11 == 9 && w < 32 then made = map_low(m, w)
+
+    (made, out)
+end step
+
+@test
+a_chain_s_map_is_what_the_chain_does()
+    var seed: u64 = 42
+
+    for w0 in [8u32, 16, 32, 64]
+        for _ in 0..<300
+            var m = map_source(0, w0)
+            var v: Buf[u64] = buf()
+
+            for x in INPUTS
+                v.push(x & umax_of(w0))
+
+            for _ in 0..<6
+                val r = next(&seed)
+                val c = next(&seed) *% 0x9e3779b97f4a7c15
+                val (m2, v2) = step(m, v, r, c)
+
+                m = m2
+                v = v2
+
+                for k in 0..<INPUTS.len
+                    assert_eq((map_text(m), map_value(m, one(INPUTS[k] & umax_of(w0)))), (map_text(m), v[k]))
+
+                // Bit by bit, a map says the same.
+                for i in 0..<m.w
+                    map_bit(m, i) match
+                        Some((_, b)) -> assert(((m.cover() >> u64(i)) & 1) == 1 && b < 64)
+                        None -> assert(((m.zeros() | m.ones()) >> u64(i)) & 1 == 1)
+
+@test
+a_map_as_text()
+    val x = map_source(0, 32)
+
+    assert_eq(map_text(x), "%0<<0 & 0xffffffff :32")
+    assert_eq(map_text(map_shl(x, 5)), "%0<<5 & 0xffffffe0 :32")
+    assert_eq(map_text(map_lshr(x, 5)), "%0<<59 & 0x7ffffff :32")
+    assert_eq(map_text(map_ashr(x, 31)), "%0<<33 & 0x1 | %0[31] & 0xfffffffe :32")
+    assert_eq(map_text(map_ext(map_low(x, 8), 64, true)), "%0<<0 & 0xff | %0[7] & 0xffffffffffffff00 :64")
+    assert_eq(map_text(map_const(0x1ff, 8)), "0 ^ 0xff :8")
+    // At 64 bits the two halves of a rotation are one piece, and at 32 two.
+    assert_eq(map_text(map_rotl(map_source(0, 64), 7)), "%0<<7 & 0xffffffffffffffff :64")
+    assert_eq(map_text(map_rotl(x, 7)), "%0<<7 & 0xffffff80 | %0<<39 & 0x7f :32")
+    assert_eq(map_text(map_rotl(x, 0)), map_text(x))
+
+@test
+two_sources_join_where_no_bit_is_both_s()
+    val high = map_and(map_source(0, 32), map_const(0xffffff00, 32)).unwrap()
+    val low = map_and(map_source(1, 32), map_const(0xff, 32)).unwrap()
+
+    for m in [map_or(high, low), map_xor(high, low), map_add(high, low)]
+        assert_eq(map_text(m.unwrap()), "%0<<0 & 0xffffff00 | %1<<0 & 0xff :32")
+        assert_eq(map_value(m.unwrap(), two(0x12345678, 0xabcdef99)), 0x12345699)
+
+    // One bit of both, and it is no map; nor is a sum that could carry, though an `or` with ones settles.
+    val wide = map_and(map_source(1, 32), map_const(0x1ff, 32)).unwrap()
+
+    assert(map_or(high, wide).is_none() && map_xor(high, wide).is_none() && map_add(high, wide).is_none())
+    assert(map_and(high, wide).is_none())
+    assert(map_add(high, map_const(0x100, 32)).is_none() && map_or(high, map_const(0x100, 32)).is_some())
+    // Where one is 0 the other is not asked.
+    assert_eq(map_text(map_and(high, low).unwrap()), "0 :32")
+
+@test
+maps_agree_on_the_bits_asked_for()
+    val x = map_source(0, 32)
+    val byte = map_and(x, map_const(0xff, 32)).unwrap()
+    val by_sign = map_ext(map_low(x, 8), 32, true)
+
+    assert(map_agrees(x, x, umax_of(32)))
+    assert(map_agrees(byte, x, 0xff) && !map_agrees(byte, x, 0x1ff))
+    assert(map_agrees(by_sign, x, 0xff) && !map_agrees(by_sign, x, 0x100) && !map_agrees(byte, by_sign, 0x100))
+    // Bit 7 is moved in one spelling and copied in the other.
+    assert(map_agrees(by_sign, map_ashr(map_shl(x, 24), 24), umax_of(32)))
+
+    val copied = BitMap(32, one_piece(MapPiece(0, true, 7, 0x80)), 0)
+
+    assert(map_agrees(copied, x, 0x80) && !map_agrees(copied, map_shl(x, 1), 0x80) && map_agrees(x, copied, 0x80))
+    assert(!map_agrees(copied, BitMap(32, one_piece(MapPiece(0, true, 6, 0x80)), 0), 0x80))
+    // Another source, a bit turned over, another constant.
+    assert(!map_agrees(x, map_source(1, 32), 1) && !map_agrees(x, map_not(x), 1) && !map_agrees(map_const(1, 32), map_const(0, 32), 1))
+    assert(map_agrees(x, map_source(1, 32), 0))
+
+private one_piece(p: MapPiece) -> Buf[MapPiece]
+    var out: Buf[MapPiece] = buf()
+
+    out.push(p)
+    out
+
+@test
+a_map_after_another()
+    var seed: u64 = 7
+
+    for _ in 0..<400
+        var inner = map_source(0, 64)
+        var outer = map_source(0, 64)
+
+        for _ in 0..<3
+            inner = step(map_ext(inner, 64, false), buf(), next(&seed), next(&seed) *% 0x9e3779b97f4a7c15).0
+            outer = step(map_ext(outer, 64, false), buf(), next(&seed), next(&seed) *% 0x9e3779b97f4a7c15).0
+
+        val both = map_after(outer, inner)
+
+        for x in INPUTS
+            assert_eq(map_value(both, one(x)), map_value(outer, one(map_value(inner, one(x)))))
+
+@test
+sources_are_renamed()
+    val m = map_or(map_and(map_source(0, 32), map_const(0xff00, 32)).unwrap(), map_and(map_source(1, 32), map_const(0xff, 32)).unwrap()).unwrap()
+    var names: Buf[u32] = buf()
+
+    names.push(9)
+    names.push(4)
+    assert_eq(map_text(map_renamed(m, names)), "%9<<0 & 0xff00 | %4<<0 & 0xff :32")
