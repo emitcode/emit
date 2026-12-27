@@ -72,7 +72,7 @@ by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and co
 ## The gaps
 
 Each row's input is a test in `tests_gaps.sysl` unless it says otherwise. The last column holds `places.md` to the row as it
-is written on branch `places-design`.
+was first written.
 
 | # | smallest input | today | the machine | the ability missing | does `places.md` cover it? |
 |---|---|---|---|---|---|

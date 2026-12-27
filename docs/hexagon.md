@@ -76,7 +76,7 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 
 ## The gap table
 
-*Places* says whether `places.md` as written (on `places-design`) covers it.
+*Places* says whether [`places.md`](places.md) as first written covers it.
 
 | # | smallest IR | today | the machine | the ability missing | places |
 |---|---|---|---|---|---|

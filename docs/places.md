@@ -1,6 +1,6 @@
 # EMIT — places
 
-**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and PowerPC found). Nothing here is built.** The direction is agreed (user, 2026-12-26), and so is
+**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and PowerPC found). None of the steps is built.** The direction is agreed (user, 2026-12-26), and so is
 bringing in RISC-V beside it, early. The details are open to change until each step's decisions are in
 [`decisions.md`](decisions.md) (D2900 on).
 
@@ -159,9 +159,12 @@ pass that asks the description which form makes two neighbouring accesses, with 
 ## What the first targets found
 
 RISC-V, Hexagon and PowerPC were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
-([`riscv.md`](riscv.md), [`hexagon.md`](hexagon.md) and [`ppc.md`](ppc.md)). EMIT wrote 121 instructions to clang's 95 over 32 of Hexagon's 43 functions, and 104 to
-60 over 18 of PowerPC's 27. It refused 8 and 9 more, and got one of Hexagon's wrong (a word at an odd address). Of RISC-V's 17 functions four are as short as
-clang's, and none is refused.
+([`riscv.md`](riscv.md), [`hexagon.md`](hexagon.md) and [`ppc.md`](ppc.md)). EMIT writes 111 instructions to clang's 95 over 32 of Hexagon's 43
+functions, and 103 to 60 over 18 of PowerPC's 27. Of RISC-V's 17 functions four are as short as clang's, and none is refused.
+
+**The first evidence for the idea.** Hexagon and PowerPC were measured before RISC-V's needs had been built into the shared engine, and again after. Hexagon's 121 became 111,
+PowerPC's 104 became 103, and six functions refused before now compile. Neither description changed. One thing got worse and was mended: a constant nothing makes had
+no price, so the rule that needed it looked cheapest (D2941).
 
 A gap found on machines that share no description belongs to the engine. Those found on one are at the end. AArch64's column says who does the
 work there today: a hand-written file is the same gap, paid for by hand.
@@ -214,14 +217,14 @@ Only the bit maps compute immediates.
 The production says so (`Reg = c ← select(P, add(Reg, Reg), Reg c)`), and its price has a copy added where `c` lives on. A pattern then needs as many
 operands as the instruction has, where a node now holds three.
 
-**Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design:
+**Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design. Mended already: an access chosen by its register's width
+(wrong code behind a refusal, D2928), arguments narrowed before all had arrived (D3001), and operations with a derived rule that the selector never asked for. Left:
 
-- an access was chosen by its register's width, which is **wrong code** behind a refusal (PowerPC 13);
-- an argument was narrowed before all had arrived (Hexagon 7). Both met it, and it is mended (D3001);
-- a legal table without a byte access made compiling run past 20 GB (Hexagon). A table that cannot be served should be refused;
-- operations with a derived rule that the selector never asks for: `clz`, `popcnt`, `div` (Hexagon 14, PowerPC 16);
+- a legal table without a byte access makes compiling run past 20 GB. A table that cannot be served should be refused;
+- a word at an odd address is read by a form that traps there (Hexagon 13), since no form says what alignment it needs;
 - the IR says its memory is little-endian, and nothing else says anything. The byte order becomes one fact of the layout, read by the interpreter, the
   vocabulary, legalisation and the encoder;
+- a constant form is one whose immediate *is* the constant, so `lis`, which shifts it, is not one (PowerPC 6);
 - one form, right at every width its low bits are. PowerPC repeats 71 of its 232 forms only to say so. "The low n bits of `add` are `add` of the low n
   bits" is a fact of the vocabulary, to be proved once for each operation.
 

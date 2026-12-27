@@ -255,6 +255,7 @@ The specification is in `docs/`:
 | [`mir.md`](mir.md) | MIR and the back-end pipeline: legalisation, selection, allocation, frame, encoding |
 | [`backends.md`](backends.md) | how a backend is written: the target description, its checks, CC as data, hooks, bring-up |
 | [`aarch64.md`](aarch64.md) | the first target: Darwin AAPCS64, selection, frame, Mach-O |
+| [`places.md`](places.md) | the plan for moving selection out of the targets: what a value's place is, what three targets lack, the steps |
 | [`riscv.md`](riscv.md) | RISC-V, a target that is data alone: what the description gives and what the engine lacks |
 | [`cmit.md`](cmit.md) | lowering C to the IR |
 | [`c17.md`](c17.md) | cmit's C17 plan: every C11/C17 change, its design on EMIT, and the parts |

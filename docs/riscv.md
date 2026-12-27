@@ -72,7 +72,7 @@ Each of these is in shared code, and says nothing of RISC-V.
 
 This is the list the item is for. Each row is the smallest IR that shows the gap, with every extension described here on. "Today"
 is what is selected before allocation, "clang" is clang 23.1.8 at `-O2` for the same C. The last column names the ability, not
-the instruction. `docs/places.md` is the proposal on the branch `places-design`.
+the instruction. [`places.md`](places.md) is the proposal.
 
 | IR | today | clang | what the engine lacks |
 |---|---|---|---|
