@@ -1,0 +1,116 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{SymFunc, FuncId, Module, new_module, new_func, SigId, LkInternal, NOWHERE, BlockId, ValueId}
+import org.emitcode.legal.{LegalTable}
+import org.emitcode.opt.{Costs, Pick}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, desc_func_text, imm_text, sink_dispatch}
+
+// What a dispatch computes for its labels, taken down to them by the shared pass (`backend/dispatch.sysl`, D2900) from
+// PowerPC's description as it stands: which forms may move is read from the description's effects, states and
+// roles. No selection writes a computed branch here, since the shared selector has none and no form is the address of a label, so
+// the one fact missing is said by this target: `bctr` goes to a block by its address.
+
+private struct PpcGoes
+end PpcGoes
+
+impl Target for PpcGoes
+    type L = PpcL
+
+    description() -> TargetDesc[POp, PpcCls] = ppc_cached()
+end Target
+
+impl Stages for PpcGoes
+    legal_table() -> LegalTable = PpcT.legal_table()
+
+    address_costs() -> Costs = PpcT.address_costs()
+
+    override names_blocks(op: POp) -> bool = op == PBctr
+
+    select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&PpcFunc], string] = PpcT.select_all(m, picks)
+
+    verify_func(m: &Module, f: &PpcFunc) -> string = PpcT.verify_func(m, f)
+
+    final_check(f: &PpcFunc, regs: Buf[PReg]) -> string = PpcT.final_check(f, regs)
+end Stages
+
+private put(f: &PpcFunc, b: BlockId, op: POp, args: []const ValueId, c: PpcCls) -> ValueId =
+    f.inst_at(f.inst(b, op, args, [c], [], 0, "", NOWHERE)).result(0)
+
+// A function that goes to the address in r3 and has two labels: `middle` makes a value of the two arguments r4 and r5
+// at the end of the dispatch, and each label returns it.
+private dispatch(middle: &Fn(&PpcFunc, ValueId, ValueId) -> ValueId) -> &PpcFunc
+    val f = new_func[PpcL]("t", SigId(0), LkInternal, [])
+    val e = f.entry()
+    val a = f.block(f.body(), [], "a")
+    val b = f.block(f.body(), [], "b")
+    val p = put(f, e, PArg(3), [], KG)
+    val x = put(f, e, PArg(4), [], KG)
+    val y = put(f, e, PArg(5), [], KG)
+    val v = middle(f, x, y)
+    var r3: Buf[PReg] = buf()
+
+    r3.push(3)
+
+    val c = put(f, e, PMtctr, [p], KCtr)
+
+    f.inst(e, PBctr, [c], [], [(a, []), (b, [])], 0, "", NOWHERE)
+
+    for t in [a, b]
+        f.inst(t, PRetV(r3), [v], [], [], 0, "", NOWHERE)
+
+    f
+end dispatch
+
+private text_of(f: &PpcFunc) -> string = desc_func_text(ppc_cached(), new_module(64), f, (v: i128, form: string) -> imm_text(v, form))
+
+private sunk(f: &PpcFunc) -> string
+    sink_dispatch[PpcGoes](f)
+    text_of(f)
+
+// A sum and the sum of it are made at each label. The arguments arrive before them all, and are no bar though a
+// description leaves them to the machine model.
+@test
+ppc_dispatch_a_chain_goes_down_to_each_label()
+    assert_eq(sunk(dispatch((f, x, y) -> put(f, f.entry(), PAddi(WD, 8), [put(f, f.entry(), PAluR(AAdd, VD), [x, y], KG)], KG))),
+        "func @t {\n    %0:g64 = arg r3\n    %1:g64 = arg r4\n    %2:g64 = arg r5\n    %3:ctr = mtctr %0\n    bctr, else ^a\n" +
+        "^a:\n    %4:g64 = add %4, %1, %2\n    %5:g64 = addi %5, %4, 8\n    blr r3: %5\n" +
+        "^b:\n    %6:g64 = add %6, %1, %2\n    %7:g64 = addi %7, %6, 8\n    blr r3: %7\n}\n")
+
+// A doubleword loaded, and a shift that writes the carry, stay in the dispatch.
+@test
+ppc_dispatch_a_load_and_what_writes_the_carry_stay()
+    for op in [PLoad(LWz, 0), PSraI(WD, 1)]
+        val before = text_of(dispatch((f, x, y) -> put(f, f.entry(), op, [x], KG)))
+
+        assert_eq(sunk(dispatch((f, x, y) -> put(f, f.entry(), op, [x], KG))), before)
+
+// Without the one fact nothing moves: PowerPC as it is described has no computed branch.
+@test
+ppc_dispatch_there_is_none_as_ppc_is_described()
+    val f = dispatch((f, x, y) -> put(f, f.entry(), PAluR(AAdd, VD), [x, y], KG))
+    val before = text_of(f)
+
+    sink_dispatch[PpcT](f)
+    assert_eq(text_of(f), before)
+
+// A call that takes nothing and answers in a register is no arrival: it may change the floating-point environment, and holds
+// every value where it is.
+@test
+ppc_dispatch_a_call_of_no_arguments_holds_a_dispatch()
+    for called in [false, true]
+        val f = dispatch((f, x, y) ->
+            val s = put(f, f.entry(), PAluR(AAdd, VD), [x, y], KG)
+            var r3: Buf[PReg] = buf()
+
+            r3.push(3)
+
+            if called then put(f, f.entry(), PCallV(SymFunc(FuncId(0)), buf(), r3, 0), [], KG)
+
+            s)
+        val before = f.block_at(f.entry()).insts.len()
+
+        sink_dispatch[PpcGoes](f)
+        assert_eq(before - f.block_at(f.entry()).insts.len(), if called then 0 else 1)
+        assert_eq(f.block_at(BlockId(1)).insts.len(), if called then 1 else 2)

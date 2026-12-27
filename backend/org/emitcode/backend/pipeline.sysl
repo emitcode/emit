@@ -382,6 +382,10 @@ pipeline_compile[T: Stages](m: &Module, c: Checks[T]) -> Result[MModule[T::L], s
 
     val mm = MModule[T::L](m, T.select_all(m, picks)?)
 
+    // What a dispatch computes for its labels is part of the selected code, which the checkers then read (D2900).
+    for f in mm.funcs
+        sink_dispatch[T](f)
+
     e = passed[T](StSelected, mm, none, c)
 
     if e != "" then return Err(e)

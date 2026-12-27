@@ -9,10 +9,10 @@ import sysl.fs.{current_dir, entries, exists, is_dir, read_text}
 // beside the first, never a change to what they share.
 
 // The members every target shares.
-private val SHARED = ["ir", "interp", "opt", "legal", "backend", "obj"]
+val SHARED = ["ir", "interp", "opt", "legal", "backend", "obj"]
 
-// The members that are one target's own.
-private val TARGETS = ["a64", "k48", "b8", "ppc", "hex", "rv"]
+// The members that are one target's own, whose code `tests_exceptions.sysl` holds to the list of exceptions.
+val TARGETS = ["a64", "k48", "b8", "ppc", "hex", "rv"]
 
 private is_ident(b: u8) -> bool = (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) || (b >= u8('0') && b <= u8('9')) || b == u8('_')
 
@@ -71,7 +71,7 @@ private manifest_hits(text: string, target: string) -> Buf[usize]
     out
 
 // Every `.sysl` file under `dir`.
-private sysl_files(dir: string) -> Buf[string]
+sysl_files(dir: string) -> Buf[string]
     var out: Buf[string] = buf()
 
     for name in entries(dir).unwrap()
@@ -83,7 +83,7 @@ private sysl_files(dir: string) -> Buf[string]
     out
 
 // The workspace's root: the nearest directory at or above the working directory holding `a64` and `backend`.
-private workspace_root() -> string
+workspace_root() -> string
     var dir = current_dir().unwrap()
 
     loop

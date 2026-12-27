@@ -632,7 +632,8 @@ member finds a form's description at its place (D1225).
 | 48K | copy `ORI d, s, 0`; `BRA`; `JAL`, `JALR`; `MOVEM` with write-back as the sets (store of up to 15, load of up to 16, a load with pc returning); `CASE`, bounded, inline, relative to the jump; a 4-byte stack, frame pointer `r13`, link register `r14`, stack pointer `r15`; `JALR r0, [r14]`, `ADDI r15`, `LINK`/`UNLK`, the twins of every load and store width and of `ADDI d, r15`, `SW`/`LW` as every class's spill and reload (D1360, D1361); does not allocate yet |
 
 What can't be data is a **hook**. This is the whole list. Adding one is a design change with its own
-decision.
+decision. Which hooks each target answers today, and what else in a target is more than facts, is
+[`exceptions.md`](exceptions.md), which a test holds to the code (D2901).
 
 | hook | what it does | default |
 |---|---|---|

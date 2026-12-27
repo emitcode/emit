@@ -22002,3 +22002,38 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 - **PowerPC** (64-bit, server), **AArch64** and **Bitty8** need none. clang writes one access for `powerpc64le`. No access of AArch64 is cut, so a volatile one stays one, and an atomic one states its size as its alignment everywhere.
 **Alternatives:** *One access on RISC-V, as fast cores allow* — a trap in a program that is right, on others.
 **What it leaves:** the joined pieces fill a register whose upper bits are clear, and nothing in legalisation says so. An `ext.u` of a misaligned `i16` therefore clears them again on RISC-V, two instructions that clang does not write. A fact of the upper bits (`Reg(class, upper)` in `places.md`) would remove them.
+## D2900. What a dispatch computes goes down to its labels in shared code
+*2026-12-27 · `backend/…/dispatch.sysl` `sink_dispatch`, `pipeline.sysl` · `places.md` step 1 · Decided (Claude, 2026-12-27, D2900)*
+
+**Question:** D2463's pass was AArch64's, and named three things of it: `br.label`, the effects table and `arg`.
+**Choice:** the same pass over any `Stages`, run by the pipeline on what every target selects. The branch is the one `names_blocks` says; an operation may move when the level gives it no effect, it touches no state and its result is not born in a fixed register (`movable_op`, which a constant's test in `hoist.sysl` now shares). An operation that reads nothing and is born in a fixed register is an arrival, and is no bar though a description leaves it to the machine model, which counts as every effect. AArch64's code is the same byte for byte.
+**Alternatives:** *A role for the computed branch in the description* — better in the end, beside the role for a block's address, but the hook says it today and no described target has either to say. *An arrival has no effect in `desc_effects`* — truer, but every pass over a described target reads that, and this step changes no code. *Move what writes flags nobody reads* — it would gain Bitty8 most of its additions, and is a change of the pass and not its move.
+
+## D2901. An exception is recognised by what it can reach
+*2026-12-27 · `driver/…/tests_exceptions.sysl` · `exceptions.md` · Decided (Claude, 2026-12-27, D2901)*
+
+**Question:** how does a test know selection or optimisation code in a target when it sees it, so that nobody passes it without meaning to?
+**Choice:** choosing code takes a piece of a program or of a rule. A definition that names one of those types, or a type of the target's made of one, or walks into a module or function, handles a program. Every file with such a definition needs a row, whatever the file is called. Over the six targets as they stand this marks no file of facts and every file of selection.
+**Alternatives:** *Line counts by file alone* — a peephole put into `describe.sysl` changes a number that changes every week. *The shared hooks a target implements* — kept as a second table, but AArch64 has its own selector behind one of them. *A list of file names* — a new function in an old file passes. *What a file imports* — the names come in by one import for the whole file, and a method of `Selector` needs none.
+
+## D2902. The numbers are exact, in both directions
+*2026-12-27 · `exceptions.md` · Decided (Claude, 2026-12-27, D2902)*
+
+**Question:** a ceiling, or the number itself?
+**Choice:** the number itself, in lines of code without comments. More is red, and so is less, so that the page always says how long the list is. An exception's file is counted whole, helpers and tables with it; any other file by the definitions that handle a program, so describing an instruction costs nobody a row.
+**Alternatives:** *A ceiling* — room left by one deletion is filled by the next addition unseen. *Names of definitions without lines* — a rule grows by an arm and no name changes.
+**Cost:** two branches that both change AArch64's selector meet in the page, and a fix there edits a number. Until step 7 that is the friction the rule asks for.
+
+## D2903. The list is a page of the docs, and the test reads it
+*2026-12-27 · `docs/exceptions.md` · Decided (Claude, 2026-12-27, D2903)*
+
+**Question:** where does the list live?
+**Choice:** in the tables of a page, read by heading. There is one copy, it is what people read, and each row has to say what the code does and what takes it out.
+**Alternatives:** *A table in the test, copied to the page* — two copies, of which one would be wrong. *A mark on each definition* — an attribute beside the code excuses it where nobody looks.
+
+## D2904. Rules a person wrote are on the list, and so are the hooks
+*2026-12-27 · `exceptions.md` · Decided (Claude, 2026-12-27, D2904)*
+
+**Question:** authored rules and hooks hold no program. Can a choice come in by them?
+**Choice:** yes, so both are listed. A file with a table that `authored_rules` is called with is counted whole, and each default a target replaces needs a row with the fact it states. A generated level-1 table is not listed: its own test searches again.
+**Alternatives:** *Leave authored rules out, being checked* — the check says a rule is right and not that the search should have found it.

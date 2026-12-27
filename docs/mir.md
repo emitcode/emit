@@ -765,7 +765,8 @@ something still arrives at it: the function's entry, or a label of its own.
 all (D345), which is the dispatch: each jump would compute what any label wants, and a large interpreter's dispatch
 would grow past what is copied. So as a function with a `br.label` is selected, each value its dispatch makes from its
 operands alone and doesn't read is computed instead where the labels' code begins, once in each part of the function
-the dispatch immediately dominates that reads it (`a64/labels.sysl`). **Decided (Claude, 2026-12-24, D2463).**
+the dispatch immediately dominates that reads it (`backend/dispatch.sysl`, on any target
+whose `names_blocks` says which branch goes to a block by its address). **Decided (Claude, 2026-12-24, D2463; 2026-12-27, D2900).**
 
 **Two labels at one place are parted by a `nop`**, so that their addresses differ. Each function's labels are
 recorded as offsets into it, and a reference to one becomes its function's symbol plus the offset: no

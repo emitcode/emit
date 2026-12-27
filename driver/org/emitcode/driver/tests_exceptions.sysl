@@ -1,0 +1,698 @@
+module org.emitcode.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, exists, is_dir, read_text}
+import sysl.text.{from_utf8_lossy, parse_int}
+
+// The list of exceptions (`docs/exceptions.md`, `docs/places.md § The rule`, D2901–D2904). A target holds facts and no
+// optimisations. What does not follow that is written in the list, and these tests hold the list to the code: a
+// line that is not in it, or a line of it that is no longer true, is red.
+//
+// Code is recognised by what it can reach and not by its file or its name. To choose or improve code, a
+// definition has to hold a piece of a program (an operation, a block, a value, a function) or a rule of selection. So a
+// definition of a target that names one of those types, or a type of the target's own made of them, or that walks into a
+// program, **handles** a program. The facts of a description need none of it, and hold no such definition.
+
+// -- what handles a program ------------------------------------------------------------------------------
+
+// The shared types a program and the rules of its selection are made of.
+private val PARTS: []const string = ["Func", "Function", "InstId", "BlockId", "ValueId", "Body", "AsmCode", "Pick", "MPat", "Derived", "Patterns"]
+
+// The members by which a module or a function is walked into, whatever the type of what holds them is called.
+private val WALKS: []const string = ["insts", "inst_at", "blocks", "block_at", "values", "value_at", "regions", "region_at", "funcs", "func_at"]
+
+private word_byte(b: u8) -> bool = (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) || (b >= u8('0') && b <= u8('9')) || b == u8('_')
+
+// Where the string that opens at `at` of `t` ends, one past its closing quote; a plain one ends with its line at the
+// latest.
+private string_end(t: []const u8, at: usize) -> usize
+    if at + 2 < t.len && t[at + 1] == u8('"') && t[at + 2] == u8('"')
+        var i = at + 3
+
+        while i + 2 < t.len && !(t[i] == u8('"') && t[i + 1] == u8('"') && t[i + 2] == u8('"'))
+            i += 1
+
+        return if i + 3 < t.len then i + 3 else t.len
+
+    var i = at + 1
+
+    while i < t.len && t[i] != u8('"') && t[i] != u8('\n')
+        i += if t[i] == u8('\\') then 2 else 1
+
+    if i < t.len then i + 1 else t.len
+
+// How many bytes the character literal at `at` of `t` takes, or 0 where the quote opens none.
+private char_len(t: []const u8, at: usize) -> usize
+    if at + 3 < t.len && t[at + 1] == u8('\\') && t[at + 3] == u8('\'') then 4
+    elif at + 2 < t.len && t[at + 1] != u8('\\') && t[at + 2] == u8('\'') then 3
+    else 0
+
+// Source `text` with its comments gone and each string and character a run of quotes, so that a line of a table is a line
+// still and no word of it is code's. The lines stay as they are.
+private code_of(text: string) -> string
+    val t = text.bytes
+    var out: Buf[u8] = buf()
+    var i: usize = 0
+
+    while i < t.len
+        val chars = if t[i] == u8('\'') then char_len(t, i) else 0
+
+        if t[i] == u8('"') || chars > 0
+            val end = if chars > 0 then i + chars else string_end(t, i)
+
+            while i < end
+                out.push(if t[i] == u8('\n') then t[i] else u8('"'))
+                i += 1
+        elif t[i] == u8('/') && i + 1 < t.len && t[i + 1] == u8('/')
+            while i < t.len && t[i] != u8('\n')
+                i += 1
+        else
+            out.push(t[i])
+            i += 1
+    end while
+
+    from_utf8_lossy(out.view())
+end code_of
+
+// A definition: a function, a method, or a type with its fields; its name, and its lines with code on them.
+private struct Unit
+    name: string
+    // Whether it is a type, whose name others hold it by.
+    is_type: bool
+    lines: Buf[string]
+
+// The words of `line`, in order, each with whether a `.` stands before it.
+private words_of(line: string) -> Buf[(string, bool)]
+    val b = line.bytes
+    var out: Buf[(string, bool)] = buf()
+    var i: usize = 0
+
+    while i < b.len
+        if !word_byte(b[i])
+            i += 1
+            continue
+
+        val from = i
+
+        while i < b.len && word_byte(b[i])
+            i += 1
+
+        out.push((line.slice(from, i), from > 0 && b[from - 1] == u8('.')))
+
+    out
+
+private indent_of(line: string) -> usize
+    var n: usize = 0
+
+    while n < line.bytes.len && line.bytes[n] == u8(' ')
+        n += 1
+
+    n
+
+// `line` without the words that say who may use a definition or that it takes a default's place.
+private bare(line: string) -> string
+    var s = line.trim()
+
+    loop
+        if s.starts_with("private[")
+            s = s.slice(s.index_of("]").unwrap() + 1, s.bytes.len).trim()
+        elif s.starts_with("private ") then s = s.slice(8, s.bytes.len).trim()
+        elif s.starts_with("override ") then s = s.slice(9, s.bytes.len).trim()
+        else return s
+
+// Whether member `line` of a struct, a trait or an impl opens a method: a name, perhaps type parameters, and `(`.
+private opens_method(line: string) -> bool
+    val s = bare(line).bytes
+    var i: usize = 0
+
+    while i < s.len && word_byte(s[i])
+        i += 1
+
+    if i > 0 && i < s.len && s[i] == u8('[')
+        var depth: usize = 1
+
+        i += 1
+
+        while i < s.len && depth > 0
+            if s[i] == u8('[') then depth += 1
+            if s[i] == u8(']') then depth -= 1
+
+            i += 1
+
+    i > 0 && i < s.len && s[i] == u8('(')
+
+// The definitions of code `text` (`code_of`), its module line, its imports and its `end` lines apart. A method of a struct,
+// a trait or an impl is one of its own.
+private units_of(text: string) -> Buf[Unit]
+    var out: Buf[Unit] = buf()
+    var importing = false
+    var holds = false
+
+    for line in text.lines()
+        val s = line.trim()
+
+        if s == "" || s == "end" || s.starts_with("end ") then continue
+
+        val at = indent_of(line)
+        val closing = s.bytes[0] == u8(')') || s.bytes[0] == u8(']') || s.bytes[0] == u8('}')
+
+        if at == 0 && !closing
+            importing = s.starts_with("import ") || s.starts_with("module ")
+
+            if importing then continue
+
+            val b = bare(line)
+            val ws = words_of(b)
+            val head = if ws.is_empty() then "" else ws[0].0
+            val typed = head == "struct" || head == "enum" || head == "type" || head == "trait"
+            val named = typed || head == "val" || head == "var" || head == "impl"
+
+            holds = head == "struct" || head == "trait" || head == "impl"
+            out.push(Unit(if named && ws.len() > 1 then ws[1].0 else head, typed, buf()))
+        elif importing then continue
+        elif holds && at == 4 && opens_method(line) then out.push(Unit(words_of(bare(line))[0].0, false, buf()))
+
+        if out.is_empty() then out.push(Unit("", false, buf()))
+
+        out[out.len() - 1].lines.push(line)
+    end for
+
+    out
+end units_of
+
+// Whether `u` handles a program, `types` being the names of what a program is made of and of what holds that.
+private handles(u: Unit, types: Buf[string]) -> bool
+    for line in u.lines
+        for (w, dotted) in words_of(line)
+            if dotted && WALKS.contains(w) || types.contains(w) then return true
+
+    false
+
+// The types of `files` that hold a part of a program, however deep, with `PARTS`.
+private program_types(files: Buf[Buf[Unit]]) -> Buf[string]
+    var types: Buf[string] = buf()
+    var grew = true
+
+    types.extend(PARTS)
+
+    while grew
+        grew = false
+
+        for us in files
+            for u in us
+                if u.is_type && !types.contains(u.name) && handles(u, types)
+                    types.push(u.name)
+                    grew = true
+
+    types
+
+private lines_in(us: Buf[Unit]) -> usize
+    var n: usize = 0
+
+    for u in us
+        n += u.lines.len()
+
+    n
+
+// The tables `authored_rules` is called with in `us`: the names in capitals between its brackets.
+private authored_tables(us: Buf[Unit]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for u in us
+        for line in u.lines
+            val at = line.index_of("authored_rules(")
+
+            if at is None then continue
+
+            // The definition of a function by a longer name, `b8_authored_rules()`, passes nothing and gives nothing.
+            for (w, _) in words_of(line.slice(at.unwrap() + 15, line.bytes.len))
+                if w.to_upper() == w && w.bytes[0] >= u8('A') then out.push(w)
+
+    out
+
+// -- the list ----------------------------------------------------------------------------------------------
+
+// A row of one of the list's tables: the code it is about, a file and perhaps the definitions of it that are meant; its
+// lines; and what it says of it.
+private struct Row
+    file: string
+    names: Buf[string]
+    lines: usize
+    says: Buf[string]
+
+// The words between backquotes in `cell`.
+private quoted(cell: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    var k: usize = 0
+
+    for part in cell.split("`")
+        if k % 2 == 1 then out.push(part)
+
+        k += 1
+
+    out
+
+// The cells of each row of the table under heading `title` of page `text`, its two header lines apart.
+private table_of(text: string, title: string) -> Buf[Buf[string]]
+    var out: Buf[Buf[string]] = buf()
+    var here = false
+    var seen: usize = 0
+
+    for line in text.lines()
+        if line.starts_with("#")
+            here = line == "## " + title
+            seen = 0
+        elif here && line.starts_with("|")
+            seen += 1
+
+            if seen > 2
+                var cells: Buf[string] = buf()
+
+                for c in line.trim().split("|")
+                    cells.push(c.trim())
+
+                // The line begins and ends with a bar, so its first and last pieces are empty.
+                cells.remove(0)
+                cells.pop()
+                out.push(cells)
+
+    out
+
+private rows_of(text: string, title: string) -> Buf[Row]
+    var out: Buf[Row] = buf()
+
+    for cells in table_of(text, title)
+        val names = quoted(cells[0])
+        val file = names.remove(0)
+        var says: Buf[string] = buf()
+
+        says.extend(cells[2..<cells.len()])
+        out.push(Row(file, names, usize(parse_int(cells[1]).unwrap()), says))
+
+    out
+
+private val EXCEPTIONS = "The exceptions"
+private val AUTHORED = "Rules a person wrote"
+private val READERS = "Programs handled for another reason"
+
+// The rows of `rows` about `file`.
+private about(rows: Buf[Row], file: string) -> Buf[Row]
+    var out: Buf[Row] = buf()
+
+    for r in rows
+        if r.file == file then out.push(r)
+
+    out
+
+private val RULE = "A target holds facts (docs/places.md § The rule): build it in shared code, or write the exception in docs/exceptions.md with what was tried"
+
+// How `file`'s `n` lines of `what` differ from `row`, or "".
+private differs(file: string, n: usize, row: Row, what: string) -> string
+    if n == row.lines then return ""
+
+    s"${file}: ${n} lines ${what}, and docs/exceptions.md says ${row.lines}" + (if n > row.lines then s". ${RULE}" else ": write the smaller number")
+
+// What of `file`, whose definitions are `us`, page `text` does not say, or says and is not so, a line each. `types` are the
+// target's program types and `tables` the names of the tables its rules are authored in.
+private file_faults(file: string, us: Buf[Unit], types: Buf[string], tables: Buf[string], text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val add = (s: string) -> if s != "" then out.push(s)
+    val listed = about(rows_of(text, EXCEPTIONS), file)
+    val authored = about(rows_of(text, AUTHORED), file)
+    val readers = about(rows_of(text, READERS), file)
+    var apart: Buf[string] = buf()
+    var whole = false
+
+    for r in listed
+        if r.names.is_empty()
+            whole = true
+            add(differs(file, lines_in(us), r, "of an exception"))
+        else
+            var n: usize = 0
+
+            for name in r.names
+                var found = false
+
+                for u in us
+                    if u.name == name
+                        found = true
+                        n += u.lines.len()
+
+                if !found then add(s"${file}: docs/exceptions.md names `${name}`, which is not there")
+
+                apart.push(name)
+
+            add(differs(file, n, r, s"in ${r.names.join(", ")}"))
+    end for
+
+    var holds = false
+
+    for u in us
+        if !u.is_type && tables.contains(u.name) then holds = true
+
+    if holds && authored.is_empty() then add(s"${file}: ${lines_in(us)} lines of authored rules, and docs/exceptions.md has none of it. ${RULE}")
+
+    for r in authored
+        if holds then add(differs(file, lines_in(us), r, "of authored rules"))
+        else add(s"${file}: no authored rules, and docs/exceptions.md says ${r.lines} lines: strike the row")
+
+    var n: usize = 0
+    var who: Buf[string] = buf()
+
+    if !whole
+        for u in us
+            if !apart.contains(u.name) && handles(u, types)
+                n += u.lines.len()
+                who.push(u.name)
+
+    if n > 0 && readers.is_empty()
+        add(s"${file}: ${n} lines handle a program or its rules (${who.join(", ")}), and docs/exceptions.md has none of it. ${RULE}")
+
+    for r in readers
+        if n == 0 then add(s"${file}: nothing left to say of it, and docs/exceptions.md says ${r.lines} lines handle a program: strike the row")
+        else add(differs(file, n, r, "handle a program or its rules"))
+
+    out
+end file_faults
+
+// A target's source by file, as `name.sysl` and its text, checked against page `text`, a fault a line.
+private target_faults(target: string, files: Buf[(string, string)], text: string) -> string
+    var out: Buf[string] = buf()
+    var us: Buf[Buf[Unit]] = buf()
+    var tables: Buf[string] = buf()
+
+    for (_, source) in files
+        val u = units_of(code_of(source))
+
+        us.push(u)
+        tables.extend(authored_tables(u).view())
+
+    val types = program_types(us)
+
+    for k in 0..<files.len()
+        out.extend(file_faults(target + "/" + files[k].0, us[k], types, tables, text).view())
+
+    for title in [EXCEPTIONS, AUTHORED, READERS]
+        for r in rows_of(text, title)
+            if r.file.starts_with(target + "/") && files.position((f) -> target + "/" + f.0 == r.file) is None
+                out.push(s"${r.file}: docs/exceptions.md has a row for it, and it is not there")
+
+    out.join("\n")
+
+// -- the hooks ---------------------------------------------------------------------------------------------
+
+// The methods `source` puts in the place of a default of the traits the shared passes ask a target through.
+private hooks_in(source: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    var asked = false
+
+    for line in code_of(source).lines()
+        if line != "" && indent_of(line) == 0
+            asked = line.starts_with("impl Target for ") || line.starts_with("impl Stages for ") || line.starts_with("impl Backend for ") ||
+                line.starts_with("impl Level for ")
+        elif asked && indent_of(line) == 4 && line.trim().starts_with("override ")
+            val name = words_of(bare(line))[0].0
+
+            if !out.contains(name) then out.push(name)
+
+    out
+
+// -- the tree ----------------------------------------------------------------------------------------------
+
+// Target `target`'s own source under `root`, its tests apart: each file's name and text, by name.
+private source_of(root: string, target: string) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+    val dir = root + "/" + target + "/"
+
+    for f in sysl_files(root + "/" + target)
+        val name = f.slice(f.last_index_of_byte(u8('/')).unwrap() + 1, f.bytes.len)
+
+        if !name.starts_with("tests_") then out.push((name, read_text(f).unwrap()))
+
+    out
+
+private page(root: string) -> string = read_text(root + "/docs/exceptions.md").unwrap()
+
+@test(timeout: 600)
+exceptions_every_target_holds_facts_but_for_what_the_list_says()
+    val root = workspace_root()
+    var out: Buf[string] = buf()
+
+    for t in TARGETS
+        val faults = target_faults(t, source_of(root, t), page(root))
+
+        if faults != "" then out.push(faults)
+
+    assert_eq(out.join("\n"), "")
+
+// Every row is about a target, once, and says what the code does and what becomes of it.
+@test
+exceptions_each_row_says_what_and_why()
+    val text = page(workspace_root())
+    var seen: Buf[string] = buf()
+
+    for title in [EXCEPTIONS, AUTHORED, READERS]
+        val rows = rows_of(text, title)
+
+        assert(!rows.is_empty(), title)
+
+        for r in rows
+            assert(TARGETS.contains(r.file.split("/")[0]), r.file)
+
+            for s in r.says
+                assert(s != "", s"${title}: ${r.file} says nothing in a cell")
+
+            val key = title + " " + r.file + " " + r.names.join(",")
+
+            assert(!seen.contains(key), key)
+            seen.push(key)
+
+// The hooks targets answer themselves are those of the list, each with the targets that do.
+@test
+exceptions_the_hooks_are_the_lists()
+    val root = workspace_root()
+    var found: Buf[string] = buf()
+    var listed: Buf[string] = buf()
+
+    for t in TARGETS
+        for (_, source) in source_of(root, t)
+            for h in hooks_in(source)
+                found.push(s"${h} of ${t}")
+
+    for cells in table_of(page(root), "The hooks")
+        for t in quoted(cells[1])
+            listed.push(s"${quoted(cells[0])[0]} of ${t}")
+
+    for h in found
+        assert(listed.contains(h), s"${h} is not in docs/exceptions.md § The hooks. ${RULE}")
+
+    for h in listed
+        assert(found.contains(h), s"docs/exceptions.md § The hooks says ${h}, and there is none")
+
+// The measure: each target's lines, and how many of them the tables above hold.
+@test(timeout: 600)
+exceptions_the_measure_adds_up()
+    val root = workspace_root()
+    val text = page(root)
+    var want: Buf[string] = buf()
+    var got: Buf[string] = buf()
+
+    for t in TARGETS
+        var all: usize = 0
+        var line = s"`${t}`"
+
+        for (_, source) in source_of(root, t)
+            all += lines_in(units_of(code_of(source)))
+
+        line = line + s" ${all}"
+
+        for title in [EXCEPTIONS, AUTHORED, READERS]
+            var n: usize = 0
+
+            for r in rows_of(text, title)
+                if r.file.starts_with(t + "/") then n += r.lines
+
+            line = line + s" ${n}"
+
+        want.push(line)
+
+    for cells in table_of(text, "The measure")
+        got.push(cells.join(" "))
+
+    assert_eq(got.join("\n"), want.join("\n"))
+
+// A member that describes a machine or is a target of the shared passes is one of those held to the list.
+@test(timeout: 600)
+exceptions_every_target_is_held_to_the_list()
+    val root = workspace_root()
+    var out: Buf[string] = buf()
+
+    for m in entries(root).unwrap()
+        if !is_dir(root + "/" + m) || !exists(root + "/" + m + "/sysl.hocon") || SHARED.contains(m) || TARGETS.contains(m) then continue
+
+        for (name, source) in source_of(root, m)
+            if is_target(source) then out.push(s"${m}/${name}: a target that tests_layering.sysl's TARGETS does not name")
+
+    assert_eq(out.join("\n"), "")
+
+    for t in TARGETS
+        var any = false
+
+        for (_, source) in source_of(root, t)
+            if is_target(source) then any = true
+
+        assert(any, t)
+
+private is_target(source: string) -> bool
+    val c = code_of(source)
+
+    c.contains("impl Target for ") || c.contains("impl Stages for ") || c.contains("-> TargetDesc[")
+
+// -- the recogniser, on text ---------------------------------------------------------------------------------
+
+private unit_text(source: string) -> string
+    var out: Buf[string] = buf()
+
+    for u in units_of(code_of(source))
+        out.push(s"${u.name}${if u.is_type then "!" else ""} ${u.lines.len()}")
+
+    out.join(", ")
+
+// The definitions of `source`, a target's only file, that handle a program.
+private handling(source: string) -> string
+    val us = units_of(code_of(source))
+    var files: Buf[Buf[Unit]] = buf()
+    var out: Buf[string] = buf()
+
+    files.push(us)
+
+    val types = program_types(files)
+
+    for u in us
+        if handles(u, types) then out.push(u.name)
+
+    out.join(", ")
+
+@test
+exceptions_comments_and_strings_are_no_code()
+    assert_eq(code_of("a // InstId\nb"), "a \nb")
+    assert_eq(code_of("f(\"InstId // x\") // y"), "f(\"\"\"\"\"\"\"\"\"\"\"\"\") ")
+    assert_eq(code_of("\"a\\\"b\" c"), "\"\"\"\"\"\" c")
+    assert_eq(code_of("'\"' x '\\'' y '\\n'"), "\"\"\" x \"\"\"\" y \"\"\"\"")
+    // A quote that opens no character is itself, and a string left open ends with its line.
+    assert_eq(code_of("it's \"ab\nc"), "it's \"\"\"\nc")
+    assert_eq(code_of("raw\"\"\"a\n\"b\" // c\n\"\"\" d"), "raw\"\"\"\"\n\"\"\"\"\"\"\"\"\n\"\"\" d")
+    assert_eq(code_of("\"\"\"open"), "\"\"\"\"\"\"\"")
+    assert_eq(code_of(""), "")
+
+@test
+exceptions_a_definition_is_a_function_a_method_or_a_type()
+    assert_eq(unit_text("module m\n\nimport a.{b,\n    c}\n\n// Says.\nf(x: u32)\n    -> u32 =\n    x\n\nprivate g() = 1\n"), "f 3, g 1")
+    assert_eq(unit_text("struct S\n    a: u32\n    // of it\n    b: u32\n\n    get(self) -> u32 = self.a\n    private[m] of[T: Eq](self, t: T) -> bool\n        true\nend S\n"), "S! 3, get 1, of 2")
+    assert_eq(unit_text("impl T for S\n    type L = X\n\n    override f() = 1\nend T\n"), "T 2, f 1")
+    // A variant with fields is a part of its enum, and a table is one definition.
+    assert_eq(unit_text("enum E derives Eq\n    A(x: u32)\n    B\n"), "E! 3")
+    assert_eq(unit_text("private val T: []const string = [\n    \"a\",\n    \"b\"\n]\n@thread_local\nvar V: u32 = 0\ntype A = B\n"), "T 4, thread_local 1, V 1, A! 1")
+    assert_eq(unit_text(""), "")
+
+@test
+exceptions_what_names_a_part_of_a_program_handles_one()
+    for part in PARTS
+        assert_eq(handling(s"f(x: ${part}) = 1\ng(x: u32) = 2\n"), "f")
+
+    for walk in WALKS
+        assert_eq(handling(s"f(m) = m.${walk}\ng(m) = ${walk}\nh(m) = m.${walk}_of\n"), "f")
+
+    // Only in its code.
+    assert_eq(handling("// InstId\nf() = \"InstId\"\n"), "")
+
+// A type made of a part of a program is one, through any number of others and in whatever order they stand.
+@test
+exceptions_what_holds_a_program_is_one()
+    assert_eq(handling("use(c: *Outer) = 1\nstruct Outer\n    a: Inner\nstruct Inner\n    v: Buf[MF]\ntype MF = Func[L]\nstruct Free\n    a: u32\nother(f: Free) = 2\n"),
+        "use, Outer, Inner, MF")
+    // A method that takes one makes its type none: what holds the type holds no program.
+    assert_eq(handling("struct S\n    a: u32\n\n    f(self, i: InstId) = 1\ng(s: S) = 2\n"), "f")
+    assert_eq(handling("enum E\n    A(v: ValueId)\n    B\ng(e: E) = 2\n"), "E, g")
+
+private val PAGE = "# T\n\n## The exceptions\n\n| code | lines | what | goes |\n|---|---|---|---|\n| `t/sel.sysl` | 2 | picks | 3 |\n" +
+    "| `t/enc.sysl`: `copies`, `kept` | 2 | copies | 9 |\n\n## Rules a person wrote\n\n| code | lines | what | why |\n|---|---|---|---|\n| `t/auth.sysl` | 3 | shifts | reach |\n\n" +
+    "## Programs handled for another reason\n\n| code | lines | what |\n|---|---|---|\n| `t/enc.sysl` | 1 | bytes |\n"
+
+private tree(sel: string, enc: string, auth: string, facts: string) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    out.push(("sel.sysl", sel))
+    out.push(("enc.sysl", enc))
+    out.push(("auth.sysl", auth))
+    out.push(("facts.sysl", facts))
+    out
+
+private val SEL = "pick(i: InstId) = 1\nhelp() = 2\n"
+private val ENC = "copies(b: BlockId) = 1\nkept() = 2\nbytes(f: Func) = 3\nword(x: u32) = 4\n"
+private val AUTH = "val T_RULES: []const string = [\n    \"a := b\"\n]\n"
+private val FACTS = "forms() = 1\nrules() = authored_rules(t(), lt(), T_RULES)\n"
+
+@test
+exceptions_a_target_that_is_as_the_list_says_is_right()
+    assert_eq(target_faults("t", tree(SEL, ENC, AUTH, FACTS), PAGE), "")
+
+// Each way new code comes into a target is a fault, by its exact words.
+@test
+exceptions_new_code_is_a_fault_wherever_it_is_put()
+    // In a file of an exception, whether it handles a program itself or helps one that does.
+    assert_eq(target_faults("t", tree(SEL + "more() = 3\n", ENC, AUTH, FACTS), PAGE), "t/sel.sysl: 3 lines of an exception, and docs/exceptions.md says 2. " + RULE)
+    // In a definition named, and beside it.
+    assert_eq(target_faults("t", tree(SEL, "kept() =\n    2\n" + ENC.replace_first("kept() = 2\n", ""), AUTH, FACTS), PAGE),
+        "t/enc.sysl: 3 lines in copies, kept, and docs/exceptions.md says 2. " + RULE)
+    assert_eq(target_faults("t", tree(SEL, ENC + "fuse(i: InstId) = 5\n", AUTH, FACTS), PAGE),
+        "t/enc.sysl: 2 lines handle a program or its rules, and docs/exceptions.md says 1. " + RULE)
+    // In a file of facts, by a type of its own, and by a walk that names no type.
+    assert_eq(target_faults("t", tree(SEL, ENC, AUTH, FACTS + "struct W\n    i: InstId\nfuse(w: W) = 5\nwalk(m) = m.funcs\n"), PAGE),
+        "t/facts.sysl: 4 lines handle a program or its rules (W, fuse, walk), and docs/exceptions.md has none of it. " + RULE)
+    // An authored rule more, and a table of them in a file of facts.
+    assert_eq(target_faults("t", tree(SEL, ENC, AUTH.replace_first("]\n", "") + "    \"c := d\"\n]\n", FACTS), PAGE),
+        "t/auth.sysl: 4 lines of authored rules, and docs/exceptions.md says 3. " + RULE)
+    assert_eq(target_faults("t", tree(SEL, ENC, AUTH, FACTS + "val MORE: []const string = [\"e := f\"]\nmore() = authored_rules(t(), lt(), MORE)\n"), PAGE),
+        "t/facts.sysl: 4 lines of authored rules, and docs/exceptions.md has none of it. " + RULE)
+
+    // In a file of its own.
+    var files = tree(SEL, ENC, AUTH, FACTS)
+
+    files.push(("peep.sysl", "peep(i: InstId) = 1\n"))
+    assert_eq(target_faults("t", files, PAGE), "t/peep.sysl: 1 lines handle a program or its rules (peep), and docs/exceptions.md has none of it. " + RULE)
+
+// Code that goes is struck from the list, which would otherwise measure what is no longer there.
+@test
+exceptions_what_is_gone_leaves_the_list()
+    assert_eq(target_faults("t", tree("pick(i: InstId) = 1\n", ENC, AUTH, FACTS), PAGE), "t/sel.sysl: 1 lines of an exception, and docs/exceptions.md says 2: write the smaller number")
+    assert_eq(target_faults("t", tree(SEL, "copies(b: BlockId) = 1\nbytes(f: Func) = 3\n", AUTH, FACTS), PAGE),
+        "t/enc.sysl: docs/exceptions.md names `kept`, which is not there\nt/enc.sysl: 1 lines in copies, kept, and docs/exceptions.md says 2: write the smaller number")
+    assert_eq(target_faults("t", tree(SEL, "copies(b: BlockId) = 1\nkept() = 2\n", AUTH, FACTS), PAGE),
+        "t/enc.sysl: nothing left to say of it, and docs/exceptions.md says 1 lines handle a program: strike the row")
+    assert_eq(target_faults("t", tree(SEL, ENC, AUTH, "forms() = 1\n"), PAGE), "t/auth.sysl: no authored rules, and docs/exceptions.md says 3 lines: strike the row")
+
+    val files = tree(SEL, ENC, AUTH, FACTS)
+
+    files.remove(0)
+    assert_eq(target_faults("t", files, PAGE), "t/sel.sysl: docs/exceptions.md has a row for it, and it is not there")
+    // A row of another target is that target's to answer for.
+    assert_eq(target_faults("u", buf(), PAGE), "")
+
+@test
+exceptions_a_hook_is_a_default_a_target_replaces()
+    assert_eq(hooks_in("impl Stages for T\n    a() = 1\n\n    // Why.\n    override b(x: u32) = 2\n    override c() -> u32\n        3\nend Stages\n\noverride d() = 4\n").join(","), "b,c")
+    assert_eq(hooks_in("impl Other for T\n    override b() = 2\nimpl Target for T\n    override b() = 2\n    // override e() = 1\nimpl Backend for T\n    override b() = 2\n    override g() = 2\n").join(","), "b,g")
+    assert_eq(hooks_in("impl Level for T\n    override f() = 2\n").join(","), "f")
+    assert_eq(hooks_in("").join(","), "")
+
+@test
+exceptions_a_target_is_known_by_what_it_is()
+    assert(is_target("impl Target for X\n"))
+    assert(is_target("impl Stages for X\n"))
+    assert(is_target("t() -> TargetDesc[Op, Cls] = 1\n"))
+    assert(!is_target("// impl Target for X\n"))
+    assert(!is_target("t(d: TargetDesc[Op, Cls]) = 1\n"))
+    // A linker's target is another type of the same name, with no operations.
+    assert(!is_target("t() -> TargetDesc = 1\n"))

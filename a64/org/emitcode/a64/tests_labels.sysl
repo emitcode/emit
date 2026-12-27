@@ -331,6 +331,11 @@ labels_the_floating_point_environment_holds_a_dispatch()
 
     assert(t.contains("^a:\n    ret x0: %s\n"))
 
+    // One that reads it, and nothing else, is no arrival of an argument.
+    val r = body("emit 1\nfunc @main(%p: ptr, %x: i64) -> i64 {\n    %s = add.wrap %x, i64 8\n    %m = fenv.round\n    br.label %p [0: ^a, 1: ^b]\n^a:\n    ret %s\n^b:\n    %w = ext.u i64, %m\n    ret %w\n}\n")
+
+    assert(r.contains("^a:\n    ret x0: %s\n"), r)
+
 // A read under a label, in a block of its own or as a branch's argument, is one of the label's part.
 @test
 labels_a_read_deeper_down_is_under_its_label()
