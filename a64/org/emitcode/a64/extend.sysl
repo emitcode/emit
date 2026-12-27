@@ -41,6 +41,25 @@ impl Selector
         Some(Extended(from, signed, amount))
     end extended
 
+    // `v` as an operand its user shifts by a constant, where it is a waiting shift by one: the shift, the amount,
+    // below the width, and what it is of.
+    shifted_operand(self, v: ValueId) -> Option[(InstId, ShiftK, u8)]
+        val i = self.pending_def(v) match
+            Some(i) -> i
+            None -> return None
+        val kind = self.src.inst_at(i).op match
+            OpShift(ShShl, _) -> SkLsl
+            OpShift(ShShrU, _) -> SkLsr
+            OpShift(ShShrS, _) -> SkAsr
+            _ -> return None
+        val cls = self.cls(self.aty(i, 0))
+        val by = self.imm(self.arg(i, 1)) match
+            Some(k) -> k
+            None -> return None
+
+        if (cls != ScW && cls != ScX) || by >= u64(sz_bits(self.sz(self.aty(i, 0)))) then None else Some((i, kind, u8(by)))
+    end shifted_operand
+
     // What `v` is shifted left by 1 to 4 bits from, the waiting shift, and how far; `v` itself elsewhere.
     private shifted_left(self, v: ValueId) -> (ValueId, Option[InstId], u8)
         self.pending_def(v) match

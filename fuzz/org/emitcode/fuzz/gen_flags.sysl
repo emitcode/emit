@@ -1,0 +1,116 @@
+module org.emitcode.fuzz
+
+import sysl.buf.{Buf, buf}
+
+// Checked arithmetic (D2854): operations in a `flag` mode and the links of a carry chain, over operands that settle
+// a flag as often as they leave it open, and what reads the flag: at once, after something that writes a target's
+// flags, joined with another, turned round, or not at all.
+
+// An operand of `n` bits: a constant an operation's flag may be known with, a value cut to fewer bits, or any.
+private operand(g: *Gen, n: u32) -> (Arg, bool)
+    val at = g.below(10)
+
+    if at < 3
+        val k: u128 = g.below(8) match
+            0 -> 0
+            1 -> 1
+            2 -> 2
+            3 -> ~u128(0)
+            4 -> u128(1) << u128(n - 1)
+            5 -> (u128(1) << u128(n - 1)) - 1
+            6 -> u128(1) << u128(g.below(u64(n)))
+            _ -> 60
+
+        return (int_const(n, k), false)
+
+    val (a, mp) = g.pick(TInt(n))
+
+    if at < 6 && n > 2 then (g.def2(TInt(n), mp, "and {0}, {1}", a, int_const(n, lm(i64(g.below(u64(n)))))), mp)
+    else (a, mp)
+end operand
+
+// One operation with a flag over operands of `n` bits, and its results, `carry` going into a link where it is one.
+private checked(g: *Gen, n: u32, carry: Option[(Arg, bool)]) -> (Val, Val, bool)
+    val sign = ["s", "u", "su"][usize(g.below(3))]
+    val (a, ma) = operand(g, n)
+    val (b0, mb) = operand(g, n)
+    // An operand twice is a rule of its own.
+    val b = if g.chance(8) then a else b0
+    val v = g.fresh(TInt(n))
+    val f = g.fresh(TInt(1))
+    var mp = ma || mb
+
+    if carry.is_some()
+        val (c, mc) = carry.unwrap()
+
+        mp = mp || mc
+        g.emit(op(two_vals(v, f), s"${if g.chance(50) then "add.carry" else "sub.borrow"}.flag.${sign} {0}, {1}, {2}", buf(), three(a, b, c)))
+    else g.below(8) match
+        0 -> g.emit(op(two_vals(v, f), s"neg.flag.${if sign == "su" then "u" else sign} {0}", buf(), one(a)))
+        1 -> g.emit(op(two_vals(v, f), "abs.flag.s {0}", buf(), one(a)))
+        k -> g.emit(op(two_vals(v, f), s"${if k < 4 then "add" else if k < 6 then "sub" else "mul"}.flag.${sign} {0}, {1}", buf(), two(a, b)))
+
+    (v, f, mp)
+end checked
+
+// A carry in: 0, 1, or a condition there is.
+private carry_in(g: *Gen) -> (Arg, bool) = if g.chance(40) then (int_const(1, u128(g.below(2))), false) else g.pick(TInt(1))
+
+// One checked operation or two, and mostly a reader of the flag.
+flags_stmt(g: *Gen)
+    val n = g.width()
+    val t = TInt(n)
+    val bit = TInt(1)
+    var (v, f, mp) = checked(g, n, if g.chance(25) then Some(carry_in(g)) else None)
+    var flag: Arg = AVal(f)
+
+    g.below(6) match
+        // The next link of a chain takes the flag.
+        0 ->
+            val (w, h, mq) = checked(g, n, Some((flag, mp)))
+
+            g.scope.push(Avail(v, mp))
+            v = w
+            flag = AVal(h)
+            mp = mq
+        // Two flags joined, or one turned round.
+        1 ->
+            val (w, h, mq) = checked(g, n, None)
+
+            g.scope.push(Avail(w, mq))
+            mp = mp || mq
+            flag = g.def2(bit, mp, ["or", "and", "xor"][usize(g.below(3))] + " {0}, {1}", flag, AVal(h))
+        2 -> flag = g.def1(bit, mp, "not {0}", flag)
+        // Something that may write the flags between.
+        3 ->
+            val (x, mx) = g.pick(t)
+            val _ = g.def1(t, mx, "abs.wrap {0}", x)
+        // A link, or a comparison, whose own result is all there is.
+        4 ->
+            val (a, ma) = operand(g, n)
+            val (b, mb) = operand(g, n)
+            val (c, mc) = carry_in(g)
+
+            if g.chance(50)
+                val _ = g.def(t, ma || mb || mc, ["add.carry.wrap", "sub.borrow.wrap"][usize(g.below(2))] + " {0}, {1}, {2}", buf(), three(a, b, c))
+            else
+                val _ = g.def(bit, ma || mb || mc, "cmp.borrow." + ["slt", "sge", "ult", "uge"][usize(g.below(4))] + " {0}, {1}, {2}", buf(), three(a, b, c))
+        _ -> ()
+
+    val (x, mx) = g.pick(t)
+
+    g.below(5) match
+        0 | 1 ->
+            g.scope.push(Avail(v, mp))
+
+            val _ = g.def(t, mp || mx, "select {0}, {1}, {2}", buf(), three(flag, x, AVal(v)))
+        2 ->
+            val _ = g.def(t, mp || mx, "select {0}, {1}, {2}", buf(), three(flag, x, int_const(n, 1)))
+        // The value alone is read, or both by whatever comes.
+        3 -> g.scope.push(Avail(v, mp))
+        _ ->
+            g.scope.push(Avail(v, mp))
+            flag match
+                AVal(h) -> g.scope.push(Avail(h, mp))
+                _ -> ()
+end flags_stmt

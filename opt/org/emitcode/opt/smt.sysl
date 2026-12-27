@@ -132,6 +132,14 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
                 ArSub -> "bvsub"
                 ArMul -> "bvmul"
             val b = xs[1].v
+
+            // A `flag`-mode operation stands for its flag (D2851).
+            if m is OvFlag(_)
+                val s = ovf_sign(m).unwrap()
+                val f = if s == SgSU then either(overflows(name, a.v, b, w, true), overflows(name, a.v, b, w, false)) else overflows(name, a.v, b, w, s == SgS)
+
+                return Sm(false, s"(ite ${f} #b1 #b0)", poison, 1)
+
             val on = m match
                 OvWrap -> "false"
                 OvPoison(s) -> s match
@@ -146,6 +154,7 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
             OvWrap -> Sm(false, s"(bvneg ${a.v})", poison, w)
             OvPoison(SgS) -> Sm(false, s"(bvneg ${a.v})", either(poison, overflows("bvsub", bv(0, w), a.v, w, true)), w)
             OvPoison(SgU) -> Sm(false, s"(bvneg ${a.v})", either(poison, overflows("bvsub", bv(0, w), a.v, w, false)), w)
+            OvFlag(s) -> Sm(false, s"(ite ${overflows("bvsub", bv(0, w), a.v, w, s == SgS)} #b1 #b0)", poison, 1)
             _ -> no()
         // `abs` of the least signed value is itself, or poison with `poison.s`.
         OpAbs(m) ->

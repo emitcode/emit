@@ -124,21 +124,28 @@ arith_trap_conditions_by_sign()
             brk 2  #2:5
         """)
 
-// A checked `add` keeps a constant as its immediate; a negative one is made in a register, since
-// `subs` would set the carry the other way.
+// A checked `add` keeps a constant as its immediate, and a checked `add` of a negative one is the `subs` of its
+// negation, which sets the same flags; so is a `sub` an `adds`. 0 is itself, since `subs` of 0 sets the carry where
+// `adds` of 0 clears it, and the minimum, whose negation is itself, is made in a register (D2856).
 @test
 arith_checked_immediates()
     assert_eq(line_of(one_imm("add.trap.s", "i32", "1"), 1), "    %r:gpr32 = adds.w %a, 1  #2:5")
-    assert_eq(line_of(one_imm("add.trap.u", "i32", "-1"), 1), "    %0:gpr32 = movn.w 0x0  #2:5")
+    assert_eq(line_of(one_imm("add.trap.u", "i32", "-1"), 1), "    %r:gpr32 = subs.w %a, 1  #2:5")
+    assert_eq(line_of(one_imm("sub.trap.s", "i64", "-4096"), 1), "    %r:gpr64 = adds.x %a, 4096  #2:5")
+    assert_eq(line_of(one_imm("add.trap.u", "i32", "0"), 1), "    %r:gpr32 = adds.w %a, 0  #2:5")
+    assert_eq(line_of(one_imm("sub.trap.u", "i32", "0"), 1), "    %r:gpr32 = subs.w %a, 0  #2:5")
+    assert_eq(line_of(one_imm("add.trap.s", "i32", "-2147483648"), 1), "    %0:gpr32 = movz.w 0x8000, lsl 16  #2:5")
+    assert_eq(line_of(one_imm("sub.trap.s", "i64", "-9223372036854775808"), 1), "    %0:gpr64 = movz.x 0x8000, lsl 48  #2:5")
 
-// 64-bit `mul.trap.s`: `mul`, `smulh`, and the high half against the low half's sign.
+// 64-bit `mul.trap.s`: `smulh` and `mul`, and the high half against the low half's sign; unsigned, `umulh` is
+// the condition itself.
 @test
 arith_mul_trap_64()
     assert_eq(body(bin("mul.trap.s", "i64")), raw"""
             %a:gpr64 = arg x0
             %b:gpr64 = arg x1
-            %r:gpr64 = mul.x %a, %b  #2:5
             %0:gpr64 = smulh %a, %b  #2:5
+            %r:gpr64 = mul.x %a, %b  #2:5
             cmp.x %0, %r, asr 63  #2:5
             b.ne ^trap, ^0  #2:5
         ^0:
@@ -146,10 +153,10 @@ arith_mul_trap_64()
         ^trap:
             brk 2  #2:5
         """)
-    assert_eq(line_of(body(bin("mul.trap.u", "i64")), 3), "    %0:gpr64 = umulh %a, %b  #2:5")
-    assert_eq(line_of(body(bin("mul.trap.u", "i64")), 4), "    cmp.x %0, 0  #2:5")
+    assert_eq(line_of(body(bin("mul.trap.u", "i64")), 2), "    %0:gpr64 = umulh %a, %b  #2:5")
+    assert_eq(line_of(body(bin("mul.trap.u", "i64")), 4), "    cbnz.x %0, ^trap, ^0  #2:5")
 
-// 32-bit `mul.trap`: the 64-bit product against its low half sign-extended (`smull`, `sxtw`), or its
+// 32-bit `mul.trap`: the 64-bit product against its low half sign-extended by the comparison (`smull`, `cmp xn, wn, sxtw`), or its
 // high half tested (`umull`, `tst`).
 @test
 arith_mul_trap_32()
@@ -157,8 +164,7 @@ arith_mul_trap_32()
             %a:gpr32 = arg w0
             %b:gpr32 = arg w1
             %0:gpr64 = smull %a, %b  #2:5
-            %1:gpr64 = sxtw %0  #2:5
-            cmp.x %0, %1  #2:5
+            cmp.fit %0, sxtw  #2:5
             %r:gpr32 = copy %0  #2:5
             b.ne ^trap, ^0  #2:5
         ^0:
@@ -231,7 +237,7 @@ arith_constants_run_as_the_ir_does()
         val n: u32 = if ty == "i32" then 32 else 64
 
         for k in ["0", "1", "-1", "4095", "4096", "-4096", "4097", "16773120", "2147483647", "-2147483648", "8", "65536", "-65536"]
-            for op in ["add.wrap", "sub.wrap", "mul.wrap", "add.trap.s", "sub.trap.u", "mul.trap.s", "and", "or", "xor"]
+            for op in ["add.wrap", "sub.wrap", "mul.wrap", "add.trap.s", "add.trap.u", "sub.trap.s", "sub.trap.u", "mul.trap.s", "and", "or", "xor"]
                 agrees(func_text(s"%a: ${ty}", ty, s"%r = ${op} %a, ${ty} ${k}  #2:5\nret %r"), singles(n))
                 agrees(func_text(s"%a: ${ty}", ty, s"%r = ${op} ${ty} ${k}, %a  #2:5\nret %r"), singles(n))
 

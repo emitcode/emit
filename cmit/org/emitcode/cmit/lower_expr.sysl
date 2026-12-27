@@ -2218,7 +2218,8 @@ impl Lowerer
     // wider for an unsigned type beside a signed one — and the operation done there with its overflow
     // bit; the result wrapped to `*r`'s type and stored, and the call true when either the operation
     // overflowed or the wrapped result is not the whole one. `long long` and `unsigned long long`
-    // operands meet in `i65`.
+    // operands meet in `i65`. A constant asks only for the bits its value takes, whatever its type (D2859):
+    // `__builtin_mul_overflow(u, 60, &r)` of `unsigned`s is one unsigned operation of 32 bits.
     overflow(*self, name: string, args: Buf[Expr], e: Expr) -> V
         val av = self.rv(args[0])
         val bv = self.rv(args[1])
@@ -2227,17 +2228,16 @@ impl Lowerer
         self.at(e.span.start)
 
         val rt = unqual(pointee(pv.ty))
-        val types = [av.ty, bv.ty, rt]
+        val needs = [self.need_of(av), self.need_of(bv), self.need_in(rt)]
         var any_signed = false
 
-        for t in types
-            if self.signed(t) then any_signed = true
+        for (signed, _) in needs
+            if signed then any_signed = true
 
         var wide: u32 = 0
 
-        for t in types
-            val w = if t.kind is TInt(Bool) then u32(1) else self.bits_of(t)
-            val need = w + (if any_signed && !self.signed(t) then u32(1) else u32(0))
+        for (signed, w) in needs
+            val need = w + (if any_signed && !signed then u32(1) else u32(0))
 
             if need > wide then wide = need
 
@@ -2259,6 +2259,29 @@ impl Lowerer
         self.b.store(self.to_container(rt, out, Span(0, 0)), pv.v, self.align_of(rt), rt.q.is_volatile)
         V(over, t_int_of(Bool))
     end overflow
+
+    // The sign and the width of the narrowest integer that holds every value of type `t`.
+    private need_in(self, t: CType) -> (bool, u32) = (self.signed(t), if t.kind is TInt(Bool) then u32(1) else self.bits_of(t))
+
+    // The same for `v`: its type's, or, for a constant of 64 bits or fewer, its own value's.
+    private need_of(self, v: V) -> (bool, u32) = self.b.f.value_at(v.v).def match
+        ir.DConst(k) -> self.m.const_at(k) match
+            ir.CInt(t, w) ->
+                val n = self.m.int_bits(t)
+
+                if n == 0 || n > 64 then return self.need_in(v.ty)
+
+                // A negative number needs a bit more than its complement does.
+                val below = self.signed(v.ty) && (w[0] >> u64(n - 1)) & 1 == 1
+                val x = if below then ~w[0] & (~u64(0) >> u64(64 - n)) else w[0]
+                var bits: u32 = 0
+
+                while bits < 64 && x >> u64(bits) != 0
+                    bits += 1
+
+                if below then (true, bits + 1) else (false, bits)
+            _ -> self.need_in(v.ty)
+        _ -> self.need_in(v.ty)
 
     // `__builtin_memset_explicit(s, c, n)` (C23 §7.26.6.2): `n` volatile stores of the byte `c`, one
     // at a time from `s` up. A volatile store is never removed, merged or split, so the fill stays

@@ -31,8 +31,7 @@ impl Selector
     // Leaves the carry `v` in C, as an add (`borrow` false) or a subtraction leaves its own.
     set_carry(*self, v: ValueId, borrow: bool)
         if self.carry_held(v, borrow)
-            if self.uses[v.ix()] == 1 then self.unmake(ValueId(self.vals[v.ix()]))
-
+            self.read_flags(v)
             return
 
         if self.compared(v, borrow) then return
@@ -102,7 +101,7 @@ impl Selector
     end wrote_carry_last
 
     // Takes back the instruction of the current block that made `v`, which nothing is to read.
-    private unmake(*self, v: ValueId)
+    unmake(*self, v: ValueId)
         self.f.value_at(v).def match
             DResult(j, _) ->
                 var k: usize = 0
@@ -145,8 +144,7 @@ impl Selector
     // it is in, whose bits above the first are 0.
     carry_alone(*self, sz: Sz, cin: ValueId) -> ValueId
         if self.carry_held(cin, false)
-            if self.uses[cin.ix()] == 1 then self.unmake(ValueId(self.vals[cin.ix()]))
-
+            self.read_flags(cin)
             return self.emit1(MCset(CoHs, sz), [], class_of(sz))
 
         val r = self.reg(cin)

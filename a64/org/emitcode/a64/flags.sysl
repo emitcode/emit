@@ -1,0 +1,98 @@
+module org.emitcode.a64
+
+import org.emitcode.ir.*
+
+// Conditions the flags hold already (`docs/aarch64.md § Conditions`, D2855): the overflow of an `adds`, a `subs`, a
+// `negs` or a product's check, and a comparison made for an earlier reader.
+//
+// An operation in a `flag` mode puts its flag in a register, by `cset`, as an operation with two results must. A
+// reader that wants a condition, and finds that nothing since that `cset` wrote the flags, takes the `cset`'s
+// own condition instead, and the last such reader takes the `cset` away. Where something did write them the
+// reader compares the register with 0, so a clobber costs an instruction and can never cost the right answer,
+// and the state verifier proves that what is read is what was set (D1181).
+
+// How many folded operations deep a value is followed to the register it may share.
+private val ALIAS_REACH: u32 = 4
+
+impl Selector
+    // Where in the current block the `cset` of `v` is, and its condition, where the flags still are what it read.
+    private stood(self, v: ValueId) -> Option[(usize, Cond)]
+        if self.vals[v.ix()] == NO_ID then return None
+
+        val r = ValueId(self.vals[v.ix()])
+        val insts = self.f.block_at(self.cur).insts
+        var k = insts.len()
+
+        while k > 0 && k + FLAGS_REACH > insts.len()
+            k -= 1
+
+            val n = self.f.inst_at(insts[k])
+
+            if n.nresults == 1 && n.result(0) == r
+                return n.op match
+                    MCset(c, SzW) -> Some((k, c))
+                    _ -> None
+
+            val st = op_state(n.op)
+
+            if !st.sets.is_empty() || !st.clobbers.is_empty() then return None
+
+        None
+    end stood
+
+    // Whether the flags hold `v`, which a `cset` put in a register too.
+    stands(self, v: ValueId) -> bool = self.stood(v).is_some()
+
+    // The condition `v` holds under where the flags hold it, for one reader of `v`.
+    standing(*self, v: ValueId) -> Option[Cond] = self.stood(v) match
+        Some((_, c)) ->
+            self.read_flags(v)
+            Some(c)
+        None -> None
+
+    // One reader of `v` has read it from the flags: the `cset` goes with the last, unless it was made for another
+    // value, which `v` is a name of (a `freeze` is its operand's register) and which has readers of its own.
+    read_flags(*self, v: ValueId)
+        if self.uses[v.ix()] == 1 && !self.made_for_another(v, self.vals[v.ix()], 0) then self.unmake(ValueId(self.vals[v.ix()]))
+
+        self.uses[v.ix()] -= 1
+
+    // Whether register `r`, which holds `v`, held something `v` is computed from before: an operand, or an operand of
+    // one that was folded and so has no register. Past a few of those the answer is yes, which costs a `cset`.
+    private made_for_another(self, v: ValueId, r: u32, deep: u32) -> bool
+        if deep > ALIAS_REACH then return true
+
+        self.src.value_at(v).def match
+            DResult(i, _) ->
+                for u in self.src.args(i)
+                    if self.vals[u.ix()] == r || (self.vals[u.ix()] == NO_ID && self.made_for_another(u, r, deep + 1)) then return true
+
+                false
+            _ -> false
+
+    // The branch on `v`, which the flags hold for this reader alone, where they are of a register compared with 0:
+    // `cbnz` or `cbz` of the register, and the comparison goes too.
+    standing_zero(*self, v: ValueId, inverted: bool) -> Option[(MOp, ValueId)]
+        val (k, c) = self.stood(v) match
+            Some(s) -> s
+            None -> return None
+
+        if k == 0 || self.uses[v.ix()] != 1 || self.made_for_another(v, self.vals[v.ix()], 0) || (c != CoNe && c != CoEq) then return None
+
+        val insts = self.f.block_at(self.cur).insts
+        val set = insts[k - 1]
+        val sz = self.f.inst_at(set).op match
+            MCmpI(sz, 0) -> sz
+            _ -> return None
+
+        // Another reader of the same flags after the `cset` keeps the comparison.
+        for j in k + 1..<insts.len()
+            if !op_state(self.f.inst_at(insts[j]).op).uses.is_empty() then return None
+
+        val r = self.f.arg(set, 0)
+
+        self.read_flags(v)
+        self.f.blocks[self.cur.ix()].insts.remove(k - 1)
+        Some((MCb((c == CoNe) != inverted, sz), r))
+    end standing_zero
+end Selector

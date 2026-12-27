@@ -230,10 +230,42 @@ from the list above.
   the back session (D1253), and the IR fuzzer's oracle runs the rewritten legal IR as a stage of its
   own.
 - What it does to wide integers: a limb known zero drops out of products, compare chains and
-  shifts; a shift by a constant amount settles to its one case; constant limbs fold. What it does not:
-  an `add.flag.u` has two results and stays in the skeleton, so a carry through a zero limb is not
-  folded (D1254); and Bitty8's legaliser writes a wide shift by a constant as a routine call with the
-  constant as its count, which a session cannot see into.
+  shifts; a shift by a constant amount settles to its one case; constant limbs fold, and so does a carry
+  through a zero limb (§ Flags). What it does not: Bitty8's legaliser writes a wide shift by a constant
+  as a routine call with the constant as its count, which a session cannot see into.
+
+### Flags
+
+An operation in a `flag` mode, and a link of a carry chain, has a result and an overflow. The graph has one
+result a node, so such an operation stays in the skeleton, and the walk that builds the graph settles it as
+it meets it (`flags.sysl`; **Decided (Claude, 2026-12-26, D2850)**). Each result then stands for a node like any
+other, and the operation is dropped. The first of these that holds is taken:
+
+1. Both operands are constants: both results are what the interpreter gives. So are a link's.
+2. A link's carry in is the constant 0: it is the plain operation. A comparison with a borrow of 1 is the one
+   whose condition takes in equality (`cmp.borrow.ult x, y, 1` is `cmp.ule x, y`).
+3. Nothing reads the flag: the value is the `wrap` twin's.
+4. A rule of `flag_table()` says what the flag is, and the value is the `wrap` twin's. A flag operation in a
+   rule's term stands for its flag (D2851), so these are proved as the others are.
+5. Facts say it cannot overflow: the flag is 0 and the value the `poison` twin's. The judgment is the one that
+   makes a `trap` that cannot trap `poison`, asked of the same operation in `trap` mode (D2853).
+6. The same operation, on the same nodes, dominates it: both results are that one's. Not on legal IR, where a
+   second copy keeps its flag next to its reader (D2854).
+
+| operation | flag | holds for |
+|---|---|---|
+| `x + 0`, `x − 0`, `x − x`, `x * 0` | 0 | `s`, `u`, `su`, every width |
+| `x * 1` | 0 | `u` at every width; `s` and `su` where 1 is above 0, so not at `i1`, whose 1 is −1 |
+| `x * 2` | that of `x + x` | `u` from `i2`; `s` and `su` from `i3`, where 2 is above 0 |
+| `x * 2^k` | `x >> (n − k) != 0` | `u` |
+| `x * 2^k`, above 1 | `(x << k) >>s k != x` | `s` |
+| `x * −1`, `0 − x` | that of `neg x` | `s`; `0 − x` for `u` too |
+| `x − y`, value unread | `x <u y` | `u`, before legalisation |
+| `neg x`, value unread | `x != 0` | `u`, before legalisation |
+
+The last two are not used on legal IR, where the borrow is what the next link reads from the flags (D2852). The
+rules are of scalars of 1, 8, 16, 32 and 64 bits; a vector takes only the third step. The audit works each
+settled operation out again, and the samples run it as written beside what it became.
 
 ### Memory and effects
 
@@ -341,7 +373,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 173 others, the table has 233.
+  Sixty rules read facts (D699, D2727); with 179 others, the table has 239.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -620,7 +652,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 233 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 239 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -942,7 +974,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 173 of them (233 with the rules that read facts, D699), each proved by the exhaustive tier in every
+- rules as one term language (D342), 179 of them (239 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that

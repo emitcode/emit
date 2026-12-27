@@ -112,10 +112,12 @@ struct SKey derives Eq
     fam: SFam
     cls: SCls
 
-// Why a checked operation traps: on the flags, under a condition, or on a register that is not zero.
+// Where a checked operation overflowed: on the flags, under a condition; or on a register that is not zero, an
+// `i1` held as 1 or 0 or any 64-bit number.
 enum OvAt
     OaCond(c: Cond)
     OaReg(r: ValueId)
+    OaWide(r: ValueId)
 
 // Where an address starts: a register, or a frame object.
 enum Base
@@ -548,6 +550,7 @@ struct Selector
         o match
             OaCond(c) -> self.branch(MBcond(c), [], [(t, []), (cont, [])])
             OaReg(r) -> self.branch(MCb(true, SzW), [r], [(t, []), (cont, [])])
+            OaWide(r) -> self.branch(MCb(true, SzX), [r], [(t, []), (cont, [])])
 
         self.cur = cont
 
@@ -555,13 +558,16 @@ struct Selector
     flag_of(*self, o: OvAt) -> ValueId = o match
         OaCond(c) -> self.emit1(MCset(c, SzW), [], RcGpr32)
         OaReg(r) -> r
+        OaWide(r) ->
+            self.emit0(MCmpI(SzX, 0), [r])
+            self.emit1(MCset(CoNe, SzW), [], RcGpr32)
 
     // -- operands with immediates -----------------------------------------------------------------
 
     // `a k b` at width `sz`, an encodable constant as the immediate: for `add` and `sub` its negation
-    // too (by the other one); for the commutative ones either operand. `adds` and `subs` take only the
-    // constant as it is, since their flags are what the caller reads. A 0 that `sub` or `subs` subtracts
-    // from is the zero register.
+    // too (by the other one); for the commutative ones either operand. `adds` of a constant leaves all four
+    // flags as `subs` of its negation does, but for 0, whose carries differ, and the minimum, which is its own
+    // negation (D2856). A 0 that `sub` or `subs` subtracts from is the zero register.
     alu(*self, k: Alu, sz: Sz, a: ValueId, b: ValueId) -> ValueId
         val n = sz_bits(sz)
         val commutes = k == AlAdd || k == AlAdds || k == AlAnd || k == AlOrr || k == AlEor
@@ -582,8 +588,14 @@ struct Selector
 
                     val neg = negate(v, n)
 
-                    if (k == AlAdd || k == AlSub) && is_arith_imm(neg)
-                        return self.emit1(MAluI(if k == AlAdd then AlSub else AlAdd, sz, neg), [self.reg(x)], class_of(sz))
+                    if is_arith_imm(neg) && v != 0 && (neg != v || k == AlAdd || k == AlSub)
+                        val other = k match
+                            AlAdd -> AlSub
+                            AlSub -> AlAdd
+                            AlAdds -> AlSubs
+                            _ -> AlAdds
+
+                        return self.emit1(MAluI(other, sz, neg), [self.reg(x)], class_of(sz))
             None -> ()
 
         // A subtraction from 0 reads the zero register, which `neg` and `negs` are.
@@ -636,13 +648,28 @@ struct Selector
                     return
                 None -> ()
 
+        // A second operand shifted by a constant is shifted by the comparison (D2857).
+        self.shifted_operand(b) match
+            Some((i, kind, by)) ->
+                self.fold(i)
+
+                val rm = self.reg(self.arg(i, 0))
+
+                self.emit0(MCmp(sz, kind, by), [ra, rm])
+                return
+            None -> ()
+
         val rb = self.reg(b)
 
         self.set_flags(MCmp(sz, SkLsl, 0), [ra, rb])
     end cmp
 
+    // Whether a comparison may extend or shift `v`, as its second operand.
+    private taken_in(self, v: ValueId) -> bool = self.extension(v).is_some() || self.shifted_operand(v).is_some()
+
     // Emits comparison `i` (an IR `cmp` or `cmp.borrow`) and answers the condition its result is true
-    // under. A constant first operand is swapped to the second, and so is one the comparison may extend.
+    // under. A constant first operand is swapped to the second, and so is one the comparison may extend or
+    // shift.
     compare(*self, i: InstId) -> Cond
         val cc = self.src.inst_at(i).op match
             OpCmp(cc) -> cc
@@ -661,7 +688,7 @@ struct Selector
                 return c
             None -> ()
 
-        val swap = self.imm(b).is_none() && (self.imm(a).is_some() || (self.extension(a).is_some() && self.extension(b).is_none()))
+        val swap = self.imm(b).is_none() && (self.imm(a).is_some() || (self.taken_in(a) && !self.taken_in(b)))
         val joined = (cc == CcEq || cc == CcNe) && self.imm(b) == Some(0) && self.same_all(a, sz)
 
         if joined then () else if swap then self.cmp(sz, b, a) else self.cmp(sz, a, b)
@@ -697,6 +724,10 @@ struct Selector
                     self.set_flags(MTstI(self.sz(self.aty(i, 0)), 1), [self.reg(self.arg(i, 0))])
 
                     return CoNe
+            None -> ()
+
+        self.standing(v) match
+            Some(c) -> return c
             None -> ()
 
         val r = self.reg(v)

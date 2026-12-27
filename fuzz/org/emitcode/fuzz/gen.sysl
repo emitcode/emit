@@ -45,12 +45,12 @@ default_config() -> Config = Config(3, 24, 3, "")
 // reads), plain blocks (`diamond`, `switch`, `labels`, `cfgloop`), an escape (a `break` or `continue` to an
 // enclosing region), floating point, a `trap` or `unreachable` in an arm that never runs, loops over arrays (`strip`)
 // and those inside another loop (`nest`), calls of functions that call themselves (`recur`), vectors
-// (`lanes`), arithmetic that only wraps (`wrap`), and a loop that calls a function that only computes on each of a few
-// numbers, inside another (`table`).
-val FAMILIES: [39]string =["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
+// (`lanes`), arithmetic that only wraps (`wrap`), a loop that calls a function that only computes on each of a few
+// numbers, inside another (`table`), and arithmetic with a flag and what reads it (`checked`).
+val FAMILIES: [40]string =["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
     "cast", "freeze", "assume", "load", "store", "volatile", "atomic", "copy", "fill", "ptr", "alloca",
     "call", "indirect", "if", "loop", "walk", "block", "diamond", "switch", "cfgloop", "escape", "float", "dead", "labels",
-    "strip", "nest", "recur", "lanes", "wrap", "table"]
+    "strip", "nest", "recur", "lanes", "wrap", "table", "checked"]
 
 // The families of a function that only computes.
 private pure_family(f: string) -> bool = f == "count" || f == "minmax" || f == "cmp" || f == "select" || f == "cast" || f == "freeze" || f == "if" || f == "wrap"
@@ -693,6 +693,7 @@ struct Gen
             "lanes" -> lanes_stmt(self)
             "wrap" -> self.wrapping()
             "table" -> table_stmt(self)
+            "checked" -> flags_stmt(self)
             _ -> ()
     end stmt
 

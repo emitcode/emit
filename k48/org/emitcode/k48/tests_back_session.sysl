@@ -26,8 +26,7 @@ back_k48_i64_add_of_a_constant_high_limb_before()
 
 @test
 back_k48_i64_add_of_a_constant_high_limb_after()
-    assert_eq(back_text(T, ADD_HIGH, 32), "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    %y, %0 = add.flag.u %a, i32 0\n    %1 = ext.u i32, %0\n"
-        + "    %y.1 = add.wrap %1, i32 1\n    ret %y.1\n}\n")
+    assert_eq(back_text(T, ADD_HIGH, 32), "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    ret i32 1\n}\n")
 
 @test
 back_k48_i64_add_of_a_constant_high_limb_runs()

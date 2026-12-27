@@ -117,7 +117,7 @@ impl Selector
         Some(i) -> self.joint_at(i)
         None -> None
 
-    // How many waiting comparisons the conditions `j` joins hold.
+    // How many comparisons the conditions `j` joins hold that wait, or that the flags hold.
     private comparisons(self, j: Joint) -> usize = self.comparisons_in(j.a) + self.comparisons_in(j.b)
 
     private comparisons_in(self, v: ValueId) -> usize = self.pending_def(self.bare(v).0) match
@@ -126,19 +126,20 @@ impl Selector
             else self.joint_at(i) match
                 Some(j) -> self.comparisons(j)
                 None -> 0
-        None -> 0
+        None -> if self.stands(self.bare(v).0) then 1 else 0
 
     // Whether `v` is one comparison that waits, but for `not`s.
     is_comparison(self, v: ValueId) -> bool = self.pending_def(self.bare(v).0) match
         Some(i) -> compares(self.src.inst_at(i).op)
         None -> false
 
-    // Whether `v` is best read from the flags: a comparison that waits, inverted or not, or a chain with one.
+    // Whether `v` is best read from the flags: they hold it already (D2855), or it is a comparison that waits,
+    // inverted or not, or a chain with one of these.
     on_flags(self, v: ValueId) -> bool = self.comparisons_in(v) > 0
 
     // Whether `v` is a comparison dearer as a `ccmp` than as the first `cmp` of a chain: with a constant of more
-    // than five bits, an `and` with 0 (`tst`, which has no conditional form), two comparisons in one, or one that
-    // takes a borrow.
+    // than five bits, an `and` with 0 (`tst`, which has no conditional form), two comparisons in one, one that
+    // takes a borrow, or one the flags hold, which costs nothing.
     private better_first(self, v: ValueId) -> bool = self.pending_def(self.bare(v).0) match
         Some(i) -> self.src.inst_at(i).op match
             OpCmp(_) ->
@@ -151,7 +152,7 @@ impl Selector
             OpFCmp(p, _, _) -> p == FpOne || p == FpUeq
             OpCmpBorrow(_) -> true
             _ -> false
-        None -> false
+        None -> self.stands(self.bare(v).0)
 
     // The flags set for the chain `j`, whose operation the caller has folded or is selecting, and the condition
     // it holds under. Every register is made before the first comparison writes the flags.

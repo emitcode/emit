@@ -133,7 +133,7 @@ s_arith(c: *Selector, i: InstId) -> string
         return ""
 
     val s = ovf_sign(m).unwrap()
-    val (r, o) = if k == ArMul then mul_overflow(c, s, sz, a, b) else add_overflow(c, k == ArAdd, s, sz, a, b)
+    val (r, o) = if k == ArMul then mul_overflow(c, s, sz, a, b, c.uses[c.result(i, 0).ix()] != 0) else add_overflow(c, k == ArAdd, s, sz, a, b)
 
     finish(c, i, m, r, o)
     ""
@@ -173,40 +173,43 @@ overflow_at(c: *Selector, add: bool, s: Sign) -> OvAt
 
             OaReg(c.emit1(MAlu(AlOrr, SzW, SkLsl, 0), [v, u], RcGpr32))
 
-// The product, and where it overflowed: 64 bits, the high half from `smulh`/`umulh` against the low
-// half's sign or zero; 32 bits, the 64-bit `smull`/`umull` against its own low half extended.
-private mul_overflow(c: *Selector, s: Sign, sz: Sz, a: ValueId, b: ValueId) -> (ValueId, OvAt)
-    if s != SgSU then return mul_check(c, s == SgS, sz, a, b)
-
-    val (r, os) = mul_check(c, true, sz, a, b)
-    val fs = c.flag_of(os)
-    val (_, ou) = mul_check(c, false, sz, a, b)
-    val fu = c.flag_of(ou)
-
-    (r, OaReg(c.emit1(MAlu(AlOrr, SzW, SkLsl, 0), [fs, fu], RcGpr32)))
-
-private mul_check(c: *Selector, signed: bool, sz: Sz, a: ValueId, b: ValueId) -> (ValueId, OvAt)
+// The product, and where it overflowed. 64 bits: the high half from `smulh` or `umulh`, against the low half's
+// sign or zero; the high half first, so that the low one may take a factor's register. 32 bits: the 64-bit
+// `smull` against its own low half extended, or `umull`'s upper 32 bits against zero. `su` asks both, the second
+// by a `ccmp` that compares where the first found nothing and says "not equal" elsewhere (D2857). An unsigned
+// product nobody reads (`read` false) needs no low half.
+private mul_overflow(c: *Selector, s: Sign, sz: Sz, a: ValueId, b: ValueId, read: bool) -> (ValueId, OvAt)
     val ra = c.reg(a)
     val rb = c.reg(b)
 
     if sz == SzX
-        val lo = c.emit1(MMul(SzX), [ra, rb], RcGpr64)
-        val hi = c.emit1(MMulh(signed), [ra, rb], RcGpr64)
+        val hs = if s != SgU then Some(c.emit1(MMulh(true), [ra, rb], RcGpr64)) else None
+        val hu = if s != SgS then Some(c.emit1(MMulh(false), [ra, rb], RcGpr64)) else None
+        val lo = if s == SgU && !read then hu.unwrap() else c.emit1(MMul(SzX), [ra, rb], RcGpr64)
 
-        if signed then c.emit0(MCmp(SzX, SkAsr, 63), [hi, lo]) else c.emit0(MCmpI(SzX, 0), [hi])
+        hs match
+            Some(h) ->
+                c.emit0(MCmp(SzX, SkAsr, 63), [h, lo])
+
+                if hu.is_some() then c.emit0(MCcmpI(CoEq, 0, SzX, 0), [hu.unwrap()])
+            None -> return (lo, OaWide(hu.unwrap()))
 
         return (lo, OaCond(CoNe))
 
-    val p = c.emit1(MMull(signed), [ra, rb], RcGpr64)
+    val p = c.emit1(MMull(s != SgU), [ra, rb], RcGpr64)
 
-    if signed
-        val t = c.emit1(MBfx(true, SzX, 0, 32), [p], RcGpr64)
-
-        c.emit0(MCmp(SzX, SkLsl, 0), [p, t])
-    else
+    if s == SgU
         c.emit0(MTstI(SzX, 0xffffffff00000000), [p])
+        return (c.emit1(MCopy, [p], RcGpr32), OaCond(CoNe))
+
+    val over = if s == SgSU then Some(c.emit1(MBfx(false, SzX, 32, 32), [c.emit1(MMull(false), [ra, rb], RcGpr64)], RcGpr64)) else None
+
+    c.emit0(MCmpFit, [p])
+
+    if over.is_some() then c.emit0(MCcmpI(CoEq, 0, SzX, 0), [over.unwrap()])
 
     (c.emit1(MCopy, [p], RcGpr32), OaCond(CoNe))
+end mul_overflow
 
 // `neg` is `sub` from zero: `negs` sets the flags `subs` would.
 s_neg(c: *Selector, i: InstId) -> string
@@ -648,6 +651,15 @@ s_br_if(c: *Selector, i: InstId) -> string
 
     c.zero_branch(v) match
         Some((op, r)) ->
+            c.f.keep_weights(c.branch(op, [r], [(t, ta.view()), (f, fa.view())]), c.src, i)
+            return ""
+        None -> ()
+
+    val (held, flip) = c.bare(v)
+
+    c.standing_zero(held, flip) match
+        Some((op, r)) ->
+            c.strip_nots(v)
             c.f.keep_weights(c.branch(op, [r], [(t, ta.view()), (f, fa.view())]), c.src, i)
             return ""
         None -> ()

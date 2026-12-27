@@ -324,6 +324,15 @@ floating-point flag never runs early. Integer comparisons that several `select`s
 are made once, before the first, and stay in the flags while nothing else writes them; so a wide `select` is one
 `cmp` and a `csel` for each limb. **Decided (Claude, 2026-12-25, D2610).**
 
+**An overflow is read where it stands** (**Decided (Claude, 2026-12-26, D2855)**). An operation in a `flag` mode puts its
+flag in a register by `cset`. A branch, a `select` or a chain that wants it, in the same block with nothing
+between that writes the flags, takes the `cset`'s own condition, and the last such reader removes the `cset`: `adds;
+b.vs`. Where something did write them the reader compares the register with 0. A product's check (D2857) is `smulh; mul; cmp h, l, asr #63` at 64
+bits and `smull; cmp x, w, sxtw` at 32, both `b.ne`; `umulh` against 0 is a `cbnz` where a branch alone reads it; `su` adds a
+`ccmp` for the second sign. An `add` or `sub` in `su` still makes two `cset`s and an `orr`, since no one condition is
+"overflow or carry". `adds` of a negative constant is `subs` of its negation and the reverse, which leave the same
+flags, except for 0 and the minimum (D2856). A comparison takes a second operand shifted by a constant.
+
 An `and` that waits and is compared with 0 is `tst`, of a logical immediate or of two registers. `tst` clears C,
 which `cmp` with 0 sets, so only equality and the signed orders are read after one; `x > 0` unsigned is `x != 0`
 first, and `x < 0` and `x >= 0` unsigned are left to `cmp`. No `ccmp` tests bits, so a `tst` goes first in a chain

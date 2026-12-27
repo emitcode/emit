@@ -400,6 +400,8 @@ enum MOp derives Eq, Hash
     MCmp(sz: Sz, shift: ShiftK, @immediate amount: u8)
     // `cmp` of an `x` register and a `w` one extended and shifted as `MAluX` does.
     MCmpX(signed: bool, @immediate amount: u8)
+    // `cmp xn, wn, sxtw`: an `x` register with its own low half sign-extended, equal where its value fits `i32`.
+    MCmpFit
     MCmpI(sz: Sz, @immediate imm: u64)
     MCmnI(sz: Sz, @immediate imm: u64)
     MTstI(sz: Sz, @immediate imm: u64)

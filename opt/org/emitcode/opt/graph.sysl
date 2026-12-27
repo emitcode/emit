@@ -345,6 +345,15 @@ struct Session
     loose: bool = false
     // Whether the rule being matched takes its operations in every mode (`Rule.any_mode`, D2784).
     any_mode: bool = false
+    // Flag operations (`flags.sysl`, D2850): by `InstId`, the operation one that stays in the skeleton is
+    // written as; what each became, for the checks; the rules, made where a function has such an operation;
+    // by `ValueId`, how many operations read a value; and by key, the operation a later twin takes its
+    // results from, with the flow node it is in.
+    recast: Map[u32, Recast] = map()
+    flagged: Buf[Flagged] = buf()
+    flag_rules: Buf[FlagRule] = buf()
+    reads: Buf[u32] = buf()
+    flag_sites: Map[Key, (u32, u32)] = map()
 
     // Selection by extraction on a session held as a reference (`select.sysl`): its machine nodes added,
     // how often value `v`'s place runs, and what writing node `v` by hand costs.
@@ -966,9 +975,16 @@ struct Session
 
         if vector && !fits_lanes(self, r, b, self.type_of(id)) then return NONE
 
+        if self.applies(r, b, self.type_of(id), loose) then self.build(r.rhs, b, self.root_ty) else NONE
+    end made_by
+
+    // Whether rule `r`, whose left side is of type `ty`, is proved at the widths the bindings `b` give it, and
+    // its conditions hold of them. `loose` is whether a lane may be poison in its constants.
+    private applies(*self, r: Rule, b: Buf[u32], ty: TypeId, loose: bool) -> bool
+        val vector = self.m.is_vec(ty)
         var widths: Buf[u32] = buf()
 
-        widths.push(self.lane_bits(self.type_of(id)))
+        widths.push(self.lane_bits(ty))
 
         // A rule that takes pointers proves them as integers of their width (D698).
         for v in 0..<r.vars
@@ -980,15 +996,15 @@ struct Session
             widths.push(self.lane_bits(TypeId(b[usize(SLOT_TO + s)])))
 
         for w in widths
-            if w == 0 then return NONE
+            if w == 0 then return false
 
-        if !r.proved_at(widths) then return NONE
+        if !r.proved_at(widths) then return false
 
-        self.root_ty = self.type_of(id)
+        self.root_ty = ty
 
         for c in r.conds
             // The facts are of scalars: they say nothing of a vector but that it is never poison.
-            if vector && (c is CZero(_, _) || c is CDisjoint(_, _) || c is CHolds(_, _, _)) then return NONE
+            if vector && (c is CZero(_, _) || c is CDisjoint(_, _) || c is CHolds(_, _, _)) then return false
 
             val ok = c match
                 CTrue(t) ->
@@ -1021,10 +1037,43 @@ struct Session
                 CBool(k) -> self.lane_bits(self.type_of(b[usize(k)])) == 1
                 CWraps(x, y) -> wraps_at(self.lane_bits(self.slot_type(x, b)), self.lane_bits(self.slot_type(y, b)))
 
-            if !ok then return NONE
+            if !ok then return false
 
-        self.build(r.rhs, b, self.root_ty)
-    end made_by
+        true
+    end applies
+
+    // Flag operation `op` over the graph values `args` as rule `r` rewrites its flag (`flags.sysl`), where the
+    // rule matches it: the operands in the order given, then exchanged where they may be.
+    flag_by(*self, r: Rule, op: Op, args: Buf[u32]) -> Option[FlagSide]
+        val ts = r.lhs match
+            XOp(p, ts) -> if p == op && ts.len() == args.len() then ts else return None
+            _ -> return None
+        val outer = self.root_ty
+        val turns = if desc(op).commutative && args.len() == 2 then 2 else 1
+        var made: Option[FlagSide] = None
+
+        self.loose = false
+        self.any_mode = false
+
+        for turn in 0..<turns
+            var b: Buf[u32] = buf_filled(6, NONE)
+            val x = args[usize(turn)]
+            val y = if args.len() == 2 then args[usize(1 - turn)] else NONE
+
+            if made.is_none() && self.matches_args(ts, x, y, NONE, b) && self.applies(r, b, self.m.bool_type(), false)
+                made = Some(r.rhs match
+                    XOp(to, us) if flag_mode(to).is_some() ->
+                        var over: Buf[u32] = buf()
+
+                        for u in us
+                            over.push(self.build(u, b, self.type_of(args[0])))
+
+                        FlagSide(NONE, to, over)
+                    _ -> FlagSide(self.build(r.rhs, b, self.m.bool_type()), op, args))
+
+        self.root_ty = outer
+        made
+    end flag_by
 
     // -- the build -----------------------------------------------------------------------------------
 
@@ -1060,12 +1109,17 @@ struct Session
                         self.depth = 0
                         self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
                     else
-                        if !self.settled_pinned(i, n, u32(k)) && !self.redundant(i, n, u32(k), ver) && !self.forwards(i, n, u32(k))
-                            for j in 0..<x.args_len
-                                val g = self.operand(i, j, n, u32(k))
+                        if !self.settled_pinned(i, n, u32(k)) && !settled_flag(self, i, n, u32(k)) && !self.redundant(i, n, u32(k), ver) && !self.forwards(i, n, u32(k))
+                            self.recast.get(u32(i)) match
+                                Some(r) ->
+                                    for g in r.args
+                                        self.use(g, n, 0)
+                                None ->
+                                    for j in 0..<x.args_len
+                                        val g = self.operand(i, j, n, u32(k))
 
-                                self.use(g, n, address_bytes(self.m, self.f, i, j))
-                                self.read_by(i, j, g)
+                                        self.use(g, n, address_bytes(self.m, self.f, i, j))
+                                        self.read_by(i, j, g)
 
                             // A settled branch does not read what it passes the side it does not
                             // take. Its condition is a constant, which costs nothing to read.
@@ -1608,7 +1662,7 @@ struct Session
     // Whether a value written in flow node `x` may be used in flow node `u`: `x` dominates `u`, and
     // `u` is in `x`'s region or one inside it. A region's values are not seen after it, though every
     // path to what follows a `block` passes through the block.
-    private sees(*self, u: u32, x: u32) -> bool = self.dom.dominates(x, u) && self.within(self.region_of(u), self.region_of(x))
+    sees(*self, u: u32, x: u32) -> bool = self.dom.dominates(x, u) && self.within(self.region_of(u), self.region_of(x))
 
     // The nearest node whose values both `a` and `b` may use; `NONE` stands for no node yet.
     private join(*self, a: u32, b: u32) -> u32
@@ -1963,6 +2017,12 @@ struct Session
     end inst
 
     private plain(*self, i: InstId, op: Op)
+        self.recast.get(u32(i)) match
+            Some(r) ->
+                self.plain_recast(i, r)
+                return
+            None -> ()
+
         val x = self.f.inst_at(i)
         val args = x.op match
             OpContinue(r) -> carried_args(self, self.f.region_at(r).entry(), self.f.args(i), Some(i))
@@ -1990,6 +2050,23 @@ struct Session
         for k in 0..<x.nresults
             self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
     end plain
+
+    // Skeleton operation `i` written as the operation it was recast to, with the results that one has.
+    private plain_recast(*self, i: InstId, r: Recast)
+        val x = self.f.inst_at(i)
+        var args: Buf[ValueId] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for g in r.args
+            args.push(self.emit(self.res[usize(g)]))
+
+        for k in 0..<r.results
+            ts.push(self.f.type_of(x.result(k)))
+
+        val j = self.g.inst(self.at, r.op, args.view(), ts.view(), [], 0, "", self.skeleton_loc(i))
+
+        for k in 0..<r.results
+            self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
 
     private structured(*self, i: InstId)
         val x = self.f.inst_at(i)
@@ -2219,6 +2296,10 @@ struct Session
                     if lane_rewrite(self, root) != x.b then return s"g${v}: following lanes does not make g${x.b} of g${root}"
                 else if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
+        val flagged = flags_audit(self)
+
+        if flagged != "" then return flagged
+
         val reached = reach_audit(self)
 
         if reached != "" then reached else memory_audit(self)
@@ -2405,6 +2486,10 @@ struct Session
             val laned = lanes_sampled(self, k, known, got)
 
             if laned != "" then return laned
+
+            val flagged = flags_sampled(self, k, known, got)
+
+            if flagged != "" then return flagged
 
             val judged = claims_sampled(self, k, known, got)
 

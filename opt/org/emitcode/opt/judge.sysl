@@ -528,7 +528,10 @@ private pinned_error(s: *Session, c: Claim) -> string
     val i = InstId(c.inst)
     val x = s.f.inst_at(i)
 
-    if !s.dropped[usize(c.inst)] || x.nresults != 1 || s.of[x.result(0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
+    // A `flag`-mode operation that cannot overflow is judged as its `trap` twin is, its flag then 0 (D2853).
+    val flags = settles(x.op) && c.kind == J_UNTRAP
+
+    if !s.dropped[usize(c.inst)] || (x.nresults != 1 && !flags) || s.of[x.result(0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
 
     if c.kind == J_UNFREEZE
         if x.op != OpFreeze || s.of[s.f.arg(i, 0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
@@ -537,11 +540,25 @@ private pinned_error(s: *Session, c: Claim) -> string
 
         return ""
 
-    val op = poison_mode(x.op)
+    var op = poison_mode(x.op)
     var args: Buf[u32] = buf()
 
     for v in s.f.args(i)
         args.push(s.of[v.ix()])
+
+    if flags
+        val flag = s.ival(s.of[x.result(1).ix()])
+        var found = false
+
+        if flag.is_none() || flag.unwrap().poison || flag.unwrap().w[0] != 0 then return s"operation ${c.inst}: it cannot overflow, and its flag is not 0"
+
+        for t in s.flagged
+            if t.inst == c.inst && t.how == FlScope
+                op = in_mode(t.op, OvPoison(flag_mode(t.op).unwrap()))
+                args = t.args
+                found = true
+
+        if !found then return s"operation ${c.inst}: its judgment is not what the operation became"
 
     if op == x.op || c.by != P_SCOPE || !computes(s, c.a, op, args) then return s"operation ${c.inst}: g${c.a} is not ${op_name(op)} of its operands"
 
@@ -758,7 +775,10 @@ private claim_sampled(s: *Session, c: Claim, k: u32, known: Buf[bool], got: Buf[
 
         if n == 0 || !in_force(s, c.at, c.pos, known, got) then return ""
 
-        return eval_int(x.op, args, n) match
+        // A `flag`-mode operation is taken in its `trap` mode.
+        val checked = if settles(x.op) then in_mode(x.op, OvTrap(carry_sign(x.op))) else x.op
+
+        return eval_int(checked, args, n) match
             RTrap(kind) -> s"operation ${c.inst} traps (${kind}) on sample ${k}, where it was made poison"
             _ -> ""
 
@@ -807,3 +827,10 @@ claims_text(s: *Session) -> string
 
     out
 end claims_text
+
+// The sign that `op`, a `flag`-mode operation or link, overflows by.
+private carry_sign(op: Op) -> Sign = op match
+    OpCarry(_, OvFlag(s)) -> s
+    _ -> flag_mode(op) match
+        Some(s) -> s
+        None -> SgS
