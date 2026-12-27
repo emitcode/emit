@@ -1,0 +1,32 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{parse_module}
+import org.emitcode.backend.{pipeline_compile, checked, desc_func_text, imm_text}
+
+// `text` compiled to selected MIR and printed, or why not.
+hex_selected(text: string) -> string
+    val m = parse_module(text, 32) match
+        Ok(m) -> m
+        Err(d) -> return "parse: " + d.message
+
+    pipeline_compile[HexT](m, checked[HexT]()) match
+        Ok(mm) ->
+            var out: Buf[string] = buf()
+
+            for f in mm.funcs
+                out.push(desc_func_text(hex_cached(), mm.m, f, (v: i128, f: string) -> imm_text(v, f)))
+
+            out.join("\n")
+        Err(e) -> "refused: " + e
+
+// A module of one function `@main` of `params` returning `result` whose body is `lines`, each indented; a
+// `result` of "()" is none.
+hex_func(params: string, result: string, lines: string) -> string
+    var b = s"emit 1\nfunc @main(${params})${if result == "()" then "" else " -> " + result} {\n"
+
+    for l in lines.split("\n")
+        if l != "" then b = b + (if l.starts_with("^") then "" else "    ") + l + "\n"
+
+    b + "}\n"

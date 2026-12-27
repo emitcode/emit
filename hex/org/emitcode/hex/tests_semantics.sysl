@@ -1,0 +1,342 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{SemHost, SemEnd, SeNext, SeGo, SeJump, SeTrap, SeModel, SeFault, SemFloat, FrameBase, bind_sem, eval_sem,
+    reads_value, writes_value}
+
+// What Hexagon's forms do, run on a small machine: the values the instance reads by name, and 64 bytes of
+// memory at 0x1000 holding 0x80, 0x81, … 0xbf. Each answer is worked from the V68 Programmer's Reference
+// Manual's definition of the instruction; there is no Hexagon to run here.
+
+private struct HexHost
+    args: Buf[u64]
+    outs: Buf[string]
+    mem: Buf[u8]
+    log: Buf[string]
+    addressed: bool
+
+impl SemHost for HexHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+
+    sem_put(*self, k: u32, v: u64) = self.log.push(f"${self.outs[usize(k)]} = ${v}%x")
+
+    sem_state(*self, i: u32) -> u64 = 0
+
+    sem_set_state(*self, i: u32, v: u64) = ()
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+        if addr < 0x1000 || addr + u64(bytes) > 0x1040 then return Err(f"no memory at ${addr}%x")
+
+        var v: u128 = 0
+
+        for k in 0..<bytes
+            v = v | (u128(self.mem[usize(addr - 0x1000) + usize(k)]) << u128(8 * k))
+
+        self.log.push(f"load ${bytes} at ${addr}%x${if atomic then " atomic" else ""}")
+        Ok(v)
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        if addr < 0x1000 || addr + u64(bytes) > 0x1040 then return f"no memory at ${addr}%x"
+
+        for k in 0..<bytes
+            self.mem[usize(addr - 0x1000) + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+
+        self.log.push(f"store ${bytes} at ${addr}%x = ${v}%x${if atomic then " atomic" else ""}")
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+
+    sem_fault(*self, kind: string) -> string = kind
+
+    sem_pc(*self) -> Option[u64] = if self.addressed then Some(0x2000) else None
+
+    sem_next(*self) -> Option[u64] = if self.addressed then Some(0x2004) else None
+
+// Runs `op` with the operands it reads named by `names` holding `vals`: what it wrote and stored, joined.
+private run(op: HxOp, names: []const string, vals: []const u64) -> string
+    val d = hex_describe(op)
+    var args: Buf[u64] = buf()
+    var outs: Buf[string] = buf()
+
+    for o in d.operands
+        if reads_value(o)
+            var v: u64 = 0xdead
+
+            for i in 0..<names.len
+                if names[i] == o.name then v = vals[i]
+
+            args.push(v)
+
+        if writes_value(o) then outs.push(o.name)
+
+    var mem: Buf[u8] = buf()
+
+    for i in 0..<64
+        mem.push(u8(0x80 + i))
+
+    val s = bind_sem(d.sem.unwrap(), d, op, buf())
+    var h = HexHost(args, outs, mem, buf(), false)
+    var steps: Buf[u128] = buf()
+
+    for _ in 0..<2 * s.steps.len()
+        steps.push(0)
+
+    val end = eval_sem(s, &h, steps)
+    var out = h.log.join("; ")
+
+    end match
+        SeNext -> ()
+        SeGo(_) -> out = out + " taken"
+        SeJump(a) -> out = out + f"to ${a}%x"
+        SeModel -> out = out + "model"
+        _ -> out = out + " fault"
+
+    out
+
+@test
+hex_sem_the_register_operations()
+    assert_eq(run(HTfr, ["s"], [0x5]), "d = 5")
+    assert_eq(run(HMovI(-7), [], []), "d = fffffff9")
+    assert_eq(run(HAluR(AAdd), ["a", "b"], [0xfffffff6, 0x7]), "d = fffffffd")
+    assert_eq(run(HAluR(ASub), ["a", "b"], [0x7, 0xfffffff6]), "d = 11")
+    assert_eq(run(HAluR(AAnd), ["a", "b"], [0xf0f, 0xff]), "d = f")
+    assert_eq(run(HAluR(AOr), ["a", "b"], [0xf00, 0xff]), "d = fff")
+    assert_eq(run(HAluR(AXor), ["a", "b"], [0xf0f, 0xff]), "d = ff0")
+    assert_eq(run(HAluR(AAndn), ["a", "b"], [0xf0f, 0xff]), "d = f00")
+    assert_eq(run(HAluR(AOrn), ["a", "b"], [0x0, 0xff]), "d = ffffff00")
+    assert_eq(run(HAluR(AMin), ["a", "b"], [0xfffffff6, 0x7]), "d = fffffff6")
+    assert_eq(run(HAluR(AMax), ["a", "b"], [0xfffffff6, 0x7]), "d = 7")
+    assert_eq(run(HAluR(AMinu), ["a", "b"], [0xfffffff6, 0x7]), "d = 7")
+    assert_eq(run(HAluR(AMaxu), ["a", "b"], [0xfffffff6, 0x7]), "d = fffffff6")
+    assert_eq(run(HAluR(AMpyi), ["a", "b"], [0xfffffff6, 0x7]), "d = ffffffba")
+    assert_eq(run(HAluR(AMpyh), ["a", "b"], [0xfffffff6, 0x7]), "d = ffffffff")
+    assert_eq(run(HAluR(AMpyuh), ["a", "b"], [0xfffffff6, 0x7]), "d = 6")
+    assert_eq(run(HUn(USxtb), ["s"], [0x180]), "d = ffffff80")
+    assert_eq(run(HUn(USxth), ["s"], [0x18000]), "d = ffff8000")
+    assert_eq(run(HUn(UZxth), ["s"], [0x18000]), "d = 8000")
+    assert_eq(run(HUn(UAslh), ["s"], [0x12345678]), "d = 56780000")
+    assert_eq(run(HUn(UAsrh), ["s"], [0x92345678]), "d = ffff9234")
+    assert_eq(run(HUn(UAbs), ["s"], [0xfffffff6]), "d = a")
+    assert_eq(run(HUn(UAbs), ["s"], [0x80000000]), "d = 80000000")
+    assert_eq(run(HUn(UCl0), ["s"], [0x1]), "d = 1f")
+    assert_eq(run(HUn(UCl0), ["s"], [0x0]), "d = 20")
+    assert_eq(run(HUn(UCt0), ["s"], [0x8]), "d = 3")
+    assert_eq(run(HUn(UCt0), ["s"], [0x0]), "d = 20")
+    assert_eq(run(HUn(UBrev), ["s"], [0x1]), "d = 80000000")
+    assert_eq(run(HUn(USwiz), ["s"], [0x12345678]), "d = 78563412")
+    assert_eq(run(HAluImm(IAdd, -5), ["s"], [0x3]), "d = fffffffe")
+    assert_eq(run(HAluImm(IAnd, -8), ["s"], [0xf]), "d = 8")
+    assert_eq(run(HAluImm(IOr, 1), ["s"], [0x4]), "d = 5")
+    assert_eq(run(HAluImm(IRsub, 1), ["s"], [0x4]), "d = fffffffd")
+    assert_eq(run(HMpyI(false, 200), ["s"], [0x3]), "d = 258")
+    assert_eq(run(HMpyI(true, 200), ["s"], [0x3]), "d = fffffda8")
+
+@test
+hex_sem_the_shifts()
+    assert_eq(run(HShI(SAsl, 4), ["s"], [0x80000001]), "d = 10")
+    assert_eq(run(HShI(SLsr, 4), ["s"], [0x80000001]), "d = 8000000")
+    assert_eq(run(HShI(SAsr, 4), ["s"], [0x80000001]), "d = f8000000")
+    assert_eq(run(HShI(SRol, 4), ["s"], [0x80000001]), "d = 18")
+    assert_eq(run(HShR(RAsl), ["s", "t"], [0x80000001, 0x4]), "d = 10")
+    assert_eq(run(HShR(RAsl), ["s", "t"], [0x80000001, 0x20]), "d = 0")
+    assert_eq(run(HShR(RAsl), ["s", "t"], [0x80000001, 0x7c]), "d = f8000000")
+    assert_eq(run(HShR(RLsl), ["s", "t"], [0x80000001, 0x7c]), "d = 8000000")
+    assert_eq(run(HShR(RAsr), ["s", "t"], [0x80000001, 0x4]), "d = f8000000")
+    assert_eq(run(HShR(RAsr), ["s", "t"], [0x80000001, 0x3f]), "d = ffffffff")
+    assert_eq(run(HShR(RAsr), ["s", "t"], [0x80000001, 0x40]), "d = 0")
+    assert_eq(run(HShR(RLsr), ["s", "t"], [0x80000001, 0x1f]), "d = 1")
+    assert_eq(run(HShR(RLsr), ["s", "t"], [0x80000001, 0x20]), "d = 0")
+    assert_eq(run(HShR(RLsr), ["s", "t"], [0x80000001, 0x7f]), "d = 2")
+    assert_eq(run(HShR(RLsr), ["s", "t"], [0x80000001, 0x80]), "d = 80000001")
+    assert_eq(run(HShAcc(CAdd, SAsl, 2), ["d", "s"], [0x1, 0x3]), "d = d")
+    assert_eq(run(HShAcc(CSub, SAsl, 2), ["d", "s"], [0x1, 0x3]), "d = fffffff5")
+    assert_eq(run(HShAcc(CAnd, SLsr, 1), ["d", "s"], [0x3, 0x6]), "d = 3")
+    assert_eq(run(HShAcc(COr, SAsr, 31), ["d", "s"], [0x0, 0x80000001]), "d = ffffffff")
+    assert_eq(run(HShXor(XAsl, 1), ["d", "s"], [0x1, 0x1]), "d = 3")
+    assert_eq(run(HShXor(XLsr, 1), ["d", "s"], [0x1, 0x80000001]), "d = 40000001")
+    assert_eq(run(HShXor(XRol, 1), ["d", "s"], [0x1, 0x80000001]), "d = 2")
+    assert_eq(run(HAddAsl(3), ["s", "t"], [0x2, 0x64]), "d = 74")
+
+@test
+hex_sem_the_accumulating_and_fused_forms()
+    assert_eq(run(HAccAdd(false), ["d", "s", "t"], [0x1, 0x2, 0x3]), "d = 6")
+    assert_eq(run(HAccAdd(true), ["d", "s", "t"], [0x1, 0x2, 0x3]), "d = fffffffc")
+    assert_eq(run(HAccAddI(false, 9), ["d", "s"], [0x1, 0x2]), "d = c")
+    assert_eq(run(HAccAddI(true, 9), ["d", "s"], [0x1, 0x2]), "d = fffffff6")
+    assert_eq(run(HAccSub, ["d", "t", "s"], [0x1, 0x9, 0x2]), "d = 8")
+    assert_eq(run(HMac(false), ["d", "s", "t"], [0x1, 0x2, 0x3]), "d = 7")
+    assert_eq(run(HMac(true), ["d", "s", "t"], [0x1, 0x2, 0x3]), "d = fffffffb")
+    assert_eq(run(HMacI(false, 9), ["d", "s"], [0x1, 0x2]), "d = 13")
+    assert_eq(run(HMacI(true, 9), ["d", "s"], [0x1, 0x2]), "d = ffffffef")
+    assert_eq(run(HAddAddI(5), ["s", "t"], [0x1, 0x2]), "d = 8")
+    assert_eq(run(HAddSubI(5), ["s", "t"], [0x1, 0x2]), "d = 4")
+    assert_eq(run(HLogAcc(LAnd, NAnd), ["d", "s", "t"], [0xf, 0x7, 0x6]), "d = 6")
+    assert_eq(run(HLogAcc(LOr, NOr), ["d", "s", "t"], [0x8, 0x1, 0x2]), "d = b")
+    assert_eq(run(HLogAcc(LXor, NXor), ["d", "s", "t"], [0xf, 0x1, 0x2]), "d = c")
+    assert_eq(run(HLogAcc(LXor, NAndn), ["d", "s", "t"], [0x1, 0x7, 0x2]), "d = 4")
+    assert_eq(run(HOrAndI(6), ["d", "s"], [0x8, 0x3]), "d = a")
+    assert_eq(run(HOrOrI(6), ["d", "s"], [0x8, 0x1]), "d = f")
+    assert_eq(run(HOrAndX(6), ["d", "s"], [0x3, 0x8]), "d = a")
+    assert_eq(run(HImmSh(MAdd, false, 5, 2), ["d"], [0x3]), "d = 11")
+    assert_eq(run(HImmSh(MSub, true, 5, 2), ["d"], [0xc]), "d = 2")
+    assert_eq(run(HImmSh(MAnd, false, 8, 2), ["d"], [0x3]), "d = 8")
+    assert_eq(run(HImmSh(MOr, true, 8, 2), ["d"], [0xc]), "d = b")
+    assert_eq(run(HMpyAddIR(5), ["s", "t"], [0x3, 0x4]), "d = 11")
+    assert_eq(run(HMpyAddII(5, 6), ["s"], [0x3]), "d = 17")
+    assert_eq(run(HMpyAddRI(6), ["u", "s"], [0x1, 0x3]), "d = 13")
+    assert_eq(run(HMpyAddRI4(8), ["u", "s"], [0x1, 0x3]), "d = 19")
+    assert_eq(run(HMpyAddRR, ["u", "d", "s"], [0x1, 0x3, 0x4]), "d = d")
+
+@test
+hex_sem_the_bit_fields()
+    assert_eq(run(HExt(false, 6, 5), ["s"], [0xfe0]), "d = 3f")
+    assert_eq(run(HExt(true, 6, 5), ["s"], [0x400]), "d = ffffffe0")
+    assert_eq(run(HExt(true, 6, 5), ["s"], [0x200]), "d = 10")
+    assert_eq(run(HExt(true, 0, 5), ["s"], [0xffffffff]), "d = 0")
+    assert_eq(run(HExt(false, 0, 0), ["s"], [0xffffffff]), "d = 0")
+    assert_eq(run(HExt(true, 31, 31), ["s"], [0x80000001]), "d = 1")
+    assert_eq(run(HIns(6, 5), ["d", "s"], [0xffffffff, 0x0]), "d = fffff81f")
+    assert_eq(run(HIns(6, 5), ["d", "s"], [0x0, 0xffffffff]), "d = 7e0")
+    assert_eq(run(HIns(0, 5), ["d", "s"], [0x9, 0xffffffff]), "d = 9")
+    assert_eq(run(HBit(BSet, 31), ["s"], [0x1]), "d = 80000001")
+    assert_eq(run(HBit(BClr, 0), ["s"], [0x3]), "d = 2")
+    assert_eq(run(HBit(BToggle, 1), ["s"], [0x3]), "d = 1")
+
+@test
+hex_sem_the_comparisons()
+    assert_eq(run(HCmp(false, CEq), ["s", "t"], [0x5, 0x5]), "p = 1")
+    assert_eq(run(HCmp(true, CEq), ["s", "t"], [0x5, 0x5]), "p = 0")
+    assert_eq(run(HCmp(false, CGt), ["s", "t"], [0xfffffff6, 0x7]), "p = 0")
+    assert_eq(run(HCmp(true, CGt), ["s", "t"], [0x7, 0x7]), "p = 1")
+    assert_eq(run(HCmp(false, CGtu), ["s", "t"], [0xfffffff6, 0x7]), "p = 1")
+    assert_eq(run(HCmp(true, CGtu), ["s", "t"], [0xfffffff6, 0x7]), "p = 0")
+    assert_eq(run(HCmpI(false, CEq, -10), ["s"], [0xfffffff6]), "p = 1")
+    assert_eq(run(HCmpI(false, CGt, -11), ["s"], [0xfffffff6]), "p = 1")
+    assert_eq(run(HCmpI(true, CGtu, 9), ["s"], [0x9]), "p = 1")
+    assert_eq(run(HTstBit(false, 5), ["s"], [0x20]), "p = 1")
+    assert_eq(run(HTstBit(true, 5), ["s"], [0x20]), "p = 0")
+    assert_eq(run(HBitsClr(false), ["s", "t"], [0x8, 0x7]), "p = 1")
+    assert_eq(run(HBitsClr(true), ["s", "t"], [0x8, 0x8]), "p = 1")
+    assert_eq(run(HBitsClrI(false, 7), ["s"], [0x8]), "p = 1")
+    assert_eq(run(HBitsSet(false), ["s", "t"], [0x7, 0x3]), "p = 1")
+    assert_eq(run(HBitsSet(false), ["s", "t"], [0x1, 0x3]), "p = 0")
+    assert_eq(run(HBitsSet(true), ["s", "t"], [0x1, 0x3]), "p = 1")
+    assert_eq(run(HCmpbEqI(255), ["s"], [0x1ff]), "p = 1")
+    assert_eq(run(HCmpbGtuI(9), ["s"], [0x109]), "p = 0")
+    assert_eq(run(HCmphEqI(-1), ["s"], [0x1ffff]), "p = 1")
+    assert_eq(run(HRCmp(false), ["s", "t"], [0x5, 0x5]), "d = 1")
+    assert_eq(run(HRCmp(true), ["s", "t"], [0x5, 0x5]), "d = 0")
+    assert_eq(run(HRCmpI(true, 4), ["s"], [0x5]), "d = 1")
+
+@test
+hex_sem_the_predicates()
+    assert_eq(run(HPLog(PAnd), ["a", "b"], [0x1, 0x0]), "d = 0")
+    assert_eq(run(HPLog(POr), ["a", "b"], [0x1, 0x0]), "d = 1")
+    assert_eq(run(HPLog(PXor), ["a", "b"], [0x1, 0x1]), "d = 0")
+    assert_eq(run(HPLog(PAndn), ["a", "b"], [0x1, 0x0]), "d = 1")
+    assert_eq(run(HPLog(POrn), ["a", "b"], [0x0, 0x1]), "d = 0")
+    assert_eq(run(HPNot, ["a"], [0x0]), "d = 1")
+    assert_eq(run(HPLog3(JAnd, JOr, false), ["a", "b", "c"], [0x1, 0x0, 0x1]), "d = 1")
+    assert_eq(run(HPLog3(JAnd, JOr, true), ["a", "b", "c"], [0x1, 0x0, 0x1]), "d = 0")
+    assert_eq(run(HPLog3(JOr, JAnd, true), ["a", "b", "c"], [0x0, 0x1, 0x0]), "d = 1")
+    assert_eq(run(HRToP, ["s"], [0x2]), "d = 0")
+    assert_eq(run(HRToP, ["s"], [0x3]), "d = 1")
+    assert_eq(run(HMux, ["p", "s", "t"], [0x1, 0x5, 0x6]), "d = 5")
+    assert_eq(run(HMux, ["p", "s", "t"], [0x0, 0x5, 0x6]), "d = 6")
+    assert_eq(run(HMuxRI(-1), ["p", "s"], [0x0, 0x5]), "d = ffffffff")
+    assert_eq(run(HMuxIR(-1), ["p", "s"], [0x1, 0x5]), "d = ffffffff")
+    assert_eq(run(HMuxII(1, 2), ["p"], [0x0]), "d = 2")
+    assert_eq(run(HPAlu(false, QAdd), ["d", "p", "a", "b"], [0x9, 0x1, 0x2, 0x3]), "d = 5")
+    assert_eq(run(HPAlu(false, QAdd), ["d", "p", "a", "b"], [0x9, 0x0, 0x2, 0x3]), "d = 9")
+    assert_eq(run(HPAlu(true, QSub), ["d", "p", "a", "b"], [0x9, 0x0, 0x2, 0x3]), "d = ffffffff")
+    assert_eq(run(HPAlu(true, QSub), ["d", "p", "a", "b"], [0x9, 0x1, 0x2, 0x3]), "d = 9")
+    assert_eq(run(HPAlu(false, QAnd), ["d", "p", "a", "b"], [0x9, 0x1, 0x6, 0x3]), "d = 2")
+    assert_eq(run(HPAlu(false, QOr), ["d", "p", "a", "b"], [0x9, 0x1, 0x6, 0x3]), "d = 7")
+    assert_eq(run(HPAlu(false, QXor), ["d", "p", "a", "b"], [0x9, 0x1, 0x6, 0x3]), "d = 5")
+    assert_eq(run(HPAddI(false, -1), ["d", "p", "s"], [0x9, 0x1, 0x2]), "d = 1")
+    assert_eq(run(HPMovI(true, 7), ["d", "p"], [0x9, 0x1]), "d = 9")
+    assert_eq(run(HPMovI(true, 7), ["d", "p"], [0x9, 0x0]), "d = 7")
+    assert_eq(run(HPUn(false, VSxtb), ["d", "p", "s"], [0x9, 0x1, 0x80]), "d = ffffff80")
+    assert_eq(run(HPUn(false, VSxth), ["d", "p", "s"], [0x9, 0x1, 0x8000]), "d = ffff8000")
+    assert_eq(run(HPUn(false, VZxtb), ["d", "p", "s"], [0x9, 0x1, 0x180]), "d = 80")
+    assert_eq(run(HPUn(false, VZxth), ["d", "p", "s"], [0x9, 0x1, 0x18000]), "d = 8000")
+    assert_eq(run(HPUn(false, VAslh), ["d", "p", "s"], [0x9, 0x1, 0x1]), "d = 10000")
+    assert_eq(run(HPUn(true, VAsrh), ["d", "p", "s"], [0x9, 0x0, 0x80000000]), "d = ffff8000")
+
+@test
+hex_sem_the_pairs()
+    assert_eq(run(HCombine, ["hi", "lo"], [0x1, 0x2]), "d = 100000002")
+    assert_eq(run(HPairR(DAdd), ["a", "b"], [0xffffffff, 0x1]), "d = 100000000")
+    assert_eq(run(HPairR(DSub), ["a", "b"], [0x100000000, 0x1]), "d = ffffffff")
+    assert_eq(run(HPairR(DAnd), ["a", "b"], [0x100000003, 0x100000001]), "d = 100000001")
+    assert_eq(run(HPairR(DOr), ["a", "b"], [0x100000000, 0x1]), "d = 100000001")
+    assert_eq(run(HPairR(DXor), ["a", "b"], [0x100000001, 0x100000000]), "d = 1")
+    assert_eq(run(HNegP, ["s"], [0x1]), "d = ffffffffffffffff")
+    assert_eq(run(HNotP, ["s"], [0x1]), "d = fffffffffffffffe")
+    assert_eq(run(HShPI(SAsl, 33), ["s"], [0x1]), "d = 200000000")
+    assert_eq(run(HShPI(SLsr, 63), ["s"], [0x8000000000000000]), "d = 1")
+    assert_eq(run(HShPI(SAsr, 63), ["s"], [0x8000000000000000]), "d = ffffffffffffffff")
+    assert_eq(run(HShPI(SRol, 1), ["s"], [0x8000000000000000]), "d = 1")
+    assert_eq(run(HCmpP(CEq), ["s", "t"], [0x100000000, 0x100000000]), "p = 1")
+    assert_eq(run(HCmpP(CGt), ["s", "t"], [0x8000000000000000, 0x1]), "p = 0")
+    assert_eq(run(HCmpP(CGtu), ["s", "t"], [0x8000000000000000, 0x1]), "p = 1")
+    assert_eq(run(HSxtw, ["s"], [0xfffffff6]), "d = fffffffffffffff6")
+    assert_eq(run(HPopcount, ["s"], [0x100000003]), "d = 3")
+    assert_eq(run(HMpyW(true), ["s", "t"], [0xfffffff6, 0x7]), "d = ffffffffffffffba")
+    assert_eq(run(HMpyW(false), ["s", "t"], [0xfffffff6, 0x7]), "d = 6ffffffba")
+    assert_eq(run(HMacW(true), ["d", "s", "t"], [0x64, 0xfffffff6, 0x7]), "d = 1e")
+    assert_eq(run(HCarry(false), ["a", "b", "x"], [0xffffffffffffffff, 0x0, 0x1]), "d = 0; x = 1")
+    assert_eq(run(HCarry(false), ["a", "b", "x"], [0x1, 0x2, 0x1]), "d = 4; x = 0")
+    assert_eq(run(HCarry(true), ["a", "b", "x"], [0x5, 0x3, 0x1]), "d = 2; x = 1")
+    assert_eq(run(HCarry(true), ["a", "b", "x"], [0x3, 0x5, 0x1]), "d = fffffffffffffffe; x = 0")
+
+@test
+hex_sem_memory()
+    assert_eq(run(HLoad(LB, 4), ["base"], [0x1000]), "load 1 at 1004; d = ffffff84")
+    assert_eq(run(HLoad(LUb, -1), ["base"], [0x1001]), "load 1 at 1000; d = 80")
+    assert_eq(run(HLoad(LH, 2), ["base"], [0x1000]), "load 2 at 1002; d = ffff8382")
+    assert_eq(run(HLoad(LUh, 2), ["base"], [0x1000]), "load 2 at 1002; d = 8382")
+    assert_eq(run(HLoad(LW, 0), ["base"], [0x1000]), "load 4 at 1000; d = 83828180")
+    assert_eq(run(HLoad(LD, 0), ["base"], [0x1000]), "load 8 at 1000; d = 8786858483828180")
+    assert_eq(run(HLoadX(LUb, 2), ["base", "x"], [0x1000, 0x3]), "load 1 at 100c; d = 8c")
+    assert_eq(run(HLoadU(LUb, 1, 4096), ["x"], [0x3]), "load 1 at 1006; d = 86")
+    assert_eq(run(HLoadA(LUb, 4097), [], []), "load 1 at 1001; d = 81")
+    assert_eq(run(HLoadI(LUb, 3), ["base"], [0x1000]), "load 1 at 1000; d = 80; base = 1003")
+    assert_eq(run(HStore(SB, 4), ["base", "v"], [0x1000, 0x1ff]), "store 1 at 1004 = ff")
+    assert_eq(run(HStore(SH, 4), ["base", "v"], [0x1000, 0x1ffff]), "store 2 at 1004 = ffff")
+    assert_eq(run(HStore(SW, 4), ["base", "v"], [0x1000, 0x7]), "store 4 at 1004 = 7")
+    assert_eq(run(HStore(SD, 8), ["base", "v"], [0x1000, 0x100000000]), "store 8 at 1008 = 100000000")
+    assert_eq(run(HStoreX(SW, 2), ["base", "x", "v"], [0x1000, 0x2, 0x7]), "store 4 at 1008 = 7")
+    assert_eq(run(HStoreA(SW, 4096), ["v"], [0x7]), "store 4 at 1000 = 7")
+    assert_eq(run(HStoreI(SW, -4), ["base", "v"], [0x1004, 0x7]), "store 4 at 1004 = 7; base = 1000")
+    assert_eq(run(HStoreK(MB, 1, -1), ["base"], [0x1000]), "store 1 at 1001 = ff")
+    assert_eq(run(HStoreK(MW, 4, -1), ["base"], [0x1000]), "store 4 at 1004 = ffffffff")
+    assert_eq(run(HMemOp(MB, OAdd, 0), ["base", "t"], [0x1000, 0x81]), "load 1 at 1000; store 1 at 1000 = 1")
+    assert_eq(run(HMemOp(MW, OSub, 0), ["base", "t"], [0x1000, 0x1]), "load 4 at 1000; store 4 at 1000 = 8382817f")
+    assert_eq(run(HMemOp(MH, OAnd, 2), ["base", "t"], [0x1000, 0xff]), "load 2 at 1002; store 2 at 1002 = 82")
+    assert_eq(run(HMemOp(MB, OOr, 0), ["base", "t"], [0x1000, 0x1]), "load 1 at 1000; store 1 at 1000 = 81")
+    assert_eq(run(HMemOpI(MB, KAdd, 0, 1), ["base"], [0x1000]), "load 1 at 1000; store 1 at 1000 = 81")
+    assert_eq(run(HMemOpI(MB, KSub, 0, 1), ["base"], [0x1000]), "load 1 at 1000; store 1 at 1000 = 7f")
+    assert_eq(run(HMemOpI(MB, KClr, 0, 7), ["base"], [0x1000]), "load 1 at 1000; store 1 at 1000 = 0")
+    assert_eq(run(HMemOpI(MW, KSet, 0, 30), ["base"], [0x1000]), "load 4 at 1000; store 4 at 1000 = c3828180")
+    assert_eq(run(HPLoad(false, 0), [], []), "model")
+
+@test
+hex_sem_the_jumps()
+    assert_eq(run(HJump, [], []), " taken")
+    assert_eq(run(HJumpP(false), ["p"], [0x1]), " taken")
+    assert_eq(run(HJumpP(false), ["p"], [0x0]), "")
+    assert_eq(run(HJumpP(true), ["p"], [0x0]), " taken")
+    assert_eq(run(HJumpZ(ZNe), ["s"], [0x0]), "")
+    assert_eq(run(HJumpZ(ZGe), ["s"], [0x0]), " taken")
+    assert_eq(run(HJumpZ(ZGe), ["s"], [0xfffffff6]), "")
+    assert_eq(run(HJumpZ(ZEq), ["s"], [0x0]), " taken")
+    assert_eq(run(HJumpZ(ZLe), ["s"], [0xfffffff6]), " taken")
+    assert_eq(run(HJumpZ(ZLe), ["s"], [0x1]), "")
+    assert_eq(run(HJumpReg, ["s"], [0x2000]), "to 2000")
+    assert_eq(run(HCallReg, ["s"], [0x2000]), "model")

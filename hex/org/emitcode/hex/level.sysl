@@ -1,0 +1,125 @@
+module org.emitcode.hex
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, mem_forms, const_forms, select_desc, address_costs_of}
+import org.emitcode.legal.{LegalTable}
+import org.emitcode.opt.{Costs, Pick}
+
+// Hexagon's level of the skeleton and its place in the stage pipeline (`docs/hexagon.md`):
+// `Func[HexL]` is a function of Hexagon's forms on virtual registers typed by class, and every fact the
+// verifier asks of an operation — its effects, its targets, its values' classes, its immediates — is read
+// from the description, so the level is the description's and nothing of its own. Selection is the shared
+// selector's, over the derived rules, the level-1 table and the authored rules (D2954).
+
+struct HexL
+end HexL
+
+type HexFunc = Func[HexL]
+
+// The description `HexT` answers from, made once per thread on first use (D900). Nothing changes it.
+@thread_local
+var HEX_DESC: Option[TargetDesc[HxOp, HxCls]] = None
+
+hex_cached() -> TargetDesc[HxOp, HxCls]
+    if HEX_DESC.is_none() then HEX_DESC = Some(hex_target())
+
+    HEX_DESC.unwrap()
+
+impl Level for HexL
+    type Op = HxOp
+    type Ty = HxCls
+    // How many values an operation writes, outside a list.
+    type Rule = u32
+    // The IR module it was selected from: its functions, globals and slots' names.
+    type Env = &Module
+
+    desc(op: HxOp) -> OpDesc[u32] = desc_op_desc(hex_cached(), op, u32(value_names_of(desc_of(hex_cached(), op), true).len()))
+
+    word(op: HxOp) -> string = op_word(desc_of(hex_cached(), op), op)
+
+    ty_text(env: &Module, t: HxCls) -> string = class_text(t)
+
+    refers(c: *Checker[HexL], i: InstId) -> string = desc_refers(hex_cached(), c.env, c.f, c.f.inst_at(i).op)
+
+    check(c: *Checker[HexL], b: BlockId, i: InstId) =
+        desc_check(hex_cached(), c, b, i, c.f.inst_at(i).op, c.types_of(c.f.args(i)), c.results_of(i), k -> s"`${class_text(k)}`")
+end Level
+
+// A class as the text names it, by its description's name.
+class_text(k: HxCls) -> string
+    for c in hex_cached().classes
+        if c.class == k then return c.name
+
+    "?"
+
+// Every error of `f` at Hexagon's level, one a line, or "": the skeleton's and the level's, then, where they
+// hold, every use of the flags finding a value (D1180, D1182).
+verify_b8(m: &Module, f: &HexFunc) -> string
+    var errs: Buf[VerifyError] = buf()
+
+    verify_func(m, f, errs)
+
+    if errs.is_empty()
+        for sf in stateFaults[HexT](f, false)
+            val n = f.inst_at(sf.inst)
+            val loc = if n.loc.ix() < f.locs.len() then f.loc_at(n.loc) else Loc(0, 0, 0)
+
+            errs.push(VerifyError(f.name, Some(sf.inst), HexL.word(n.op), loc, sf.message))
+
+    var out: Buf[string] = buf()
+
+    for e in errs
+        out.push(error_text(e))
+
+    out.join("\n")
+
+// Hexagon as a target of the shared passes.
+struct HexT
+end HexT
+
+impl Target for HexT
+    type L = HexL
+
+    description() -> TargetDesc[HxOp, HxCls] = hex_cached()
+end Target
+
+// Every rule the shared selector selects Hexagon by, derived once per thread: level 0, the level-1 table,
+// then the authored rules (D2954).
+@thread_local
+var HEX_RULES: Option[Buf[Derived[HxOp]]] = None
+
+hex_rules() -> Buf[Derived[HxOp]]
+    if HEX_RULES.is_none()
+        val t = hex_cached()
+        var all = derive_all(t, hex_table(), HEX_LEVEL1).rules
+
+        all.extend(hex_authored_rules().view())
+        HEX_RULES = Some(all)
+
+    HEX_RULES.unwrap()
+
+// The authored rules read (D2954); a table that does not read is a defect of the target, which its tests see.
+hex_authored_rules() -> Buf[Derived[HxOp]] = authored_rules(hex_cached(), hex_table(), HEX_AUTHORED_RULES) match
+    Ok(rs) -> rs
+    Err(why) -> panic(s"Hexagon's authored rules: ${why}")
+
+// What the shared selector selects Hexagon by.
+hex_select_by() -> SelectBy[HxOp] = SelectBy(hex_rules(), mem_forms(hex_cached()), const_forms(hex_cached()), hex_table())
+
+// Every function of `m` (legal and flat) selected, with how many operations each source selected.
+hex_select(m: &Module) -> Result[DescSelected[HexL], string] = select_desc[HexL](hex_cached(), hex_select_by(), m)
+
+impl Stages for HexT
+    legal_table() -> LegalTable = hex_table()
+
+    address_costs() -> Costs = address_costs_of(hex_cached())
+
+    // The shared selector, which reads no picks: the back session's choices are the same rules' (D1516).
+    select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&HexFunc], string] = Ok(hex_select(m)?.funcs)
+
+    verify_func(m: &Module, f: &HexFunc) -> string = verify_b8(m, f)
+
+    final_check(f: &HexFunc, regs: Buf[PReg]) -> string = ""
+end Stages

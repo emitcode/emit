@@ -28,6 +28,9 @@
 //   description data — its forms' operands, syntax in `b8as`'s dialect, encodings and semantics, its
 //   register file with D made of A and B, the flags as units and SP as state — held to `b8as`'s bytes,
 //   and its semantics to `b8emu`'s steps, by tables they generated.
+// - **`hex/`**, the library `hex` (module `org.emitcode.hex`): the scalar core of Qualcomm's Hexagon V68
+//   (`docs/hexagon.md`) as description data — predicate registers, instructions under a predicate, constant
+//   extenders, register pairs — selected by the shared selector and held to LLVM's assembler's bytes.
 // - **`obj/`**, the library `obj` (module `org.emitcode.obj`): object files, written once for every
 //   target (D36, D179) — the object model, the assembly of a module's code and data into one, the
 //   Mach-O writer, and EMIT's own format with its relocation engine (`docs/toolchain.md`, D561). It
@@ -66,4 +69,4 @@
 //
 //     sysl test .
 
-workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array"]
+workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array", "hex"]

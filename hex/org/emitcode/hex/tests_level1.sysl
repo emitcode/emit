@@ -1,0 +1,30 @@
+module org.emitcode.hex
+@tests
+
+import org.emitcode.backend.{derive_rules, derive_all, search_level1, level1_rules, check_derived}
+
+// The checked-in table is what the search finds now: a description or search change that moves it is seen
+// here, and `tools/derive-search` writes it again.
+@test(timeout: 1800)
+hex_the_level1_table_is_what_the_search_finds()
+    val t = hex_cached()
+
+    assert_eq(search_level1(t, hex_table(), derive_rules(t)).lines.join("\n"), HEX_LEVEL1.join("\n"))
+
+@test
+hex_the_level1_table_reads_back_as_rules()
+    val rules = level1_rules(hex_cached(), hex_table(), HEX_LEVEL1).unwrap()
+
+    assert_eq(rules.len(), HEX_LEVEL1.len)
+
+    for k in 0..<rules.len()
+        assert(HEX_LEVEL1[k].starts_with(rules[k].name[7..<rules[k].name.len] + " := "))
+        assert_eq(rules[k].level, 1)
+
+// Every rule, level 0 and level 1, refines its template, by the check every target's rules pass.
+@test
+hex_every_derived_rule_passes_the_check()
+    val r = check_derived(hex_cached(), derive_all(hex_cached(), hex_table(), HEX_LEVEL1))
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq(r.refused, 0)

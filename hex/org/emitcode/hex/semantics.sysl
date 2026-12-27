@@ -1,0 +1,380 @@
+module org.emitcode.hex
+
+import org.emitcode.backend.{Sem, SV, new_sem, BaSlot, BaIn}
+import org.emitcode.ir.{Cc, CcEq, CcNe, CcSgt, CcSle, CcSge, CcSlt, CcUgt, CcUle, CcUlt, CtClz, CtCtz, CtPopcnt, CtBswap, CtBitrev}
+
+// What each Hexagon form does, in the shared vocabulary (`docs/backends.md § Semantics`), from the V68
+// Programmer's Reference Manual's description of the instruction.
+//
+// - A predicate is its bit 0 (D2951). A comparison writes all eight bits alike and a branch, a `mux` and a
+//   predicated instruction read bit 0, so among themselves the one bit says everything; `Rd = Pu` sees the
+//   other seven, which are left unspecified.
+// - A load and a store need their address aligned to their size, which the semantics does not say: a
+//   memory form with a requirement is one the shared selector does not take (`docs/hexagon.md`).
+// - An instruction under a predicate that loads or stores makes no access where the predicate does not
+//   hold, and the vocabulary has no access that may not happen, so those are handed to the model.
+
+private k(s: Sem, v: u128) -> SV = s.k(v, 32)
+private r(s: Sem, n: string) -> SV = s.r(n, 32)
+private rr(s: Sem, n: string) -> SV = s.r(n, 64)
+private p(s: Sem, n: string) -> SV = s.r(n, 1)
+
+private low(s: Sem, x: SV, w: u32) -> SV = s.trunc(x, w)
+private sx(s: Sem, x: SV, w: u32) -> SV = s.sext(s.trunc(x, w), 32)
+private zx(s: Sem, x: SV, w: u32) -> SV = s.zext(s.trunc(x, w), 32)
+
+private alu(s: Sem, o: HxAlu, a: SV, b: SV) -> SV = o match
+    AAdd -> s.add(a, b)
+    ASub -> s.sub(a, b)
+    AAnd -> s.band(a, b)
+    AOr -> s.bor(a, b)
+    AXor -> s.bxor(a, b)
+    AAndn -> s.band(a, s.bnot(b))
+    AOrn -> s.bor(a, s.bnot(b))
+    AMin -> s.select(s.cmp(CcSlt, a, b), a, b)
+    AMax -> s.select(s.cmp(CcSgt, a, b), a, b)
+    AMinu -> s.select(s.cmp(CcUlt, a, b), a, b)
+    AMaxu -> s.select(s.cmp(CcUgt, a, b), a, b)
+    AMpyi -> s.mul(a, b)
+    AMpyh -> s.extract(s.mul(s.sext(a, 64), s.sext(b, 64)), 32, 32)
+    AMpyuh -> s.extract(s.mul(s.zext(a, 64), s.zext(b, 64)), 32, 32)
+end alu
+
+private unary(s: Sem, o: HxUnary, a: SV) -> SV = o match
+    USxtb -> sx(s, a, 8)
+    USxth -> sx(s, a, 16)
+    UZxth -> zx(s, a, 16)
+    UAslh -> s.shl(a, k(s, 16))
+    UAsrh -> s.ashr(a, k(s, 16))
+    UAbs -> s.select(s.cmp(CcSlt, a, k(s, 0)), s.sub(k(s, 0), a), a)
+    UCl0 -> s.count(CtClz, a)
+    UCt0 -> s.count(CtCtz, a)
+    UBrev -> s.count(CtBitrev, a)
+    USwiz -> s.count(CtBswap, a)
+
+private shift(s: Sem, h: HxShift, a: SV, n: SV) -> SV = h match
+    SAsl -> s.shl(a, n)
+    SLsr -> s.lshr(a, n)
+    SAsr -> s.ashr(a, n)
+    SRol -> s.rotl(a, n)
+
+// A shift of `a` by the low seven bits of `t` as a signed number, −64 to 63, a negative one shifting the
+// other way. An amount past 31 shifts every bit out, so it is made on 128 bits.
+private shift_reg(s: Sem, h: HxShiftR, a: SV, t: SV) -> SV
+    val n = s.sext(s.trunc(t, 7), 128)
+    val m = s.sub(s.k(0, 128), n)
+    val back = s.cmp(CcSlt, n, s.k(0, 128))
+    val arith = h == RAsl || h == RAsr
+    val x = if arith then s.sext(a, 128) else s.zext(a, 128)
+    val right = (by: SV) -> if arith then s.ashr(x, by) else s.lshr(x, by)
+    val left = h == RAsl || h == RLsl
+
+    s.trunc(if left then s.select(back, right(m), s.shl(x, n)) else s.select(back, s.shl(x, m), right(n)), 32)
+
+// The comparison `c`, or its inverse.
+private cc(c: HxCmp, neg: bool) -> Cc = c match
+    CEq -> if neg then CcNe else CcEq
+    CGt -> if neg then CcSle else CcSgt
+    CGtu -> if neg then CcUle else CcUgt
+
+private eq(neg: bool) -> Cc = if neg then CcNe else CcEq
+
+// `1 << n`.
+private one_at(s: Sem, n: string) -> SV = s.shl(k(s, 1), r(s, n))
+
+// The low `w` bits set, in 32: `w` of 0 sets none.
+private low_mask(s: Sem) -> SV = s.trunc(s.sub(s.shl(s.k(1, 64), s.zext(r(s, "w"), 64)), s.k(1, 64)), 32)
+
+private flip(s: Sem, neg: bool, x: SV) -> SV = if neg then s.bnot(x) else x
+
+private and_or(s: Sem, o: HxAndOr, a: SV, b: SV) -> SV = if o == JAnd then s.band(a, b) else s.bor(a, b)
+
+// `d` where predicate `p` does not hold (`neg`: where it does), else `v`.
+private under(s: Sem, neg: bool, v: SV) = s.set("d", if neg then s.select(p(s, "p"), r(s, "d"), v) else s.select(p(s, "p"), v, r(s, "d")))
+
+private load_into(s: Sem, w: HxLoad, addr: SV)
+    s.set("d", w match
+        LB -> s.sext(s.load(addr, 8), 32)
+        LUb -> s.zext(s.load(addr, 8), 32)
+        LH -> s.sext(s.load(addr, 16), 32)
+        LUh -> s.zext(s.load(addr, 16), 32)
+        LW -> s.load(addr, 32)
+        LD -> s.load(addr, 64))
+
+private store_from(s: Sem, w: HxStore, addr: SV) = w match
+    SB -> s.store(addr, low(s, r(s, "v"), 8))
+    SH -> s.store(addr, low(s, r(s, "v"), 16))
+    SW -> s.store(addr, r(s, "v"))
+    SD -> s.store(addr, rr(s, "v"))
+
+private at(s: Sem, off: string) -> SV = s.add(r(s, "base"), r(s, off))
+private scaled(s: Sem) -> SV = s.shl(r(s, "x"), r(s, "n"))
+
+private val NOT_THERE = "an access under a predicate may not happen, which the vocabulary does not say"
+
+hex_semantics(op: HxOp) -> Sem
+    val s = new_sem()
+
+    op match
+        HTfr -> s.set("d", r(s, "s"))
+        HMovI(_) -> s.set("d", r(s, "imm"))
+        HAluR(o) -> s.set("d", alu(s, o, r(s, "a"), r(s, "b")))
+        HUn(o) -> s.set("d", unary(s, o, r(s, "s")))
+        HAluImm(o, _) ->
+            val a = r(s, "s")
+            val b = r(s, "imm")
+
+            s.set("d", o match
+                IAdd -> s.add(a, b)
+                IAnd -> s.band(a, b)
+                IOr -> s.bor(a, b)
+                IRsub -> s.sub(b, a))
+        HMpyI(neg, _) ->
+            val v = s.mul(r(s, "s"), r(s, "imm"))
+
+            s.set("d", if neg then s.sub(k(s, 0), v) else v)
+        HShI(h, _) -> s.set("d", shift(s, h, r(s, "s"), r(s, "n")))
+        HShR(h) -> s.set("d", shift_reg(s, h, r(s, "s"), r(s, "t")))
+        HShAcc(a, h, _) ->
+            val x = r(s, "d")
+            val v = shift(s, h, r(s, "s"), r(s, "n"))
+
+            s.set("d", a match
+                CAdd -> s.add(x, v)
+                CSub -> s.sub(x, v)
+                CAnd -> s.band(x, v)
+                COr -> s.bor(x, v))
+        HShXor(h, _) ->
+            val by = h match
+                XAsl -> SAsl
+                XLsr -> SLsr
+                XRol -> SRol
+
+            s.set("d", s.bxor(r(s, "d"), shift(s, by, r(s, "s"), r(s, "n"))))
+        HAddAsl(_) -> s.set("d", s.add(r(s, "t"), s.shl(r(s, "s"), r(s, "n"))))
+        HAccAdd(neg) -> accumulate(s, neg, s.add(r(s, "s"), r(s, "t")))
+        HAccAddI(neg, _) -> accumulate(s, neg, s.add(r(s, "s"), r(s, "imm")))
+        HAccSub -> accumulate(s, false, s.sub(r(s, "t"), r(s, "s")))
+        HMac(neg) -> accumulate(s, neg, s.mul(r(s, "s"), r(s, "t")))
+        HMacI(neg, _) -> accumulate(s, neg, s.mul(r(s, "s"), r(s, "imm")))
+        HAddAddI(_) -> s.set("d", s.add(r(s, "s"), s.add(r(s, "t"), r(s, "imm"))))
+        HAddSubI(_) -> s.set("d", s.add(r(s, "s"), s.sub(r(s, "imm"), r(s, "t"))))
+        HLogAcc(a, b) ->
+            val x = r(s, "s")
+            val y = r(s, "t")
+            val v = b match
+                NAnd -> s.band(x, y)
+                NOr -> s.bor(x, y)
+                NXor -> s.bxor(x, y)
+                NAndn -> s.band(x, s.bnot(y))
+
+            s.set("d", a match
+                LAnd -> s.band(r(s, "d"), v)
+                LOr -> s.bor(r(s, "d"), v)
+                LXor -> s.bxor(r(s, "d"), v))
+        HOrAndI(_) -> s.set("d", s.bor(r(s, "d"), s.band(r(s, "s"), r(s, "imm"))))
+        HOrOrI(_) -> s.set("d", s.bor(r(s, "d"), s.bor(r(s, "s"), r(s, "imm"))))
+        HOrAndX(_) -> s.set("d", s.bor(r(s, "s"), s.band(r(s, "d"), r(s, "imm"))))
+        HImmSh(o, right, _, _) ->
+            val v = shift(s, if right then SLsr else SAsl, r(s, "d"), r(s, "n"))
+            val c = r(s, "imm")
+
+            s.set("d", o match
+                MAdd -> s.add(c, v)
+                MSub -> s.sub(c, v)
+                MAnd -> s.band(c, v)
+                MOr -> s.bor(c, v))
+        HMpyAddIR(_) -> s.set("d", s.add(r(s, "imm"), s.mul(r(s, "s"), r(s, "t"))))
+        HMpyAddII(_, _) -> s.set("d", s.add(r(s, "imm"), s.mul(r(s, "s"), r(s, "m"))))
+        HMpyAddRI(_) | HMpyAddRI4(_) -> s.set("d", s.add(r(s, "u"), s.mul(r(s, "s"), r(s, "m"))))
+        HMpyAddRR -> s.set("d", s.add(r(s, "u"), s.mul(r(s, "d"), r(s, "s"))))
+        HExt(signed, _, _) ->
+            val v = s.band(s.lshr(r(s, "s"), r(s, "o")), low_mask(s))
+
+            if signed
+                // The field's top bit, 0 for a field of no bits: `(v ^ top) − top` spreads it.
+                val m = low_mask(s)
+                val top = s.bxor(m, s.lshr(m, k(s, 1)))
+
+                s.set("d", s.sub(s.bxor(v, top), top))
+            else s.set("d", v)
+        HIns(_, _) ->
+            val m = low_mask(s)
+            val o = r(s, "o")
+
+            s.set("d", s.bor(s.band(r(s, "d"), s.bnot(s.shl(m, o))), s.shl(s.band(r(s, "s"), m), o)))
+        HBit(b, _) ->
+            val x = r(s, "s")
+            val at = one_at(s, "n")
+
+            s.set("d", b match
+                BSet -> s.bor(x, at)
+                BClr -> s.band(x, s.bnot(at))
+                BToggle -> s.bxor(x, at))
+        _ -> semantics2(s, op)
+
+    s
+end hex_semantics
+
+private accumulate(s: Sem, neg: bool, v: SV) = s.set("d", if neg then s.sub(r(s, "d"), v) else s.add(r(s, "d"), v))
+
+// The predicates' forms, and the pairs'.
+private semantics2(s: Sem, op: HxOp) = op match
+    HCmp(neg, c) -> s.set("p", s.cmp(cc(c, neg), r(s, "s"), r(s, "t")))
+    HCmpI(neg, c, _) -> s.set("p", s.cmp(cc(c, neg), r(s, "s"), r(s, "imm")))
+    HTstBit(neg, _) -> s.set("p", flip(s, neg, s.trunc(s.lshr(r(s, "s"), r(s, "n")), 1)))
+    HBitsClr(neg) -> s.set("p", s.cmp(eq(neg), s.band(r(s, "s"), r(s, "t")), k(s, 0)))
+    HBitsClrI(neg, _) -> s.set("p", s.cmp(eq(neg), s.band(r(s, "s"), r(s, "imm")), k(s, 0)))
+    HBitsSet(neg) ->
+        val t = r(s, "t")
+
+        s.set("p", s.cmp(eq(neg), s.band(r(s, "s"), t), t))
+    HCmpbEqI(_) -> s.set("p", s.cmp(CcEq, zx(s, r(s, "s"), 8), r(s, "imm")))
+    HCmpbGtuI(_) -> s.set("p", s.cmp(CcUgt, zx(s, r(s, "s"), 8), r(s, "imm")))
+    HCmphEqI(_) -> s.set("p", s.cmp(CcEq, sx(s, r(s, "s"), 16), r(s, "imm")))
+    HRCmp(neg) -> s.set("d", s.zext(s.cmp(eq(neg), r(s, "s"), r(s, "t")), 32))
+    HRCmpI(neg, _) -> s.set("d", s.zext(s.cmp(eq(neg), r(s, "s"), r(s, "imm")), 32))
+    HPLog(o) ->
+        val a = p(s, "a")
+        val b = p(s, "b")
+
+        s.set("d", o match
+            PAnd -> s.band(a, b)
+            POr -> s.bor(a, b)
+            PXor -> s.bxor(a, b)
+            PAndn -> s.band(a, s.bnot(b))
+            POrn -> s.bor(a, s.bnot(b)))
+    HPNot -> s.set("d", s.bnot(p(s, "a")))
+    HPLog3(a, b, neg) -> s.set("d", and_or(s, a, p(s, "a"), and_or(s, b, p(s, "b"), flip(s, neg, p(s, "c")))))
+    HPToR -> s.set("d", s.zext(s.concat(s.unspec(7), p(s, "a")), 32))
+    HRToP -> s.set("d", s.trunc(r(s, "s"), 1))
+    HMux -> s.set("d", s.select(p(s, "p"), r(s, "s"), r(s, "t")))
+    HMuxRI(_) -> s.set("d", s.select(p(s, "p"), r(s, "s"), r(s, "imm")))
+    HMuxIR(_) -> s.set("d", s.select(p(s, "p"), r(s, "imm"), r(s, "s")))
+    HMuxII(_, _) -> s.set("d", s.select(p(s, "p"), r(s, "imm"), r(s, "jmm")))
+    HPAlu(neg, o) ->
+        val a = r(s, "a")
+        val b = r(s, "b")
+
+        under(s, neg, o match
+            QAdd -> s.add(a, b)
+            QSub -> s.sub(a, b)
+            QAnd -> s.band(a, b)
+            QOr -> s.bor(a, b)
+            QXor -> s.bxor(a, b))
+    HPAddI(neg, _) -> under(s, neg, s.add(r(s, "s"), r(s, "imm")))
+    HPMovI(neg, _) -> under(s, neg, r(s, "imm"))
+    HPUn(neg, o) ->
+        val a = r(s, "s")
+
+        under(s, neg, o match
+            VSxtb -> sx(s, a, 8)
+            VSxth -> sx(s, a, 16)
+            VZxtb -> zx(s, a, 8)
+            VZxth -> zx(s, a, 16)
+            VAslh -> s.shl(a, k(s, 16))
+            VAsrh -> s.ashr(a, k(s, 16)))
+    HCombine -> s.set("d", s.concat(r(s, "hi"), r(s, "lo")))
+    HPairR(o) ->
+        val a = rr(s, "a")
+        val b = rr(s, "b")
+
+        s.set("d", o match
+            DAdd -> s.add(a, b)
+            DSub -> s.sub(a, b)
+            DAnd -> s.band(a, b)
+            DOr -> s.bor(a, b)
+            DXor -> s.bxor(a, b))
+    HNegP -> s.set("d", s.sub(s.k(0, 64), rr(s, "s")))
+    HNotP -> s.set("d", s.bnot(rr(s, "s")))
+    HShPI(h, _) -> s.set("d", shift(s, h, rr(s, "s"), s.r("n", 64)))
+    HCmpP(c) -> s.set("p", s.cmp(cc(c, false), rr(s, "s"), rr(s, "t")))
+    HSxtw -> s.set("d", s.sext(r(s, "s"), 64))
+    HPopcount -> s.set("d", s.trunc(s.count(CtPopcnt, rr(s, "s")), 32))
+    HMpyW(signed) -> s.set("d", wide_product(s, signed))
+    HMacW(signed) -> s.set("d", s.add(rr(s, "d"), wide_product(s, signed)))
+    HCarry(sub) ->
+        // The sum of `a`, `b` (complemented to subtract) and the predicate, and its carry out.
+        val b = rr(s, "b")
+        val sum = s.add(s.add(s.zext(rr(s, "a"), 65), s.zext(if sub then s.bnot(b) else b, 65)), s.zext(p(s, "x"), 65))
+
+        s.set("d", s.trunc(sum, 64))
+        s.set("x", s.extract(sum, 64, 1))
+    _ -> semantics3(s, op)
+end semantics2
+
+private wide_product(s: Sem, signed: bool) -> SV
+    val a = r(s, "s")
+    val b = r(s, "t")
+
+    if signed then s.mul(s.sext(a, 64), s.sext(b, 64)) else s.mul(s.zext(a, 64), s.zext(b, 64))
+
+// Memory's forms, the jumps', and the ones that are no instructions.
+private semantics3(s: Sem, op: HxOp) = op match
+    HLoad(w, _) -> load_into(s, w, at(s, "off"))
+    HLoadX(w, _) -> load_into(s, w, s.add(r(s, "base"), scaled(s)))
+    HLoadU(w, _, _) -> load_into(s, w, s.add(scaled(s), r(s, "addr")))
+    HLoadA(w, _) -> load_into(s, w, r(s, "addr"))
+    HLoadI(w, _) ->
+        load_into(s, w, r(s, "base"))
+        s.set("base", at(s, "inc"))
+    HStore(w, _) -> store_from(s, w, at(s, "off"))
+    HStoreX(w, _) -> store_from(s, w, s.add(r(s, "base"), scaled(s)))
+    HStoreA(w, _) -> store_from(s, w, r(s, "addr"))
+    HStoreI(w, _) ->
+        store_from(s, w, r(s, "base"))
+        s.set("base", at(s, "inc"))
+    HStoreK(w, _, _) ->
+        val v = r(s, "imm")
+
+        s.store(at(s, "off"), if w == MW then v else low(s, v, u32(mem_size(w)) * 8))
+    HMemOp(w, o, _) ->
+        val (addr, bits, old) = memory(s, w)
+        val v = if bits == 32 then r(s, "t") else low(s, r(s, "t"), bits)
+
+        s.store(addr, o match
+            OAdd -> s.add(old, v)
+            OSub -> s.sub(old, v)
+            OAnd -> s.band(old, v)
+            OOr -> s.bor(old, v))
+    HMemOpI(w, o, _, _) ->
+        val (addr, bits, old) = memory(s, w)
+        val narrow = (x: SV) -> if bits == 32 then x else low(s, x, bits)
+
+        s.store(addr, o match
+            KAdd -> s.add(old, narrow(r(s, "n")))
+            KSub -> s.sub(old, narrow(r(s, "n")))
+            KClr -> s.band(old, narrow(s.bnot(one_at(s, "n"))))
+            KSet -> s.bor(old, narrow(one_at(s, "n"))))
+    HPLoad(_, _) | HPStore(_, _) -> s.model(NOT_THERE)
+    HJump -> s.branch("t")
+    HJumpP(neg) -> s.branch_if(flip(s, neg, p(s, "p")), "t")
+    HJumpZ(c) ->
+        val test = c match
+            ZNe -> CcNe
+            ZGe -> CcSge
+            ZEq -> CcEq
+            ZLe -> CcSle
+
+        s.branch_if(s.cmp(test, r(s, "s"), k(s, 0)), "t")
+    HJumpReg -> s.jump(r(s, "s"))
+    HCall -> s.model("a call writes r31, which its operands do not name")
+    HCallReg -> s.model("a call writes r31, which its operands do not name")
+    HLoadF(w, _, _) -> load_into(s, w, s.frame(BaSlot("slot"), r(s, "off")))
+    HStoreF(w, _, _) -> store_from(s, w, s.frame(BaSlot("slot"), r(s, "off")))
+    HAddrF(_, _) -> s.set("d", s.frame(BaSlot("slot"), r(s, "imm")))
+    HLoadIn(_) -> s.set("d", s.load(s.frame(BaIn, r(s, "off")), 32))
+    HArg(_) -> s.model("an argument arrives where its convention places it, which the model knows")
+    HRetV(_) -> s.model("a return goes to the address in r31, which the model knows")
+    HCallV(_, _, _, _) -> s.model("a call's results arrive where its convention places them, which the model knows")
+    HAddrS(_, _) -> s.set("d", s.sym("s", r(s, "off")))
+    HHalf(high) -> s.set("d", s.extract(rr(s, "s"), if high then 32 else 0, 32))
+    _ -> panic("a form with no semantics")
+end semantics3
+
+// Where an operation on memory works, how many bits, and what is there.
+private memory(s: Sem, w: HxMem) -> (SV, u32, SV)
+    val bits = u32(mem_size(w)) * 8
+    val addr = at(s, "off")
+
+    (addr, bits, s.load(addr, bits))

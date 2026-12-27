@@ -1,0 +1,9 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{verify_target}
+
+@test
+hex_the_description_is_sound()
+    assert_eq(verify_target(hex_target()).join("\n"), "")

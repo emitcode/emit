@@ -1,0 +1,111 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Module, Func, parse_module}
+import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleReport}
+
+// Selected Hexagon run by its forms' semantics against the IR interpreter running the function it came
+// from, at the boundary tier of inputs (and every value of an `i1`): each operation the selector takes, as a value and
+// as a branch.
+
+private rung3(texts: Buf[string]) -> RuleReport
+    var funcs: Buf[&Func[HexL]] = buf()
+    var ir: Buf[&Module] = buf()
+
+    for text in texts
+        val mm = pipeline_compile[HexT](parse_module(text, 32).unwrap(), checked[HexT]()).unwrap()
+
+        for f in mm.funcs
+            if f.name == "main" then funcs.push(f)
+
+        ir.push(parse_module(text, 32).unwrap())
+
+    check_selected(hex_cached(), funcs, ir)
+
+// `texts` checked, every one at the boundary tier and none wrong.
+private all_hold(texts: Buf[string])
+    val r = rung3(texts)
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq((r.exhaustive, usize(r.boundary), r.refused), (0, texts.len(), 0))
+
+private val CCS = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+
+private binary(op: string) -> string = hex_func("%a: i32, %b: i32", "i32", s"%r = ${op} %a, %b\nret %r")
+
+@test
+hex_rung3_arithmetic()
+    var texts: Buf[string] = buf()
+
+    for op in ["add.wrap", "sub.wrap", "mul.wrap", "and", "or", "xor", "shl.mod", "shr.u.mod", "shr.s.mod"]
+        texts.push(binary(op))
+
+        // A constant operand, small, and one that takes an extender.
+        for c in ["1", "31", "100000"]
+            if op.starts_with("sh") && c == "100000" then continue
+
+            texts.push(hex_func("%a: i32", "i32", s"%r = ${op} %a, i32 ${c}\nret %r"))
+
+    texts.push(hex_func("%a: i32", "i32", "%r = not %a\nret %r"))
+    texts.push(hex_func("%a: i32", "i32", "%r = neg.wrap %a\nret %r"))
+    all_hold(texts)
+
+@test
+hex_rung3_comparisons_as_selects()
+    var texts: Buf[string] = buf()
+
+    for cc in CCS
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.${cc} %a, %b\n%r = select %k, %a, %b\nret %r"))
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.${cc} %a, i32 9\n%r = select %k, %a, %b\nret %r"))
+        texts.push(hex_func("%a: i32", "i32", s"%k = cmp.${cc} %a, i32 0\n%r = select %k, i32 3, i32 70000\nret %r"))
+
+    all_hold(texts)
+
+@test
+hex_rung3_comparisons_as_branches()
+    var texts: Buf[string] = buf()
+
+    for cc in CCS
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.${cc} %a, %b\nbr.if %k, ^yes, ^no\n^yes:\nret i32 7\n^no:\nret i32 9"))
+        texts.push(hex_func("%a: i32", "i32", s"%k = cmp.${cc} %a, i32 0\nbr.if %k, ^yes, ^no\n^yes:\nret i32 7\n^no:\nret i32 9"))
+
+    all_hold(texts)
+
+// Joined comparisons: two and three, one inverted.
+@test
+hex_rung3_joined_comparisons()
+    var texts: Buf[string] = buf()
+
+    for o in ["and", "or", "xor"]
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.slt %a, %b\n%l = cmp.ugt %a, i32 5\n%m = ${o} %k, %l\n%r = select %m, %a, %b\nret %r"))
+        texts.push(hex_func("%a: i32, %b: i32", "i32",
+            s"%k = cmp.slt %a, %b\n%l = cmp.ugt %a, i32 5\n%j = cmp.eq %b, i32 0\n%n = xor %j, i1 true\n%o = or %l, %n\n%m = ${o} %k, %o\n%r = select %m, %a, %b\nret %r"))
+
+    all_hold(texts)
+
+// What one instruction does of several operations: the accumulating, the shifting and the bit forms.
+@test
+hex_rung3_fused_operations()
+    var texts: Buf[string] = buf()
+
+    for (body, _) in [("%s = shl.mod %b, i32 3\n%r = add.wrap %a, %s", 0), ("%s = shl.mod %b, i32 9\n%r = add.wrap %a, %s", 0),
+            ("%s = shr.s.mod %b, i32 9\n%r = sub.wrap %a, %s", 0), ("%s = mul.wrap %b, i32 9\n%r = add.wrap %a, %s", 0),
+            ("%n = not %b\n%r = and %a, %n", 0), ("%s = xor %b, %a\n%r = or %a, %s", 0), ("%s = add.wrap %b, i32 12\n%r = add.wrap %a, %s", 0),
+            ("%s = and %b, i32 200\n%r = or %a, %s", 0), ("%k = cmp.slt %a, %b\n%r = select %k, %a, %b", 0), ("%k = cmp.ugt %a, %b\n%r = select %k, %a, %b", 0),
+            ("%k = cmp.slt %a, i32 0\n%n = neg.wrap %a\n%r = select %k, %n, %a", 0), ("%t = trunc.wrap i8, %a\n%r = ext.s i32, %t", 0),
+            ("%t = trunc.wrap i16, %a\n%r = ext.u i32, %t", 0), ("%s = shr.u.mod %a, i32 7\n%k = trunc.wrap i1, %s\n%r = select %k, %a, %b", 0)]
+        texts.push(hex_func("%a: i32, %b: i32", "i32", body + "\nret %r"))
+
+    all_hold(texts)
+
+// A word through a frame object, at its start and at an offset.
+@test
+hex_rung3_memory()
+    var texts: Buf[string] = buf()
+
+    texts.push(hex_func("%a: i32", "i32", "slot $s : 4 align 4\n%p = addr $s\nstore %a, %p, align 4\n%r = load i32, %p, align 4\nret %r"))
+    texts.push(hex_func("%a: i32, %b: i32", "i32",
+        "slot $s : 8 align 4\n%p = addr $s\n%q = ptr.add %p, i32 4\nstore %a, %p, align 4\nstore %b, %q, align 4\n%x = load i32, %q, align 4\n" +
+            "%y = load i32, %p, align 4\n%r = sub.wrap %x, %y\nret %r"))
+    all_hold(texts)
