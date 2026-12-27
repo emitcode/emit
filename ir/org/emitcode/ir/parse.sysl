@@ -1363,6 +1363,15 @@ private struct TextReader
 
         if v != u64(IR_VERSION) then return Err(error(vsp, s"this reader knows `emit ${IR_VERSION}`; the text is version ${v}"))
 
+        // Before anything that has bytes, and once (D3020).
+        if self.word() == "memory"
+            self.own_line()?
+            self.pos += 1
+
+            self.m.order = if self.accept_word("big") then BoBig
+                elif self.accept_word("little") then BoLittle
+                else return Err(self.fail("`little` or `big`"))
+
         var inits: Buf[(GlobalId, usize)] = buf()
         var bodies: Buf[(FuncId, Buf[(string, Span)], usize)] = buf()
         var layer_bodies: Buf[(BodyReader[L], usize)] = buf()

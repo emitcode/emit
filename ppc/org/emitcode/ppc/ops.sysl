@@ -222,11 +222,14 @@ enum POp derives Eq, Hash
     PLoadV(k: PLoadW, @immediate off: i64)
     PLoadVX(k: PLoadW)
     PLoadRev(k: PRev)
+    // The same at the index alone, the base written as 0, which reads as nothing: a halfword and a word into a word view.
+    PLoadRevZ(k: PRev)
     PStore(k: PStoreK, @immediate off: i64)
     PStoreX(k: PStoreK)
     PStoreUp(k: PStoreK, @immediate off: i64)
     PStoreUX(k: PStoreK)
     PStoreRev(k: PRev)
+    PStoreRevZ(k: PRev)
     // `mr`, a copy.
     PMr(w: PWidth)
     // The frame's twins: a word or a doubleword loaded from and stored to `off` bytes into a frame object,

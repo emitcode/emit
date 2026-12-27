@@ -1,0 +1,12 @@
+module org.emitcode.a64
+@tests
+
+import org.emitcode.ir.{parse_module}
+import org.emitcode.opt.{O0, O2}
+
+// AArch64's data is little-endian, and a module whose memory is not is refused before any stage runs (D3020).
+@test
+order_a_big_endian_module_is_refused()
+    for l in [O0, O2]
+        assert_eq(compile_with(parse_module("emit 1\nmemory big\nfunc @main(%a: i64) -> i64 {\n    ret %a\n}\n", 64).unwrap(), Checks(true, None, l)).unwrap_err(),
+            "the module's memory is big-endian, and aarch64's is little-endian")

@@ -2,7 +2,7 @@ module org.emitcode.obj
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{Module, parse_module, SymGlobal, SymFunc, SymLabel, GlobalId, FuncId}
+import org.emitcode.ir.{Module, parse_module, SymGlobal, SymFunc, SymLabel, GlobalId, FuncId, BoLittle, BoBig}
 
 // A module's object (D184): each global's bytes and section, each function's symbol by its linkage, the
 // references and pointers as relocations, and every refusal by its message.
@@ -84,6 +84,28 @@ data_integers_little_endian_at_their_store_size()
 data_a_float_is_its_bit_pattern()
     assert_eq(data_text("global @g : f64 = f64 1.0, align 8\n", 0), "data 000000000000f03f")
     assert_eq(data_text("global @g : f32 = f32 -2.0, align 4\n", 0), "data 000000c0")
+
+// The same constants in a big-endian module: most significant byte first at the store size, one of no whole number of bytes
+// and one of more than a word included, and a vector's lanes still by ascending address, each so at its own size. Bytes and
+// zeros have no order.
+@test
+data_in_a_big_endian_module()
+    val big = (text: string) -> data_text("memory big\n" + text, 0)
+
+    assert_eq(big("global @g : i64 = i64 0x1122334455667788, align 8\n"), "data 1122334455667788")
+    assert_eq(big("global @g : i32 = i32 -2, align 4\n"), "data fffffffe")
+    assert_eq(big("global @g : i8 = i8 255, align 1\n"), "data ff")
+    assert_eq(big("global @g : i1 = i1 1, align 1\n"), "data 01")
+    assert_eq(big("global @g : i24 = i24 0x010203, align 1\n"), "data 010203")
+    assert_eq(big("global @g : i100 = i100 0x1112131415161718191a1b1c, align 1\n"), "data 001112131415161718191a1b1c")
+    assert_eq(big("global @g : f64 = f64 1.0, align 8\n"), "data 3ff0000000000000")
+    assert_eq(big("global @g : <3 x i16> = <3 x i16> [1, _, 772], align 8\n"), "data 000100000304")
+    assert_eq(big("global @g : ptr = @g, align 8\n"), "data 0000000000000000 @0:g0+0")
+    assert_eq(big("layout %p = struct { i32 @0, i16 @6 } size 8 align 4\nglobal @g : %p = { 0: i32 7, 4: \"ab\", 6: i16 1 }, align 4\n"), "data 0000000761620001")
+
+    assert(assemble(module_of("memory big\n"), no_code(), PTR).unwrap().order == BoBig)
+    assert(assemble(module_of(""), no_code(), PTR).unwrap().order == BoLittle)
+end data_in_a_big_endian_module
 
 @test
 data_null_and_poison_are_zeros()

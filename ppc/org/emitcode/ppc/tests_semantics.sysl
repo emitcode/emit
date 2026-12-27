@@ -2,6 +2,7 @@ module org.emitcode.ppc
 @tests
 
 import sysl.buf.{Buf, buf}
+import org.emitcode.ir.BoBig
 import org.emitcode.backend.{SemHost, SemEnd, SeNext, SeGo, SeJump, SeTrap, SeModel, SeFault, SemFloat, FrameBase, bind_sem, eval_sem, reads_value,
     writes_value, desc_of}
 
@@ -35,7 +36,7 @@ impl SemHost for PpcHost
         var v: u128 = 0
 
         for k in 0..<bytes
-            v = v | (u128(self.mem[usize(addr - 0x1000) + usize(k)]) << u128(8 * k))
+            v = v | (u128(self.mem[usize(addr - 0x1000) + usize(k)]) << u128(8 * BoBig.place(u64(bytes), u64(k))))
 
         Ok(v)
 
@@ -308,25 +309,32 @@ ppc_sem_the_special_registers()
     assert_eq(one(PMtlr, 8), "lr = 8")
     assert_eq(run(PMflr, [], []), "d = 3000")
 
-// The vocabulary's `load` reads its bytes with the least significant first, where this machine reads the
-// most significant first: these values are the vocabulary's, and `docs/ppc.md` has the gap.
+// The machine reads the most significant byte first, as its description says (D3020): a word at 0x1008 is 88898a8b, and
+// `lwbrx` reads it the other way round.
 @test
 ppc_sem_loads_and_their_updates()
     val at = (op: POp) -> run(op, ["base", "index"], [0x1000, 8])
 
     assert_eq(at(PLoad(LBz, 4)), "d = 84")
-    assert_eq(at(PLoad(LHz, 4)), "d = 8584")
-    assert_eq(at(PLoad(LHa, 4)), "d = ffffffffffff8584")
-    assert_eq(at(PLoad(LWa, 4)), "d = ffffffff87868584")
-    assert_eq(at(PLoadX(LWz)), "d = 8b8a8988")
-    assert_eq(at(PLoadX(LD)), "d = 8f8e8d8c8b8a8988")
-    assert_eq(at(PLoadUp(UWz, 4)), "d = 87868584, base = 1004")
+    assert_eq(at(PLoad(LHz, 4)), "d = 8485")
+    assert_eq(at(PLoad(LHa, 4)), "d = ffffffffffff8485")
+    assert_eq(at(PLoad(LWa, 4)), "d = ffffffff84858687")
+    assert_eq(at(PLoadX(LWz)), "d = 88898a8b")
+    assert_eq(at(PLoadX(LD)), "d = 88898a8b8c8d8e8f")
+    assert_eq(at(PLoadUp(UWz, 4)), "d = 84858687, base = 1004")
     assert_eq(at(PLoadUX(UBz)), "d = 88, base = 1008")
-    assert_eq(at(PLoadV(WHa, 4)), "d = ffff8584")
+    assert_eq(at(PLoadV(WHa, 4)), "d = ffff8485")
     assert_eq(at(PLoadVX(WBz)), "d = 88")
-    assert_eq(at(PLoadRev(RH)), "d = 8889")
-    assert_eq(at(PLoadRev(RW)), "d = 88898a8b")
-    assert_eq(at(PLoadRev(RD)), "d = 88898a8b8c8d8e8f")
+    assert_eq(at(PLoadRev(RH)), "d = 8988")
+    assert_eq(at(PLoadRev(RW)), "d = 8b8a8988")
+    assert_eq(at(PLoadRev(RD)), "d = 8f8e8d8c8b8a8988")
+
+    // The index alone: the base is no operand, and a word fills a word view.
+    val z = (op: POp) -> run(op, ["index"], [0x1008])
+
+    assert_eq(z(PLoadRevZ(RH)), "d = 8988")
+    assert_eq(z(PLoadRevZ(RW)), "d = 8b8a8988")
+    assert_eq(z(PLoadRevZ(RD)), "d = 8f8e8d8c8b8a8988")
 
 @test
 ppc_sem_stores_and_their_updates()
@@ -341,6 +349,13 @@ ppc_sem_stores_and_their_updates()
     assert_eq(at(PStoreUX(SB)), "store 1 at 1008 = 44, base = 1008")
     assert_eq(at(PStoreRev(RH)), "store 2 at 1008 = 4433")
     assert_eq(at(PStoreRev(RW)), "store 4 at 1008 = 44332211")
+    assert_eq(at(PStoreRev(RD)), "store 8 at 1008 = 4433221100000000")
+
+    val z = (op: POp) -> run(op, ["v", "index"], [0x11223344, 0x1010])
+
+    assert_eq(z(PStoreRevZ(RH)), "store 2 at 1010 = 4433")
+    assert_eq(z(PStoreRevZ(RW)), "store 4 at 1010 = 44332211")
+    assert_eq(z(PStoreRevZ(RD)), "store 8 at 1010 = 4433221100000000")
 
 @test
 ppc_sem_the_word_views_and_the_twins()

@@ -2,12 +2,12 @@ module org.emitcode.obj
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
-import sysl.encoding.{push_u16_le, push_u32_le, push_u64_le}
+import sysl.encoding.{push_u16_le, push_u32_le, push_u64_le, push_u16_be, push_u32_be, push_u64_be}
 import sysl.math.is_power_of_two
 import sysl.slices.{align_up, sort_by}
-import org.emitcode.ir.HOOK_LAST
+import org.emitcode.ir.{HOOK_LAST, ByteOrder, BoBig}
 
-// The ELF writer (`docs/aarch64.md § ELF`, D2800, D2808–D2811): a little-endian ELF64 relocatable object, `ET_REL`, as
+// The ELF writer (`docs/aarch64.md § ELF`, D2800, D2808–D2811): an ELF64 relocatable object in its module's byte order (D3025), `ET_REL`, as
 // the System V ABI's generic part describes it. It reads an `Object` and a target's few ELF facts and knows no
 // instruction: each relocation arrives with its type number, its addend beside it, and is written to a RELA section.
 
@@ -157,13 +157,18 @@ end check_elf_symbol
 
 // -- the tables ---------------------------------------------------------------------------------------
 
-private put_symbol(out: Buf[u8], name: u32, bind: u64, kind: u64, vis: u64, shndx: u64, value: u64, size: u64)
-    push_u32_le(out, name)
+// A number of the file, in the object's order `e`, which is the file's.
+private put_u16(out: Buf[u8], e: ByteOrder, v: u16) = if e == BoBig then push_u16_be(out, v) else push_u16_le(out, v)
+private put_u32(out: Buf[u8], e: ByteOrder, v: u32) = if e == BoBig then push_u32_be(out, v) else push_u32_le(out, v)
+private put_u64(out: Buf[u8], e: ByteOrder, v: u64) = if e == BoBig then push_u64_be(out, v) else push_u64_le(out, v)
+
+private put_symbol(out: Buf[u8], e: ByteOrder, name: u32, bind: u64, kind: u64, vis: u64, shndx: u64, value: u64, size: u64)
+    put_u32(out, e, name)
     out.push(u8((bind << 4) | kind))
     out.push(u8(vis))
-    push_u16_le(out, u16(shndx))
-    push_u64_le(out, value)
-    push_u64_le(out, size)
+    put_u16(out, e, u16(shndx))
+    put_u64(out, e, value)
+    put_u64(out, e, size)
 end put_symbol
 
 // Symbol `y` of `o` as its entry in the table, its name at `name`. Section `k` of the object is section `k + 1` of the
@@ -179,11 +184,11 @@ private put_entry(out: Buf[u8], o: Object, y: Symbol, name: u32)
         DfSection(sec, off, size) ->
             val kind = if y.tls then STT_TLS elif o.sections[usize(sec)].kind == SkText then STT_FUNC else STT_OBJECT
 
-            put_symbol(out, name, bind, kind, vis, u64(sec) + 1, off, size)
-        DfUndefined -> put_symbol(out, name, bind, if y.tls then STT_TLS else STT_NOTYPE, vis, 0, 0, 0)
+            put_symbol(out, o.order, name, bind, kind, vis, u64(sec) + 1, off, size)
+        DfUndefined -> put_symbol(out, o.order, name, bind, if y.tls then STT_TLS else STT_NOTYPE, vis, 0, 0, 0)
         // A common symbol's value is its alignment.
-        DfCommon(size, align) -> put_symbol(out, name, bind, STT_OBJECT, vis, SHN_COMMON, align, size)
-        DfAbs(v) -> put_symbol(out, name, bind, STT_NOTYPE, vis, SHN_ABS, v, 0)
+        DfCommon(size, align) -> put_symbol(out, o.order, name, bind, STT_OBJECT, vis, SHN_COMMON, align, size)
+        DfAbs(v) -> put_symbol(out, o.order, name, bind, STT_NOTYPE, vis, SHN_ABS, v, 0)
 end put_entry
 
 // Section `x`'s relocations, `t` its name, as RELA entries by ascending offset; `index` maps a symbol to its place in
@@ -213,9 +218,9 @@ private rela_of(o: Object, x: Section, t: string, index: Buf[u32]) -> Result[Buf
 
         if width > x.size || r.at > x.size - width then return Err(s"${what} writes past its ${x.size} bytes")
 
-        push_u64_le(out, r.at)
-        push_u64_le(out, (u64(index[usize(r.sym)]) << 32) | u64(r.rel.kind))
-        push_u64_le(out, u64.wrap(r.addend))
+        put_u64(out, o.order, r.at)
+        put_u64(out, o.order, (u64(index[usize(r.sym)]) << 32) | u64(r.rel.kind))
+        put_u64(out, o.order, u64.wrap(r.addend))
 
     Ok(out)
 end rela_of
@@ -268,13 +273,13 @@ write_elf(o: Object, et: ElfTarget) -> Result[Buf[u8], string]
     var index: Buf[u32] = buf()
     var count: u32 = 1
 
-    put_symbol(syms, 0, 0, 0, 0, 0, 0, 0)
+    put_symbol(syms, o.order, 0, 0, 0, 0, 0, 0, 0)
 
     if et.code_mark != ""
         for k in 0..<o.sections.len()
             if o.sections[k].kind != SkText || o.sections[k].size == 0 then continue
 
-            put_symbol(syms, strings.add(et.code_mark), STB_LOCAL, STT_NOTYPE, STV_DEFAULT, u64(k) + 1, 0, 0)
+            put_symbol(syms, o.order, strings.add(et.code_mark), STB_LOCAL, STT_NOTYPE, STV_DEFAULT, u64(k) + 1, 0, 0)
             count += 1
 
     for _ in o.symbols
@@ -358,18 +363,18 @@ write_elf(o: Object, et: ElfTarget) -> Result[Buf[u8], string]
     for k in 0..<placed.len()
         val p = placed[k]
 
-        push_u32_le(out, name_at[k])
-        push_u32_le(out, p.head.kind)
-        push_u64_le(out, p.head.flags)
-        push_u64_le(out, 0)
-        push_u64_le(out, at[k])
-        push_u64_le(out, p.size)
-        push_u32_le(out, u32(p.link))
-        push_u32_le(out, u32(p.info))
-        push_u64_le(out, p.align)
-        push_u64_le(out, p.head.entry)
+        put_u32(out, o.order, name_at[k])
+        put_u32(out, o.order, p.head.kind)
+        put_u64(out, o.order, p.head.flags)
+        put_u64(out, o.order, 0)
+        put_u64(out, o.order, at[k])
+        put_u64(out, o.order, p.size)
+        put_u32(out, o.order, u32(p.link))
+        put_u32(out, o.order, u32(p.info))
+        put_u64(out, o.order, p.align)
+        put_u64(out, o.order, p.head.entry)
 
-    val head = elf_header(et, shoff, sections)
+    val head = elf_header(et, o.order, shoff, sections)
 
     for k in 0..<head.len()
         out[k] = head[k]
@@ -377,25 +382,26 @@ write_elf(o: Object, et: ElfTarget) -> Result[Buf[u8], string]
     Ok(out)
 end write_elf
 
-// The file's header: ELF64, little-endian, version 1, the System V ABI, with `sections` section headers at `shoff`,
+// The file's header: ELF64, its numbers in order `e`, version 1, the System V ABI, with `sections` section headers at `shoff`,
 // the last of them that of their names.
-private elf_header(et: ElfTarget, shoff: u64, sections: u64) -> Buf[u8]
+private elf_header(et: ElfTarget, e: ByteOrder, shoff: u64, sections: u64) -> Buf[u8]
     var b: Buf[u8] = buf()
 
-    b.extend([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])
-    push_u64_le(b, 0)
-    push_u16_le(b, ET_REL)
-    push_u16_le(b, et.machine)
-    push_u32_le(b, 1)
-    push_u64_le(b, 0)
-    push_u64_le(b, 0)
-    push_u64_le(b, shoff)
-    push_u32_le(b, et.flags)
-    push_u16_le(b, u16(EHDR_SIZE))
-    push_u16_le(b, 0)
-    push_u16_le(b, 0)
-    push_u16_le(b, u16(SHDR_SIZE))
-    push_u16_le(b, u16(sections))
-    push_u16_le(b, u16(sections - 1))
+    // The sixth byte is the order of every number after it: ELFDATA2LSB or ELFDATA2MSB.
+    b.extend([0x7f, 0x45, 0x4c, 0x46, 2, if e == BoBig then 2 else 1, 1, 0])
+    put_u64(b, e, 0)
+    put_u16(b, e, ET_REL)
+    put_u16(b, e, et.machine)
+    put_u32(b, e, 1)
+    put_u64(b, e, 0)
+    put_u64(b, e, 0)
+    put_u64(b, e, shoff)
+    put_u32(b, e, et.flags)
+    put_u16(b, e, u16(EHDR_SIZE))
+    put_u16(b, e, 0)
+    put_u16(b, e, 0)
+    put_u16(b, e, u16(SHDR_SIZE))
+    put_u16(b, e, u16(sections))
+    put_u16(b, e, u16(sections - 1))
     b
 end elf_header

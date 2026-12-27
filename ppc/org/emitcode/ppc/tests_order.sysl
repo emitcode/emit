@@ -1,0 +1,290 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{hex_string}
+import org.emitcode.ir.{Module, Func, SlotId, BoBig, BoLittle, parse_module}
+import org.emitcode.opt.{OptLevel, O0, O2}
+import org.emitcode.backend.{FloatOp, MModule, RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleOut, RoValue, TrapKind, check_rules, check_selected, encode_form, CallSite, lower_call, call_code_text,
+    form_index, mem_forms, swap_widths}
+
+// Memory with its most significant byte first (`docs/ppc.md § What big-endian memory found`, D3020–D3026): what the rule checks
+// refuse, how a wide integer and an instruction lie, and the accesses that swap their bytes.
+
+// -- the rule checks --------------------------------------------------------------------------------------
+
+private inst(op: POp, args: []const u32, results: []const u32) -> RuleInst[POp]
+    var a: Buf[u32] = buf()
+    var r: Buf[u32] = buf()
+
+    a.extend(args)
+    r.extend(results)
+    RuleInst(op, a, r)
+
+// The defects of code that stores the `bits`-bit input into a frame object of 8 bytes, and answers with what `load` reads at
+// its address, as a refinement of `ir`: a store of `%a` at `%p`, then `reads`, whose `%v` is returned.
+private refused(bits: u32, load: POp, out: string, reads: string) -> bool
+    val ir = s"emit 1\nmemory big\nfunc @main(%a: i${bits}) -> ${out} {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n    store %a, %p, align 8\n${reads}    ret %v\n}\n"
+    var insts: Buf[RuleInst[POp]] = buf()
+    var widths: Buf[u32] = buf()
+    var inputs: Buf[u32] = buf()
+    var outs: Buf[RuleOut] = buf()
+    var blocks: Buf[RuleBlock[POp]] = buf()
+    var keys: Buf[string] = buf()
+    var cases: Buf[RuleCase[POp]] = buf()
+    var traps: Buf[TrapKind] = buf()
+
+    insts.push(inst(PStoreF(if bits == 64 then WD else WW, SlotId(0), 0), [0], []))
+    insts.push(inst(PAddrF(SlotId(0), 0), [], [1]))
+    insts.push(inst(load, [1], [2]))
+    widths.extend([bits, 64, 64])
+    inputs.push(0)
+    outs.push(RoValue(2))
+    blocks.push(RuleBlock(buf(), insts, Some(outs)))
+    keys.push("load@x")
+
+    val code = RuleCode(blocks, widths, inputs)
+
+    code.slots.push(8)
+    cases.push(RuleCase("read", keys, parse_module(ir, 64).unwrap(), code))
+    traps.push(TrapKind(1, "trap"))
+
+    val errors = check_rules(ppc_cached(), RuleSet(keys, buf(), cases, buf(), traps, buf(), (op: FloatOp) -> (u64(0), u32(0)))).errors
+
+    for e in errors
+        assert(e.starts_with("case 'read' (load@x) is no refinement at "), e)
+
+    !errors.is_empty()
+end refused
+
+private val BYTE = "    %v = load i8, %p, align 8\n"
+
+// The first byte of a word is its most significant: the byte at offset 0 is what `lbz` reads there, and not the number's low
+// byte, which is at offset 3, or 7 of a doubleword.
+@test
+ppc_order_the_checks_refuse_a_byte_from_the_wrong_end()
+    assert(!refused(32, PLoad(LBz, 0), "i8", BYTE))
+    assert(refused(32, PLoad(LBz, 3), "i8", BYTE))
+
+    val cut = (n: u32) -> s"    %w = load i${n}, %p, align 8\n    %v = trunc.wrap i8, %w\n"
+
+    assert(refused(32, PLoad(LBz, 0), "i8", cut(32)))
+    assert(!refused(32, PLoad(LBz, 3), "i8", cut(32)))
+    assert(refused(64, PLoad(LBz, 0), "i8", cut(64)))
+    assert(refused(64, PLoad(LBz, 3), "i8", cut(64)))
+    assert(!refused(64, PLoad(LBz, 7), "i8", cut(64)))
+
+// `lwz` is the IR's `load i32`, and `lwbrx` its `bswap`, for each width.
+@test
+ppc_order_the_checks_refuse_a_reversed_load_for_a_plain_one()
+    val plain = (n: u32) -> s"    %v = load i${n}, %p, align 8\n"
+    val turned = (n: u32) -> s"    %w = load i${n}, %p, align 8\n    %v = bswap %w\n"
+
+    assert(!refused(32, PLoadV(WWz, 0), "i32", plain(32)))
+    assert(refused(32, PLoadRevZ(RW), "i32", plain(32)))
+    assert(refused(32, PLoadV(WWz, 0), "i32", turned(32)))
+    assert(!refused(32, PLoadRevZ(RW), "i32", turned(32)))
+    assert(!refused(64, PLoad(LD, 0), "i64", plain(64)))
+    assert(refused(64, PLoadRevZ(RD), "i64", plain(64)))
+    assert(!refused(64, PLoadRevZ(RD), "i64", turned(64)))
+    assert(!refused(32, PLoadRevZ(RH), "i16", turned(16)))
+    assert(refused(32, PLoadRevZ(RH), "i16", plain(16)))
+
+// A module says its order, and the other order's is refused where compiling starts and where selection does.
+@test
+ppc_order_a_little_endian_module_is_refused()
+    val text = "emit 1\nfunc @main(%a: i64) -> i64 {\n    ret %a\n}\n"
+    val why = "the module's memory is little-endian, and ppc's is big-endian"
+
+    assert_eq(ppc_compiled(text, O2).unwrap_err(), why)
+    assert_eq(ppc_select(parse_module(text, 64).unwrap()).unwrap_err(), why)
+
+// -- how numbers lie --------------------------------------------------------------------------------------
+
+// `addi r3, r4, 1` is the word 38640001.
+@test
+ppc_order_an_instruction_is_written_most_significant_byte_first()
+    val t = ppc_cached()
+    val e = encode_form(t, t.forms[form_index(PAddi(WD, 0))], [3, 4, 1]).unwrap()
+
+    assert_eq(hex_string(e.bytes(t.order).view()), "38640001")
+    assert_eq(hex_string(e.bytes(BoLittle).view()), "01006438")
+
+private code_of(params: string, result: string, lines: string, opt: OptLevel = O2) -> string = ppc_compiled(ppc_func(params, result, lines), opt) match
+    Ok(mm) ->
+        val text = ppc_written(mm)
+        val head = "func @main {\n"
+
+        text[head.len..<text.len - 2]
+    Err(e) -> e
+
+// ELFv2: the high doubleword of an `i128` is at the lower address and in the lower register.
+@test
+ppc_order_a_quadword_in_memory_and_in_registers()
+    assert_eq(code_of("%p: ptr", "i128", "%x = load i128, %p, align 16\nret %x"),
+        "    %p:g64 = arg r3\n    %x:g64 = ld %x, 0(%p)\n    %x.1:g64 = ld %x.1, 8(%p)\n    blr r3: %x, r4: %x.1\n")
+    assert_eq(code_of("%p: ptr, %x: i128", "", "store %x, %p, align 16\nret"),
+        "    %p:g64 = arg r3\n    %x:g64 = arg r4\n    %x.1:g64 = arg r5\n    std %x, 0(%p)\n    std %x.1, 8(%p)\n    blr\n")
+    // The low doubleword is the second register.
+    assert_eq(code_of("%x: i128", "i64", "%r = trunc.wrap i64, %x\nret %r"),
+        "    %x:g64 = arg r3\n    %x.1:g64 = arg r4\n    blr r3: %x.1\n")
+
+// A value narrower than its doubleword on the stack is at its end, and an `i128` there lies as in memory.
+@test
+ppc_order_arguments_on_the_stack()
+    val eight = "%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64"
+
+    assert_eq(code_of(eight + ", %w: i32", "i32", "ret %w"),
+        "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %c:g64 = arg r5\n    %d:g64 = arg r6\n    %e:g64 = arg r7\n    %f:g64 = arg r8\n    %g:g64 = arg r9\n    %h:g64 = arg r10\n    %w:g32 = lwz %w, 4(args)\n    %0:g64 = rlwinm %0, %w, 0, 0xffffffff\n    blr r3: %0\n")
+    assert_eq(code_of(eight + ", %x: i128", "i128", "ret %x"),
+        "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %c:g64 = arg r5\n    %d:g64 = arg r6\n    %e:g64 = arg r7\n    %f:g64 = arg r8\n    %g:g64 = arg r9\n    %h:g64 = arg r10\n    %x:g64 = ld %x, 0(args)\n    %x.1:g64 = ld %x.1, 8(args)\n    blr r3: %x, r4: %x.1\n")
+
+// An argument the caller narrowed: its two bytes are the last of the doubleword, and the word they are in is loaded.
+@test
+ppc_order_a_narrow_argument_on_the_stack()
+    val eight = "%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64"
+
+    for ty in ["i8", "i16", "i16 zext"]
+        val text = code_of(s"${eight}, %w: ${ty}", "i64", "%r = ext.u i64, %w\nret %r")
+
+        assert(text.contains(" = lwz ") && text.contains(", 4(args)\n"), s"${ty}: ${text}")
+
+// A call of `@g`, declared by `params` and returning `results`, each value a list of names, its least significant limb first.
+private call_text(decl: string, args: []const string, results: []const string) -> string
+    val m = parse_module("emit 1\nmemory big\ndecl @g" + decl + "\n", 64).unwrap()
+    val lists = (xs: []const string) ->
+        var out: Buf[Buf[string]] = buf()
+
+        for x in xs
+            var one: Buf[string] = buf()
+
+            for w in x.split(" ")
+                one.push(w)
+
+            out.push(one)
+
+        out
+
+    lower_call(ppc_cached(), m, "f", CallSite("g", "c", m.funcs[0].sig, buf(), lists(args), lists(results), 64)) match
+        Ok(c) -> call_code_text(ppc_cached(), c, (op, vs) -> ppc_text(ppc_cached().forms[form_index(op)], vs.view()))
+        Err(e) -> e
+
+// The limbs of an argument and of a result go to the registers high first, and to the stack by their bytes; an `i96` takes two
+// doublewords as an `i128` does.
+@test
+ppc_order_limbs_at_a_call()
+    val eight = ["%a", "%b", "%c", "%d", "%e", "%f", "%g", "%h"]
+    val at = (x: string) -> [eight[0], eight[1], eight[2], eight[3], eight[4], eight[5], eight[6], eight[7], x]
+    val seven = "i64, i64, i64, i64, i64, i64, i64, i64"
+
+    // What the call destroys is not in question.
+    val shown = (t: string) -> t.split("; destroys")[0]
+
+    assert_eq(shown(call_text("(i128) -> i128", ["%lo %hi"], ["%rl %rh"])), "bl g  ; in r3=%hi r4=%lo; out %rh=r3 %rl=r4")
+
+    // The ninth value is named 1008, its low limb, and 1009.
+    for ty in ["i128", "i96"]
+        assert_eq(shown(call_text(s"(${seven}, ${ty})", at("%lo %hi"), [])),
+            "std 1008, 8(1)\nstd 1009, 0(1)\nbl g  ; in r3=%a r4=%b r5=%c r6=%d r7=%e r8=%f r9=%g r10=%h; out -")
+
+// -- accesses that swap ----------------------------------------------------------------------------------
+
+@test
+ppc_order_a_swapped_load_is_one_instruction()
+    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\nret %r"),
+        "    %p:g64 = arg r3\n    %r:g32 = lwbrx %r, 0, %p\n    %0:g64 = rlwinm %0, %r, 0, 0xffffffff\n    blr r3: %0\n")
+    assert_eq(code_of("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r"),
+        "    %p:g64 = arg r3\n    %r:g64 = ldbrx %r, 0, %p\n    blr r3: %r\n")
+    // The loaded number is read as well: each load is made.
+    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\n%s = xor %x, %r\nret %s"),
+        "    %p:g64 = arg r3\n    %r:g32 = lwbrx %r, 0, %p\n    %x:g32 = lwz %x, 0(%p)\n    %s:g32 = xor %s, %x, %r\n    %0:g64 = rlwinm %0, %s, 0, 0xffffffff\n    blr r3: %0\n")
+    // At an address the reversed forms do not reach by an offset.
+    assert_eq(code_of("%p: ptr", "i32", "%q = ptr.add %p, i64 8\n%x = load i32, %q, align 4\n%r = bswap %x\nret %r"),
+        "    %p:g64 = arg r3\n    %q:g64 = addi %q, %p, 8\n    %r:g32 = lwbrx %r, 0, %q\n    %0:g64 = rlwinm %0, %r, 0, 0xffffffff\n    blr r3: %0\n")
+
+@test
+ppc_order_a_swapped_store_is_one_instruction()
+    assert_eq(code_of("%p: ptr, %a: i32", "", "%r = bswap %a\nstore %r, %p, align 4\nret"),
+        "    %p:g64 = arg r3\n    %0:g64 = arg r4\n    %a:g32 = low %a, %0\n    stwbrx %a, 0, %p\n    blr\n")
+    assert_eq(code_of("%p: ptr, %a: i64", "", "%r = bswap %a\nstore %r, %p, align 8\nret"),
+        "    %p:g64 = arg r3\n    %a:g64 = arg r4\n    stdbrx %a, 0, %p\n    blr\n")
+
+// Beside no access the number goes through a frame object: a register's, a volatile load's, which is made once, and a halfword's,
+// which is a word by then.
+@test
+ppc_order_what_is_beside_no_access_goes_through_memory()
+    for (p, r, body, loads) in [("%a: i32", "i32", "%r = bswap %a\nret %r", 0), ("%p: ptr", "i32", "%x = load.volatile i32, %p, align 4\n%r = bswap %x\nret %r", 1),
+            ("%p: ptr", "i16", "%x = load i16, %p, align 2\n%r = bswap %x\nret %r", 0)]
+        val text = code_of(p, r, body)
+
+        assert(text.contains("    slot $0 : 4 align 4\n") && text.split(" = lwbrx ").len == 2 && text.split("    stw ").len == 2, text)
+        assert_eq(text.split(" = lwz ").len, usize(loads + 1))
+
+// The whole of it, at both widths, from IR the selector is given as it is.
+@test
+ppc_order_a_swap_alone_goes_through_the_frame()
+    val alone = (w: string) ->
+        val m = parse_module(ppc_func(s"%a: ${w}", w, "%r = bswap %a\nret %r"), 64).unwrap()
+
+        ppc_select(m) match
+            Ok(s) -> ppc_written(MModule[PpcL](m, s.funcs))
+            Err(e) -> e
+
+    assert_eq(alone("i32"), "func @main {\n    slot $0 : 4 align 4\n\n    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g64 = addi %1, $0, 0\n    stw %a, 0(%1)\n" +
+        "    %r:g32 = lwbrx %r, 0, %1\n    %2:g64 = rlwinm %2, %r, 0, 0xffffffff\n    blr r3: %2\n}\n")
+    assert_eq(alone("i64"), "func @main {\n    slot $0 : 8 align 8\n\n    %a:g64 = arg r3\n    %0:g64 = addi %0, $0, 0\n    std %a, 0(%0)\n    %r:g64 = ldbrx %r, 0, %0\n" +
+        "    blr r3: %r\n}\n")
+
+// The table's widths are the ones the forms' own meanings give.
+@test
+ppc_order_the_table_swaps_what_the_forms_do()
+    val got = swap_widths(mem_forms(ppc_cached()))
+    val want = ppc_table().swap_mem
+
+    assert_eq(got.len(), want.len())
+
+    for w in want
+        assert(got.contains(w))
+
+// Each kind of access run against the interpreter, through a frame object read at one width and written at another.
+@test
+ppc_order_run_through_the_frame()
+    var texts: Buf[string] = buf()
+
+    for w in ["i32", "i64"]
+        val slot = (tail: string) -> s"emit 1\nmemory big\nfunc @main(%a: ${w}) -> ${w} {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n${tail}}\n"
+
+        texts.push(slot(s"    store %a, %p, align 8\n    %x = load ${w}, %p, align 8\n    %r = bswap %x\n    ret %r\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    %x = load ${w}, %p, align 8\n    %r = bswap %x\n    %y = xor %r, %x\n    ret %y\n"))
+        texts.push(slot(s"    %r = bswap %a\n    store %r, %p, align 8\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    %q = ptr.add %p, i64 1\n    %b = load i8, %q, align 1\n    %x = ext.u ${w}, %b\n    ret %x\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    store i8 0, %p, align 1\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
+        texts.push(s"emit 1\nmemory big\nfunc @main(%a: ${w}) -> ${w} {\n    %r = bswap %a\n    ret %r\n}\n")
+
+    for opt in [O0, O2]
+        var funcs: Buf[&Func[PpcL]] = buf()
+        var ir: Buf[&Module] = buf()
+
+        for text in texts
+            val mm = ppc_compiled(text, opt) match
+                Ok(mm) -> mm
+                Err(e) -> panic(e + " in\n" + text)
+
+            funcs.push(mm.funcs[0])
+            ir.push(parse_module(text, 64).unwrap())
+
+        val r = check_selected(ppc_cached(), funcs, ir)
+
+        assert_eq(r.errors.join("\n"), "")
+        assert_eq((r.exhaustive + r.boundary, r.refused), (u32(texts.len()), 0))
+end ppc_order_run_through_the_frame
+
+// A byte read into a word is the word's form, and one whose sign is wanted, which no form gives, is extended after.
+@test
+ppc_order_a_narrow_load_fills_its_own_class()
+    assert_eq(code_of("%p: ptr", "i32", "%b = load i8, %p, align 1\n%x = ext.u i32, %b\nret %x"),
+        "    %p:g64 = arg r3\n    %b:g32 = lbz %b, 0(%p)\n    %0:g64 = rlwinm %0, %b, 0, 0xffffffff\n    blr r3: %0\n")
+
+    val signed = code_of("%p: ptr", "i32", "%b = load i8, %p, align 1\n%x = ext.s i32, %b\nret %x")
+
+    assert(signed.contains(" = lbz ") && signed.contains(" = sraw"), signed)

@@ -16,19 +16,22 @@ impl Legaliser
         _ -> (vs[0], self.reg_of(h))
 
     // The pieces an access of `bytes` bytes at an address aligned to `align` is made of, each `(offset, bytes)`,
-    // least significant first: the widest access the table has that fits what is left and may be made there, so a
-    // limb is never split across two. Where nothing wider is possible a byte is, whatever is left and wherever it
+    // by ascending address: the widest access the table has that fits what is left and may be made there, so a
+    // limb is never split across two. A big-endian integer has its narrow limb first, and what is left is then
+    // what is left of the limb. Where nothing wider is possible a byte is, whatever is left and wherever it
     // is (`width_errors`): each piece takes at least one byte of what is left, so there are at most `bytes`.
     pieces(self, bytes: u64, align: u32) -> Buf[(u64, u64)]
+        val limb = u64(self.t.limb()) / 8
         var out: Buf[(u64, u64)] = buf()
         var at: u64 = 0
 
         while at < bytes
-            var take: u64 = 1
+            val left = if self.m.order == BoBig then (bytes - at - 1) % limb + 1 else bytes - at
             val here = align_at(align, at)
+            var take: u64 = 1
 
             for w in self.t.mem
-                if u64(w) / 8 <= bytes - at && self.t.need(w) <= here then take = u64(w) / 8
+                if u64(w) / 8 <= left && self.t.need(w) <= here then take = u64(w) / 8
 
             out.push((at, take))
             at += take
@@ -251,7 +254,8 @@ access_short(m: &Module, t: LegalTable, op: Op, a0: TypeId) -> bool = access_lac
 
 impl Legaliser
     // What `bytes` bytes at `p`, aligned to `align`, hold, zero-extended into `k` registers of `w` bits: each
-    // piece loaded, extended, shifted to its place and joined into the register it belongs to. A byte or half
+    // piece loaded, extended, shifted to its place in the module's byte order (D3022) and joined into the
+    // register it belongs to. A byte or half
     // is loaded as `i8` or `i16` and extended at once, the shape `ldrb`/`ldrh` select.
     private gathered(*self, p: ValueId, bytes: u64, align: u32, volatile: bool, indet: bool, k: u32, w: u32) -> Buf[ValueId]
         var acc: Buf[Option[ValueId]] = buf_filled(usize(k), None)
@@ -261,8 +265,9 @@ impl Legaliser
             val from = self.offset(p, off)
             val al = align_at(align, off)
             val x = if indet then self.b.load_indet(t, from, al, volatile) else self.b.load(t, from, al, volatile)
-            val j = off * 8 / u64(w)
-            val placed = self.shl_by(self.widen(false, x, w), w, u32(off * 8 - j * u64(w)))
+            val low = 8 * self.m.order.place(bytes, off, n)
+            val j = low / u64(w)
+            val placed = self.shl_by(self.widen(false, x, w), w, u32(low - j * u64(w)))
 
             acc[usize(j)] = acc[usize(j)] match
                 Some(y) -> Some(self.or(y, placed))
@@ -277,12 +282,13 @@ impl Legaliser
     end gathered
 
     // Stores the low `bytes` bytes of `vs`, registers of `w` bits, at `p`, aligned to `align`: cut into the
-    // table's pieces, each shifted down from its place, least significant first. A piece narrower than the
+    // table's pieces, each shifted down from its place, by ascending address. A piece narrower than the
     // register is stored as `i8` or `i16` cut from it, the shape `strb`/`strh` select.
     private scattered(*self, vs: Buf[ValueId], p: ValueId, bytes: u64, align: u32, volatile: bool, w: u32)
         for (off, n) in self.pieces(bytes, align)
-            val j = off * 8 / u64(w)
-            val piece = self.shr_by(vs[usize(j)], w, u32(off * 8 - j * u64(w)))
+            val low = 8 * self.m.order.place(bytes, off, n)
+            val j = low / u64(w)
+            val piece = self.shr_by(vs[usize(j)], w, u32(low - j * u64(w)))
 
             self.b.store(self.narrow(piece, u32(n * 8)), self.offset(p, off), align_at(align, off), volatile)
 

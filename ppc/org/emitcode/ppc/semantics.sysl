@@ -339,6 +339,10 @@ ppc_semantics(op: POp) -> Sem
             val v = s.count(CtBswap, s.load(at_index(s), rev_bits(k)))
 
             s.set("d", if k == RD then v else s.zext(v, 64))
+        PLoadRevZ(k) ->
+            val v = s.count(CtBswap, s.load(s.r("index", 64), rev_bits(k)))
+
+            s.set("d", if k == RH then s.zext(v, 32) else v)
         PStore(k, _) -> s.store(at_off(s), stored(s, k))
         PStoreX(k) -> s.store(at_index(s), stored(s, k))
         PStoreUp(k, _) ->
@@ -355,6 +359,10 @@ ppc_semantics(op: POp) -> Sem
             val v = s.r("v", if k == RD then 64 else 32)
 
             s.store(at_index(s), s.count(CtBswap, if k == RH then s.trunc(v, 16) else v))
+        PStoreRevZ(k) ->
+            val v = s.r("v", if k == RD then 64 else 32)
+
+            s.store(s.r("index", 64), s.count(CtBswap, if k == RH then s.trunc(v, 16) else v))
         PMr(w) -> s.set("d", s.r("a", bits_of(w)))
         PLoadF(w, _, _) -> s.set("d", s.load(in_slot(s), bits_of(w)))
         PStoreF(w, _, _) -> s.store(in_slot(s), s.r("v", bits_of(w)))

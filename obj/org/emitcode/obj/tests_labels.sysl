@@ -122,4 +122,8 @@ labels_a_distance_chooses_its_section()
 
 @test
 labels_a_common_global_holds_no_distance()
+    // In a big-endian module, of more bytes than a word, negative, and beside another constant.
+    val e = "memory big\nlayout %s = struct { i16 @0, i16 @2, i100 @4 } size 20 align 4\nglobal @d : %s = { 0: i16 label.diff(@f, 2, 0), 2: i16 1, 4: i100 label.diff(@f, 0, 1) }, align 4\n"
+
+    assert_eq(data_of(assembled(e, [8, 12, 300], 304)), "data 1 36 0 1 255 255 255 255 255 255 255 255 255 255 255 255 252 0 0 0")
     assert_eq(data_of(assembled("global @d : i32 = i32 label.diff(@f, 1, 0), align 4, common\n", [8, 12, 20], 24)), "@d: a common global starts as zeros")

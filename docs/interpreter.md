@@ -194,7 +194,7 @@ outcome.
 the stricter of the layout's alignment and the global's own. Every byte starts as zero (`ir.md §
 Functions, globals and attributes`: a byte no piece names is zero, so `{}` is all zeros), not poison,
 and each piece is then written: a byte string's bytes at its offset, a constant over its store size
-(⌈N/8⌉ bytes, little-endian, an `i13` as two bytes with the bits above 13 zero), a float as its bit
+(⌈N/8⌉ bytes in the module's byte order, an `i13` as two bytes with the bits above 13 zero), a float as its bit
 pattern, a pointer constant as pointer fragments with the provenance of its target, which may be a
 global defined later or a function. A poison constant leaves its bytes poison. A constant layout
 global is read-only as any constant global is; an `extern` one, with no pieces, has no bytes. A
@@ -407,7 +407,7 @@ function's name in the report (`@memcpy's source: …`).
 
 **Provided (D95):** compiler-rt's `i128` divisions `__divti3`, `__udivti3`, `__modti3` and
 `__umodti3`, the calls legalisation makes. Each is taken with C's signature, `(i128, i128) -> i128`,
-or with legalisation's, each `i128` two `i64` limbs least significant first, `(i64, i64, i64, i64) ->
+or with legalisation's, each `i128` two `i64` limbs in the module's byte order (D3024), `(i64, i64, i64, i64) ->
 (i64, i64)`, and gives its result the same way. A zero divisor, or `__divti3`/`__modti3` on the signed
 minimum and −1, is undefined behaviour (item 7, `@__udivti3's divisor is zero`, `@__divti3
 overflows: MIN / -1`), since compiler-rt leaves both undefined.

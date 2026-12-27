@@ -419,6 +419,9 @@ write_small(f: SmallFormat, o: Object) -> Result[Buf[u8], string]
     var body: Buf[u8] = buf()
     val wmax = f.wide_max()
     val where = s"a ${f.name} object"
+    val wrong = little_only(o.order, where)
+
+    if wrong != "" then return Err(wrong)
 
     if u64(o.sections.len()) >= f.absolute() then return Err(s"${o.sections.len()} sections are more than ${where} holds")
 

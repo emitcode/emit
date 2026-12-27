@@ -173,7 +173,16 @@ impl[F, C: Eq] Lowering[F, C]
         self.names.push(n)
         VREG + i64(self.names.len() - 1)
 
-    // The stores of the limbs `ls` of a value of `bytes` bytes at `off` in the outgoing area.
+    // The limbs `ls` of one value, least significant first, by ascending address (D3024).
+    ascending(self, ls: Buf[string]) -> Buf[string]
+        var out: Buf[string] = buf()
+
+        for j in 0..<u64(ls.len())
+            out.push(ls[usize(self.t.order.place(u64(ls.len()), j))])
+
+        out
+
+    // The stores of the limbs `ls`, least significant first, of a value of `bytes` bytes at `off` in the outgoing area.
     store_at(*self, ls: Buf[string], off: u32, bytes: u32, what: string) -> Result[(), string]
         val lb = self.site.limb / 8
         val need = (bytes + lb - 1) / lb
@@ -187,11 +196,11 @@ impl[F, C: Eq] Lowering[F, C]
                 Some(r) -> r
                 None -> return Err(s"${what} stores ${w} bytes, and the description has no frame access storing that many")
 
-            self.before.push(sp_access(self.t, r, i64(off + at), self.value(ls[j]), self.fname, what)?)
+            self.before.push(sp_access(self.t, r, i64(off) + i64(self.t.order.place(u64(bytes), u64(at), u64(w))), self.value(ls[j]), self.fname, what)?)
 
         Ok(())
 
-    // The loads of the limbs `ls` from `off` at the stack pointer, after the call.
+    // The loads of the limbs `ls`, by ascending address, from `off` at the stack pointer, after the call.
     load_at(*self, ls: Buf[string], off: u32, what: string) -> Result[(), string]
         val lb = self.site.limb / 8
         val r = access_for(self.t, false, lb) match
@@ -248,18 +257,20 @@ lower_call[F, C: Eq](t: TargetDesc[F, C], m: &Module, fname: string, site: CallS
             PsLimbs(rs) ->
                 if ls.len() != rs.len() then return Err(s"${at}: ${what} has ${ls.len()} limbs, and travels in ${rs.len()} registers")
 
+                val asc = c.ascending(ls)
+
                 for j in 0..<rs.len()
-                    c.uses.push(Fixed(c.value(ls[j]), rs[j]))
+                    c.uses.push(Fixed(c.value(asc[j]), rs[j]))
             PsSretPtr(r) -> c.uses.push(Fixed(c.value(ls[0]), r))
             PsStack(off, bytes) -> c.store_at(ls, off, bytes, s"${at}: ${what}")?
             PsSretStack(off) -> c.store_at(ls, off, site.limb / 8, s"${at}: ${what}")?
             p -> return Err(s"${at}: ${what} travels as `${pass_text(p)}`, which call lowering does not place")
 
-    // The results, a limb each, in order.
+    // The results, a limb each, as they lie in memory and so in registers.
     var limbs: Buf[string] = buf()
 
     for r in site.results
-        limbs.extend(r.view())
+        limbs.extend(c.ascending(r).view())
 
     b.ret match
         RmNone ->

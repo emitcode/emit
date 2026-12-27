@@ -3,6 +3,7 @@ module org.emitcode.obj
 
 import sysl.buf.{Buf, buf}
 import sysl.encoding.{push_u32_le, get_u32_le, get_u64_le}
+import org.emitcode.ir.{BoLittle, BoBig}
 
 // The relocation engine (`docs/toolchain.md § The target block`, D565): every formula's value, the scale
 // and range checks at their edges, the bit fields each AArch64 kind writes, reading them back, and every
@@ -18,7 +19,7 @@ private patched(k: usize, w: u32, x: RelocAt) -> string
 
     push_u32_le(b, w)
 
-    apply_how(hw(k), 12, 3, x, b, 0) match
+    apply_how(hw(k), 12, 3, BoLittle, x, b, 0) match
         Ok(_) -> f"${get_u32_le(b.view()).unwrap()}%08x"
         Err(e) -> e
 
@@ -100,11 +101,11 @@ target_abs64_wraps_and_writes_all_eight_bytes()
     for _ in 0..<8
         b.push(0xaa)
 
-    apply_how(hw(0), 12, 3, at(0x100000000, -1, 0, 0), b, 0).unwrap()
+    apply_how(hw(0), 12, 3, BoLittle, at(0x100000000, -1, 0, 0), b, 0).unwrap()
     assert_eq(get_u64_le(b.view()).unwrap(), 0xffffffff)
-    apply_how(hw(0), 12, 3, at(0, -1, 0, 0), b, 0).unwrap()
+    apply_how(hw(0), 12, 3, BoLittle, at(0, -1, 0, 0), b, 0).unwrap()
     assert_eq(get_u64_le(b.view()).unwrap(), ~u64(0))
-    apply_how(hw(0), 12, 3, at(~u64(0), 1, 0, 0), b, 0).unwrap()
+    apply_how(hw(0), 12, 3, BoLittle, at(~u64(0), 1, 0, 0), b, 0).unwrap()
     assert_eq(get_u64_le(b.view()).unwrap(), 0)
 
 @test
@@ -121,8 +122,8 @@ target_apply_refuses_bytes_past_the_buffer()
     b.push(0)
     b.push(0)
     b.push(0)
-    assert_eq(apply_how(hw(1), 12, 3, at(0, 0, 0, 0), b, 1).unwrap_err(), "call26: 4 bytes at 1 lie past the 4 there are")
-    assert_eq(apply_how(hw(0), 12, 3, at(0, 0, 0, 0), b, 0).unwrap_err(), "abs64: 8 bytes at 0 lie past the 4 there are")
+    assert_eq(apply_how(hw(1), 12, 3, BoLittle, at(0, 0, 0, 0), b, 1).unwrap_err(), "call26: 4 bytes at 1 lie past the 4 there are")
+    assert_eq(apply_how(hw(0), 12, 3, BoLittle, at(0, 0, 0, 0), b, 0).unwrap_err(), "abs64: 8 bytes at 0 lie past the 4 there are")
 
 @test
 target_read_bits_inverts_patch_bits()
@@ -135,8 +136,25 @@ target_read_bits_inverts_patch_bits()
 
         val v: u64 = if h.bits >= 64 then 0x0123456789abcdef else 0x5a5a5a5a5a5a5a5a & ((u64(1) << u64(h.bits)) - 1)
 
-        patch_bits(h, b, 0, v)
-        assert_eq(read_bits(h, b.view(), 0), v)
+        patch_bits(h, BoLittle, b, 0, v)
+        assert_eq(read_bits(h, BoLittle, b.view(), 0), v)
+
+// In a big-endian target a field is the same field of the same number, whose bytes lie the other way round: the call's 26
+// low bits are the last bytes of its word, and what is around them stays.
+@test
+target_a_field_of_a_big_endian_number()
+    var b: Buf[u8] = buf()
+
+    b.extend([0xaa, 0x97, 0, 0, 0, 0xbb])
+    apply_how(hw(1), 12, 3, BoBig, at(0x1000, 0, 0, 0), b, 1).unwrap()
+    assert_eq(bytes_hex(b, 0, 6), "aa 94 00 04 00 bb")
+    assert_eq(read_bits(hw(1), BoBig, b.view(), 1), 0x400)
+    b.clear()
+    b.extend([0, 0, 0, 0, 0, 0, 0, 0])
+    apply_how(hw(0), 12, 3, BoBig, at(0x0102030405060708, 0, 0, 0), b, 0).unwrap()
+    assert_eq(bytes_hex(b, 0, 8), "01 02 03 04 05 06 07 08")
+    assert_eq(read_bits(hw(0), BoBig, b.view(), 0), 0x0102030405060708)
+    assert_eq(read_bits(hw(0), BoLittle, b.view(), 0), 0x0807060504030201)
 
 @test
 target_names_and_codes()

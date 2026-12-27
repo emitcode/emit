@@ -2,7 +2,7 @@ module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
 import sysl.slices.{sort_stable_by}
-import org.emitcode.ir.{ArAdd, BwAnd, BwOr, BwXor, CcEq}
+import org.emitcode.ir.{ArAdd, BwAnd, BwOr, BwXor, CcEq, CtBswap}
 import org.emitcode.legal.{AccessNeed, LegalTable}
 
 // A target's loads, stores and constants as the shared selector reads them from their semantics
@@ -44,6 +44,9 @@ struct MemForm[F]
     value: string
     cost: u64
     need: u32 = 1
+    // Whether it swaps the bytes of what it moves on the way (D3026), so that a load of it gives what `bswap` of a plain
+    // one's gives.
+    swap: bool = false
 
 // The alignment in bytes that step `ix` of `s` holds address step `addr` to: `(addr & (2^k − 1)) == 0`, as
 // `Sem.aligned` writes it; or none where it says anything else.
@@ -95,6 +98,13 @@ private addr_shape[C](d: Desc[C], s: Sem, ix: u32) -> Option[MemAddr]
                 _ -> None
         _ -> None
 
+// The step of `s` that swaps the bytes of step `at`'s value, if one does.
+private swapped_step(s: Sem, at: u32) -> Option[u32]
+    for k in 0..<s.steps.len()
+        if s.steps[k].op is SoCount(CtBswap, x, _) && x == at then return Some(u32(k))
+
+    None
+
 // Form `op` described by `d` as a memory form, or `None` where it is no plain load or store: its semantics
 // reads no state, makes one memory access and no other, requires nothing but an alignment of its address (D3011),
 // branches nowhere, and moves the access's bits
@@ -141,15 +151,16 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             if defs.len() != 1 then return None
 
-            // The register written is the loaded value as it is, or extended to the register.
+            // The register written is the loaded value as it is or with its bytes swapped, or that extended to the register.
+            val got = swapped_step(s, at).unwrap_or(at)
             var ext: Option[MemExt] = None
 
             for st in s.steps
                 if st.op is SoSet(n, v) && n == defs[0]
-                    ext = if v == at then Some(MxNone)
+                    ext = if v == got then Some(MxNone)
                         else s.steps[usize(v)].op match
-                            SoZext(x) -> if x == at then Some(MxZero) else None
-                            SoSext(x) -> if x == at then Some(MxSign) else None
+                            SoZext(x) -> if x == got then Some(MxZero) else None
+                            SoSext(x) -> if x == got then Some(MxSign) else None
                             _ -> None
 
             val wide = operand_bits_of(t, d, defs[0])
@@ -159,12 +170,15 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             val a = addr_shape(d, s, addr)?
 
-            Some(MemForm(op, true, bits, wide, e, a, defs[0], d.cost, need))
+            Some(MemForm(op, true, bits, wide, e, a, defs[0], d.cost, need, got != at))
         SoStore(addr, v, _) ->
-            // The register stored, whole or its low bits.
-            val (name, low) = s.steps[usize(v)].op match
+            val (from, swap) = s.steps[usize(v)].op match
+                SoCount(CtBswap, x, _) -> (x, true)
+                _ -> (v, false)
+            // The register stored, whole or its low bits, or that with its bytes swapped.
+            val (name, low) = s.steps[usize(from)].op match
                 SoTrunc(x) -> (read_name(s, x), true)
-                _ -> (read_name(s, v), false)
+                _ -> (read_name(s, from), false)
 
             if !defs.is_empty() || name == "" || !uses.contains(name) then return None
 
@@ -183,7 +197,7 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             if base == name then return None
 
-            Some(MemForm(op, false, bits, wide, if low then MxLow else MxNone, a, name, d.cost, need))
+            Some(MemForm(op, false, bits, wide, if low then MxLow else MxNone, a, name, d.cost, need, swap))
         _ -> None
 end mem_form
 
@@ -367,6 +381,15 @@ const_forms[F, C: Eq](t: TargetDesc[F, C]) -> Buf[ConstForm[F]]
         const_form(t, fd.form.op) match
             Some(c) -> out.push(c)
             None -> ()
+
+    out
+
+// The widths `forms` both load and store with their bytes swapped, each held in a register as wide: what a table's `swap_mem` is.
+swap_widths[F](forms: Buf[MemForm[F]]) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for a in forms
+        if a.swap && a.load && a.ext == MxNone && !out.contains(a.bits) && forms.any((b) -> b.swap && !b.load && b.ext == MxNone && b.bits == a.bits) then out.push(a.bits)
 
     out
 

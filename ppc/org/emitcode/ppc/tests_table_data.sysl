@@ -5,7 +5,7 @@ module org.emitcode.ppc
 // `ppc_cases`: the form, its operands' values, the text, and the word `llvm-mc` assembled it to, its
 // most significant digit first, as a big-endian machine holds it.
 
-val PPC_TABLE_ROWS: usize = 3371
+val PPC_TABLE_ROWS: usize = 3419
 
 val PPC_TABLE = raw"""
 PAluR(AAdd, VD)|3,5,7|add 3, 5, 7|7c653a14
@@ -2882,6 +2882,30 @@ PLoadRev(RD)|0,1,0|ldbrx 0, 1, 0|7c010428
 PLoadRev(RD)|31,1,0|ldbrx 31, 1, 0|7fe10428
 PLoadRev(RD)|0,31,0|ldbrx 0, 31, 0|7c1f0428
 PLoadRev(RD)|0,1,31|ldbrx 0, 1, 31|7c01fc28
+PLoadRevZ(RH)|3,5|lhbrx 3, 0, 5|7c602e2c
+PLoadRevZ(RH)|0,5|lhbrx 0, 0, 5|7c002e2c
+PLoadRevZ(RH)|31,5|lhbrx 31, 0, 5|7fe02e2c
+PLoadRevZ(RH)|3,0|lhbrx 3, 0, 0|7c60062c
+PLoadRevZ(RH)|3,31|lhbrx 3, 0, 31|7c60fe2c
+PLoadRevZ(RH)|0,0|lhbrx 0, 0, 0|7c00062c
+PLoadRevZ(RH)|31,0|lhbrx 31, 0, 0|7fe0062c
+PLoadRevZ(RH)|0,31|lhbrx 0, 0, 31|7c00fe2c
+PLoadRevZ(RW)|3,5|lwbrx 3, 0, 5|7c602c2c
+PLoadRevZ(RW)|0,5|lwbrx 0, 0, 5|7c002c2c
+PLoadRevZ(RW)|31,5|lwbrx 31, 0, 5|7fe02c2c
+PLoadRevZ(RW)|3,0|lwbrx 3, 0, 0|7c60042c
+PLoadRevZ(RW)|3,31|lwbrx 3, 0, 31|7c60fc2c
+PLoadRevZ(RW)|0,0|lwbrx 0, 0, 0|7c00042c
+PLoadRevZ(RW)|31,0|lwbrx 31, 0, 0|7fe0042c
+PLoadRevZ(RW)|0,31|lwbrx 0, 0, 31|7c00fc2c
+PLoadRevZ(RD)|3,5|ldbrx 3, 0, 5|7c602c28
+PLoadRevZ(RD)|0,5|ldbrx 0, 0, 5|7c002c28
+PLoadRevZ(RD)|31,5|ldbrx 31, 0, 5|7fe02c28
+PLoadRevZ(RD)|3,0|ldbrx 3, 0, 0|7c600428
+PLoadRevZ(RD)|3,31|ldbrx 3, 0, 31|7c60fc28
+PLoadRevZ(RD)|0,0|ldbrx 0, 0, 0|7c000428
+PLoadRevZ(RD)|31,0|ldbrx 31, 0, 0|7fe00428
+PLoadRevZ(RD)|0,31|ldbrx 0, 0, 31|7c00fc28
 PStore(SB)|3,6,1|stb 3, 1(6)|98660001
 PStore(SB)|0,6,1|stb 0, 1(6)|98060001
 PStore(SB)|31,6,1|stb 31, 1(6)|9be60001
@@ -3379,4 +3403,28 @@ PStoreRev(RD)|0,1,0|stdbrx 0, 1, 0|7c010528
 PStoreRev(RD)|31,1,0|stdbrx 31, 1, 0|7fe10528
 PStoreRev(RD)|0,31,0|stdbrx 0, 31, 0|7c1f0528
 PStoreRev(RD)|0,1,31|stdbrx 0, 1, 31|7c01fd28
+PStoreRevZ(RH)|3,5|sthbrx 3, 0, 5|7c602f2c
+PStoreRevZ(RH)|0,5|sthbrx 0, 0, 5|7c002f2c
+PStoreRevZ(RH)|31,5|sthbrx 31, 0, 5|7fe02f2c
+PStoreRevZ(RH)|3,0|sthbrx 3, 0, 0|7c60072c
+PStoreRevZ(RH)|3,31|sthbrx 3, 0, 31|7c60ff2c
+PStoreRevZ(RH)|0,0|sthbrx 0, 0, 0|7c00072c
+PStoreRevZ(RH)|31,0|sthbrx 31, 0, 0|7fe0072c
+PStoreRevZ(RH)|0,31|sthbrx 0, 0, 31|7c00ff2c
+PStoreRevZ(RW)|3,5|stwbrx 3, 0, 5|7c602d2c
+PStoreRevZ(RW)|0,5|stwbrx 0, 0, 5|7c002d2c
+PStoreRevZ(RW)|31,5|stwbrx 31, 0, 5|7fe02d2c
+PStoreRevZ(RW)|3,0|stwbrx 3, 0, 0|7c60052c
+PStoreRevZ(RW)|3,31|stwbrx 3, 0, 31|7c60fd2c
+PStoreRevZ(RW)|0,0|stwbrx 0, 0, 0|7c00052c
+PStoreRevZ(RW)|31,0|stwbrx 31, 0, 0|7fe0052c
+PStoreRevZ(RW)|0,31|stwbrx 0, 0, 31|7c00fd2c
+PStoreRevZ(RD)|3,5|stdbrx 3, 0, 5|7c602d28
+PStoreRevZ(RD)|0,5|stdbrx 0, 0, 5|7c002d28
+PStoreRevZ(RD)|31,5|stdbrx 31, 0, 5|7fe02d28
+PStoreRevZ(RD)|3,0|stdbrx 3, 0, 0|7c600528
+PStoreRevZ(RD)|3,31|stdbrx 3, 0, 31|7c60fd28
+PStoreRevZ(RD)|0,0|stdbrx 0, 0, 0|7c000528
+PStoreRevZ(RD)|31,0|stdbrx 31, 0, 0|7fe00528
+PStoreRevZ(RD)|0,31|stdbrx 0, 0, 31|7c00fd28
 """

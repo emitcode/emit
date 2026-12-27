@@ -450,15 +450,17 @@ private limb_attr(m: &Module, t: TypeId, k: u32, n: u32) -> string
 
     if k >= count then s"is limb ${k} of an `i${n}`, which has ${count_of(usize(count), "limb")} of `${type_text(m, t)}`" else ""
 
-// The limbs of one value stand together in `ts`, in order and complete: limb 0, then each next one of the
-// same integer and type, as legalisation lists them. A limb `limb_attr` refuses is skipped here.
+// The limbs of one value stand together in `ts`, complete and in the order its bytes have in memory (D3024): from
+// limb 0 up in a little-endian module and down to it in a big-endian one, each of the same integer and type, as
+// legalisation lists them. A limb `limb_attr` refuses is skipped here.
 private limb_runs(m: &Module, out: Buf[VerifyError], who: string, ts: []const TypeId, attrs: []const PAttr, result: bool)
     val word = if result then "result" else "parameter"
-    // The limb the run in progress needs next, the integer's width, the run's limb type and its count.
+    // How many limbs the run in progress has, the integer's width, the run's limb type and its count.
     var next: u32 = 0
     var bits: u32 = 0
     var ty = TypeId(0)
     var count: u32 = 0
+    val limb = (at: u32) -> m.limb_place(ty, bits, at)
 
     for i in 0..<attrs.len
         val what = s"${word} ${i}"
@@ -467,20 +469,20 @@ private limb_runs(m: &Module, out: Buf[VerifyError], who: string, ts: []const Ty
             _ -> (~u32(0), 0)
 
         if count != 0
-            if k == next && n == bits && ts[i] == ty
+            if k == limb(next) && n == bits && ts[i] == ty
                 next += 1
 
                 if next == count then count = 0
 
                 continue
 
-            module_error(out, s"${who}: ${what} is not limb ${next} of an `i${bits}`, which the limbs before it need")
+            module_error(out, s"${who}: ${what} is not limb ${limb(next)} of an `i${bits}`, which the limbs before it need")
             count = 0
 
         if n == 0 then continue
 
-        if k != 0
-            module_error(out, s"${who}: ${what} is limb ${k} of an `i${n}`, and no limb ${k - 1} comes before it")
+        if k != m.limb_place(ts[i], n, 0)
+            module_error(out, s"${who}: ${what} is limb ${k} of an `i${n}`, and no limb ${if m.order == BoBig then k + 1 else k - 1} comes before it")
             continue
 
         val w = m.int_bits(ts[i])
@@ -490,7 +492,7 @@ private limb_runs(m: &Module, out: Buf[VerifyError], who: string, ts: []const Ty
         ty = ts[i]
         count = (n + w - 1) / w
 
-    if count != 0 then module_error(out, s"${who}: the ${word}s end before limb ${next} of an `i${bits}`")
+    if count != 0 then module_error(out, s"${who}: the ${word}s end before limb ${limb(next)} of an `i${bits}`")
 end limb_runs
 
 

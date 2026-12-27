@@ -380,7 +380,7 @@ global_address(m: &Module, f: &Function, v: ValueId) -> Option[(u32, i64)]
             DParam(_, _) -> return None
 end global_address
 
-// The bytes constant `c` stores, least significant first, when it is a number, `null` or a vector of them.
+// The bytes constant `c` stores, by ascending address in `m`'s byte order, when it is a number, `null` or a vector of them.
 private bytes_of(m: &Module, c: ConstId) -> Option[Buf[u8]]
     if m.const_at(c) is CVec(_, lanes)
         var all: Buf[u8] = buf()
@@ -400,10 +400,11 @@ private bytes_of(m: &Module, c: ConstId) -> Option[Buf[u8]]
     val n = m.store_size(t)
     var out: Buf[u8] = buf()
 
-    for k in 0..<usize(n)
-        val w = if k / 8 < words.len() then words[k / 8] else 0
+    for k in 0..<n
+        val b = m.order.place(n, k)
+        val w = if usize(b / 8) < words.len() then words[usize(b / 8)] else 0
 
-        out.push(u8((w >> u64((k % 8) * 8)) & 255))
+        out.push(u8((w >> ((b % 8) * 8)) & 255))
 
     Some(out)
 end bytes_of
@@ -481,8 +482,10 @@ read_constant(m: &Module, g: Global, t: TypeId, off: i64) -> Option[ConstId]
         _ -> return None
     var words: Buf[u64] = buf_filled((usize(bits) + 63) / 64, u64(0))
 
-    for k in 0..<usize(n)
-        words[k / 8] = words[k / 8] | (u64(bytes[from + k]) << u64((k % 8) * 8))
+    for k in 0..<n
+        val b = m.order.place(n, k)
+
+        words[usize(b / 8)] = words[usize(b / 8)] | (u64(bytes[from + usize(k)]) << ((b % 8) * 8))
 
     // A load ignores the bits above the type's width (D90).
     if bits % 64 != 0 then words[words.len() - 1] = words[words.len() - 1] & ((u64(1) << u64(bits % 64)) - 1)

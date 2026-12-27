@@ -200,7 +200,7 @@ call_conv[C](name: string, pools: []const CcPool[C], args: []const CcRule, varia
     CallConv(name, ps, a, v, r)
 
 // A value a call passes or returns: its type and its attribute. Its type may be wider than a register:
-// it then travels as limbs, low limb first (D894's `Placed` lists, D1009).
+// it then travels as limbs, in the order they have in memory (D894's `Placed` lists, D1009, D3024).
 struct CcValue derives Eq
     ty: TypeId
     attr: PAttr
@@ -209,9 +209,9 @@ struct CcValue derives Eq
 enum Pass derives Eq
     // A value in a register.
     PsReg(r: PReg)
-    // A value of `bytes` bytes at `off` in the stack-argument area, its low limb at the lowest address.
+    // A value of `bytes` bytes at `off` in the stack-argument area, laid out as any value in memory is.
     PsStack(off: u32, bytes: u32)
-    // A value of several limbs, a register each, low limb first.
+    // A value of several limbs, a register each, in the order the limbs have in memory (D3024).
     PsLimbs(regs: Buf[PReg])
     // A `byval` struct of `size` bytes in the registers `regs`, a limb each.
     PsSplit(regs: Buf[PReg], size: u64)

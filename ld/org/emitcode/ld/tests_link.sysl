@@ -7,6 +7,7 @@ import org.emitcode.obj.{Object, Symbol, Reloc, EmitFile, emit_reloc_type, new_o
                          BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc, RelocHow, BitField, FmAbs, CkNone,
                          RlStub, RlIsland}
 import org.emitcode.a64.{a64_target}
+import org.emitcode.ir.BoBig
 
 // The link of hand-made objects (`docs/toolchain.md § The linker`): what each relocation, stub, GOT entry
 // and pointer becomes, where the sections go, and every refusal, by its exact message.
@@ -32,6 +33,15 @@ end code
 private word_at(img: Image, o: Out, off: u64) -> u32 = get_u32_le(img.outs[out_index(o)].bytes.view()[usize(off)..]).unwrap()
 
 private text_addr(img: Image) -> u64 = img.outs[out_index(OText)].addr
+
+// A Mach-O image's numbers are little-endian (D3025).
+@test
+link_a_big_endian_target_is_refused()
+    var big = a64_target()
+
+    big.order = BoBig
+    big.name = "ppc64-none"
+    assert_eq(errors_of(link(inputs_of([Input("a.o", EmitFile(new_object(BoBig), big))]), lib(), LinkOptions())), "a Mach-O image is little-endian, and target 'ppc64-none' is big-endian")
 
 @test
 link_no_inputs_is_refused()

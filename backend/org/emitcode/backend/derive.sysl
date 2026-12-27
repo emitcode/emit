@@ -971,7 +971,7 @@ derived_case[F, C: Eq](t: TargetDesc[F, C], r: Derived[F], imms: Buf[i128]) -> R
     for k in 0..<r.slots.len()
         if r.checks[k].is_some() then name = name + s" ${r.slots[k]}=${imms[k]}"
 
-    val m = new_module(64)
+    val m = new_module(64, t.order)
     var params: Buf[TypeId] = buf()
 
     for k in r.regs
