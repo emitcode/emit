@@ -1,0 +1,829 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.legal.{LegalTable}
+import org.emitcode.opt.{MPat, MpLit, MpOp, mach_like, umax_of}
+
+// The shared selector's part for operations that only move bits, for extensions and for masks (`docs/bitmaps.md`,
+// D3030–D3041): of each value, what its operations move where; the ways that may be had, a register that holds
+// it already, a rule, or a form whose map it is; and what is known of the registers they leave it in. Every
+// fact comes from a description, a signature or an operation, and no target is named.
+
+// How a value is had: as MIR value of IR value `src` is, by rule `rule`, or by the forms of `plan` over the IR
+// values `srcs`.
+enum Way
+    WyIs(src: u32, map: BitMap)
+    WyRule(rule: usize)
+    WyMove(plan: MovePlan, srcs: Buf[u32])
+
+// The way chosen for an operation: what it costs with everything its operands still cost, and what it reads. The
+// operations it covers beyond the one it is of are in `mt.covered`.
+struct Choice
+    way: Way
+    mt: Match
+    cost: u64
+
+// A place a value's map may be cut: the map from there, its sources IR values, and the operations between.
+struct Cut
+    map: BitMap
+    covered: Buf[InstId]
+
+// The most cuts of one value that are weighed.
+private val MOST_CUTS: usize = 8
+
+// How many instructions back a fact is looked for.
+private val MOST_BACK: u32 = 16
+
+// What the shared selector selects a function of `t` by: the rules `rules`, and from the description its memory
+// forms, its constant forms, its movers, and the rules read as the narrower operations they contain.
+select_by[F, C: Eq](t: TargetDesc[F, C], rules: Buf[Derived[F]], table: LegalTable) -> SelectBy[F] =
+    SelectBy(rules, mem_forms(t), const_forms(t), table, movers_of(t), low_rules(rules), kept_of(t))
+
+// -- rules that are right on the low bits only (D3036) -------------------------------------------------------
+
+private lit_of(p: MPat) -> Option[u64] = p match
+    MpLit(v, _) -> Some(v)
+    _ -> None
+
+// What pattern `p` extends, and from how many bits by what, where it is an extension however legal IR spells one: an
+// `ext`, a mask of low bits, or a shift left and back.
+pat_extends(p: MPat) -> Option[(MPat, u32, bool)] = p match
+    MpOp(OpExt(s, _), _, xs) -> Some((xs[0], pat_bits(xs[0]), s))
+    MpOp(OpBit(BwAnd), b, xs) ->
+        val m = lit_of(xs[1])?
+
+        if m != 0 && m != umax_of(b) && (m & (m +% 1)) == 0 then Some((xs[0], m.count_ones(), false)) else None
+    MpOp(OpShift(k, _), b, xs) ->
+        if k is ShShl then return None
+
+        val c = lit_of(xs[1])?
+
+        xs[0] match
+            MpOp(OpShift(ShShl, _), _, ys) -> if lit_of(ys[1]) == Some(c) && c > 0 && c < u64(b) then Some((ys[0], b - u32(c), k is ShShrS)) else None
+            _ -> None
+    _ -> None
+
+// Of each rule whose pattern is an extension of an operation, that operation, which the rule computes too as far as its
+// low `low` bits go: `sext(add(a, b))` is an `add` to who reads 32 bits. An extension of a register alone is none.
+low_rules[F](rules: Buf[Derived[F]]) -> Buf[Derived[F]]
+    var out: Buf[Derived[F]] = buf()
+
+    for r in rules
+        if r.out is DoBranch(_) then continue
+
+        pat_extends(r.pat) match
+            Some((p, n, _)) ->
+                if p is MpOp(_, _, _) && n <= pat_bits(p)
+                    var low = r
+
+                    low.name = s"${r.name} low ${n}"
+                    low.pat = p
+                    low.low = n
+                    out.push(low)
+            None -> ()
+
+    out
+
+// `r`, a rule right on its low bits only, as a rule whose pattern says so and which the check of rules can hold it to:
+// the truncation to those bits.
+low_claim[F](r: Derived[F]) -> Derived[F]
+    var out = r
+
+    out.pat = if r.low == pat_bits(r.pat) then r.pat else MpOp(OpTrunc(TrWrap, TypeId(0)), r.low, one_pat(r.pat))
+    out.low = 0
+    out
+
+private one_pat(p: MPat) -> Buf[MPat]
+    var out: Buf[MPat] = buf()
+
+    out.push(p)
+    out
+
+// -- what a register keeps (D3043) ----------------------------------------------------------------------------
+
+// How many of the low bits of a register of class `c` the target's own moves of a value keep: a copy, a spill and
+// its reload. What is known of a bit above them is lost wherever the allocator moves the value, so nothing is claimed
+// of one. Making the value again runs the same instruction and keeps what it left.
+kept_bits[F, C: Eq](t: TargetDesc[F, C], c: C) -> u32
+    var n = class_desc_of(t, c).bits
+    val least = (m: u32) -> if m < n then n = m
+
+    if copy_of(t, c, c) is Some(f) then least(copied_bits(t, f))
+
+    for (rs, load) in [(t.roles.spills, false), (t.roles.reloads, true)]
+        for r in rs
+            if r.class is Some(k) && k != c then continue
+
+            moved_bits(t, r.form, load) match
+                Some(m) -> least(m)
+                None -> ()
+
+    n
+end kept_bits
+
+// `kept_bits` of each class of `t`, in their order.
+private kept_of[F, C: Eq](t: TargetDesc[F, C]) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for c in t.classes
+        out.push(kept_bits(t, c.class))
+
+    out
+
+// How many low bits of what it reads copy form `f` writes unchanged; all of them where its semantics is not said.
+private copied_bits[F, C: Eq](t: TargetDesc[F, C], f: F) -> u32
+    val d = desc_of(t, f)
+    val w = operand_width(t, d, value_names_of(d, true)[0])
+    val s = d.sem match
+        Some(s) -> bind_sem(s, d, f, t.states)
+        None -> return w
+    val maps = maps_after(s, [w], 1)
+
+    maps[0] match
+        Some(m) ->
+            var k = w
+
+            while k > 0 && !map_agrees(at_width(m, w), map_source(0, w), umax_of(k))
+                k -= 1
+
+            k
+        None -> w
+
+// How many low bits spill or reload form `f` moves, read from the access its semantics makes; `None` where it makes none.
+private moved_bits[F, C: Eq](t: TargetDesc[F, C], f: F, load: bool) -> Option[u32]
+    val s = desc_of(t, f).sem?
+
+    for st in s.steps
+        st.op match
+            SoLoad(_, _) -> if load then return Some(st.w)
+            SoStore(_, v, _) -> if !load then return Some(s.steps[usize(v)].w)
+            _ -> ()
+
+    None
+
+// -- the selector ---------------------------------------------------------------------------------------------
+
+private map_op(op: Op, w: u32, ms: Buf[BitMap]) -> Option[BitMap]
+    val num = (k: usize) -> map_number(ms[k])
+    val by = (k: usize) ->
+        num(k) match
+            Some(c) -> if c < u64(w) then Some(u32(c)) else None
+            None -> None
+
+    op match
+        OpArith(ArAdd, _) | OpPtrAdd(_) -> map_add(ms[0], ms[1])
+        OpBit(BwAnd) -> map_and(ms[0], ms[1])
+        OpBit(BwOr) -> map_or(ms[0], ms[1])
+        OpBit(BwXor) -> map_xor(ms[0], ms[1])
+        OpNot -> Some(map_not(ms[0]))
+        OpShift(ShShl, _) -> by(1).map(n -> map_shl(ms[0], n))
+        OpShift(ShShrU, _) -> by(1).map(n -> map_lshr(ms[0], n))
+        OpShift(ShShrS, _) -> by(1).map(n -> map_ashr(ms[0], n))
+        OpCount(CtRotl) -> by(1).map(n -> map_rotl(ms[0], n))
+        OpCount(CtRotr) -> by(1).map(n -> map_rotl(ms[0], (w - n) % w))
+        OpCount(CtBswap) -> Some(map_bswap(ms[0]))
+        OpExt(s, _) -> Some(map_ext(ms[0], w, s))
+        OpTrunc(_, _) -> Some(map_low(ms[0], w))
+        OpCmp(cc) -> map_cmp(cc, ms[0], ms[1])
+        OpFreeze -> Some(ms[0])
+        _ -> None
+end map_op
+
+// Whether any map may come of `op`, before its operands are looked at.
+private moves(op: Op) -> bool = op match
+    OpArith(ArAdd, _) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpTrunc(_, _) | OpCmp(_) | OpFreeze | OpPtrAdd(_) -> true
+    OpCount(k) -> k is CtRotl || k is CtRotr || k is CtBswap
+    _ -> false
+
+impl[L: Level] DSel[L]
+    // Rule `k`: those that are right whole, then those that are right on their low bits.
+    rule(self, k: usize) -> Derived[L::Op] = if k < self.by.rules.len() then self.by.rules[k] else self.by.lows[k - self.by.rules.len()]
+
+    class_bits(self, v: ValueId) -> u32 = value_class(self.t, self.vbits(v)) match
+        Some(c) -> class_desc_of(self.t, c).bits
+        None -> 0
+
+    // The bits of the register `v` is in that its readers read: those its operations ask for, and of an `i1` the
+    // whole register, which holds 0 or 1 (D1325).
+    read_of(self, v: ValueId) -> u64 =
+        if self.vbits(v) == 1 then umax_of(self.class_bits(v)) else self.asked.bits[v.ix()] & umax_of(self.vbits(v))
+
+    // -- what is known (D3032) ------------------------------------------------------------------------------
+
+    // What is known of MIR value `r`.
+    known_of(*self, r: ValueId) -> Known = self.known_back(r, 0)
+
+    private known_back(*self, r: ValueId, back: u32) -> Known
+        if self.facts.get(u32(r)) is Some(k) then return k
+
+        val w = class_desc_of(self.t, self.f.type_of(r)).bits
+        val k = self.f.value_at(r).def match
+            DResult(i, at) -> if back >= MOST_BACK then return known_any(w) else self.known_made(i, at, w, back)
+            _ -> known_any(w)
+
+        self.facts.put(u32(r), k)
+        k
+
+    private known_made(*self, i: InstId, at: u32, w: u32, back: u32) -> Known
+        val n = self.f.inst_at(i)
+        val d = desc_of(self.t, n.op)
+        val s = d.sem match
+            Some(s) -> bind_sem(s, d, n.op, self.t.states)
+            None -> return known_any(w)
+        var args: Buf[Known] = buf()
+
+        for a in self.f.args(i)
+            args.push(self.known_back(a, back + 1))
+
+        for st in s.steps
+            // A list of operands is not read one by one.
+            if st.op is SoArg(k) && usize(k) >= args.len() then return known_any(w)
+
+        self.kept(known_low(known_after(s, args, usize(n.nresults))[usize(at)], w), self.f.type_of(n.result(at)))
+
+    // `k`, of a register of class `c`, as far as the class's own moves keep it.
+    private kept(*self, k: Known, c: L::Ty) -> Known
+        for j in 0..<self.t.classes.len()
+            if self.t.classes[j].class == c && self.by.kept[j] < k.w then return known_low(known_low(k, self.by.kept[j]), k.w)
+
+        k
+
+    // What will be known of the register IR value `v` is had in: of a value selected already what is, and of one that
+    // waits what the way chosen for it leaves. A prediction: whoever leaves an operation out on it asks `known_of` again.
+    expected(*self, v: ValueId) -> Known
+        if self.vals[v.ix()] != NO_VAL then return self.known_of(ValueId(self.vals[v.ix()]))
+
+        val w = self.class_bits(v)
+
+        if self.konst(v) is Some(x) then return known_const(x, w)
+
+        val i = self.def_of(v) match
+            Some(i) -> i
+            None -> return known_any(w)
+
+        if !self.covered[i.ix()] then return known_any(w)
+
+        if self.whole(v) is Some(x) then return self.expected(x)
+
+        if self.hopes[i.ix()] is Some(k) then return k
+
+        val k = self.choose(i, true) match
+            Some(c) -> self.known_by(c, w)
+            None -> known_any(w)
+
+        self.hopes[i.ix()] = Some(k)
+        k
+
+    // What choice `c` leaves known of its register of `w` bits.
+    private known_by(*self, c: Choice, w: u32) -> Known = c.way match
+        WyIs(s, _) -> if self.class_bits(ValueId(s)) == w then self.expected(ValueId(s)) else known_any(w)
+        WyMove(p, _) -> known_low(known_map(p.map), w)
+        WyRule(k) ->
+            val r = self.rule(k)
+
+            r.out match
+                DoWrite(s, at) -> known_low(self.known_step(r, usize(s), c.mt)[usize(at)], w)
+                _ -> known_any(w)
+
+    // What step `j` of rule `r`, matched as `mt`, leaves known of each register it writes.
+    private known_step(*self, r: Derived[L::Op], j: usize, mt: Match) -> Buf[Known]
+        val st = r.steps[j]
+        val none: Buf[Known] = buf_filled(st.writes.len(), known_any(0))
+        val op = r.instance_of(j, mt.imms) match
+            Some(x) -> x
+            None -> return none
+        val d = desc_of(self.t, op)
+        val s = d.sem match
+            Some(s) -> bind_sem(s, d, op, self.t.states)
+            None -> return none
+        var args: Buf[Known] = buf()
+
+        for rd in st.reads
+            if rd.imm then continue
+
+            args.push(rd.src match
+                DsOp(x) -> self.expected(ValueId(mt.regs[usize(x)]))
+                DsRes(q, w) -> self.known_step(r, usize(q), mt)[usize(w)]
+                DsConst(v) -> known_const(u64.wrap(v), operand_width(self.t, d, rd.name))
+                DsPart(_, _, _) -> known_any(operand_width(self.t, d, rd.name)))
+
+        known_after(s, args, st.writes.len())
+
+    // Notes that something was left out on what is known of `r`: neither its bits nor those of the values that is known
+    // from may be anything else any more, though no reader asks for them (`loose_of`).
+    rely(*self, r: ValueId)
+        if !self.relied.add(u32(r)) then return
+
+        if self.f.value_at(r).def is DResult(i, _)
+            for a in self.f.args(i)
+                self.rely(a)
+
+    // By MIR value, the bits nobody was promised anything of: no reader of any IR value in it asks for them, and nothing
+    // was left out on what is known of them. Selected code gives the same answers whatever they hold, which the check of
+    // a selected function holds it to (D3044).
+    loose_of(self) -> Buf[u64]
+        val out: Buf[u64] = buf_filled(self.f.values.len(), u64(0))
+
+        for k in 0..<out.len()
+            if self.read.get(u32(k)) is Some(m)
+                if !self.relied.has(u32(k)) then out[k] = umax_of(class_desc_of(self.t, self.f.type_of(ValueId(u32(k)))).bits) & ~m
+
+        out
+
+    // Records that `k` is known of MIR value `r`, which no instruction's semantics says.
+    note(*self, r: ValueId, k: Known) = self.facts.put(u32(r), self.kept(k, self.f.type_of(r)))
+
+    // Whether rule `j`, matched as `mt`, leaves what defines `v` extended as its readers wish.
+    grants(*self, v: ValueId, j: usize, mt: Match) -> bool
+        val code = self.asked.wish[v.ix()]
+        val w = self.class_bits(v)
+
+        code != 0 && w <= 64 && known_extended(self.known_by(Choice(WyRule(j), mt, 0), w), code / 2, code % 2 == 1)
+
+    // -- the ways -------------------------------------------------------------------------------------------
+
+    // Where the map of IR value `v` may be cut, itself first. The operations looked through are those that wait for
+    // this one reader in this block, and, with `root`, the one that defines `v` whether it waits or not.
+    cuts(*self, v: ValueId, root: bool) -> Buf[Cut]
+        var out: Buf[Cut] = buf()
+        val w = self.vbits(v)
+
+        if self.konst(v) is Some(x)
+            out.push(Cut(map_const(x, w), buf()))
+            return out
+
+        if !root then out.push(Cut(map_source(u32(v), w), buf()))
+
+        val i = self.def_of(v) match
+            Some(i) -> i
+            None -> return out
+        val n = self.src.inst_at(i)
+
+        if !moves(n.op) || w == 0 || w > 64 then return out
+
+        if !root && !(self.covered[i.ix()] && self.uses[v.ix()] == 1 && n.block == self.at && self.vals[v.ix()] == NO_VAL) then return out
+
+        val xs = self.src.args(i)
+
+        for x in xs
+            if self.vbits(x) == 0 || self.vbits(x) > 64 then return out
+
+        var each: Buf[Buf[Cut]] = buf()
+        var all: usize = 1
+
+        for x in xs
+            each.push(self.cuts(x, false))
+            all *= each[each.len() - 1].len()
+
+        for k in 0..<all
+            if out.len() >= MOST_CUTS then break
+
+            var ms: Buf[BitMap] = buf()
+            var covered: Buf[InstId] = buf()
+            var rest = k
+
+            if !root then covered.push(i)
+
+            for cs in each
+                val c = cs[rest % cs.len()]
+
+                rest /= cs.len()
+                ms.push(c.map)
+                covered.extend(c.covered.view())
+
+            map_op(match_op(n.op), w, ms) match
+                Some(m) -> out.push(Cut(m, covered))
+                None -> ()
+
+        out
+    end cuts
+
+    // The cheapest way to have the result of operation `i`, `None` where there is none. Of ways that cost the same a
+    // register that is there already comes first, then the rule that leaves the extension some reader wishes, then the
+    // first rule, then a mover. With `spare`, a register there already is among them.
+    choose(*self, i: InstId, spare: bool) -> Option[Choice]
+        val v = self.src.inst_at(i).result(0)
+        val w = self.vbits(v)
+        val c = self.class_bits(v)
+        val on = self.read_of(v)
+        val moved = moves(self.src.inst_at(i).op) && w > 0 && c <= 64 && c > 0 && on != 0
+        val cuts = if moved then self.cuts(v, true) else buf()
+        var best: Option[Choice] = None
+
+        if spare
+            for cut in cuts
+                self.there(cut, v, on) match
+                    Some(s) ->
+                        val cost = self.leaf_cost(s)
+                        val better = best match
+                            Some(b) -> cost < b.cost
+                            None -> true
+
+                        if better then best = Some(Choice(WyIs(u32(s), cut.map), Match(buf(), buf(), cut.covered, cost), cost))
+                    None -> ()
+
+        if best is Some(b) && b.cost == 0 then return best
+
+        self.best_rule(i, false) match
+            Some((k, mt)) ->
+                if best.is_none() || mt.cost < best.unwrap().cost then best = Some(Choice(WyRule(k), mt, mt.cost))
+            None -> ()
+
+        for cut in cuts
+            val below = best match
+                Some(b) -> b.cost
+                None -> UNMADE
+
+            self.mover(cut, v, on, below) match
+                Some(m) -> best = Some(m)
+                None -> ()
+
+        best
+    end choose
+
+    // The one source of `cut`, where its register is expected to hold the value of `v` already on the bits `on`.
+    private there(*self, cut: Cut, v: ValueId, on: u64) -> Option[ValueId]
+        if cut.map.pieces.is_empty() then return None
+
+        val s = ValueId(cut.map.pieces[0].src)
+
+        for p in cut.map.pieces
+            if p.src != u32(s) then return None
+
+        if !self.reaches(s, v) then return None
+
+        if map_changes_nothing(cut.map, self.expected_wide(s, self.class_bits(v)), on) then Some(s) else None
+
+    // Whether a value of `v`'s class may be read from the register `s` is in as it is: it is of that class; it is the low
+    // part of a wider one; or a wider register is known that `s` is the low part of.
+    private reaches(self, s: ValueId, v: ValueId) -> bool
+        val (from, to) = (self.class_bits(s), self.class_bits(v))
+
+        if from == to then return true
+
+        if from > to then return self.part_bits() == Some(to)
+
+        if self.vals[s.ix()] == NO_VAL then return false
+
+        self.wide.get(self.vals[s.ix()]) match
+            Some(g) -> class_desc_of(self.t, self.f.type_of(ValueId(g))).bits == to
+            None -> false
+
+    // The bits the part role from bit 0 leaves, if the target has one.
+    private part_bits(self) -> Option[u32]
+        val d = desc_of(self.t, part_form(self.t, 0)?)
+
+        Some(operand_width(self.t, d, value_names_of(d, true)[0]))
+
+    private expected_wide(*self, s: ValueId, to: u32) -> Known =
+        if self.class_bits(s) < to then self.known_of(ValueId(self.wide.get(self.vals[s.ix()]).unwrap())) else self.expected(s)
+
+    // `cut` made by movers, for less than `below`.
+    private mover(*self, cut: Cut, v: ValueId, on: u64, below: u64) -> Option[Choice]
+        // The sources numbered from 0, as the movers' plans have them.
+        var srcs: Buf[u32] = buf()
+        var ps: Buf[MapPiece] = buf()
+
+        for p in cut.map.pieces
+            var at = srcs.len()
+
+            for k in 0..<srcs.len()
+                if srcs[k] == p.src then at = k
+
+            if at == srcs.len() then srcs.push(p.src)
+
+            ps.push(MapPiece(u32(at), p.copy, p.by, p.mask))
+
+        if srcs.is_empty() || srcs.len() > 2 then return None
+
+        var widths: Buf[u32] = buf()
+        var cost: u64 = 0
+
+        for s in srcs
+            widths.push(self.class_bits(ValueId(s)))
+            cost += self.leaf_cost(ValueId(s))
+
+        if cost >= below then return None
+
+        val c = self.class_bits(v)
+        val want = if self.vbits(v) == 1 then map_ext(BitMap(1, ps, cut.map.flip), c, false) else BitMap(cut.map.w, ps, cut.map.flip)
+        val plan = self.planned(want, on, c, widths)?
+
+        if plan.cost + cost >= below then return None
+
+        Some(Choice(WyMove(plan, srcs), Match(buf(), buf(), cut.covered, plan.cost + cost), plan.cost + cost))
+
+    // The cheapest plan of movers for `want` on `on`, kept by what was asked: a function asks for the same few again.
+    private planned(*self, want: BitMap, on: u64, c: u32, widths: Buf[u32]) -> Option[MovePlan]
+        val key = s"${map_text(want)} ${on} ${c} ${widths.view()}"
+
+        if self.plans.get(key) is Some(p) then return p
+
+        val low = self.part_bits()
+        val p = plan_moves(self.by.movers, want, on, c, widths, (s: u32, b: u32) -> widths[usize(s)] == b || (widths[usize(s)] > b && low == Some(b)), UNMADE)
+        // What comes out wider than the value's class is read through its low part.
+        val fits = p match
+            Some(x) -> x.map.w == c || low == Some(c)
+            None -> false
+        val got = if fits then p else None
+
+        self.plans.put(key, got)
+        got
+
+    // -- taking a way ---------------------------------------------------------------------------------------
+
+    // Takes choice `c` for operation `i`; whether it could be, which a register expected to hold the value may turn out
+    // not to.
+    take(*self, i: InstId, c: Choice) -> Result[bool, string]
+        val v = self.src.inst_at(i).result(0)
+
+        c.way match
+            WyIs(s, m) ->
+                var r = self.reg(ValueId(s))?
+                val to = self.class_bits(v)
+
+                if self.class_bits(ValueId(s)) < to
+                    self.wide.get(u32(r)) match
+                        Some(g) -> r = ValueId(g)
+                        None -> return Ok(false)
+
+                if !map_changes_nothing(m, self.known_of(r), self.read_of(v)) then return Ok(false)
+
+                if !map_changes_nothing(m, known_any(self.known_of(r).w), self.read_of(v)) then self.rely(r)
+
+                self.cover(c.mt.covered)
+                self.bind(v, self.low_part(r, to)?)
+            WyRule(k) ->
+                self.cover(c.mt.covered)
+                self.bind(v, self.run_rule(k, self.regs_of(k, c.mt.regs)?, c.mt.imms, None)?.unwrap())
+            WyMove(p, srcs) ->
+                self.cover(c.mt.covered)
+
+                var rs: Buf[ValueId] = buf()
+
+                for s in srcs
+                    rs.push(self.reg(ValueId(s))?)
+
+                self.counts[SRC_SHARED] += 1
+                self.bind(v, self.low_part(self.run_plan(p, rs)?, self.class_bits(v))?)
+
+        Ok(true)
+    end take
+
+    private cover(*self, is: Buf[InstId])
+        for i in is
+            self.covered[i.ix()] = true
+            self.absorb(i)
+
+    // MIR value `r`, or the part of it a class of `to` bits holds; the wider register is remembered, whose upper bits a
+    // later extension may find as they should be (D3040).
+    low_part(*self, r: ValueId, to: u32) -> Result[ValueId, string]
+        if class_desc_of(self.t, self.f.type_of(r)).bits <= to then return Ok(r)
+
+        val p = self.part(r, 0)?
+
+        self.wide.put(u32(p), u32(r))
+        Ok(p)
+
+    // The instructions of plan `p` over the registers `rs`, and the register it leaves its map in.
+    private run_plan(*self, p: MovePlan, rs: Buf[ValueId]) -> Result[ValueId, string]
+        var last = rs[0]
+
+        for s in p.steps
+            val mv = self.by.movers[s.mover]
+            val op = mover_op(mv, s.imms).ok_or(s"@${self.src.name}: form '${mv.name}' cannot hold its immediates")?
+            var args: Buf[ValueId] = buf()
+
+            for k in 0..<s.from.len()
+                val r = if s.from[k] == PREVIOUS then last else rs[usize(s.from[k])]
+
+                args.push(if class_desc_of(self.t, self.f.type_of(r)).bits > mv.regs[k] then self.part(r, 0)? else r)
+
+            var cs: Buf[L::Ty] = buf()
+
+            for w in mv.writes
+                cs.push(self.cls(w)?)
+
+            last = self.f.inst_at(self.emit(op, args.view(), cs.view())).result(mv.out)
+
+        Ok(last)
+
+    // -- extensions at an edge (D3034) and in a comparison (D3037) ------------------------------------------
+
+    // Whether some form extends `n` bits in a register of `w`, so that an edge can be asked to.
+    can_extend(*self, n: u32, w: u32, signed: bool) -> bool =
+        n > 1 && n < w && w <= 64 && self.planned(map_ext(map_low(map_source(0, w), n), w, signed), umax_of(w), w, one_width(w)).is_some()
+
+    // What an edge passes for IR value `v` to a parameter that arrives extended as `code` says: `v`'s register, where that
+    // is so, and else what an extension leaves.
+    passed(*self, v: ValueId, code: u32) -> Result[ValueId, string]
+        if code == 0 then return self.reg(v)
+
+        val (n, signed) = (code / 2, code % 2 == 1)
+        val w = self.class_bits(v)
+
+        if self.konst(v) is Some(x) then return self.materialize(map_value(map_ext(map_low(map_source(0, 64), n), 64, signed), one_number(x)), w)
+
+        val r = self.reg(v)?
+
+        if known_extended(self.known_of(r), n, signed)
+            self.rely(r)
+            return Ok(r)
+
+        val p = self.planned(map_ext(map_low(map_source(0, w), n), w, signed), umax_of(w), w, one_width(w)).unwrap()
+        var rs: Buf[ValueId] = buf()
+
+        rs.push(r)
+        self.run_plan(p, rs)
+
+    // Comparison `j` of two values extended alike asks only that they were: an equality of any extension, and an unsigned
+    // order of zeros' too, since extending by the sign keeps it. Where the registers under both extensions hold them
+    // extended alike already, the comparison reads those.
+    align(*self, j: InstId) -> Result[(), string]
+        val cc = self.src.inst_at(j).op match
+            OpCmp(cc) -> cc
+            _ -> return Ok(())
+        val equal = cc is CcEq || cc is CcNe
+        val order = cc is CcUlt || cc is CcUle || cc is CcUgt || cc is CcUge
+
+        if !equal && !order then return Ok(())
+
+        val xs = self.src.args(j)
+        val (a, na, sa) = self.extension(xs[0]).unwrap_or((xs[0], 0, false))
+        val (b, nb, sb) = self.extension(xs[1]).unwrap_or((xs[1], 0, false))
+        val n = if na > nb then na else nb
+
+        if n == 0 || (na != 0 && nb != 0 && (na != nb || sa != sb)) then return Ok(())
+
+        val signed = if na != 0 then sa else sb
+
+        if order && signed then return Ok(())
+
+        // A number is extended alike by the sign and by zeros where its top bit is 0.
+        for (x, m) in [(xs[0], na), (xs[1], nb)]
+            if m == 0 && self.konst(x).unwrap_or(~u64(0)) >= u64(1) << u64(n - 1) then return Ok(())
+
+        // Only values that wait for this comparison are read past, their registers there already.
+        for (x, y, m) in [(xs[0], a, na), (xs[1], b, nb)]
+            if m == 0 then continue
+
+            if self.vals[x.ix()] != NO_VAL || self.uses[x.ix()] != 1 || self.class_bits(x) != self.class_bits(y) then return Ok(())
+
+            if !known_extended(self.expected(y), n, !signed) then return Ok(())
+
+        for (x, y, m) in [(xs[0], a, na), (xs[1], b, nb)]
+            if m != 0
+                val r = self.reg(y)?
+
+                if !known_extended(self.known_of(r), n, !signed) then return Ok(())
+
+        for (x, y, m) in [(xs[0], a, na), (xs[1], b, nb)]
+            if m != 0
+                for i in self.between(x, y)
+                    self.absorb(i)
+
+                self.rely(self.reg(y)?)
+                self.bind(x, self.reg(y)?)
+
+        Ok(())
+    end align
+
+    // The value `v` is an extension of, by operations that wait for it, from how many bits and by what: over the last
+    // cut of it whose map is one.
+    private extension(*self, v: ValueId) -> Option[(ValueId, u32, bool)]
+        val i = self.def_of(v)?
+
+        if !self.covered[i.ix()] || self.konst(v).is_some() then return None
+
+        val w = self.vbits(v)
+        var got: Option[(ValueId, u32, bool)] = None
+
+        for c in self.cuts(v, false)
+            if c.map.pieces.is_empty() then continue
+
+            val s = c.map.pieces[0].src
+
+            if ValueId(s) == v then continue
+
+            for signed in [false, true]
+                val n = extended_from(c.map, signed)
+
+                if n > 1 && n < w && self.class_bits(ValueId(s)) == self.class_bits(v) then got = Some((ValueId(s), n, signed))
+
+        got
+
+    // The operations from `v` back to `s`, over the cut of `v` at `s`.
+    private between(*self, v: ValueId, s: ValueId) -> Buf[InstId]
+        for c in self.cuts(v, false)
+            if !c.map.pieces.is_empty() && c.map.pieces[0].src == u32(s) && s != v then return c.covered
+
+        buf()
+end DSel[L]
+
+private one_width(w: u32) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    out.push(w)
+    out
+
+private one_number(x: u64) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    out.push(x)
+    out
+
+// What the mark `a` of a parameter or a result of `bits` bits says of the register of `w` bits it crosses in (D98, D125);
+// nothing where it has none, whatever the sender did.
+known_marked(a: PAttr, bits: u32, w: u32) -> Known = a match
+    PaSext -> known_ext(bits, w, true)
+    PaZext -> known_ext(bits, w, false)
+    PaSextFrom(n) -> known_ext(n, w, true)
+    PaZextFrom(n) -> known_ext(n, w, false)
+    _ -> known_any(w)
+
+// Whether giving `v` extended as `code` says is likely to cost nothing: it is a number, an extension so, a parameter marked
+// so, or an operation some rule of `lows` leaves extended. A guess, by which a block parameter's contract is chosen.
+arrives_free[F](m: &Module, f: &Function, lows: Buf[Derived[F]], known: Buf[Option[u64]], v: ValueId, code: u32) -> bool
+    val number = (x: ValueId) -> f.value_at(x).def match
+        DConst(c) -> m.const_at(c) match
+            CInt(_, ws) -> Some(ws[0])
+            _ -> None
+        _ -> known[x.ix()]
+
+    if number(v).is_some() then return true
+
+    f.value_at(v).def match
+        DParam(b, k) -> b == f.entry() && marked_code(m.sig_at(f.sig).attr(usize(k))) == code
+        DResult(i, _) ->
+            val op = f.inst_at(i).op
+
+            if op is OpTrunc(_, _) then return arrives_free(m, f, lows, known, f.args(i)[0], code)
+
+            if ir_extends(m, f, number, i) is Some((_, c)) then return c == code
+
+            for r in lows
+                if r.low == code / 2 && r.pat is MpOp(o, _, _) && mach_like(o, match_op(op)) then return code % 2 == 1
+
+            false
+        _ -> false
+end arrives_free
+
+// The mark `a`, of a register's part, as `ext_code` has it; 0 for none.
+private marked_code(a: PAttr) -> u32 = a match
+    PaSextFrom(n) -> ext_code(n, true)
+    PaZextFrom(n) -> ext_code(n, false)
+    _ -> 0
+
+// `m` with each unmarked parameter and result of `n` bits marked `sext`, `n` the width the target's convention always
+// extends by the sign (`crosses_signed`, D2926): what every sender does is then said, so a receiver may rely on it (D3035).
+// Nothing where `n` is 0.
+mark_crossings(m: &Module, n: u32)
+    if n == 0 then return
+
+    val marked = (id: SigId) ->
+        val s = m.sig_at(id)
+        val marks = (ts: Buf[TypeId], attr: &Fn(usize) -> PAttr) ->
+            var out: Buf[PAttr] = buf()
+
+            for j in 0..<ts.len()
+                out.push(if attr(j) is PaNone && m.type_at(ts[j]) == TInt(n) then PaSext else attr(j))
+
+            out
+
+        m.sig_at_call(s.params.view(), marks(s.params, j -> s.attr(j)).view(), s.results.view(), marks(s.results, j -> s.rattr(j)).view(), s.variadic, s.cc, s.extras)
+
+    for f in m.funcs
+        f.sig = marked(f.sig)
+
+        for k in 0..<f.insts.len()
+            if f.insts[k].op is OpCallIndirect(s) then f.insts[k].op = OpCallIndirect(marked(s))
+
+// The bits `m` extends its one source from, by its sign or by zeros, with nothing moved; 0 where it does not.
+extended_from(m: BitMap, signed: bool) -> u32
+    val p = m.pieces[0]
+
+    if m.flip != 0 || p.copy || p.by != 0 || (p.mask & (p.mask +% 1)) != 0 || p.mask == umax_of(m.w) then return 0
+
+    val n = p.mask.count_ones()
+
+    if !signed then return if m.pieces.len() == 1 then n else 0
+
+    if m.pieces.len() != 2 then return 0
+
+    val q = m.pieces[1]
+
+    if q.src == p.src && q.copy && q.by == n - 1 && q.mask == umax_of(m.w) & ~p.mask then n else 0
+
+// The check of the rules `lows`, each right on its low bits only, against the IR: each as the claim it is (`low_claim`).
+check_low[F, C: Eq](t: TargetDesc[F, C], lows: Buf[Derived[F]]) -> RuleReport
+    var claims: Buf[Derived[F]] = buf()
+    var cases: Buf[RuleCase[F]] = buf()
+
+    for r in lows
+        val c = low_claim(r)
+
+        claims.push(c)
+        cases.extend(rule_cases(t, c).view())
+
+    check_cases(t, claims, cases)

@@ -12,7 +12,7 @@ import org.emitcode.ir.{Level, Func, Module, InstId, BlockId}
 
 // Function `f`, selected for `t`, as the check's machine code, or why it cannot be: it calls, or names a
 // symbol, which a template's code has no address for.
-mir_rule_code[L: Level](t: TargetDesc[L::Op, L::Ty], f: &Func[L]) -> Result[RuleCode[L::Op], string]
+mir_rule_code[L: Level](t: TargetDesc[L::Op, L::Ty], f: &Func[L], loose: Buf[u64] = buf()) -> Result[RuleCode[L::Op], string]
     val order = f.region_at(f.body()).blocks
     var index: Buf[u32] = buf_filled(f.blocks.len(), u32(0))
 
@@ -101,7 +101,7 @@ mir_rule_code[L: Level](t: TargetDesc[L::Op, L::Ty], f: &Func[L]) -> Result[Rule
     for s in f.slots
         slots.push(s.size)
 
-    Ok(RuleCode(blocks, widths, inputs, slots))
+    Ok(RuleCode(blocks, widths, inputs, slots, buf(), buf(), loose))
 end mir_rule_code
 
 // Successor `k` of instance `i` as the check's: its block's place in the code and its arguments.
@@ -115,8 +115,10 @@ private succ_of[L: Level](f: &Func[L], i: InstId, k: u32, index: Buf[u32]) -> Ru
     RuleSucc(index[s.block.ix()], args)
 
 // The check of each function of `funcs`, selected for `t`, against the template `ir[k]` whose `@main` it
-// was selected from: the check's report, a function that cannot be run counted refused with why.
-check_selected[L: Level](t: TargetDesc[L::Op, L::Ty], funcs: Buf[&Func[L]], ir: Buf[&Module]) -> RuleReport
+// was selected from: the check's report, a function that cannot be run counted refused with why. With `loose`, the
+// bits of each function's values that the selector says may hold anything (`DescSelected.loose`) are filled at each
+// run, so an operation left out on a fact nobody made true gives a wrong answer (D3044).
+check_selected[L: Level](t: TargetDesc[L::Op, L::Ty], funcs: Buf[&Func[L]], ir: Buf[&Module], loose: Buf[Buf[u64]] = buf()) -> RuleReport
     var cases: Buf[RuleCase[L::Op]] = buf()
     var keys: Buf[string] = buf()
     var bad: Buf[string] = buf()
@@ -124,7 +126,7 @@ check_selected[L: Level](t: TargetDesc[L::Op, L::Ty], funcs: Buf[&Func[L]], ir: 
     for k in 0..<funcs.len()
         val f = funcs[k]
 
-        mir_rule_code(t, f) match
+        mir_rule_code(t, f, if loose.is_empty() then buf() else loose[k]) match
             Ok(code) ->
                 var one: Buf[string] = buf()
 

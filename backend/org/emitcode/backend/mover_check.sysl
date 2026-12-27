@@ -1,0 +1,117 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.opt.{umax_of}
+
+// The check of the movers (`docs/bitmaps.md § A form's map`, D3031), as derived rules are checked: the map claimed for a form at
+// given immediates against the form's semantics, run on numbers.
+
+// The registers a semantics reads and those it writes, and nothing else.
+private struct MapHost
+    args: Buf[u64]
+    puts: Buf[u64]
+
+impl SemHost for MapHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+    sem_put(*self, k: u32, v: u64) = self.puts[usize(k)] = v
+    sem_state(*self, i: u32) -> u64 = 0
+    sem_set_state(*self, i: u32, v: u64) = ()
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string] = Err("a mover loads")
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string = "a mover stores"
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+    sem_fault(*self, kind: string) -> string = "a mover faults"
+    sem_pc(*self) -> Option[u64] = None
+    sem_next(*self) -> Option[u64] = None
+end SemHost
+
+// The numbers immediate `c` is tried at: every one, where there are at most 64, else its samples.
+private walked(c: ImmCheck) -> Buf[i128]
+    c.range match
+        Some(r) ->
+            if (r.hi - r.lo) / r.scale < 64
+                var out: Buf[i128] = buf()
+                var v = r.lo
+
+                while v <= r.hi
+                    out.push(i128(v))
+                    v += r.scale
+
+                return out
+        None -> ()
+
+    imm_samples(c)
+
+// The inputs a map of a `w`-bit register is run on: nothing, everything, each bit alone, and three mixtures. A map is one bit
+// of the input, or none, for each bit of the answer, so the first three kinds tell any two apart.
+private inputs(w: u32) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    out.push(0)
+    out.push(umax_of(w))
+
+    for i in 0..<w
+        out.push(u64(1) << u64(i))
+
+    for x in [0x123456789abcdef0u64, 0xa5a5c3c30f0f1234, 0x8000000180018081]
+        out.push(x & umax_of(w))
+
+    out
+
+// Every error of `t`'s movers `mvs`, a line each, and how many maps were run: each mover at every combination of its
+// immediates' numbers, its map against its semantics.
+check_movers[F, C: Eq](t: TargetDesc[F, C], mvs: Buf[Mover[F]]) -> (Buf[string], u64)
+    var errors: Buf[string] = buf()
+    var run: u64 = 0
+
+    for mv in mvs
+        var each: Buf[Buf[i128]] = buf()
+        var points: usize = 1
+
+        for i in mv.imms
+            each.push(walked(i.check))
+            points *= each[each.len() - 1].len()
+
+        for n in 0..<points
+            var xs: Buf[i128] = buf()
+            var rest = n
+
+            for ws in each
+                xs.push(ws[rest % ws.len()])
+                rest /= ws.len()
+
+            val m = mover_map(mv, xs) match
+                Some(m) -> m
+                None -> continue
+            val op = mover_op(mv, xs) match
+                Some(op) -> op
+                None -> continue
+            val s = bind_sem(mv.sem, t.forms[usize(mv.form)].desc, op, t.states)
+            var vals: Buf[u128] = buf()
+
+            vals.resize(2 * s.steps.len(), 0)
+            run += 1
+
+            // Each register alone, the others holding one mixture.
+            for k in 0..<mv.regs.len()
+                for x in inputs(mv.regs[k])
+                    var args: Buf[u64] = buf()
+
+                    for j in 0..<mv.regs.len()
+                        args.push(if j == k then x else 0x5a3cf00d12345678 & umax_of(mv.regs[j]))
+
+                    var puts: Buf[u64] = buf()
+
+                    puts.resize(mv.writes.len(), 0)
+
+                    var h = MapHost(args, puts)
+                    val end = eval_sem(s, &h, vals)
+                    val want = h.puts[usize(mv.out)] & umax_of(mv.w)
+
+                    if !(end is SeNext) || map_value(m, args) != want
+                        errors.push(s"${mv.name} ${xs.view()}: ${map_text(m)} of ${args.view()} is ${map_value(m, args)}, and the form writes ${want}")
+                        break
+
+    (errors, run)
+end check_movers

@@ -107,6 +107,9 @@ struct Derived[F]
     authored: bool = false
     // The summed bytes of its forms, each at its shortest (D2366).
     size: u64 = 0
+    // Where not 0, how many of the low bits of what the pattern answers the rule gives; what it leaves above them is
+    // its own (D3036). Such a rule is never derived or written: the shared selector reads it out of another.
+    low: u32 = 0
 
     // The rule the back session matches (`opt/select.sysl`); one it cannot match is in its table, so a
     // pick's index is the rule's, but under no operation (D1323).

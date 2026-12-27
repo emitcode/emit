@@ -2,8 +2,8 @@ module org.emitcode.ppc
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, mem_forms, const_forms, select_desc, address_costs_of}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
@@ -106,7 +106,7 @@ ppc_authored_rules() -> Buf[Derived[POp]] = authored_rules(ppc_cached(), ppc_tab
     Err(why) -> panic(s"PowerPC's authored rules: ${why}")
 
 // What the shared selector selects PowerPC by.
-ppc_select_by() -> SelectBy[POp] = SelectBy(ppc_rules(), mem_forms(ppc_cached()), const_forms(ppc_cached()), ppc_table())
+ppc_select_by() -> SelectBy[POp] = select_by(ppc_cached(), ppc_rules(), ppc_table())
 
 // Every function of `m` (legal and flat) selected, with how many operations each source selected.
 ppc_select(m: &Module) -> Result[DescSelected[PpcL], string] = select_desc[PpcL](ppc_cached(), ppc_select_by(), m)

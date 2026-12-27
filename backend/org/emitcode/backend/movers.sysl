@@ -1,0 +1,780 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.{Op, Cc, CcEq, CcNe, CcSlt, CcSge, CcSgt, CcSle, ArAdd, ArSub, ArMul, BwAnd, BwOr, BwXor, ShShl, ShShrU, ShShrS, CtBswap, CtRotl, CtRotr}
+import org.emitcode.opt.{umax_of}
+
+// The forms that only move bits (`docs/bitmaps.md § A form's map`, D3031): each form whose semantics, at given
+// immediates, writes a register whose every bit is a bit of a register it reads or a constant. What it moves where is
+// found by running its semantics over maps, and the immediates that make a wanted map are read back from a few
+// numbers that say what the map is like. No form is named here, and no description says which its movers are.
+
+// How an immediate is read from a map: `feature` of it is `base`, plus or minus (`neg`) the immediate, plus other
+// immediates of the form each with a sign, modulo 64; or, where `value`, the immediate itself shifted left by `base`.
+struct Reading
+    feature: usize
+    value: bool
+    neg: bool
+    base: u32
+    // Another immediate the feature hangs on, by its place, and whether it is taken away.
+    others: Buf[(u32, bool)]
+
+// An immediate of a mover: its operand, what it takes, the number it always has where the form moves bits at that one
+// alone, and the ways to read it.
+struct MoverImm
+    name: string
+    check: ImmCheck
+    only: Option[i128]
+    readings: Buf[Reading]
+
+// A form as a mover: its place among the target's forms, the form, its semantics and cost, the operand names and
+// widths of the registers it reads, in the order it reads them (source `k` of its maps is the `k`th), the widths of
+// those it writes and which of them holds the map, its immediates, and the order they are read back in.
+struct Mover[F]
+    form: u32
+    op: F
+    name: string
+    sem: Sem
+    cost: u64
+    names: Buf[string]
+    regs: Buf[u32]
+    writes: Buf[u32]
+    out: u32
+    target: string
+    w: u32
+    imms: Buf[MoverImm]
+    order: Buf[u32]
+    // Whether the register source `k` is in is written over by the result.
+    over: Buf[bool]
+
+// One instruction of a plan: mover `mover` with its immediates; the sources of its map are `from`, each a source of
+// the wanted map, or the step before where it is `PREVIOUS`.
+struct MoveStep
+    mover: usize
+    imms: Buf[i128]
+    from: Buf[u32]
+
+val PREVIOUS: u32 = 0xffffffff
+
+// The instructions that make a wanted map, in order, their cost, and the map they really make, at the width the last
+// writes.
+struct MovePlan
+    steps: Buf[MoveStep]
+    cost: u64
+    map: BitMap
+
+// -- a form's map ------------------------------------------------------------------------------------------
+
+at_width(m: BitMap, w: u32) -> BitMap = if m.w == w then m else if m.w > w then map_low(m, w) else map_ext(m, w, false)
+
+// The number `m` is, if it is a constant.
+map_number(m: BitMap) -> Option[u64] = if m.pieces.is_empty() then Some(m.flip) else None
+
+// `cmp.cc a, b` as one bit, where it is a bit of a source or a constant: a map with at most one bit that can be set, tested against
+// 0, and the sign's tests.
+map_cmp(cc: Cc, a: BitMap, b: BitMap) -> Option[BitMap]
+    val n = map_number(b)?
+    val top = map_low(map_lshr(a, a.w - 1), 1)
+
+    if n == 0 && (cc is CcEq || cc is CcNe)
+        val live = umax_of(a.w) & ~a.zeros()
+
+        if live == 0 then return Some(map_const(if cc is CcEq then 1 else 0, 1))
+
+        if (live & (live - 1)) != 0 then return None
+
+        val bit = map_low(map_lshr(a, u32(live.trailing_zeros())), 1)
+
+        return Some(if cc is CcEq then map_not(bit) else bit)
+
+    if n == 0 && cc is CcSlt then return Some(top)
+
+    if n == 0 && cc is CcSge then return Some(map_not(top))
+
+    if n == umax_of(a.w) && cc is CcSgt then return Some(map_not(top))
+
+    if n == umax_of(a.w) && cc is CcSle then return Some(top)
+
+    None
+end map_cmp
+
+// What step `st` of a semantics comes to over the maps `vals` of the steps before it; `None` where it is no map.
+private step_map(st: SemStep, vals: Buf[Option[BitMap]]) -> Option[BitMap]
+    val w = st.w
+
+    if w == 0 || w > 64 then return None
+
+    val at = (k: u32) -> vals[usize(k)]
+    val num = (k: u32) -> vals[usize(k)].and_then(m -> map_number(m))
+
+    st.op match
+        SoConst(c) -> Some(map_const(u64.wrap(c), w))
+        SoArith(k, a, b) ->
+            if num(a) is Some(x) && num(b) is Some(y)
+                return Some(map_const(k match
+                    ArAdd -> x +% y
+                    ArSub -> x -% y
+                    ArMul -> x *% y, w))
+
+            k match
+                ArAdd -> map_add(at(a)?, at(b)?)
+                ArSub -> if num(b) == Some(0) then at(a) else None
+                ArMul -> None
+        SoBitwise(k, a, b) -> k match
+            BwAnd -> map_and(at(a)?, at(b)?)
+            BwOr -> map_or(at(a)?, at(b)?)
+            BwXor -> map_xor(at(a)?, at(b)?)
+        SoShift(k, a, b) ->
+            val n = u32(num(b)? % u64(w))
+            val m = at(a)?
+
+            Some(k match
+                ShShl -> map_shl(m, n)
+                ShShrU -> map_lshr(m, n)
+                ShShrS -> map_ashr(m, n))
+        SoCount(k, a, b) ->
+            val m = at(a)?
+
+            k match
+                CtRotl -> Some(map_rotl(m, u32(num(b)? % u64(w))))
+                CtRotr -> Some(map_rotl(m, u32((u64(w) - num(b)? % u64(w)) % u64(w))))
+                CtBswap -> Some(map_bswap(m))
+                _ -> None
+        SoCmp(c, a, b) ->
+            if num(a) is Some(x) && num(b) is Some(y) then return Some(map_const(if cc_holds(c, u128(x), u128(y), at(a)?.w) then 1 else 0, 1))
+
+            map_cmp(c, at(a)?, at(b)?)
+        SoSelect(c, a, b) -> num(c)? match
+            0 -> at(b)
+            _ -> at(a)
+        SoZext(a) -> Some(map_ext(at(a)?, w, false))
+        SoSext(a) -> Some(map_ext(at(a)?, w, true))
+        SoTrunc(a) -> Some(map_low(at(a)?, w))
+        SoExtract(a, lo) -> Some(map_low(map_lshr(at(a)?, lo), w))
+        SoConcat(hi, lo) ->
+            val l = at(lo)?
+
+            map_or(map_shl(map_ext(at(hi)?, w, false), l.w), map_ext(l, w, false))
+        _ -> None
+end step_map
+
+// The map of what mover-to-be `s` writes to `target`, source `k` being register operand `names[k]`, `regs[k]` bits
+// wide, and each immediate operand `inames[k]` the number `imms[k]`; `None` where it is no map.
+private sem_map(s: Sem, target: string, names: Buf[string], regs: Buf[u32], inames: Buf[string], imms: Buf[i128]) -> Option[BitMap]
+    var vals: Buf[Option[BitMap]] = buf()
+    var made: Option[BitMap] = None
+
+    for st in s.steps
+        val m = st.op match
+            SoRead(n) ->
+                var got: Option[BitMap] = None
+
+                for k in 0..<names.len()
+                    if names[k] == n && st.w <= 64 then got = Some(at_width(map_source(u32(k), regs[k]), st.w))
+
+                for k in 0..<inames.len()
+                    if inames[k] == n && st.w <= 64 then got = Some(map_const(u64.wrap(imms[k]), st.w))
+
+                got
+            SoSet(n, v) ->
+                if n == target then made = vals[usize(v)]
+
+                None
+            _ -> step_map(st, vals)
+
+        vals.push(m)
+
+    made
+end sem_map
+
+// What the bound semantics `s` writes to each of its `nresults` results, as a map where it is one, source `k` being
+// the `k`th register it reads, of `widths[k]` bits.
+maps_after(s: Sem, widths: []const u32, nresults: usize) -> Buf[Option[BitMap]]
+    val out: Buf[Option[BitMap]] = buf_filled(nresults, None)
+    val vals: Buf[Option[BitMap]] = buf()
+
+    for st in s.steps
+        vals.push(st.op match
+            SoArg(k) -> if st.w <= 64 && usize(k) < widths.len then Some(at_width(map_source(k, widths[usize(k)]), st.w)) else None
+            SoPut(k, v) ->
+                out[usize(k)] = vals[usize(v)]
+                None
+            _ -> step_map(st, vals))
+
+    out
+
+private imm_names(is: Buf[MoverImm]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in is
+        out.push(i.name)
+
+    out
+
+// The map mover `mv` makes with `imms`.
+mover_map[F](mv: Mover[F], imms: Buf[i128]) -> Option[BitMap] = sem_map(mv.sem, mv.target, mv.names, mv.regs, imm_names(mv.imms), imms)
+
+// `mv`'s form with `imms`, or `None` where a field cannot hold one.
+mover_op[F](mv: Mover[F], imms: Buf[i128]) -> Option[F]
+    var op = mv.op
+
+    for k in 0..<imms.len()
+        op = with_operand(op, mv.imms[k].name, OvInt(imms[k]))?
+
+    Some(op)
+
+// -- features ----------------------------------------------------------------------------------------------
+
+// What a map is like, as numbers: for each of two sources, how far the lowest and the highest of its moved bits
+// moved, where the moved bits start and end, where those the source does not give start and end, the bit it copies and where the copies
+// start; and where the bits turned over start and end. `ABSENT` where a map has no such thing.
+private val PER_SOURCE: usize = 8
+private val SCALARS: usize = 18
+private val ABSENT: u32 = 0xffffffff
+
+private low_bit(x: u64) -> u32 = if x == 0 then ABSENT else u32(x.trailing_zeros())
+private high_bit(x: u64) -> u32 = if x == 0 then ABSENT else 63 - u32(x.leading_zeros())
+
+private struct Features
+    at: Buf[u32]
+    // The bits each source moves, those it does not, and the bits turned over, as numbers.
+    values: Buf[u64]
+
+private features(m: BitMap) -> Features
+    val at: Buf[u32] = buf_filled(SCALARS, ABSENT)
+    val values: Buf[u64] = buf_filled(5, u64(0))
+    val all = umax_of(m.w)
+
+    for s in 0..<2usize
+        var mask: u64 = 0
+
+        for p in m.pieces
+            if usize(p.src) == s && !p.copy then mask |= p.mask
+
+        val o = s * PER_SOURCE
+
+        for p in m.pieces
+            if usize(p.src) != s then continue
+
+            if p.copy
+                at[o + 6] = p.by
+                at[o + 7] = low_bit(p.mask)
+            else
+                if low_bit(p.mask) == low_bit(mask) then at[o] = p.by
+
+                if high_bit(p.mask) == high_bit(mask) then at[o + 1] = p.by
+
+        at[o + 2] = low_bit(mask)
+        at[o + 3] = high_bit(mask)
+        at[o + 4] = low_bit(all & ~mask)
+        at[o + 5] = high_bit(all & ~mask)
+        values[2 * s] = mask
+        values[2 * s + 1] = all & ~mask
+
+    at[16] = low_bit(m.flip)
+    at[17] = high_bit(m.flip)
+    values[4] = m.flip
+    Features(at, values)
+end features
+
+// -- fitting -----------------------------------------------------------------------------------------------
+
+private in_check(c: ImmCheck, x: i128) -> bool = c.range match
+    Some(r) -> x >= i128(r.lo) && x <= i128(r.hi) && x % i128(r.scale) == 0
+    None -> c.pred match
+        Some(p) -> p.takes(x, c.bits)
+        None -> false
+
+// The numbers tried for an immediate where a form's map is looked for: inside its range, where no run of bits is empty, and then 0, at
+// which an addition moves bits.
+private trials(c: ImmCheck, k: usize) -> Buf[i128]
+    var out: Buf[i128] = buf()
+
+    c.range match
+        Some(r) ->
+            val span = i128(r.hi) - i128(r.lo)
+
+            for q in 0..<3usize
+                val x = i128(r.lo) + span * i128((q + k) % 3 + 1) / 4
+
+                out.push(x - (x - i128(r.lo)) % i128(r.scale))
+
+            if in_check(c, 0) then out.push(0)
+        None -> c.pred match
+            Some(p) ->
+                for v in p.samples
+                    if in_check(c, v) then out.push(v)
+            None -> ()
+
+    out
+
+private with_at(xs: Buf[i128], k: usize, v: i128) -> Buf[i128]
+    val out = xs.copy()
+
+    out[k] = v
+    out
+
+// How far feature `a` is above `b`, modulo 64: 1, −1 or 0; `None` for anything else.
+private slope(a: u32, b: u32) -> Option[i32]
+    if a == ABSENT || b == ABSENT then return None
+
+    (a -% b) & 63 match
+        0 -> Some(0)
+        1 -> Some(1)
+        63 -> Some(-1)
+        _ -> None
+
+// A mover read from piece `p`, its write `w`; `None` where no immediates tried make it move bits, or it moves none.
+private mover_of[F, C: Eq](t: TargetDesc[F, C], p: Piece[F], w: u32) -> Option[Mover[F]]
+    val target = p.opers[usize(p.writes[usize(w)])]
+    var names: Buf[string] = buf()
+    var regs: Buf[u32] = buf()
+    var over: Buf[bool] = buf()
+    var imms: Buf[MoverImm] = buf()
+
+    for o in p.opers
+        if !o.reg then imms.push(MoverImm(o.name, o.check.unwrap(), None, buf()))
+        elif o.dir != DDef
+            names.push(o.name)
+            regs.push(o.bits)
+            over.push(o.name == target.name)
+
+    if regs.is_empty() || regs.len() > 2 || imms.len() > 3 || target.bits > 64 then return None
+
+    val inames = imm_names(imms)
+    val at = (xs: Buf[i128]) -> sem_map(p.sem, target.name, names, regs, inames, xs)
+    // Every register it reads gives some bit.
+    val reads_all = (m: BitMap) ->
+        var all = true
+
+        for k in 0..<regs.len()
+            var any = false
+
+            for x in m.pieces
+                if usize(x.src) == k then any = true
+
+            if !any then all = false
+
+        all
+    var best: Option[(Buf[i128], Buf[MoverImm], Buf[u32])] = None
+    var fewest: usize = 4
+    var points: usize = 1
+    var each: Buf[Buf[i128]] = buf()
+
+    for k in 0..<imms.len()
+        val ts = trials(imms[k].check, k)
+
+        if ts.is_empty() then return None
+
+        each.push(ts)
+        points *= ts.len()
+
+    for n in 0..<points
+        var xs: Buf[i128] = buf()
+        var rest = n
+
+        for ts in each
+            xs.push(ts[rest % ts.len()])
+            rest /= ts.len()
+
+        val m = at(xs) match
+            Some(m) -> m
+            None -> continue
+
+        if !reads_all(m) then continue
+
+        fitted(imms, xs, m, at) match
+            Some((is, order)) ->
+                var alone: usize = 0
+
+                for i in is
+                    if i.only.is_some() then alone += 1
+
+                if alone < fewest
+                    best = Some((xs, is, order))
+                    fewest = alone
+            None -> ()
+
+        if fewest == 0 then break
+
+    val (xs, is, order) = best?
+
+    // A form that leaves its one source as it is moves nothing: that is a copy.
+    if fewest == imms.len() && regs.len() == 1 && regs[0] == target.bits && map_agrees(at(xs)?, map_source(0, regs[0]), umax_of(regs[0])) then return None
+
+    var writes: Buf[u32] = buf()
+
+    for k in p.writes
+        writes.push(p.opers[usize(k)].bits)
+
+    Some(Mover(p.form, p.op, p.name, p.sem, p.price.cost, names, regs, writes, w, target.name, target.bits, is, order, over))
+end mover_of
+
+// How each of `imms` is read from the maps `at` gives, found at the point `xs`, where it gives `m`, and one step along
+// each; and an order to read them in. `None` where one can be read from nothing and is not one number alone.
+private fitted(imms: Buf[MoverImm], xs: Buf[i128], m: BitMap, at: &Fn(Buf[i128]) -> Option[BitMap]) -> Option[(Buf[MoverImm], Buf[u32])]
+    val f0 = features(m)
+    val n = imms.len()
+    var slopes: Buf[Buf[Option[i32]]] = buf()
+    var out: Buf[MoverImm] = buf()
+
+    // How each feature moves with each immediate, the same over one step and the next.
+    for k in 0..<n
+        val c = imms[k].check
+        var sl: Buf[Option[i32]] = buf_filled(SCALARS, None)
+        var readings: Buf[Reading] = buf()
+        var only: Option[i128] = None
+        var moves = false
+
+        if c.range is Some(r)
+            val step = i128(if xs[k] + 2 * i128(r.scale) <= i128(r.hi) then r.scale else -r.scale)
+            val (one, two) = (with_at(xs, k, xs[k] + step), with_at(xs, k, xs[k] + 2 * step))
+
+            if in_check(c, one[k]) && in_check(c, two[k])
+                (at(one), at(two)) match
+                    (Some(a), Some(b)) ->
+                        val (f1, f2) = (features(a), features(b))
+
+                        moves = true
+
+                        for j in 0..<SCALARS
+                            val s = slope(f1.at[j], f0.at[j])
+
+                            if s.is_some() && slope(f2.at[j], f1.at[j]) == s && r.scale == 1 then sl[j] = s.map(x -> if step < 0 then -x else x)
+                    _ -> ()
+
+        // An immediate that is a mask, or the bits turned over, itself.
+        val seen: Buf[(i128, Option[BitMap])] = buf()
+
+        for v in trials(c, k)
+            if v != 0 then seen.push((v, at(with_at(xs, k, v))))
+
+        for j in 0..<f0.values.len()
+            for shift in [0u32, 8, 12, 16]
+                var fits = f0.values[j] != 0 && seen.len() > 1
+
+                for (v, g) in seen
+                    fits = fits && (g match
+                        Some(g) -> features(g).values[j] == (u64.wrap(v) << u64(shift)) & umax_of(g.w)
+                        None -> false)
+
+                if fits
+                    readings.push(Reading(j, true, false, shift, buf()))
+                    moves = true
+
+        if !moves then only = Some(xs[k])
+
+        slopes.push(sl)
+        out.push(MoverImm(imms[k].name, c, only, readings))
+
+    var order: Buf[u32] = buf()
+
+    for k in 0..<n
+        if out[k].only.is_some() then order.push(u32(k))
+
+    // An immediate is read from a feature that hangs on no other but those read before it.
+    loop
+        var more = false
+
+        for k in 0..<n
+            if order.contains(u32(k)) then continue
+
+            var i = out[k]
+
+            for j in 0..<SCALARS
+                val s = slopes[k][j] match
+                    Some(s) -> s
+                    None -> continue
+
+                if s == 0 then continue
+
+                var others: Buf[(u32, bool)] = buf()
+                var base = i64(f0.at[j]) - i64(s) * i64(xs[k])
+                var usable = true
+
+                for h in 0..<n
+                    if h == k then continue
+
+                    slopes[h][j] match
+                        Some(0) -> ()
+                        Some(x) ->
+                            if order.contains(u32(h))
+                                others.push((u32(h), x < 0))
+                                base -= i64(x) * i64(xs[h])
+                            else usable = false
+                        // An immediate held at one number, or one that is a value, moves no bound.
+                        None -> if out[h].only.is_none() && out[h].readings.is_empty() then usable = false
+
+                if usable then i.readings.push(Reading(j, false, s < 0, u32(base & 63), others))
+
+            if !i.readings.is_empty()
+                out[k] = i
+                order.push(u32(k))
+                more = true
+
+        if !more then break
+
+    if order.len() == n then Some((out, order)) else None
+end fitted
+
+// Every mover of `t`, in its forms' order.
+movers_of[F, C: Eq](t: TargetDesc[F, C]) -> Buf[Mover[F]]
+    var out: Buf[Mover[F]] = buf()
+
+    for i in 0..<t.forms.len()
+        val p = piece_of(t, u32(i)) match
+            Ok(p) -> p
+            Err(_) -> continue
+
+        if p.branch || !p.gets.is_empty() then continue
+
+        for w in 0..<p.writes.len()
+            mover_of(t, p, u32(w)) match
+                Some(m) -> out.push(m)
+                None -> ()
+
+    out
+
+// -- reading the immediates back ---------------------------------------------------------------------------
+
+// The most ways of filling a mover's immediates that are tried for one map.
+private val MOST_FILLINGS: usize = 12
+
+// The immediates of `mv` that features `f` ask for, each way they are read.
+private fillings_of[F](mv: Mover[F], f: Features) -> Buf[Buf[i128]]
+    var out: Buf[Buf[i128]] = buf()
+
+    out.push(buf_filled(mv.imms.len(), i128(0)))
+
+    for k in mv.order
+        val i = mv.imms[usize(k)]
+        var next: Buf[Buf[i128]] = buf()
+
+        for xs in out
+            var tried: Buf[i128] = buf()
+            val offer = (v: i128) ->
+                if in_check(i.check, v) && !tried.contains(v) && next.len() < MOST_FILLINGS
+                    tried.push(v)
+                    next.push(with_at(xs, usize(k), v))
+
+            if i.only is Some(v)
+                offer(v)
+                continue
+
+            for r in i.readings
+                if r.value
+                    val v = f.values[r.feature]
+
+                    // The bits below the shift are the constant's own 0s, or it is no such constant.
+                    if ((v >> u64(r.base)) << u64(r.base)) == v then offer(imm_value(ImmCheck(i.check.range, i.check.pred, mv.w), v >> u64(r.base)))
+                    continue
+
+                if f.at[r.feature] == ABSENT then continue
+
+                var x = i64(f.at[r.feature]) - i64(r.base)
+
+                for (h, taken) in r.others
+                    x += if taken then i64(xs[usize(h)]) else -i64(xs[usize(h)])
+
+                val v = (if r.neg then -x else x) & 63
+
+                offer(i128(v))
+                offer(i128(v) - 64)
+
+                // A distance round a narrower word.
+                i.check.range match
+                    Some(g) -> if g.lo == 0 && g.hi < 63 && (g.hi & (g.hi + 1)) == 0 then offer(i128(v & g.hi))
+                    None -> ()
+
+        out = next
+
+    out
+end fillings_of
+
+// `m` at `w` bits with its moved bits reaching as far as the bits outside `on` let them, which nobody reads: the run at the bottom
+// down to bit 0, or as far as the source has bits, and the one at the top up.
+private grown(m: BitMap, w: u32, on: u64, widths: Buf[u32]) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+    val wide = at_width(m, w)
+    var taken = on & umax_of(w)
+
+    for p in wide.pieces
+        val has = if p.copy then umax_of(w) else rot64(umax_of(widths[usize(p.src)]), p.by) & umax_of(w)
+        val free = has & ~taken
+        // Upward from the highest bit wanted, then downward from the lowest.
+        val want = p.mask & on
+
+        if want == 0 then continue
+
+        var more = want
+        var i = high_bit(want) + 1
+
+        while i < w && (free >> u64(i)) & 1 == 1
+            more |= u64(1) << u64(i)
+            i += 1
+
+        var j = low_bit(want)
+
+        while j > 0 && (free >> u64(j - 1)) & 1 == 1
+            j -= 1
+            more |= u64(1) << u64(j)
+
+        taken |= more
+        ps.push(MapPiece(p.src, p.copy, p.by, more))
+
+    BitMap(w, ps, wide.flip & on)
+end grown
+
+// The immediates with which `mv` makes `want` on the bits `on`, its source `k` being source `from[k]` of `want`.
+private filled[F](mv: Mover[F], want: BitMap, on: u64, from: Buf[u32], widths: Buf[u32]) -> Option[(Buf[i128], BitMap)]
+    if (on & ~umax_of(mv.w)) != 0 then return None
+
+    // The wanted map by the mover's own sources.
+    var back: Buf[u32] = buf_filled(widths.len(), u32(0))
+    var own: Buf[u32] = buf()
+
+    for k in 0..<from.len()
+        back[usize(from[k])] = u32(k)
+        own.push(widths[usize(from[k])])
+
+    val whole = map_renamed(at_width(want, mv.w), back)
+
+    for spelling in [whole, grown(whole, mv.w, on, own)]
+        for xs in fillings_of(mv, features(spelling))
+            mover_map(mv, xs) match
+                Some(m) -> if map_agrees(m, whole, on) then return Some((xs, map_renamed(m, from)))
+                None -> ()
+
+    None
+end filled
+
+private sources_of(m: BitMap) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for p in m.pieces
+        if !out.contains(p.src) then out.push(p.src)
+
+    out
+
+// What `last`, a map over one source of `w` bits, needs that source to be for the answer to be `want` on `on`, and on which bits.
+private needed(last: BitMap, want: BitMap, on: u64, w: u32) -> (BitMap, u64)
+    var m = map_const(0, w)
+    var asked: u64 = 0
+
+    for p in last.pieces
+        val at = p.mask & on
+
+        if at == 0 then continue
+
+        // A copied bit is what any of its copies should be: the lowest is asked, and the rest are proved after.
+        val from = if p.copy then at & (0 -% at) else at
+        val back = if p.copy then (64 +% p.by -% low_bit(from)) & 63 else (64 - p.by) & 63
+        val bits = rot64(from, back) & ~asked & umax_of(w)
+        val part = map_after(BitMap(w, one_move(back, bits), rot64(last.flip & p.mask, back) & bits), at_width(want, 64))
+
+        asked |= bits
+        m = map_or(m, part).unwrap()
+
+    (m, asked)
+end needed
+
+private one_move(by: u32, mask: u64) -> Buf[MapPiece]
+    var out: Buf[MapPiece] = buf()
+
+    out.push(MapPiece(0, false, by, mask))
+    out
+
+// The cheapest way to make `want` on the bits `on` with the movers `mvs`, for less than `below`, its result at least `w`
+// bits wide: one, or two in turn (D3038). Source `k` of `want` is `widths[k]` bits wide, and `takes` says whether a
+// register of so many bits can be had for source `k`.
+plan_moves[F](mvs: Buf[Mover[F]], want: BitMap, on: u64, w: u32, widths: Buf[u32], takes: &Fn(u32, u32) -> bool, below: u64) -> Option[MovePlan]
+    val srcs = sources_of(want)
+    var best: Option[MovePlan] = None
+    var cost = below
+
+    if srcs.is_empty() || srcs.len() > 2 then return None
+
+    for k in 0..<mvs.len()
+        val mv = mvs[k]
+
+        if mv.cost >= cost || mv.w < w || mv.regs.len() != srcs.len() then continue
+
+        for turn in 0..<srcs.len()
+            var from: Buf[u32] = buf()
+            var held = true
+
+            for j in 0..<srcs.len()
+                from.push(srcs[(j + turn) % srcs.len()])
+                held = held && takes(from[j], mv.regs[j])
+
+            if !held then continue
+
+            filled(mv, want, on, from, widths) match
+                Some((xs, m)) ->
+                    var steps: Buf[MoveStep] = buf()
+
+                    steps.push(MoveStep(k, xs, from))
+                    best = Some(MovePlan(steps, mv.cost, m))
+                    cost = mv.cost
+                    break
+                None -> ()
+
+    if best.is_some() || srcs.len() != 1 then return best
+
+    for k in 0..<mvs.len()
+        val last = mvs[k]
+
+        if last.cost + 1 >= cost || last.w < w || last.regs.len() != 1 then continue
+
+        if (on & ~umax_of(last.w)) != 0 then continue
+
+        val whole = at_width(want, last.w)
+
+        for xs in fillings_of(last, features(map_renamed(whole, buf_filled(widths.len(), u32(0)))))
+            val m = mover_map(last, xs) match
+                Some(m) -> m
+                None -> continue
+            val (first, asked) = needed(m, whole, on, last.regs[0])
+
+            for j in 0..<mvs.len()
+                val mv = mvs[j]
+
+                if mv.cost + last.cost >= cost || mv.regs.len() != 1 || mv.w != last.regs[0] || !takes(srcs[0], mv.regs[0]) then continue
+
+                filled(mv, first, asked, srcs, widths) match
+                    Some((ys, g)) ->
+                        val all = map_after(m, g)
+
+                        if !map_agrees(all, whole, on) then continue
+
+                        var steps: Buf[MoveStep] = buf()
+
+                        steps.push(MoveStep(j, ys, srcs))
+                        steps.push(MoveStep(k, xs, previous()))
+                        cost = mv.cost + last.cost
+                        best = Some(MovePlan(steps, cost, all))
+                    None -> ()
+
+    best
+end plan_moves
+
+private previous() -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    out.push(PREVIOUS)
+    out
+
+// `p` as text, for tests: each step's form with its immediates, and the map made.
+plan_text[F](mvs: Buf[Mover[F]], p: MovePlan) -> string
+    var out: Buf[string] = buf()
+
+    for s in p.steps
+        val mv = mvs[s.mover]
+        var is: Buf[string] = buf()
+
+        for k in 0..<s.imms.len()
+            is.push(s"${mv.imms[k].name}=${s.imms[k]}")
+
+        out.push(s"${mv.name}[${is.join(" ")}]")
+
+    s"${out.join(" ; ")} => ${map_text(p.map)}"

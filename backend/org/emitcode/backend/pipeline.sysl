@@ -341,6 +341,7 @@ pipeline_compile[T: Stages](m: &Module, c: Checks[T]) -> Result[MModule[T::L], s
 
     var held = ir_held[T](m, c)
 
+    mark_crossings(m, T.legal_table().crosses_signed)
     e = legalise(m, T.legal_table())
 
     if e != "" then return Err(e)

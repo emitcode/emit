@@ -59,7 +59,7 @@ hex_selected_larger_first(text: string, level: OptLevel = O0) -> string
 
     assert_eq(rules.len(), by.rules.len())
 
-    select_desc[HexL](hex_cached(), SelectBy(rules, by.mem, by.consts, by.table), legal) match
+    select_desc[HexL](hex_cached(), SelectBy(rules, by.mem, by.consts, by.table, by.movers, by.lows, by.kept), legal) match
         Ok(s) ->
             var out: Buf[string] = buf()
 

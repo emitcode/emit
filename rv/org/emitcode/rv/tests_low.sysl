@@ -1,0 +1,114 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.opt.{MPat, MpReg, MpOp, mpat_text}
+import org.emitcode.backend.{Derived, DStep, DRead, DsOp, DsRes, DoWrite, check_low, low_rules}
+
+// Rules right on their low bits only (D3036): what the shared selector reads out of RISC-V's word operations, held to
+// the IR on those bits, and which operations may not be read so.
+
+@test
+every_word_rule_is_its_operation_on_the_low_bits()
+    rv_use(["rv64", "m", "zba", "zbb", "zbs"]).unwrap()
+
+    val lows = rv_select_by().lows
+    var names: Buf[string] = buf()
+
+    for r in lows
+        names.push(s"${r.name}: ${mpat_text(r.pat)}")
+        assert(r.low > 0 && r.low < 64)
+
+    val said = names.join("\n")
+
+    // The word operations are among them.
+    for w in ["addw", "subw", "mulw", "addiw"]
+        assert(said.contains(w), said)
+
+    val r = check_low(rv_desc(), lows)
+
+    assert_eq((r.errors.join("\n"), r.refused), ("", 0))
+    assert(r.boundary >= u32(lows.len()))
+
+// The 64-bit operation `op` of `n` registers, as a rule that extends each of them from a word before the form that does it
+// and claims to be right on the low word.
+private on_words(op: Op, n: usize) -> Derived[RvOp]
+    val rules = rv_select_by().rules
+    val plain = (r: Derived[RvOp]) ->
+        r.pat match
+            MpOp(o, 64, args) ->
+                var regs = o == op && args.len() == n && r.steps.len() == 1
+
+                for a in args
+                    regs = regs && a is MpReg(_, 64)
+
+                regs
+            _ -> false
+    var word: Option[DStep[RvOp]] = None
+    var made: Option[Derived[RvOp]] = None
+
+    for r in rules
+        if made.is_none() && plain(r) then made = Some(r)
+
+        if word.is_none() && r.steps.len() == 1 && r.steps[0].op is RAddiw(_) then word = Some(r.steps[0])
+
+    var out = made.expect(s"no one form does ${mpat_text(MpOp(op, 64, buf()))}")
+    val last = out.steps[0]
+    var steps: Buf[DStep[RvOp]] = buf()
+
+    for k in 0..<n
+        steps.push(DStep(word.unwrap().form, RAddiw(0), one_read(word.unwrap().reads, u32(k)), word.unwrap().writes))
+
+    var reads: Buf[DRead] = buf()
+
+    for rd in last.reads
+        rd.src match
+            DsOp(k) -> reads.push(DRead(rd.name, rd.imm, DsRes(k, 0)))
+            _ -> reads.push(rd)
+
+    steps.push(DStep(last.form, last.op, reads, last.writes))
+    out.steps = steps
+    out.out = DoWrite(u32(n), 0)
+    out.name = s"${mpat_text(out.pat)} of words"
+    out.low = 32
+    out
+end on_words
+
+private one_read(rs: Buf[DRead], k: u32) -> Buf[DRead]
+    var out: Buf[DRead] = buf()
+
+    for r in rs
+        if !r.imm then out.push(DRead(r.name, false, DsOp(k)))
+
+    out
+
+private refused(op: Op, n: usize) -> bool
+    var one: Buf[Derived[RvOp]] = buf()
+
+    one.push(on_words(op, n))
+
+    val r = check_low(rv_desc(), one)
+
+    assert_eq(r.refused, 0)
+
+    if r.errors.is_empty() then return false
+
+    assert(r.errors[0].contains("is no refinement"), r.errors[0])
+    true
+
+@test
+what_reads_bits_above_the_word_is_refused_as_a_word_operation()
+    rv_use(["rv64", "m", "zba", "zbb", "zbs"]).unwrap()
+
+    // Each bit of these comes of bits no higher.
+    for op in [OpArith(ArAdd, OvWrap), OpArith(ArSub, OvWrap), OpArith(ArMul, OvWrap), OpBit(BwAnd), OpBit(BwOr), OpBit(BwXor), OpShift(ShShl, AmMod)]
+        assert(!refused(op, 2), mpat_text(MpOp(op, 64, buf())))
+
+    // And these let a bit above the word into the word.
+    for op in [OpShift(ShShrU, AmMod), OpShift(ShShrS, AmMod), OpDiv(DvDivS, DmPoison), OpDiv(DvDivU, DmPoison), OpDiv(DvRemS, DmPoison), OpDiv(DvRemU, DmPoison),
+            OpMinMax(MmMinS), OpMinMax(MmMinU), OpMinMax(MmMaxS), OpMinMax(MmMaxU), OpMulHigh(true), OpMulHigh(false), OpCount(CtRotl), OpCount(CtRotr)]
+        assert(refused(op, 2), mpat_text(MpOp(op, 64, buf())))
+
+    for op in [OpCount(CtClz), OpCount(CtCtz), OpCount(CtPopcnt)]
+        assert(refused(op, 1), mpat_text(MpOp(op, 64, buf())))

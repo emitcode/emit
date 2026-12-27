@@ -2,8 +2,8 @@ module org.emitcode.rv
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, value_names_of, derive_all, authored_rules, legal_rules, mem_forms, const_forms, select_desc, address_costs_of}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, select_by, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
+    op_word, value_names_of, derive_all, authored_rules, legal_rules, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
@@ -53,7 +53,7 @@ rv_select_by() -> SelectBy[RvOp]
     var m = machine()
 
     if m.by.is_none()
-        m.by = Some(SelectBy(rv_rules(m.desc, m.table), mem_forms(m.desc), const_forms(m.desc), m.table))
+        m.by = Some(select_by(m.desc, rv_rules(m.desc, m.table), m.table))
         RV_MACHINE = Some(m)
 
     m.by.unwrap()

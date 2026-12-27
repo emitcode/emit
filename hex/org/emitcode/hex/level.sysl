@@ -2,8 +2,8 @@ module org.emitcode.hex
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, mem_forms, const_forms, select_desc, address_costs_of}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
@@ -106,7 +106,7 @@ hex_authored_rules() -> Buf[Derived[HxOp]] = authored_rules(hex_cached(), hex_ta
     Err(why) -> panic(s"Hexagon's authored rules: ${why}")
 
 // What the shared selector selects Hexagon by.
-hex_select_by() -> SelectBy[HxOp] = SelectBy(hex_rules(), mem_forms(hex_cached()), const_forms(hex_cached()), hex_table())
+hex_select_by() -> SelectBy[HxOp] = select_by(hex_cached(), hex_rules(), hex_table())
 
 // Every function of `m` (legal and flat) selected, with how many operations each source selected.
 hex_select(m: &Module) -> Result[DescSelected[HexL], string] = select_desc[HexL](hex_cached(), hex_select_by(), m)

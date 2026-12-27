@@ -424,7 +424,7 @@ eval_sem[H: SemHost](s: Sem, h: *H, vals: Buf[u128]) -> SemEnd
                     ShShrU -> vals[a] >> u128(n)
                     ShShrS -> u128.wrap(signed_of(vals[a], w) >> i128(n)) & m
             SoCount(k, a, b) -> v = counted(k, vals[a], if b == NO_STEP then 0 else vals[b], w)
-            SoCmp(c, a, b) -> v = if compare(c, vals[a], vals[b], s.steps[a].w) then 1 else 0
+            SoCmp(c, a, b) -> v = if cc_holds(c, vals[a], vals[b], s.steps[a].w) then 1 else 0
             SoSelect(c, a, b) -> v = if vals[c] == 1 then vals[a] else vals[b]
             SoZext(a) -> v = vals[a]
             SoSext(a) -> v = u128.wrap(signed_of(vals[a], s.steps[a].w)) & m
@@ -518,7 +518,7 @@ private counted(k: Count, a: u128, b: u128, w: u32) -> u128
             if n == 0 then a else ((a >> u128(n)) | (a << u128(w - n))) & m
 
 // Integer comparison `c` of `w`-bit `a` and `b`.
-private compare(c: Cc, a: u128, b: u128, w: u32) -> bool
+cc_holds(c: Cc, a: u128, b: u128, w: u32) -> bool
     val sa = signed_of(a, w)
     val sb = signed_of(b, w)
 

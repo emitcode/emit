@@ -2,7 +2,7 @@ module org.emitcode.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.fmt
-import org.emitcode.ir.{Module, Function, TInt, TFloat, TPtr, float_bits}
+import org.emitcode.ir.{PaSext, PaZext, Module, Function, TInt, TFloat, TPtr, float_bits}
 import org.emitcode.interp.{run_func, default_options, IVal, int_val, poison_val, float_val, poison_float, of_u64, Outcome, EReturned,
     ETrapped, EUndefined}
 
@@ -71,6 +71,9 @@ struct RuleCode[F]
     slots: Buf[u64] = buf()
     splits: Buf[RuleSplit] = buf()
     joins: Buf[RuleJoin] = buf()
+    // By value, the bits of its register that may hold anything: each run fills them as it fills an `unspec`, wherever
+    // the value is written (D3044). None where the list is empty.
+    loose: Buf[u64] = buf()
 
 // One template: its name (the side condition it stands for), the keys of the rules that ran on it, its IR
 // (a module whose `@main` is the template), and the code the rules made, or why they refused it.
@@ -470,7 +473,10 @@ private[backend] run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: B
             val end = eval_sem(sem, h, h.scratch)
 
             end match
-                SeNext -> ()
+                SeNext ->
+                    if !code.loose.is_empty()
+                        for r in n.results
+                            h.vals[usize(r)] = (h.vals[usize(r)] & ~code.loose[usize(r)]) | (unspec & code.loose[usize(r)] & mask64(code.widths[usize(r)]))
                 SeGo(k) ->
                     if usize(k) >= n.succs.len() then return ReFault(s"block ${b} branches to its successor ${k}, which it does not have")
 
@@ -739,7 +745,12 @@ private[backend] check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCa
                 val regw = c.code.widths[usize(c.code.inputs[k])]
                 // Above an integer's width its register holds anything, unless the target keeps the
                 // width extended; a float fills its register.
-                val high = if g.ir.fp || rs.clean.contains(n) || n >= regw then 0 else pat & ~mask64(n) & mask64(regw)
+                // A parameter its signature marks arrives extended.
+                val above = c.ir.sig_at(f.sig).attr(k) match
+                    PaSext -> if (g.reg >> u64(n - 1)) & 1 == 1 then ~u64(0) else 0
+                    PaZext -> 0
+                    _ -> if rs.clean.contains(n) then 0 else pat
+                val high = if g.ir.fp || n >= regw then 0 else above & ~mask64(n) & mask64(regw)
 
                 ins.push(g.reg | high)
 

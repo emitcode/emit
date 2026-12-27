@@ -80,6 +80,11 @@ count", and "is it a word operation".
 | a target whose convention extends one width always (`crosses_signed`, D2926) | the signature is marked before legalisation, so the row above covers it (D3035) |
 | a block parameter | the contract its edges keep |
 
+**A fact must outlive the allocator (D3043).** After selection a value may be spilled, reloaded, copied or made again, and each of those moves it at the width of its **class**. A word class
+spilled by a word store comes back with whatever the word load puts above. So a fact is claimed only of the bits that the class's own copy, spill and reload all keep, as their semantics say
+through the description's roles (`kept_bits`). A fact about more than that belongs to a value of a wider class, and the selector holds one: the wide register is remembered beside its low part (D3040). Making a value again
+runs the same instruction, so it keeps what that instruction left.
+
 **A block parameter has a contract, not an inference (D3034).** Its upper bits are unspecified, so the engine may *choose* them. If a reader wants the parameter
 extended, and no reader looks at the bits above, the parameter is declared to arrive extended, and every edge passes its argument so. An edge whose argument is extended
 already pays nothing. This needs no fixed point over loops, and cannot be wrong on one edge only, since each edge makes it true. It is done where the edges that would pay are fewer
@@ -96,6 +101,11 @@ It is used three ways:
 - a rule's operand is read through what changes no bit the rule reads;
 - **a rule that is right only on the low `n` bits will do** where no more are demanded (D3036). `addw` is `sext(add32)`, so it is an `add` for a reader of 32 bits, and leaves its
   result extended at no price. Where the two cost the same, the one that leaves what some reader wants is taken.
+
+That a rule is right on its low `n` bits is a claim about the rule. It is proved as every derived rule is, by running it against the IR, with only those bits compared: the pattern checked is the
+truncation of the operation to `n` bits. The form of the claim does most of the work: a narrow rule is `ext(op)`, so on the low bits it is `op` itself. What it must never be read as is the wide operation *of
+unextended operands*: a right shift, a division, a remainder, a comparison, a minimum or maximum, a high product and a count of zeros or ones all let bits above `n` into the answer below it. The check refuses each of
+them.
 
 And one identity: a comparison of two values extended alike demands only *that* they were (D3037). `ult(zext a, zext b)` is `ult(sext a, sext b)`, since extending by the sign
 keeps an unsigned order. So the comparison takes whichever extension both registers have. `eq` takes any.

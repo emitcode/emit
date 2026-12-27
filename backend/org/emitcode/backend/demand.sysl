@@ -1,0 +1,303 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.opt.{umax_of}
+
+// What the readers of a value read of it (`docs/bitmaps.md § What a reader demands`, D3033): of each integer value,
+// the bits whose change could change a bit somebody reads; and how its readers would have it extended.
+
+// What is asked of the values of a function, each list by IR value: the bits read; the extension its readers make of
+// it (`ext_code`), 0 where none does; and of a block parameter, the extension it is declared to arrive in, 0 where it
+// arrives with nothing said of the bits above (D3034).
+struct Demands
+    bits: Buf[u64]
+    wish: Buf[u32]
+    arrives: Buf[u32]
+
+// An extension from `n` bits, by the sign or by zeros, as one number; never 0.
+ext_code(n: u32, signed: bool) -> u32 = 2 * n + (if signed then 1 else 0)
+
+// The bits from the lowest up to the highest of `d`: what a sum's operands give those of `d`.
+bits_below(d: u64) -> u64 = if d == 0 then 0 else umax_of(64 - u32(d.leading_zeros()))
+
+// The bits of `w` from the lowest of `d` up.
+private bits_above(d: u64, w: u32) -> u64 = umax_of(w) & (0 -% (d & (0 -% d)))
+
+// How often the pass goes round a loop before what is still growing is taken to be read whole.
+private val MOST_ROUNDS: u32 = 4
+
+// What operation `i` of `f` extends, and as what `ext_code`, where it is an extension however legal IR spells one: an
+// `ext`, a mask of low bits, or a shift left and back. `number` says which values are numbers.
+ir_extends(m: &Module, f: &Function, number: &Fn(ValueId) -> Option[u64], i: InstId) -> Option[(ValueId, u32)]
+    val n = f.inst_at(i)
+    val xs = f.args(i)
+    val width = (v: ValueId) -> m.type_at(f.type_of(v)) match
+        TInt(n) -> n
+        _ -> 0
+
+    n.op match
+        OpExt(signed, _) -> if width(xs[0]) > 1 then Some((xs[0], ext_code(width(xs[0]), signed))) else None
+        OpBit(BwAnd) ->
+            val k = if number(xs[1]).is_some() then 1usize else 0
+            val c = number(xs[k])?
+            val w = width(xs[0])
+
+            if w <= 64 && c > 1 && c != umax_of(w) && (c & (c +% 1)) == 0 then Some((xs[1 - k], ext_code(c.count_ones(), false))) else None
+        OpShift(k, _) ->
+            if k is ShShl then return None
+
+            val c = number(xs[1])?
+
+            f.value_at(xs[0]).def match
+                DResult(j, _) ->
+                    if !(f.inst_at(j).op is OpShift(ShShl, _)) || number(f.args(j)[1]) != Some(c) || c == 0 || c + 1 >= u64(width(xs[0])) then return None
+
+                    Some((f.args(j)[0], ext_code(width(xs[0]) - u32(c), k is ShShrS)))
+                _ -> None
+        _ -> None
+end ir_extends
+
+private struct Asker
+    m: &Module
+    f: &Function
+    known: Buf[Option[u64]]
+    bits: Buf[u64]
+    wish: Buf[u32]
+    changed: bool
+
+impl Asker
+    width(self, v: ValueId) -> u32 = self.m.type_at(self.f.type_of(v)) match
+        TInt(n) -> n
+        TPtr(_) -> self.m.ptr_bits
+        _ -> 0
+
+    // Every bit of `v`; every bit there is where it is no integer of 64 bits or fewer.
+    whole(self, v: ValueId) -> u64
+        val w = self.width(v)
+
+        if w == 0 || w > 64 then ~u64(0) else umax_of(w)
+
+    ask(*self, v: ValueId, d: u64)
+        val now = self.bits[v.ix()] | (d & self.whole(v))
+
+        if now != self.bits[v.ix()]
+            self.bits[v.ix()] = now
+            self.changed = true
+
+    // A sign's extension is the wish kept where readers differ: the one that a word operation leaves.
+    want(*self, v: ValueId, code: u32)
+        if code != 0 && (self.wish[v.ix()] == 0 || (code & 1 == 1 && self.wish[v.ix()] & 1 == 0))
+            self.wish[v.ix()] = code
+            self.changed = true
+
+    number(self, v: ValueId) -> Option[u64] = self.f.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(_, ws) -> Some(ws[0])
+            CNull(_) -> Some(0)
+            _ -> None
+        _ -> self.known[v.ix()]
+
+    // Asks of the operands `xs` of operation `i` what its result needs of them.
+    operation(*self, i: InstId)
+        val n = self.f.inst_at(i)
+        val xs = self.f.args(i)
+
+        for k in 0..<n.succ_len
+            val s = self.f.succ(i, k)
+            val as_ = self.f.succ_args(s)
+
+            for j in 0..<as_.len
+                val p = self.f.block_at(s.block).param(u32(j))
+
+                self.ask(as_[j], self.bits[p.ix()])
+                self.want(as_[j], self.wish[p.ix()])
+
+        val every = () ->
+            for v in xs
+                self.ask(v, ~u64(0))
+
+        if n.nresults != 1
+            every()
+            return
+
+        val r = n.result(0)
+        val w = self.width(r)
+
+        if w == 0 || w > 64
+            every()
+            return
+
+        val d = self.bits[r.ix()]
+        val wish = self.wish[r.ix()]
+        // The operands from `from` on, which hold what the result does.
+        val same = (from: usize, bits: u64) ->
+            for k in from..<xs.len
+                self.ask(xs[k], bits)
+                self.want(xs[k], wish)
+
+        // Somebody reads above the bits an extension leaves alone: it is one its operand could have been had with.
+        if ir_extends(self.m, self.f, v -> self.number(v), i) is Some((x, code))
+            if (d & ~umax_of(code / 2)) != 0 then self.want(x, code)
+
+        n.op match
+            OpArith(_, _) | OpNeg(_) | OpPtrAdd(_) ->
+                for v in xs
+                    self.ask(v, bits_below(d))
+            OpBit(BwAnd) ->
+                for k in 0..<2usize
+                    val c = self.number(xs[1 - k])
+
+                    self.ask(xs[k], d & c.unwrap_or(~u64(0)))
+
+                    if c.is_none() then self.want(xs[k], wish)
+            OpBit(BwOr) ->
+                for k in 0..<2usize
+                    self.ask(xs[k], d & ~self.number(xs[1 - k]).unwrap_or(0))
+                    self.want(xs[k], wish)
+            OpBit(BwXor) | OpNot | OpFreeze -> same(0, d)
+            OpSelect ->
+                self.ask(xs[0], 1)
+                same(1, d)
+            OpShift(k, _) -> self.shift(k, xs, d, w)
+            OpCount(CtBswap) -> self.ask(xs[0], map_value(map_bswap(map_source(0, w)), single(d)))
+            OpCount(k) ->
+                if (k is CtRotl || k is CtRotr) && w.count_ones() == 1
+                    self.number(xs[1]) match
+                        Some(c) ->
+                            val by = u32(c % u64(w))
+                            val back = if k is CtRotl then (w - by) % w else by
+
+                            self.ask(xs[0], map_value(map_rotl(map_source(0, w), back), single(d)))
+                        None -> self.ask(xs[0], if d == 0 then 0 else ~u64(0))
+
+                    self.ask(xs[1], u64(w - 1))
+                else every()
+            OpExt(signed, _) ->
+                val from = self.width(xs[0])
+                val above = if from < 64 then d & ~umax_of(from) else 0
+
+                // An `i1`'s register is read whole.
+                self.ask(xs[0], d | (if signed && above != 0 then u64(1) << u64(from - 1) else 0))
+
+                if above == 0 then self.want(xs[0], wish)
+            OpTrunc(_, _) ->
+                self.ask(xs[0], d)
+                self.want(xs[0], wish)
+            _ -> every()
+    end operation
+
+    // `xs[0]` shifted by `xs[1]`, bits `d` of the `w` of the result read. An amount that is `w` or more is poison or
+    // is taken modulo `w`, so its low bits are all that is read.
+    private shift(*self, k: ShiftKind, xs: []const ValueId, d: u64, w: u32)
+        val x = self.number(xs[1]).map(c -> c % u64(w))
+        val top = u64(1) << u64(w - 1)
+
+        self.ask(xs[0], x match
+            Some(c) -> k match
+                ShShl -> d >> c
+                ShShrU -> d << c
+                ShShrS -> (d << c) | (if d & ~(umax_of(w) >> c) != 0 then top else 0)
+            None -> k match
+                ShShl -> bits_below(d)
+                _ -> bits_above(d, w))
+        self.ask(xs[1], if w.count_ones() == 1 then u64(w - 1) else ~u64(0))
+
+    // Every operation but those of `dead`, the last first.
+    round(*self, order: Buf[BlockId], dead: Buf[bool])
+        self.changed = false
+
+        for bk in 0..<order.len()
+            val is = self.f.block_at(order[order.len() - 1 - bk]).insts
+
+            for ik in 0..<is.len()
+                val i = is[is.len() - 1 - ik]
+
+                if !dead[i.ix()] then self.operation(i)
+end Asker
+
+private single(x: u64) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    out.push(x)
+    out
+
+// What the operations of `f` ask of its values, those of `dead` asking nothing, its blocks in the order `order`, the
+// values of `known` numbers. `cheap` says of a value whether giving it extended as a code says costs nothing.
+demands_of(m: &Module, f: &Function, order: Buf[BlockId], dead: Buf[bool], known: Buf[Option[u64]], cheap: &Fn(ValueId, u32) -> bool) -> Demands
+    var a = Asker(m, f, known, buf_filled(f.values.len(), u64(0)), buf_filled(f.values.len(), u32(0)), true)
+    var rounds: u32 = 0
+
+    // Each round only adds, and a round that adds nothing is the answer.
+    while a.changed && rounds < MOST_ROUNDS
+        a.round(order, dead)
+        rounds += 1
+
+    if a.changed
+        // Still growing round a loop: its parameters are read whole, and with them settled the rest follows, a
+        // value being asked of by what comes after it.
+        for b in order
+            for k in 0..<f.block_at(b).nparams
+                a.ask(f.block_at(b).param(k), ~u64(0))
+
+        while a.changed
+            a.round(order, dead)
+
+    Demands(a.bits, a.wish, arrivals(a, order, dead, cheap))
+end demands_of
+
+// The extension each block parameter is declared to arrive in (D3034): the one its readers wish, where nobody reads the
+// bits above it, and where fewer edges would pay to make it so than readers gain by it.
+private arrivals(a: Asker, order: Buf[BlockId], dead: Buf[bool], cheap: &Fn(ValueId, u32) -> bool) -> Buf[u32]
+    val f = a.f
+    val out: Buf[u32] = buf_filled(f.values.len(), u32(0))
+    // How many extensions of a parameter would go.
+    val gains: Buf[u32] = buf_filled(f.values.len(), u32(0))
+    val pays: Buf[u32] = buf_filled(f.values.len(), u32(0))
+
+    // The value a truncation, or a chain of them, narrowed.
+    val root = (v: ValueId) ->
+        var x = v
+
+        loop
+            f.value_at(x).def match
+                DResult(i, _) -> if f.inst_at(i).op is OpTrunc(_, _) then x = f.args(i)[0] else break
+                _ -> break
+
+        x
+
+    for b in order
+        for i in f.block_at(b).insts
+            if dead[i.ix()] then continue
+
+            if ir_extends(a.m, f, v -> a.number(v), i) is Some((x, code))
+                val p = root(x)
+
+                if a.wish[p.ix()] == code then gains[p.ix()] += 1
+
+    for b in order
+        for i in f.block_at(b).insts
+            if dead[i.ix()] then continue
+
+            for k in 0..<f.inst_at(i).succ_len
+                val s = f.succ(i, k)
+                val xs = f.succ_args(s)
+
+                for j in 0..<xs.len
+                    val p = f.block_at(s.block).param(u32(j))
+                    val code = a.wish[p.ix()]
+
+                    if code != 0 && xs[j] != p && !cheap(xs[j], code) then pays[p.ix()] += 1
+
+    for b in order
+        if b == f.entry() then continue
+
+        for k in 0..<f.block_at(b).nparams
+            val p = f.block_at(b).param(k)
+            val code = a.wish[p.ix()]
+            val n = code / 2
+
+            if code != 0 && a.width(p) <= 64 && a.width(p) >= n && (a.bits[p.ix()] & ~umax_of(n)) == 0 && pays[p.ix()] < gains[p.ix()] then out[p.ix()] = code
+
+    out
+end arrivals

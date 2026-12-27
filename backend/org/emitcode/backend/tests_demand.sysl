@@ -1,0 +1,170 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.legal.{rpo}
+import org.emitcode.interp.{run_func, default_options, int_val, of_u64, IVal, EReturned}
+import org.emitcode.opt.{umax_of}
+
+// What readers demand (D3033) and what a block parameter is declared to arrive as (D3034).
+
+private asked(text: string, cheap: &Fn(ValueId, u32) -> bool = (v, code) -> false) -> (&Module, &Function, Demands)
+    val m = parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) -> panic(s"${d.message}\n${text}")
+    val f = m.funcs[0]
+
+    (m, f, demands_of(m, f, rpo(f, f.body()), buf_filled(f.insts.len(), false), buf_filled(f.values.len(), None), cheap))
+
+private main_of(params: string, result: string, lines: string) -> string
+    var b = s"emit 1\nfunc @main(${params}) -> ${result} {\n"
+
+    for l in lines.split("\n")
+        b = b + "    " + l + "\n"
+
+    b + "}\n"
+
+private named(f: &Function, name: string) -> ValueId
+    for k in 0..<f.values.len()
+        if f.values[k].name == name then return ValueId(u32(k))
+
+    panic(s"no value ${name}")
+
+private next(seed: *u64) -> u64
+    *seed = *seed *% 6364136223846793005 +% 1442695040888963407
+    *seed >> 33
+
+// Every operation of two `i8`s, and each asked for some of its bits: what is asked of its operands is enough. A bit not
+// asked for may change without a bit that is read changing.
+@test
+a_bit_nobody_asks_for_changes_nothing()
+    var seed: u64 = 5
+    var texts: Buf[string] = buf()
+
+    for op in ["add.wrap", "sub.wrap", "mul.wrap", "and", "or", "xor", "shl.mod", "shr.u.mod", "shr.s.mod", "rotl", "rotr", "min.s", "min.u", "max.s", "max.u", "mul.high.u", "mul.high.s"]
+        texts.push(s"%r = ${op} %a, %b")
+
+        for c in [0, 1, 3, 7, 15, 85, 127, 200]
+            texts.push(s"%r = ${op} %a, i8 ${c}")
+            texts.push(s"%r = ${op} i8 ${c}, %b")
+
+    for op in ["not", "neg.wrap", "clz", "ctz", "popcnt", "freeze"]
+        texts.push(s"%r = ${op} %a")
+
+    for cc in ["eq", "ult", "sge"]
+        texts.push(s"%c = cmp.${cc} %a, %b\n%r = select %c, %b, i8 9")
+        texts.push(s"%c = cmp.${cc} %a, i8 8\n%r = ext.s i8, %c")
+
+    for e in ["ext.u", "ext.s"]
+        texts.push(s"%x = trunc.wrap i4, %a\n%r = ${e} i8, %x")
+        texts.push(s"%x = ${e} i16, %a\n%y = shr.u.mod %x, i16 5\n%r = trunc.wrap i8, %y")
+        texts.push(s"%x = ${e} i16, %a\n%y = bswap %x\n%r = trunc.wrap i8, %y")
+
+    texts.push("%x = shl.mod %a, i8 3\n%y = shr.s.mod %x, i8 3\n%r = add.wrap %y, %b")
+    texts.push("%c = trunc.wrap i1, %a\n%r = select %c, %a, %b")
+
+    var idle: u32 = 0
+
+    for body in texts
+        for d in [1u32, 0x80, 0x0f, 0xf0, 0x18, 0xff]
+            val (m, f, ask) = asked(main_of("%a: i8, %b: i8", "i8", s"${body}\n%m = and %r, i8 ${d}\nret %m"))
+
+            for _ in 0..<40
+                val (a, b, na, nb) = (next(&seed) & 0xff, next(&seed) & 0xff, next(&seed), next(&seed))
+                val (da, db) = (ask.bits[f.param(0).ix()], ask.bits[f.param(1).ix()])
+
+                if da != 0xff || db != 0xff then idle += 1
+
+                val run = (x: u64, y: u64) ->
+                    var args: Buf[IVal] = buf()
+
+                    args.push(int_val(8, of_u64(8, x & 0xff)))
+                    args.push(int_val(8, of_u64(8, y & 0xff)))
+                    run_func(m, "main", args, default_options()).end match
+                        EReturned(vs) -> vs[0].w[0]
+                        _ -> panic(body)
+
+                assert_eq((body, d, run(a, b)), (body, d, run((a & da) | (na & ~da), (b & db) | (nb & ~db))))
+
+    // The pass says something: most of these leave bits nobody asks for.
+    assert(idle > 10000)
+
+// What is asked of `%x` of 64 bits by the lines after it.
+private of_x(lines: string) -> string
+    val (_, f, d) = asked(main_of("%x: i64, %y: i64, %p: ptr", "i64", lines))
+    val x = named(f, "x").ix()
+
+    s"${d.bits[x]} ${d.wish[x]}"
+
+@test
+what_each_reader_asks()
+    val all = "18446744073709551615"
+
+    assert_eq(of_x("%b = trunc.wrap i8, %x\nstore %b, %p, align 1\nret %y"), "255 0")
+    assert_eq(of_x("%a = and %x, i64 255\n%b = trunc.wrap i8, %a\nstore %b, %p, align 1\nret %y"), "255 0")
+    // A sum's low bits come from its operands' low bits, a shift right's from above.
+    assert_eq(of_x("%a = add.wrap %x, %y\n%b = trunc.wrap i8, %a\nstore %b, %p, align 1\nret %y"), "255 0")
+    assert_eq(of_x("%a = shr.u.mod %x, i64 8\n%b = trunc.wrap i8, %a\nstore %b, %p, align 1\nret %y"), "65280 0")
+    assert_eq(of_x("%a = shr.u.mod %y, %x\nret %a"), "63 0")
+    assert_eq(of_x("%a = shr.u.poison %y, %x\nret %a"), "63 0")
+    // Read whole by a comparison, a division, an address, a return.
+    assert_eq(of_x("%c = cmp.ult %x, i64 9\n%r = ext.u i64, %c\nret %r"), s"${all} 0")
+    assert_eq(of_x("%r = div.u.poison %x, i64 9\n%b = and %r, i64 1\nret %b"), s"${all} 0")
+    assert_eq(of_x("ret %x"), s"${all} 0")
+    // Nobody reads it.
+    assert_eq(of_x("%a = and %x, i64 1\nret %y"), "1 0")
+
+@test
+an_extension_is_wished_however_it_is_spelled()
+    val s32 = ext_code(32, true)
+    val z8 = ext_code(8, false)
+
+    assert_eq((s32, z8), (65u32, 16u32))
+    assert_eq(of_x("%a = shl.mod %x, i64 32\n%r = shr.s.mod %a, i64 32\nret %r"), "4294967295 65")
+    assert_eq(of_x("%a = shl.mod %x, i64 56\n%r = shr.u.mod %a, i64 56\nret %r"), "255 16")
+    assert_eq(of_x("%r = and %x, i64 255\nret %r"), "255 16")
+    assert_eq(of_x("%r = and i64 255, %x\nret %r"), "255 16")
+    assert_eq(of_x("%t = trunc.wrap i32, %x\n%r = ext.s i64, %t\nret %r"), "4294967295 65")
+    // Not one: other amounts, a mask that is no run from bit 0, and one whose upper bits nobody reads.
+    assert_eq(of_x("%a = shl.mod %x, i64 32\n%r = shr.s.mod %a, i64 31\nret %r"), "4294967295 0")
+    assert_eq(of_x("%r = and %x, i64 254\nret %r"), "254 0")
+    assert_eq(of_x("%a = and %x, i64 65535\n%b = trunc.wrap i8, %a\nstore %b, %p, align 1\nret %y"), "255 0")
+    // Handed on through what keeps an extension, and the sign's kept where readers differ.
+    assert_eq(of_x("%o = xor %x, %y\n%t = trunc.wrap i32, %o\n%r = ext.s i64, %t\nret %r"), "4294967295 65")
+    assert_eq(of_x("%o = add.wrap %x, %y\n%t = trunc.wrap i32, %o\n%r = ext.s i64, %t\nret %r"), "4294967295 0")
+    assert_eq(of_x("%t = trunc.wrap i32, %x\n%r = ext.s i64, %t\n%u = ext.u i64, %t\n%v = add.wrap %r, %u\nret %v"), "4294967295 65")
+    assert_eq(of_x("%t = trunc.wrap i32, %x\n%u = ext.u i64, %t\n%r = ext.s i64, %t\n%v = add.wrap %r, %u\nret %v"), "4294967295 65")
+
+private val LOOP: string = "br ^head(%x)\n^head(%i: i64):\n%j = add.wrap %i, i64 1\n%a = shl.mod %i, i64 32\n%s = shr.s.mod %a, i64 32\n%q = ptr.add %p, %s\n" +
+    "%b = trunc.wrap i8, %y\nstore %b, %q, align 1\n%c = cmp.slt %s, %y\nbr.if %c, ^head(%j), ^out\n^out:\nret %y"
+
+@test
+a_parameter_of_a_loop_arrives_extended_where_its_edges_give_it_for_less()
+    val text = main_of("%x: i64, %y: i64, %p: ptr", "i64", LOOP)
+    val arrives = (cheap: &Fn(ValueId, u32) -> bool) ->
+        val (_, f, d) = asked(text, cheap)
+        val i = named(f, "i")
+
+        assert_eq(d.bits[i.ix()], 0xffffffff)
+        assert_eq(d.bits[named(f, "j").ix()], 0xffffffff)
+        d.arrives[i.ix()]
+
+    // One reader gains. Both edges paying is a loss, one paying is as much as it gains, and none paying is a gain.
+    assert_eq((arrives((v, c) -> false), arrives((v, c) -> v.ix() == 0), arrives((v, c) -> c == 65)), (0u32, 0u32, 65u32))
+
+@test
+a_parameter_somebody_reads_whole_arrives_as_it_is()
+    val (_, f, d) = asked(main_of("%x: i64, %y: i64, %p: ptr", "i64", "br ^on(%x)\n^on(%i: i64):\n%a = shl.mod %i, i64 32\n%s = shr.s.mod %a, i64 32\n%r = add.wrap %s, %i\nret %r"), (v, c) -> true)
+
+    assert_eq((d.wish[named(f, "i").ix()], d.arrives[named(f, "i").ix()]), (65u32, 0u32))
+    // The entry's parameters arrive as the signature says.
+    assert_eq(d.arrives[named(f, "x").ix()], 0)
+
+@test
+demand_round_a_loop_that_keeps_growing_is_everything()
+    // Each time round, the bits asked for move down one place, so no few rounds settle it.
+    val (_, f, d) = asked(main_of("%x: i64, %y: i64", "i64",
+        "br ^head(%x)\n^head(%i: i64):\n%j = shr.u.mod %i, i64 1\n%b = and %i, i64 1\n%c = cmp.ne %b, i64 0\nbr.if %c, ^head(%j), ^out\n^out:\nret %b"))
+
+    assert_eq((d.bits[named(f, "i").ix()], d.bits[named(f, "x").ix()], d.bits[named(f, "j").ix()]), (~u64(0), ~u64(0), ~u64(0)))

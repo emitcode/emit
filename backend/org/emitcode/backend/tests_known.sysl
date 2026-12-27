@@ -1,0 +1,223 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.{ArAdd, ArSub, ArMul, BwAnd, BwOr, BwXor, ShShl, ShShrU, ShShrS, CtClz, CtCtz, CtPopcnt, CcSlt, DvDivU}
+import org.emitcode.opt.{umax_of}
+
+// What is known of a register (D3032): that every fact holds of every value the instruction can leave, and that the
+// facts the selector lives by are found.
+
+private struct KnownHost
+    args: Buf[u64]
+    puts: Buf[u64]
+
+impl SemHost for KnownHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+    sem_put(*self, k: u32, v: u64) = self.puts[usize(k)] = v
+    sem_state(*self, i: u32) -> u64 = 0
+    sem_set_state(*self, i: u32, v: u64) = ()
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string] = Ok(u128(0xf00dfacecafebeefu64 >> u64(64 - 8 * bytes)))
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string = ""
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+    sem_fault(*self, kind: string) -> string = kind
+    sem_pc(*self) -> Option[u64] = None
+    sem_next(*self) -> Option[u64] = None
+end SemHost
+
+private next(seed: *u64) -> u64
+    *seed = *seed *% 6364136223846793005 +% 1442695040888963407
+    *seed >> 33
+
+// Whether `x` is as `k` says.
+private holds(k: Known, x: u64) -> bool
+    val r = k.range
+    val s = i64.wrap(x << u64(64 - k.w)) >> i64(64 - k.w)
+
+    (x & k.bits.zero) == 0 && (~x & k.bits.one) == 0 && (!r.known || (x >= r.ulo && x <= r.uhi && s >= r.slo && s <= r.shi))
+
+// A program over two registers of `w` bits, of `n` steps chosen by `seed`, each step of `w` bits over ones before it, with
+// an extension from 8 bits now and then.
+private program(seed: *u64, w: u32, n: usize) -> Sem
+    var steps: Buf[SemStep] = buf()
+    val push = (op: SemOp, w: u32) -> steps.push(SemStep(op, w))
+
+    push(SoArg(0), w)
+    push(SoArg(1), w)
+    push(SoConst(u128(next(seed) % u64(w))), w)
+    push(SoConst(u128((next(seed) *% 0x9e3779b97f4a7c15) & umax_of(w))), w)
+
+    // Every step of the pool below is `w` bits wide.
+    var pool: Buf[u32] = buf()
+
+    for k in 0..<4u32
+        pool.push(k)
+
+    for _ in 0..<n
+        val a = pool[usize(next(seed) % u64(pool.len()))]
+        val b = pool[usize(next(seed) % u64(pool.len()))]
+        val at = u32(steps.len())
+
+        next(seed) % 17 match
+            0 -> push(SoArith(ArAdd, a, b), w)
+            1 -> push(SoArith(ArSub, a, b), w)
+            2 -> push(SoArith(ArMul, a, b), w)
+            3 -> push(SoBitwise(BwAnd, a, b), w)
+            4 -> push(SoBitwise(BwOr, a, b), w)
+            5 -> push(SoBitwise(BwXor, a, b), w)
+            6 -> push(SoShift(ShShl, a, b), w)
+            7 -> push(SoShift(ShShrU, a, b), w)
+            8 -> push(SoShift(ShShrS, a, b), w)
+            9 -> push(SoCount(CtClz, a, NO_STEP), w)
+            10 -> push(SoCount(CtCtz, a, NO_STEP), w)
+            11 -> push(SoCount(CtPopcnt, a, NO_STEP), w)
+            12 | 13 ->
+                push(SoTrunc(a), 8)
+                push(if next(seed) % 2 == 0 then SoSext(at) else SoZext(at), w)
+            14 ->
+                push(SoCmp(CcSlt, a, b), 1)
+                push(SoSelect(at, a, b), w)
+            15 ->
+                push(SoExtract(a, 3), w / 2)
+                push(SoZext(at), w)
+            _ ->
+                push(SoTrunc(a), w / 2)
+                push(SoTrunc(b), w / 2)
+                push(SoConcat(at, at + 1), w)
+
+        pool.push(u32(steps.len()) - 1)
+
+    push(SoPut(0, pool[pool.len() - 1]), 0)
+    Sem(steps)
+end program
+
+@test
+every_fact_holds_of_every_value()
+    var seed: u64 = 99
+
+    for w in [16u32, 32, 64]
+        for _ in 0..<700
+            val s = program(&seed, w, 5)
+            // What is known of each input, and inputs of which it is true.
+            var args: Buf[Known] = buf()
+            var given: Buf[Buf[u64]] = buf()
+
+            for _ in 0..<2
+                val n = u32(next(&seed) % u64(w)) + 1
+                val signed = next(&seed) % 2 == 0
+                var xs: Buf[u64] = buf()
+
+                args.push(if n == w then known_any(w) else known_ext(n, w, signed))
+
+                for x in [0u64, 1, umax_of(n), u64(1) << u64(n - 1), umax_of(n) >> 1, next(&seed) *% 0x9e3779b97f4a7c15]
+                    val low = x & umax_of(n)
+
+                    xs.push(if signed && (low >> u64(n - 1)) == 1 then (low | ~umax_of(n)) & umax_of(w) else low)
+
+                given.push(xs)
+
+            val k = known_after(s, args, 1)[0]
+
+            for x in given[0]
+                for y in given[1]
+                    var in_: Buf[u64] = buf()
+
+                    in_.push(x)
+                    in_.push(y)
+
+                    var h = KnownHost(in_, buf_filled(1, u64(0)))
+                    var vals: Buf[u128] = buf_filled(2 * s.steps.len(), u128(0))
+
+                    eval_sem(s, &h, vals)
+
+                    if !holds(k, h.puts[0] & umax_of(w)) then panic(s"${sem_text(s)} of ${in_.view()} leaves ${h.puts[0]}, not as known")
+
+private steps_of(xs: []const SemStep) -> Sem
+    var out: Buf[SemStep] = buf()
+
+    out.extend(xs)
+    Sem(out)
+
+// What one operation over registers known as `args` leaves.
+private after(args: []const Known, xs: []const SemStep) -> Known
+    var ks: Buf[Known] = buf()
+
+    ks.extend(args)
+    known_after(steps_of(xs), ks, 1)[0]
+
+@test
+a_word_operation_leaves_its_sign_and_a_mask_leaves_zeros()
+    val any = known_any(64)
+    val addw = after([any, any], [SemStep(SoArg(0), 32), SemStep(SoArg(1), 32), SemStep(SoArith(ArAdd, 0, 1), 32), SemStep(SoSext(2), 64), SemStep(SoPut(0, 3), 0)])
+
+    assert(known_extended(addw, 32, true) && !known_extended(addw, 31, true) && !known_extended(addw, 32, false))
+
+    val byte = after([any], [SemStep(SoArg(0), 64), SemStep(SoConst(255), 64), SemStep(SoBitwise(BwAnd, 0, 1), 64), SemStep(SoPut(0, 2), 0)])
+
+    assert(known_extended(byte, 8, false) && !known_extended(byte, 7, false) && known_extended(byte, 9, true) && !known_extended(byte, 8, true))
+
+    // A bitwise operation of two words extended by the sign is one, and a sum of them is not.
+    val x = known_ext(32, 64, true)
+    val both = (op: SemOp) -> after([x, x], [SemStep(SoArg(0), 64), SemStep(SoArg(1), 64), SemStep(op, 64), SemStep(SoPut(0, 2), 0)])
+
+    for op in [SoBitwise(BwAnd, 0, 1), SoBitwise(BwOr, 0, 1), SoBitwise(BwXor, 0, 1)]
+        assert(known_extended(both(op), 32, true))
+
+    assert(!known_extended(both(SoArith(ArAdd, 0, 1)), 32, true) && known_extended(both(SoArith(ArAdd, 0, 1)), 33, true))
+
+    // Of one that is and one that may not be, nothing.
+    assert(!known_extended(after([x, any], [SemStep(SoArg(0), 64), SemStep(SoArg(1), 64), SemStep(SoBitwise(BwXor, 0, 1), 64), SemStep(SoPut(0, 2), 0)]), 32, true))
+
+    // A load says what its extension does, and a division nothing.
+    val load = after([any], [SemStep(SoArg(0), 64), SemStep(SoLoad(0, false), 16), SemStep(SoZext(1), 64), SemStep(SoPut(0, 2), 0)])
+
+    assert(known_extended(load, 16, false) && !known_extended(load, 15, false))
+    assert(!known_extended(both(SoDiv(DvDivU, 0, 1)), 63, false))
+
+@test
+what_a_register_holds_of_a_narrower_or_a_wider_value()
+    val k = known_ext(8, 64, true)
+
+    assert(known_extended(known_low(k, 32), 8, true) && known_low(k, 32).w == 32)
+    // Read wider than it is, nothing is said of what is above.
+    assert(!known_extended(known_low(known_low(k, 32), 64), 8, true))
+    assert(known_low(k, 64).w == 64 && known_extended(known_low(k, 64), 8, true))
+    assert_eq((known_run(known_any(64)), known_run(k), known_run(known_const(0, 64)), known_run(known_const(0xffffffffffffffff, 64)), known_run(known_const(5, 64))), (63u32, 7u32, 0u32, 0u32, 3u32))
+    // Wider than 64 bits nothing is known.
+    assert(known_run(known_ext(8, 128, true)) == 127 && !known_extended(known_const(1, 128), 8, false))
+    // An extension from the whole width is none.
+    assert(known_run(known_ext(64, 64, true)) == 63 && known_extended(known_any(64), 64, true))
+
+@test
+a_map_that_changes_nothing_of_a_known_register()
+    val x = map_source(0, 64)
+    val all = umax_of(64)
+    val sext = map_ext(map_low(x, 32), 64, true)
+    val zext = map_ext(map_low(x, 32), 64, false)
+    val (s, z, any) = (known_ext(32, 64, true), known_ext(32, 64, false), known_any(64))
+
+    assert(map_changes_nothing(sext, s, all) && map_changes_nothing(zext, z, all) && map_changes_nothing(x, any, all))
+    assert(!map_changes_nothing(sext, any, all) && !map_changes_nothing(zext, any, all) && !map_changes_nothing(sext, z, all) && !map_changes_nothing(zext, s, all))
+    // Nobody reads above bit 31, or one bit above is read.
+    assert(map_changes_nothing(sext, any, umax_of(32)) && map_changes_nothing(zext, any, umax_of(32)) && !map_changes_nothing(zext, any, umax_of(33)))
+    // Extended from fewer bits it is extended from more, and not the other way.
+    assert(map_changes_nothing(sext, known_ext(8, 64, true), all) && !map_changes_nothing(sext, known_ext(33, 64, true), all))
+    assert(map_changes_nothing(sext, known_ext(31, 64, false), all) && !map_changes_nothing(sext, known_ext(32, 64, false), all))
+    // Bits set that are known set, and turned over that are known otherwise.
+    val seven = known_const(7, 64)
+
+    assert(map_changes_nothing(map_or(x, map_const(5, 64)).unwrap(), seven, all) && !map_changes_nothing(map_or(x, map_const(8, 64)).unwrap(), seven, all))
+    assert(!map_changes_nothing(map_not(x), seven, 1) && !map_changes_nothing(map_const(6, 64), seven, all) && map_changes_nothing(map_const(7, 64), seven, all))
+    // A shift among copies of the sign.
+    assert(map_changes_nothing(map_ashr(x, 1), s, all & ~umax_of(31)) && !map_changes_nothing(map_ashr(x, 1), s, all & ~umax_of(30)))
+
+@test
+what_a_map_leaves_known()
+    val x = map_source(0, 64)
+
+    assert(known_extended(known_map(map_ext(map_low(x, 32), 64, true)), 32, true) && !known_extended(known_map(map_ext(map_low(x, 32), 64, true)), 31, true))
+    assert(known_extended(known_map(map_lshr(x, 40)), 24, false) && !known_extended(known_map(map_lshr(x, 40)), 23, false))
+    assert(known_run(known_map(x)) == 63)
+    assert_eq(known_map(map_or(map_and(x, map_const(0xf0, 64)).unwrap(), map_const(3, 64)).unwrap()).bits.one, 3)
