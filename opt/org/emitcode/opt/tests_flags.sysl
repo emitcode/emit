@@ -371,6 +371,11 @@ flags_the_same_operation_twice_is_one()
 
     assert_eq(arms.split("add.flag.s").len, 3)
 
+    // One repeated in an arm, and a third past it that the first does not dominate: the second is still the first, which
+    // the audit holds it to. Found by the fuzzer (seed 2860488), when the third took the first's place in the map.
+    assert_eq(of("%a: i32, %b: i32, %c: i1", "(i32, i1)", "if %c {\n%v, %o = add.flag.s %a, %b\n%x, %q = add.flag.s %b, %a\n%y = mul.wrap %v, %x\n%r = xor %o, %q\n%t = select %r, %a, %y\nret %t, %q\n}\n%w, %p = add.flag.s %a, %b\nret %w, %p\n"),
+        "if %c {; %v, %o = add.flag.s %a, %b; %y = mul.wrap %v, %v; ret %y, %o; }; %w, %p = add.flag.s %a, %b; ret %w, %p")
+
 // -- on legal IR -------------------------------------------------------------------------------------------
 
 // A machine that holds 64 bits and an `i1`, and refuses each operation whose name is `refused`.
@@ -508,6 +513,19 @@ flags_a_wrong_result_is_caught()
     r.flagged[0] = q
     assert_eq(r.audit(), s"operation ${q.inst}: sub.flag.s is not what it may be written as")
     assert(r.consistent(24).starts_with(s"operation ${q.inst}: result 0 of mul.flag.s is not what it became on sample "))
+
+    // One that repeats another says which, and is held to it: not to itself, nor to an operation with another key.
+    val e = one_flag("add.flag.s %b, %a", "%x, %y = add.flag.s %a, %b\n%x2, %y2 = add.flag.u %a, %b\n%z = or %y, %y2\nassume %z\n")
+    var rep = e.flagged[e.flagged.len() - 1]
+
+    assert_eq(how_of(e), "same ")
+    assert_eq(e.audit(), "")
+    rep.from = rep.inst
+    e.flagged[0] = rep
+    assert_eq(e.audit(), s"operation ${rep.inst}: its flag is not what it was settled to")
+    rep.from = 1
+    e.flagged[0] = rep
+    assert_eq(e.audit(), s"operation ${rep.inst}: its flag is not what it was settled to")
 
     // No reason at all, and one for an operation that is written.
     val u = one_flag("add.flag.s %a, i32 0")

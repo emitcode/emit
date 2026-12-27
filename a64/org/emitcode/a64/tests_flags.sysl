@@ -101,6 +101,10 @@ flags_a_second_name_of_a_flag_keeps_its_register()
                 runs(func_text(TWO, "i64", s"%v, %o = ${op}\n%z = freeze %o\n${tail}"), pairs(64))
                 assert(code_at(TWO, "i64", s"%v, %o = ${op}\n%z = freeze %o\n${tail}", l).contains("cset.w"))
 
+    // A second name by way of a wider type, whose one reader is the branch.
+    for l in [O0, O1]
+        runs(func_text(TWO, "i64", "%v, %o = mul.flag.u %a, %b\n%w = ext.u i32, %o\n%z = trunc.wrap i1, %w\nbr.if %z, ^t, ^f\n^t:\nret %v\n^f:\n%e = ext.u i64, %o\nret %e"), pairs(64))
+
     // The carry of a link is read the same way.
     runs(func_text(TWO, "i64", "%v, %o = add.flag.u %a, %b\n%z = freeze %o\n%x = add.carry.wrap %a, %b, %z\n%y = add.carry.wrap %x, %v, %z\n" + branch), pairs(64))
 

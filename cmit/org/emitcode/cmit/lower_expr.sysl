@@ -2279,7 +2279,7 @@ impl Lowerer
                 while bits < 64 && x >> u64(bits) != 0
                     bits += 1
 
-                if below then (true, bits + 1) else (false, if bits == 0 then u32(1) else bits)
+                if below then (true, bits + 1) else (false, bits)
             _ -> self.need_in(v.ty)
         _ -> self.need_in(v.ty)
 

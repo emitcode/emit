@@ -49,7 +49,7 @@ enum FlagHow
 
 // What operation `inst`, operation `pos` of flow node `at`, became: its results `value` and `flag`, each a graph
 // value or `NONE` where nothing reads it or the operation is written. `op` over `args` is what it was rewritten
-// to before that.
+// to before that, and `from` the earlier operation of `FlSame`.
 struct Flagged
     inst: u32
     at: u32
@@ -59,6 +59,7 @@ struct Flagged
     flag: u32
     op: Op
     args: Buf[u32]
+    from: u32 = NONE
 
 // Whether the session looks at `op` here.
 settles(op: Op) -> bool = flag_mode(op).is_some() || (op match
@@ -259,7 +260,9 @@ settled_flag(s: *Session, i: InstId, n: u32, k: u32) -> bool
 
                         s.merged += 1
                         s.merge_loc(s.gval(y.result(0)), x.loc)
-                        return finished(s, i, n, k, FlSame, s.gval(y.result(0)), s.gval(y.result(1)), op, args)
+                        finished(s, i, n, k, FlSame, s.gval(y.result(0)), s.gval(y.result(1)), op, args)
+                        s.flagged[s.flagged.len() - 1].from = first
+                        return true
                 None -> ()
 
             s.flag_sites.put(key, (u32(i), n))
@@ -366,11 +369,20 @@ flags_audit(s: *Session) -> string
                 None -> return wrong
 
         if t.how == FlSame
-            val (first, where) = s.flag_sites.get(flag_key(s, t.op, t.args)) match
-                Some(f) -> f
-                None -> return wrong
+            // The operation it was found to repeat, which a later one of the same key may have replaced in the map.
+            val y = s.f.inst_at(InstId(t.from))
+            var op = y.op
+            var args = read_args(s, InstId(t.from))
 
-            if !s.sees(t.at, where) || s.of[s.f.inst_at(InstId(first)).result(1).ix()] != t.flag then return wrong
+            s.recast.get(t.from) match
+                Some(r) ->
+                    op = r.op
+                    args = r.args
+                None -> ()
+
+            if s.dropped[usize(t.from)] || flag_key(s, op, args) != flag_key(s, t.op, t.args) then return wrong
+
+            if !s.sees(t.at, s.inst_node[usize(t.from)]) || s.of[y.result(1).ix()] != t.flag then return wrong
 
     for k in 0..<s.f.insts.len()
         if s.dropped[k] && settles(s.f.insts[k].op) && !why[k] then return s"operation ${k}: its flag was settled with no reason"

@@ -183,9 +183,11 @@ conds_a_comparison_read_twice_is_made_once()
 
     assert_eq(got, "cmp.x %a, %b; %x = cset.w lt; ccmp.x %c, %d, 0, lt; %r = cset.w eq; ret w0: %r, w1: %x")
 
-    val lost = code(FOUR, "(i1, i1, i64)", "%x = cmp.slt %a, %b\n%z = abs.wrap %c\n%y = cmp.eq %c, %d\n%r = and %x, %y\nret %r, %x, %z")
+    // Making an operand of the second comparison writes the flags.
+    val lost = "%x = cmp.slt %a, %b\n%z = abs.wrap %c\n%y = cmp.eq %z, %d\n%r = and %x, %y\nret %r, %x"
 
-    assert_eq(lost, "")
+    assert_eq(code(FOUR, "(i1, i1)", lost), "")
+    runs(func_text(FOUR, "(i1, i1)", lost), rows([0, 1, 2, 5, 1, 0, 5, 5, 0, 1, ~u64(4), 5, 1, 0, ~u64(4), 5], 4))
 
     val away = code(FOUR, "(i1, i1)", "%x = cmp.slt %a, %b\nbr ^n\n^n:\n%y = cmp.eq %c, %d\n%r = and %x, %y\nret %r, %x")
 

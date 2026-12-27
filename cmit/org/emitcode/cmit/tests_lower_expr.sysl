@@ -868,7 +868,9 @@ run_overflow_of_constants()
             ("sub", "0u", "1", "unsigned", 1), ("sub", "1u", "1", "unsigned", 0), ("add", "0u", "-1", "unsigned", 1), ("add", "1u", "-1", "unsigned", 0), ("add", "-1", "2147483648u", "int", 0),
             ("add", "0", "2147483648u", "int", 1), ("add", "-1", "4294967296", "unsigned", 0), ("add", "0u", "4294967296", "unsigned", 1), ("sub", "-1", "-2147483647-1", "int", 0), ("sub", "0", "-2147483647-1", "int", 1),
             ("mul", "-1L", "-9223372036854775807L-1", "long", 1), ("mul", "1L", "-9223372036854775807L-1", "long", 0), ("add", "1", "18446744073709551615ul", "unsigned long", 1), ("add", "-1", "18446744073709551615ul", "unsigned long", 0),
-            ("add", "255", "1", "unsigned char", 1), ("add", "254", "1", "unsigned char", 0)]
+            ("add", "255", "1", "unsigned char", 1), ("add", "254", "1", "unsigned char", 0),
+            // -129 takes nine bits, one more than the types beside it, and 0 none.
+            ("add", "(signed char)10", "-129", "signed char", 0), ("add", "(signed char)0", "-129", "signed char", 1), ("add", "(signed char)-128", "0", "signed char", 0), ("mul", "(signed char)-128", "0", "signed char", 0)]
         // The first operand is a variable, and then a constant too.
         assert_eq(ran(s"int main(void) { __typeof__(${a}) volatile v = ${a}; ${to} r; return __builtin_${op}_overflow(v, ${b}, &r); }\n"), s"ret i32 ${want}")
         assert_eq(ran(s"int main(void) { ${to} r; return __builtin_${op}_overflow(${a}, ${b}, &r); }\n"), s"ret i32 ${want}")
