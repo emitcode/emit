@@ -333,6 +333,8 @@ an_address_in_a_slot_a_global_or_an_alloca_is_as_aligned_as_it_is()
     // A chain, back and forth, in offsets of other widths.
     assert_eq(known("%s = addr $s\n%a = ptr.add %s, i64 7\n%p = ptr.add %a, i8 -3"), "load i32 align 4")
     assert_eq(known("%s = addr $s\n%a = ptr.add.inbounds %s, i64 7\n%p = ptr.add %a, i64 -2"), bytes)
+    // The one bit of an `i1` is its sign, so this is 3 - 1, and not 3 + 1.
+    assert_eq(known("%s = addr $s\n%a = ptr.add %s, i64 3\n%p = ptr.add %a, i1 1"), "load i16 align 2; load i16 align 2")
     // A distance not known, or an address from anywhere else.
     assert_eq(known("%s = addr $s\n%p = ptr.add %s, %o"), bytes)
     assert_eq(known("%p = ptr.from_exposed ptr, %o"), bytes)
@@ -342,6 +344,11 @@ an_address_in_a_slot_a_global_or_an_alloca_is_as_aligned_as_it_is()
     assert_eq(body(strict(), 64, "(%v: i32)", "store %v, ptr.add(@g, i64 4), align 1\nret"), "store %v, ptr.add(@g, i64 4), align 4\nret")
     assert_eq(body(strict(), 64, "() -> i64", "slot $s : 8 align 8\n%p = addr $s\n%r = load i64, %p, align 2\nret %r"),
         "slot $s : 8 align 8\n%p = addr $s\n%r = load i64, %p, align 8\nret %r")
+    // Two words either way for an integer, but one access for a float, which has a register of its own.
+    assert_eq(body(strict32(), 32, "() -> f64", "slot $s : 8 align 8\n%p = addr $s\n%r = load f64, %p, align 4\nret %r"),
+        "slot $s : 8 align 8\n%p = addr $s\n%r = load f64, %p, align 8\nret %r")
+    assert_eq(body(strict32(), 32, "(%x: f64)", "slot $s : 8 align 8\n%p = addr $s\nstore %x, %p, align 4\nret"),
+        "slot $s : 8 align 8\n%p = addr $s\nstore %x, %p, align 8\nret")
 
 // A block parameter is known by nothing, and an alignment already enough is left as it is written.
 @test
