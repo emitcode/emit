@@ -205,6 +205,76 @@ fuse_through_a_reversal()
             ret
         """)
 
+// An element of two parts is two scalars in a body, and the second array of the producer comes after both.
+@test
+fuse_elements_of_several_parts()
+    assert_eq(fuse_text(raw"""
+        (%z: [{f64, f64}; %n], %p: inout [f64; %n], %q: inout [{f64, f64}; %n]) order first {
+            %c, %s = map ({%a, %b} = %z) -> ({f64, f64}, f64) {
+                %m = fneg %b
+                %t = fadd %a, %b
+                yield %a, %m, %t
+            }
+            %w = map ({%d, %e} = %c, %g = %s) -> f64 {
+                %u = fsub %e, %d
+                %v = fmul %u, %g
+                yield %v
+            }
+            write %p, %w
+            write %q, %c
+            ret
+        }
+        """), raw"""
+        (%z: [{f64, f64}; %n], %p: inout [f64; %n], %q: inout [{f64, f64}; %n]) order first {
+            %w, %c = map ({%a, %b} = %z) -> (f64, {f64, f64}) {
+                %m = fneg %b
+                %t = fadd %a, %b
+                %u = fsub %m, %a
+                %v = fmul %u, %t
+                yield %v, %a, %m
+            }
+            write %p, %w
+            write %q, %c
+            ret
+        }
+        """)
+
+// The producer's rows are the consumer's columns, and its indices change places too.
+@test
+fuse_through_a_transpose()
+    assert_eq(fuse_text(raw"""
+        (%a: [f64; %n, %m], %p: inout [f64; %m, %n]) order first {
+            %v = map at (%i, %j) (%e = %a) -> f64 {
+                %k = mul.wrap %i, i64 10
+                %l = add.wrap %k, %j
+                %t = itof.s f64, %l
+                %s = fadd %e, %t
+                yield %s
+            }
+            %r = view %v (%x: %m, %y: %n) = [%y, %x]
+            %w = map (%g = %r) -> f64 {
+                %u = fneg %g
+                yield %u
+            }
+            write %p, %w
+            ret
+        }
+        """), raw"""
+        (%a: [f64; %n, %m], %p: inout [f64; %m, %n]) order first {
+            %0 = view %a (%i: %m, %j: %n) = [%j, %i]
+            %w = map at (%1, %2) (%e = %0) -> f64 {
+                %k = mul.wrap %2, i64 10
+                %l = add.wrap %k, %1
+                %t = itof.s f64, %l
+                %s = fadd %e, %t
+                %u = fneg %s
+                yield %u
+            }
+            write %p, %w
+            ret
+        }
+        """)
+
 // Every other element, of a map that cannot fail.
 @test
 fuse_through_a_part()
@@ -397,6 +467,29 @@ fuse_past_a_check()
             ret
         """)
 
+// `%k` may be poison, and to branch on it before the map has failed would be undefined.
+@test
+fuse_keeps_a_failure_before_a_check_of_what_may_be_poison()
+    kept(STRICT + raw"""
+            %d = cmp.sgt %k, i64 3
+            fail.if %d, 7
+        """ + summed("%v"))
+
+// An array of `%k` elements is undefined where that is negative, which the map's failure comes before.
+@test
+fuse_keeps_a_failure_before_an_extent_that_may_be_negative()
+    kept(STRICT + raw"""
+            %s = splat %x, [%k]
+            %w = map (%g = %v) -> f64 {
+                %u = fadd %g, %x
+                yield %u
+            }
+            write %p, %w
+            %y = get %s[0]
+            put %y, %p[0]
+            ret
+        """)
+
 // One that cannot fail passes the check as it is.
 @test
 fuse_a_map_that_cannot_fail_past_a_check()
@@ -450,6 +543,55 @@ private val COUNTS = raw"""
 @test
 fuse_keeps_a_failure_before_what_may_not_end()
     kept(STRICT + COUNTS)
+
+// Nor where the loop is one of branches, on what is never poison, so that nothing in it can be undefined.
+@test
+fuse_keeps_a_failure_before_branches_that_go_round()
+    kept(STRICT + raw"""
+            %w = map at (%i) (%g = %v) -> f64 {
+                br ^top
+            ^top:
+                %h = cmp.eq %i, i64 0
+                br.if %h, ^out, ^top
+            ^out:
+                yield %g
+            }
+            write %p, %w
+            ret
+        """)
+
+// The same between the two.
+@test
+fuse_keeps_a_failure_before_branches_between_that_go_round()
+    kept(STRICT + raw"""
+            %d = cmp.ne %n, %m
+            if %d {
+                br ^top
+            ^top:
+                %h = cmp.eq %n, i64 0
+                br.if %h, ^out, ^top
+            ^out:
+                yield
+            }
+        """ + summed("%v"))
+
+// Branches that only go on are no loop.
+@test
+fuse_a_failure_into_branches_that_go_on()
+    val body = STRICT + raw"""
+            %w = map at (%i) (%g = %v) -> f64 {
+                %h = cmp.eq %i, i64 0
+                br.if %h, ^one, ^out
+            ^one:
+                br ^out
+            ^out:
+                yield %g
+            }
+            write %p, %w
+            ret
+        """
+
+    assert(lines(body) != body)
 
 // With no failure to tell there is nothing to lose.
 @test

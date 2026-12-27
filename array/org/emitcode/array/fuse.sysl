@@ -206,8 +206,11 @@ private struct Fusion
             if !reading.ordered && !self.points_alike() then return false
 
         if does.fails
-            // The consumer runs for the elements before the producer has failed for one after them. For them it could be
-            // undefined, or run for ever, though the program had failed.
+            // The consumer could run for ever, and the producer's failure would not be told.
+            if !body.ends then return false
+
+            // The consumer runs for the elements before the producer has failed for one after them, and for them what is
+            // undefined would be so though the program had failed.
             if !at_c.body_harmless(self.f.inst_at(self.c).region(0)) then return false
 
         self.may_leave(does, reading) && self.may_pass(does)

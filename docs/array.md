@@ -409,7 +409,7 @@ loops take 18.0 ms (clang -O2, best of 40, at a load of 163, so only the directi
 
 **Five limits.**
 
-- *A body that may not end.* If P can fail, C is not fused into it when C holds a loop with no known count or a call that may not
+- *A body that may not end.* If P can fail, C is not fused into it when C holds a loop, of whatever count, a branch back, or a call that may not
   return. C could run forever before P's failure was reported.
 - *A partial view.* If C reads only some of P's elements, P's failures in the others would vanish. P is fused only if it has no
   failure points.
