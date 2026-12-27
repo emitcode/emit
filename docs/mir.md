@@ -269,7 +269,9 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   result, and the flag is whether that is its own low bits extended (D2858). A raise
   — a `trap` operation whose results are unused — stays at its width, and selection owes its
   test-and-trap form (D1204). A shift's amount below its width must fit the one limb it is held in
-  (D1214). `legal_errors` checks that every such operation left is an instruction's, or a raise.
+  (D1214). Six more families are optional (D2939): `min`/`max`, the rotates, `bswap`, `bitrev`, `abs`, and an
+  addition, subtraction or product whose overflow is asked for. A table with no row for one leaves its operations
+  to selection; a table with a row has them written out at each width with no instruction. `legal_errors` checks that every such operation left is an instruction's, or a raise.
 - **Promotion** leaves the bits above the width unspecified; an operation that reads them extends
   first, and a narrow overflow is checked with the operands at the top of the register. **Decided
   (Claude, 2026-12-10, D96).** Expansion uses limbs of the widest register (64 bits on AArch64, 16 on

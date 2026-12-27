@@ -96,9 +96,13 @@ private jump_short(d: Desc[RvCls], op: string, guards: []const Guard) -> Desc[Rv
         bind_part("j", "t", 9), bind_part("k", "t", 10)], guards)
 
 // A branch on x8 to x15 being 0 or not, within 256 bytes: bit 8, bits 4 and 3; then bits 7 and 6, 2 and 1, bit 5.
-private branch_short(d: Desc[RvCls], op: string) -> Desc[RvCls] = d.encoded(op + "kjj" + "sss" + "hhiim" + "01",
-    [three("s", "a"), bind_part("i", "t", 0), bind_part("j", "t", 2), bind_part("m", "t", 4), bind_part("h", "t", 5), bind_part("k", "t", 7)],
-    [few("a"), equals("b", 0), within("t", -256, 254, 2)])
+// Either source may be the x0.
+private branch_short(d: Desc[RvCls], op: string) -> Desc[RvCls]
+    val one = (e: Desc[RvCls], tested: string, zero: string) -> e.encoded(op + "kjj" + "sss" + "hhiim" + "01",
+        [three("s", tested), bind_part("i", "t", 0), bind_part("j", "t", 2), bind_part("m", "t", 4), bind_part("h", "t", 5), bind_part("k", "t", 7)],
+        [few(tested), equals(zero, 0), within("t", -256, 254, 2)])
+
+    one(one(d, "a", "b"), "b", "a")
 
 // `d`, the description of `op` with registers of `x` bits, with the short encodings the C extension gives it.
 with_short(op: RvOp, d: Desc[RvCls], x: u32) -> Desc[RvCls] = op match

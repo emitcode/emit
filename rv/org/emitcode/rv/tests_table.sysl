@@ -3,14 +3,16 @@ module org.emitcode.rv
 
 import sysl.buf.{Buf, buf}
 import sysl.text.{parse_long}
+import sysl.encoding.{hex_decode}
 import org.emitcode.backend.{TargetDesc, Decoded, encode_form, decode_form, has_form}
 
 // Rung 2 (`docs/riscv.md`): every case `rv_cases` makes at each register width, every extension on but C, and
 // with C too every case of a form it gives a short encoding, held to the bytes
 // LLVM's assembler wrote for it (the `tests_table*_data.sysl` files, written by
 // `tools/rv-oracle`): it prints as the text the assembler read, encodes to its bytes, and decodes back to itself.
-// One difference from LLVM is deliberate: it writes `add` with x0 as the short `mv`, which here is `addi`'s alone
-// (D2934), so such an `add` is held to its four bytes.
+// One difference from LLVM is deliberate: where the short word is another form's, as `mv` and `li` are `addi`'s, it
+// writes it for an instance that computes the same, and here the instance stays four bytes (D2934). Which forms do
+// is held too.
 
 private all_on(width: string, short: bool) -> TargetDesc[RvOp, RvCls]
     var asked: Buf[string] = buf()
@@ -22,12 +24,12 @@ private all_on(width: string, short: bool) -> TargetDesc[RvOp, RvCls]
 
     rv_target(rv_select(asked.view()).unwrap())
 
-private check(width: string, short: bool, table: string, count: usize)
+private check(width: string, short: bool, table: string, count: usize, want: string = "")
     val t = all_on(width, short)
     val cs = if short then rv_short_cases(t) else rv_cases(t)
     var seen: Buf[usize] = buf()
     var k: usize = 0
-    var moved: usize = 0
+    var lent: Buf[string] = buf()
 
     assert_eq(cs.len(), count)
 
@@ -52,11 +54,19 @@ private check(width: string, short: bool, table: string, count: usize)
         for x in e.le_bytes()
             hex = hex + f"${x}%02x"
 
-        val mv = short && cols[0] == "RAlu(AAdd)" && cols[3].len == 4 && (vals[1] == 0) != (vals[2] == 0)
+        if short && cols[3].len == 4 && e.width == 32
+            // LLVM's bytes, low first.
+            var low_first: [2]u8 = [0, 0]
 
-        if mv
-            assert_eq(e.width, 32)
-            moved += 1
+            hex_decode(cols[3].bytes, low_first[..]).unwrap()
+
+            val other = decode_form(t, u64(low_first[0]) | u64(low_first[1]) << 8, 16).unwrap().form
+
+            assert(other != cs[k].form, cols[2])
+
+            val pair = s"${cols[0]} as ${t.forms[other].form.name}"
+
+            if !lent.contains(pair) then lent.push(pair)
         else assert_eq(s"${cols[2]}: ${hex}", s"${cols[2]}: ${cols[3]}")
 
         val back = decode_form(t, e.bits, e.width).unwrap()
@@ -72,7 +82,7 @@ private check(width: string, short: bool, table: string, count: usize)
 
     assert_eq(k, count)
 
-    assert(short == (moved > 0))
+    assert_eq(lent.join(", "), want)
 
     if short then return ()
 

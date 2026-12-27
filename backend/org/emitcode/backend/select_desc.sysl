@@ -357,12 +357,26 @@ impl[L: Level] DSel[L]
 
         if !self.covered[i.ix()] then return 0
 
+        if self.whole(v) is Some(x) then return self.leaf_cost(x)
+
         if self.trees[i.ix()] == NO_COST
             self.trees[i.ix()] = self.best_rule(i, false) match
                 Some((_, mt)) -> mt.cost
                 None -> 0
 
         self.trees[i.ix()]
+
+    // The operand IR value `v`'s operation answers as it is, if it is one: a `freeze`, or a `select` with a poison side
+    // or a known condition.
+    private whole(self, v: ValueId) -> Option[ValueId]
+        val i = self.def_of(v)?
+        val op = self.src.inst_at(i).op
+
+        if op != OpFreeze && op != OpSelect then return None
+
+        val xs = reads(self.m, self.src, i, self.known)
+
+        if xs.len() == 1 then Some(xs[0]) else None
 
     // -- rules ----------------------------------------------------------------------------------------
 
@@ -399,6 +413,13 @@ impl[L: Level] DSel[L]
                 if self.konst(v).is_some() then return None
 
                 val i = self.def_of(v)
+
+                // What is its operand, read here alone, is looked through (D2937).
+                if self.whole(v) is Some(x) && self.uses[v.ix()] == 1 && self.covered[i.unwrap().ix()]
+                    var got = self.fits(r, p, x, m)?
+
+                    got.covered.push(i.unwrap())
+                    return Some(got)
 
                 // An inner operation is folded only where this is its one use, in the same block.
                 if i.is_some() && self.uses[v.ix()] == 1 && self.src.inst_at(i.unwrap()).block == self.at && self.vals[v.ix()] == NO_VAL
@@ -1432,7 +1453,7 @@ end settle
 // the condition of a branch or a `select` in its block; a frame object's address, or a register plus a
 // constant, every use of which is the address of a load or a store in its block; a pure operation with one
 // use in its block.
-private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32], dead: Buf[bool]) -> bool
+private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32], dead: Buf[bool], known: Buf[Option[u64]]) -> bool
     val n = f.inst_at(i)
 
     if n.nresults != 1 then return false
@@ -1474,7 +1495,10 @@ private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32], dead: Buf[boo
             !at.is_empty()
         // A pure operation with one use in its block waits for that use: a rule whose pattern covers it
         // folds it there, and otherwise the use selects it then (`reg`).
-        OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpCount(_) | OpMinMax(_) | OpMulHigh(_) -> at.len() == 1
+        OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpCount(_) | OpMinMax(_) | OpMulHigh(_) |
+            OpDiv(_, DmPoison) | OpFreeze -> at.len() == 1
+        // A `select` that is one of its operands is that operand.
+        OpSelect -> at.len() == 1 && reads(m, f, i, known).len() == 1
         // A truncation only stored is the store's, whose form takes the register's low bits.
         OpTrunc(_, _) ->
             var stored = !at.is_empty()
@@ -1524,7 +1548,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
 
     for b in order
         for i in f.block_at(b).insts
-            if !dead[i.ix()] && folds(m, f, i, uses, dead) then c.covered[i.ix()] = true
+            if !dead[i.ix()] && folds(m, f, i, uses, dead, known) then c.covered[i.ix()] = true
 
     // Every block is made first, so a branch may name one selected after it.
     for b in order

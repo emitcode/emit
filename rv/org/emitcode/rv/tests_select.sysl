@@ -88,7 +88,7 @@ private val EXTENDED: []const (string, string, string, string, string, string) =
         "%r:x = minu %r, %a, %b\nret a0: %r",
         "bltu %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%a)\n^2:\nj ^0(%b)"),
     ("zbb", "%a: i64, %b: i64", "i64", "%c = cmp.ult %a, %b\n%r = select %c, %b, %a\nret %r",
-        "%r:x = maxu %r, %a, %b\nret a0: %r",
+        "%r:x = maxu %r, %b, %a\nret a0: %r",
         "bltu %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%b)\n^2:\nj ^0(%a)"),
     ("zbb", "%a: i64, %b: i64", "i64", "%r = rotl %a, %b\nret %r",
         "%r:x = rol %r, %a, %b\nret a0: %r",
@@ -243,8 +243,9 @@ c_changes_no_selection()
 @test
 nothing_is_selected_that_nothing_reads()
     assert_eq(rv_body(["m"], rv_func("%a: i32, %b: i32", "i32", "%r = div.s.poison %a, %b\nret %r")),
-        "%0:x = addiw %0, %a, 0\n%1:x = addiw %1, %b, 0\n%r:x = div %r, %0, %1\n%2:x = addiw %2, %r, 0\nret a0: %2")
-    assert_eq(rv_body(["rv64"], rv_func("%a: i64, %b: i64", "i64", "%x = mul.wrap %a, %b\n%c = cmp.eq i64 3, i64 3\n%r = select %c, %a, %x\nret %r")), "ret a0: %a")
+        "%0:x = divw %0, %a, %b\nret a0: %0")
+    assert_eq(rv_body(["m"], rv_func("%a: i32, %b: i32", "i32", "%r = rem.u.poison %a, %b\nret %r")), "%0:x = remuw %0, %a, %b\nret a0: %0")
+    assert_eq(rv_body(["m"], rv_func("%a: i64, %b: i64", "i64", "%x = mul.wrap %a, %b\n%c = cmp.eq i64 3, i64 3\n%r = select %c, %a, %x\nret %r")), "ret a0: %a")
     assert_eq(rv_body(["rv64"], rv_func("%a: i64, %b: i64", "i64", "%x = add.wrap %a, %b\nret %a")), "ret a0: %a")
 
 // `and`, `or`, `xor` and `not` of truth values work on the registers holding them (D2936).

@@ -177,7 +177,8 @@ a register too: RISC-V's three-bit fields hold x8 to x15 (D2934).
 `encode_form` (`backend/codec.sysl`) writes the shortest encoding whose guards all hold, taking the
 first in the description among encodings of one length, and `encode_with(k)` writes encoding k (an
 assembler's `.W`). `decode_form(t, bits, width)` is the reference decoder: a linear scan for the first
-encoding of that length whose fixed bits match, which then reads every operand back. The decision tree
+encoding of that length whose fixed bits match, which then reads every operand back. Two forms' encodings may share fixed bits where their guards never
+hold of one word (D2938). The decision tree
 above is derived later and checked against it. Short and long encodings of one form replace
 `relaxes_to` where the choice depends only on the operands (D1000).
 
@@ -256,10 +257,16 @@ has no selector code of its own. Bitty8's `impl Stages` is five one-line members
   what no instruction says. `verify_target` checks each one's shape;
 - **the legal table and the conventions**, for calls and parameters.
 
-It selects each operation by the cheapest rule whose pattern matches. A pure operation whose one use is in
+It selects each operation by the cheapest rule whose pattern matches, a match costing the rule, the constants
+its steps read and all that its operands still wait to have selected, so the cheapest is that of the whole tree
+(D2935). First it settles what legalisation left: an operation over constants is its number, and a pure one
+nothing live reads is not selected (D2937). A pure operation whose one use is in
 its own block waits for that use, so a pattern covering it folds it there (D1523); otherwise the use
 selects it on demand. A commutative operation is also tried with its operands swapped, and a `select` with
-its comparison inverted and its arms exchanged (D2930). A rule whose pattern computes at a width the target
+its comparison inverted and its arms exchanged (D2930); a rule for `min` or `max` matches the `select` that
+picks between two values by comparing them (D2940). An `i1` is 0 or 1 in a register (D1325), so a pattern that
+compares a register with 0 for difference matches any `i1` with its own, and `and`, `or`, `xor` and `not` of
+`i1`s use the rules at the register's width (D2936). A rule whose pattern computes at a width the target
 promotes is first spelled as legalisation spells it, by legalising it (D2931).
 The selector writes the rest itself:
 - a compare used by one branch is the branch, and any other branch tests its value against zero;

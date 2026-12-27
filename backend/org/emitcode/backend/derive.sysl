@@ -605,7 +605,7 @@ pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], b
             val x = sub(a)?
             val y = sub(b)?
 
-            if (x is MpLit(_, _) || x is MpReg(_, _)) && divides(y) then return Ok(y)
+            if given(x) && divides(y) then return Ok(y)
 
             var args: Buf[MPat] = buf()
 
@@ -632,6 +632,13 @@ pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], b
             Ok(MpOp(OpBit(BwOr), w, pair(up, MpOp(OpExt(false, TypeId(0)), w, one(sub(lo)?)))))
         _ -> Err(s"its semantics has '${step_text(s, usize(ix))}'")
 end pattern_of
+
+// Whether `p` is a constant, an operand or an operand's low bits: what a division's guard answers in its place.
+private given(p: MPat) -> bool = p match
+    MpLit(_, _) -> true
+    MpReg(_, _) -> true
+    MpOp(OpTrunc(_, _), _, args) -> args[0] is MpReg(_, _)
+    _ -> false
 
 // Whether `p` is a division or a select of one: what a division's guard stands for.
 private divides(p: MPat) -> bool = p match
