@@ -79,7 +79,7 @@ corpus_text(c: CorpusFn) -> string = ppc_func(c.params, c.result, c.body)
 // A module of one function `@main` of `params` returning `result`, or nothing where it is "", whose body
 // is `lines`.
 ppc_func(params: string, result: string, lines: string) -> string
-    var b = s"emit 1\nfunc @main(${params})" + (if result == "" then "" else " -> " + result) + " {\n"
+    var b = s"emit 1\nmemory big\nfunc @main(${params})" + (if result == "" then "" else " -> " + result) + " {\n"
 
     for l in lines.split("\n")
         b = b + "    " + l + "\n"

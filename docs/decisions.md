@@ -9170,7 +9170,7 @@ refutation's message point straight at the side condition.
 byte to three. What length may a pattern have, and when do two of different lengths collide?
 **Decision:** a pattern is any whole number of bytes from 1 to 8 (`bits_error`: "pattern '…' has N
 bits, not a whole number of bytes from 1 to 8"), encoded into a `u64` and written little-endian
-(`Encoded.le_bytes`). Two encodings of different forms overlap when they have the same length and some
+(`Encoded.bytes`). Two encodings of different forms overlap when they have the same length and some
 word matches both ("both match"), or when they have different lengths and the shorter one's pattern
 matches the low bits of the longer one ("both begin"). The low bits are what a little-endian decoder
 reads first. The 32-bit helpers stay as wrappers.
@@ -21962,6 +21962,94 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 **Question:** where do the expected bytes and clang's counts come from?
 **Choice:** two tools outside the workspace. One writes the table of words from `llvm-mc`, so the suite needs no LLVM; the other prints EMIT's code beside clang's for each function of the corpus.
 **Alternatives:** *Counts in the page alone* — nobody could check them after the engine changes.
+
+## D3010. A table that legalisation cannot serve is refused when it is checked, and a byte is always an access
+*2026-12-27 · `legal/…/table_check.sysl` `width_errors`, `legal/…/convert.sysl` `pieces` · Decided (Claude, 2026-12-27, D3010)*
+
+**Question:** with 8 taken from Hexagon's access widths, compiling its corpus never ended and took over 20 GB. The function was `byte`, a `load i8`: `pieces` cuts an access into the widest ones that fit what is left, found none for one byte, and appended a piece of no bytes for ever. What makes cutting end, and who says so?
+**Choice:** one fact: an access of a byte, at any address, is in every table. `pieces` starts from it, so each piece takes at least one byte of what is left, and an access of n bytes is at most n pieces. The table's check refuses a table without it (`hexagon: no access of i8, so nothing moves the last byte of a value`), and any other whose widths cannot be served: no register, widths out of order or of no whole bytes, an access wider than a register, an alignment that is no power of two or above the access's size. Nothing else in the pass repeats: each step reads every operation once and never what it wrote.
+**Alternatives:** *A bound on the pieces, met in the middle of a compile* — the defect is the table's, and one program would show it where another does not. *Write a byte by reading the word around it* — a store that writes its neighbours is a race the program did not have.
+
+## D3011. A form says what alignment its access needs, and the legal table reads it from there
+*2026-12-27 · `backend/…/select_mem.sysl` `MemForm.need`, `access_needs`; `legal/…/table.sysl` `needs` · Decided (Claude, 2026-12-27, D3011)*
+
+**Question:** `load i32, %p, align 1` became `memw` on Hexagon, which traps. The vocabulary could say what an access needs (`require`), and a form that said so was then no memory form (D2953). Where is the fact stated, and who acts on it?
+**Choice:** in the semantics, by `Sem.aligned`, and nowhere else. `mem_form` reads that requirement back as a number and still refuses any other. The table's `needs` are computed from the forms, for each width the least that some load through a register needs, or some store, whichever is more. Legalisation cuts an access that is not aligned enough into ones that are, and the selector takes the cheapest form whose need the access meets; so a machine with a second, dearer form for any address needs nothing in its table and has both used. `legal_errors` and `op_legal` refuse a short access, and the selection check now faults at one. `need_errors` holds a table that states no needs to its forms.
+**Alternatives:** *A field of the form's description beside its semantics* — said twice, and only one of the two is run by the checks. *A width the table lists by hand* — the same.
+
+## D3012. Where an address points is asked before an access is cut
+*2026-12-27 · `legal/…/convert.sysl` `aligned_to` · Decided (Claude, 2026-12-27, D3012)*
+
+**Question:** an operation may state less alignment than its address has: `align 1` on a field of a slot. Cutting it would be right and slow.
+**Choice:** an address in a slot, an `alloca` or a global, a constant distance past it, is as aligned as that makes it. It is asked only where the access would otherwise be cut, and the access is then written with what is known. Nothing through a block parameter or a variable distance: the front end states what it knows there.
+**Alternatives:** *A pass that raises every alignment* — worth having for vectors, and no need of this one.
+
+## D3013. A pointer moved in pieces is exposed, and a float goes by its bits
+*2026-12-27 · `legal/…/convert.sysl` `p_load`, `p_store` · Decided (Claude, 2026-12-27, D3013)*
+
+**Question:** what are the pieces of a pointer or a float that is not aligned enough?
+**Choice:** an integer's. A pointer is stored as `ptr.expose` of it and read as `ptr.from_exposed` of its bytes, which is what the IR says loading a pointer's bytes means (D94). A float is `bitcast` to or from the integer of its width, and goes through an aligned slot where no register is that wide (an `f64` with 32-bit registers). A volatile access that would take several is refused, as before: C's packed `volatile` fields are then refused by name on a strict machine, where clang splits them.
+A pointer stored in pieces and then read whole through an aligned load has no provenance by the IR's rules, so the interpreter would call an access through it undefined in the legalised module; no optimiser rule uses that.
+**Alternatives:** *`copy` to a slot* — keeps provenance, but the shared selector has no `copy` yet.
+
+## D3014. Which machines need alignment
+*2026-12-27 · `rv/…/semantics.sysl`, and the tables of the other targets · Decided (Claude, 2026-12-27, D3014)*
+
+**Question:** the item asks it of every target.
+**Choice:**
+- **Hexagon and the 48K** fault, and say so. The 48K's loads and stores become memory forms with it.
+- **RISC-V** needs it. The base leaves a misaligned access to the execution environment, which may trap or be very slow. clang 22 writes bytes for `rv64gc`, `rv32imac` and even with `zicclsm`; it writes one access for a core it knows to be fast at them (`-mcpu=sifive-p670`). A feature for that is left until something asks.
+- **PowerPC** (64-bit, server), **AArch64** and **Bitty8** need none. clang writes one access for `powerpc64le`. No access of AArch64 is cut, so a volatile one stays one, and an atomic one states its size as its alignment everywhere.
+**Alternatives:** *One access on RISC-V, as fast cores allow* — a trap in a program that is right, on others.
+**What it leaves:** the joined pieces fill a register whose upper bits are clear, and nothing in legalisation says so. An `ext.u` of a misaligned `i16` therefore clears them again on RISC-V, two instructions that clang does not write. A fact of the upper bits (`Reg(class, upper)` in `places.md`) would remove them.
+## D3020. The byte order is the module's, and a target must agree with it
+*2026-12-27 · `ir/…/layout.sysl` `ByteOrder`, `Module.order`; `backend/…/desc.sysl` `order_clash` · Decided (Claude, 2026-12-27, D3020)*
+
+**Question:** the IR's page said memory was little-endian, `backends.md` spoke of the layout's endianness, and no field held one. Where does the fact live, and what do `load` and `store` mean?
+**Choice:** the module states it (`memory big`; little-endian when it says nothing), and `load` and `store` mean memory in that order. So a module's meaning is complete without a target: the interpreter, the optimiser, the legaliser, the fuzzer and the validator read `Module.order` and nothing else. A target states its machine's order once, in its description, and a module of the other order is refused wherever the two meet: selection, the pipeline, the rule checks and the assembler. The legal table holds no order, since the legaliser has the module. Every text there was means what it meant. `cmit` makes little-endian modules, as the macros it predefines say.
+**Alternatives:** *Only in the target* — a module's meaning would depend on something it does not name, and the interpreter would need a target to run. *The IR always little-endian, targets swapping* — every access of a big-endian machine would be `lwbrx`, and its data would be laid out for no ABI. *A parameter given to the parser, as the pointer's width is* — the text would mean two things. *An order on each access* — a bulk copy, a global's bytes and a slot read in pieces have no access to carry it; a program that wants the other order writes `bswap`.
+
+## D3021. A vector lies lane 0 first in both orders, and `bitcast` reads no order
+*2026-12-27 · `interp/…/memory.sysl`, `ir.md § Memory` · Decided (Claude, 2026-12-27, D3021)*
+
+**Question:** what does the order do to a vector in memory, and to a `bitcast` between a vector and a number?
+**Choice:** lane 0 is at the lowest address, each lane's bytes in the module's order. `bitcast` stays what it was, lane 0 the least significant. So the vectoriser may join neighbouring accesses in either order without asking, and folding a `bitcast` needs no module.
+**Alternatives:** *`bitcast` as a store and a load, as LLVM defines it* — a pure operation on values would then change meaning with memory, and each fold of one would need the order.
+
+## D3022. One rule says where a part of a number is
+*2026-12-27 · `ir/…/layout.sysl` `ByteOrder.place` · Decided (Claude, 2026-12-27, D3022)*
+
+**Question:** the interpreter, folding of loads from globals, slots read in pieces, limbs, split accesses, the rule checks' memory, the encoder and the patching of relocations each turned an offset into a place in a number.
+**Choice:** `order.place(whole, at, part)`, which is `at` in one order and `whole - at - part` in the other, and is its own inverse. No reader writes a case for each order. Forwarding of a stored value to a load, joining of accesses into vectors and the splitting of a slot into its pieces were read and do not depend on the order: they match equal types, whole lanes or ranges of bytes.
+**Alternatives:** *A branch on the order at each reader* — a dozen chances to be wrong in the order nobody runs.
+
+## D3023. The first half of a `.pair` is the one at the pointer
+*2026-12-27 · `legal/…/atomic.sysl`, `ir.md § Atomics` · Decided (Claude, 2026-12-27, D3023)*
+
+**Question:** `load.atomic.pair` gave the low half first and said it was at the pointer. In big-endian memory it cannot be both.
+**Choice:** it is the one at the pointer, as the instructions give it; the legaliser, which knows which half is high, puts them right.
+**Alternatives:** *The low half first* — every target would swap registers by the order, and the selector has no other reason to know it.
+
+## D3024. The limbs of an integer in a signature stand as its bytes do in memory
+*2026-12-27 · `ir/…/module.sysl` `limb_place`, `legal/…/emit.sysl` `turned` · Decided (Claude, 2026-12-27, D3024)*
+
+**Question:** in which order do the limbs of an expanded integer cross a call?
+**Choice:** the most significant first in a big-endian module. ELFv2 passes an `i128` with its high doubleword in the lower register and at the lower address, and big-endian conventions do so generally, so a convention places limbs in the order given and says nothing. Inside a function limbs stay least significant first; the legaliser turns them where a signature begins or ends. A value narrower than its stack slot is put at the slot's end, where its low bytes are.
+**Alternatives:** *Least significant first always, conventions reversing them* — each big-endian convention would say the same thing again, and a routine's `i128` would need it as well.
+
+## D3025. Objects and instruction words are written in the target's order
+*2026-12-27 · `backend/…/codec.sysl` `Encoded.bytes`, `obj/` · Decided (Claude, 2026-12-27, D3025)*
+
+**Question:** `Encoded` gave little-endian bytes only, and every object writer assumed them.
+**Choice:** the bytes of a word are asked for in an order. An object carries the order of what it holds, its link description the target's, and the two must agree; a relocation reads and writes its field in it. ELF is written wholly in it. EMIT's own format keeps little-endian tables and spends one reserved byte to say the order, so every file there was is unchanged. Mach-O and the small machines' formats refuse big-endian contents. The order of code is that of data: a machine whose instructions stay little-endian while its data does not would need a second field, and none is described.
+**Alternatives:** *EMIT's tables in the target's order* — two readers for one format, for nothing.
+
+## D3026. A byte-swapped access is a `bswap` beside a load or a store
+*2026-12-27 · `backend/…/select_mem.sysl` `MemForm.swap`, `legal/…/rows.sysl` `lone_swap`, `backend/…/select_desc.sysl` · Decided (Claude, 2026-12-27, D3026)*
+
+**Question:** what selects `lwbrx`? The vocabulary's `load` in the machine's order is `lwz`, and PowerPC writes a `bswap` of a register out in shifts, before selection.
+**Choice:** a memory form whose meaning swaps is recognised from its semantics, like its width and its address. The widths a target both loads and stores so are the legal table's `swap_mem`, and a test holds the table to the forms. The selector makes one access of a `bswap` and the load its operand is of, unless that is volatile, or the store that alone reads it, at the place of the load or the store. Any other `bswap` the legaliser writes out, where the table has a row for it; with no row, or where a later step has parted the pair, the value goes through a frame object, stored as it is and loaded swapped, so nothing is refused.
+**Alternatives:** *A `load.swapped` operation* — a second way to say what two operations say, for every pass to learn. *Match it in the derived rules* — an access is chosen by its form and address in shared code, and a rule would repeat the addresses. *Leave it to selection alone* — the shifts would be there already.
 
 ## D2900. What a dispatch computes goes down to its labels in shared code
 *2026-12-27 · `backend/…/dispatch.sysl` `sink_dispatch`, `pipeline.sysl` · `places.md` step 1 · Decided (Claude, 2026-12-27, D2900)*

@@ -11,10 +11,16 @@ import sysl.buf.{Buf, buf}
 // has steps, each at a width an instruction covers, and every width with steps can shift by 1; a
 // float row has no expansion, and a routine only where its contract is the operation's own; and every
 // register width of an integer family is covered by an instruction, a routine, or an expansion that
-// works in a register. Answers every breach, one a line, or "".
+// works in a register. Before the rows, the widths they and every access are made of (`width_errors`).
+// Answers every breach, one a line, or "".
 table_errors(t: LegalTable) -> string
     var out: Buf[string] = buf()
     val p = t.name
+
+    width_errors(t, out)
+
+    // The rows are judged by the widest register, which a table with a breach above may not have.
+    if !out.is_empty() then return out.join("\n")
 
     for k in 0..<t.rows.len()
         val r = t.rows[k]
@@ -84,6 +90,55 @@ table_errors(t: LegalTable) -> string
     soft_errors(t, out)
     out.join("\n")
 end table_errors
+
+// The breaches of the table's widths (D3010), appended to `out`: no register; registers or accesses that do not
+// ascend, or are of no whole number of bytes; an access that is no power of two bytes or is wider than a
+// register; none of one byte, or one that cannot be at every address; and an alignment stated twice, that is no
+// power of two, is above the access's own size or above what the stack keeps.
+//
+// An access of one byte at any address is what makes every other one possible: whatever is left of a value, and
+// however its address is aligned, a byte of it can be moved, so cutting an access always ends (`pieces`). The
+// registers bound the accesses since each piece is shifted to its place in one. An alignment is at most the
+// access's size since an atomic access, which is never cut, states no more than that.
+private width_errors(t: LegalTable, out: Buf[string])
+    val p = t.name
+    var last: u32 = 0
+
+    if t.regs.is_empty() then out.push(s"${p}: no register width")
+
+    for w in t.regs
+        if w == 0 || w % 8 != 0 then out.push(s"${p}: a register of i${w}, which is no whole number of bytes")
+        if w <= last then out.push(s"${p}: the register width i${w} does not come after i${last}")
+
+        last = w
+
+    last = 0
+
+    for w in t.mem
+        if w < 8 || (w & (w - 1)) != 0
+            out.push(s"${p}: an access of i${w}, which is no power of two bytes")
+        else if !t.regs.is_empty() && w > t.limb()
+            out.push(s"${p}: an access of i${w}, wider than the i${t.limb()} register it is made from")
+
+        if w <= last then out.push(s"${p}: the access of i${w} does not come after the one of i${last}")
+
+        last = w
+
+    if !t.moves(8) then out.push(s"${p}: no access of i8, so nothing moves the last byte of a value")
+
+    for k in 0..<t.needs.len()
+        val n = t.needs[k]
+
+        for j in 0..<k
+            if t.needs[j].bits == n.bits then out.push(s"${p}: two alignments for an access of i${n.bits}")
+
+        if n.align == 0 || (n.align & (n.align - 1)) != 0
+            out.push(s"${p}: an access of i${n.bits} needs alignment ${n.align}, which is no power of two")
+        else if n.align * 8 > n.bits
+            out.push(s"${p}: an access of i${n.bits} needs alignment ${n.align}, above its own size")
+        else if t.slot_align != 0 && n.align > t.slot_align
+            out.push(s"${p}: an access of i${n.bits} needs alignment ${n.align}, above the ${t.slot_align} its stack keeps")
+end width_errors
 
 // The breaches of the table's software floating point (D1401), appended to `out`: a softened format that
 // is not binary32 or binary64, or that a register also holds, or listed twice; a comparison routine of a

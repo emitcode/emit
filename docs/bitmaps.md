@@ -189,6 +189,9 @@ register holding a word twice, and the low half of that map, which is a rotate o
 
 **What it gave**, and what is left, is in the tables of [`riscv.md`](riscv.md), [`ppc.md`](ppc.md) and [`hexagon.md`](hexagon.md).
 
+**Memory's order.** A map is of a register's bits, and a load or a store is never read through, so no map depends on the byte order. What an access does with the order is said by its form (D3022, D3026).
+A `bswap` in a register is a map like any other. One folded into its load or its store has been made by then, and what is asked of a load's extension is asked of forms that swap nothing.
+
 ## AArch64
 
 It has its own selector, which asks none of this, so `a64/extend.sysl` stands as it was (D3042). The parts below the selector need nothing new: its forms carry semantics, so

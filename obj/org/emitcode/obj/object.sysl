@@ -2,7 +2,7 @@ module org.emitcode.obj
 
 import sysl.buf.{Buf, buf}
 import sysl.text.Text
-import org.emitcode.ir.HOOK_LAST
+import org.emitcode.ir.{HOOK_LAST, ByteOrder, BoLittle, order_name}
 
 // The object model every format writer reads (D36, D179): sections by what they hold, symbols by their C
 // names, and relocations already in the format's numbers, which the target's table gave (D161). Nothing
@@ -64,7 +64,8 @@ enum AddendMode derives Eq, Hash
     AmNone
     // A relocation of type `pair` before this one carries it (Mach-O's `ARM64_RELOC_ADDEND`).
     AmPaired(pair: u32)
-    // It is written into the relocated bytes, `1 << log_size` of them, little-endian.
+    // It is written into the relocated bytes, `1 << log_size` of them, little-endian as every Mach-O
+    // file here is.
     AmInPlace
     // It is in the relocation's own record, and the relocated field holds zeros (EMIT's format, D563, and ELF's RELA).
     AmRecord
@@ -203,10 +204,17 @@ struct Symbol derives Eq
 struct Object
     sections: Buf[Section]
     symbols: Buf[Symbol]
+    // The order its bytes were laid out in, its module's (D3025): what a format says of itself, or refuses.
+    order: ByteOrder = BoLittle
 
     // The index of the symbol named `name`, if there is one.
     find(self, name: string) -> Option[u32] = self.symbols.position((s) -> s.name == name).map((k) -> u32(k))
 
-new_object() -> Object = Object(buf(), buf())
+new_object(order: ByteOrder = BoLittle) -> Object = Object(buf(), buf(), order)
+
+// Why numbers in `order` cannot be written in `format`, which holds little-endian ones alone, or "": `whose` says what they
+// are, as `the object's bytes are`.
+little_only(order: ByteOrder, format: string, whose: string = "the object's bytes are") -> string =
+    if order == BoLittle then "" else s"${format} is little-endian, and ${whose} ${order_name(order)}"
 
 new_section(kind: SecKind, align: u64) -> Section = Section(kind, buf(), 0, align, buf())

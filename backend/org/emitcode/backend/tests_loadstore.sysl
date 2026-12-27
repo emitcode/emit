@@ -4,7 +4,7 @@ module org.emitcode.backend
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Op, ArAdd, OvWrap, CcEq, CcSlt, CcUlt, CcSge, CcUge, CcNe, DvRemU, DvDivU}
 import org.emitcode.opt.{mpat_text}
-import org.emitcode.legal.{LegalTable, Row, FmShift, FmShiftConst, native, widths}
+import org.emitcode.legal.{AccessNeed, LegalTable, Row, FmShift, FmShiftConst, native, widths}
 
 // What the shared selector reads from the description of a load-store target (D2921–D2933), on a toy no other
 // code knows: sixteen-bit registers, of which register 0 always reads as zero; immediates of eight bits, signed;
@@ -205,6 +205,100 @@ ls_the_memory_forms()
         out.push(s"${form_name(m.op)} ${if m.load then "load" else "store"} ${m.bits}/${m.wide} ${e} ${m.value} ${mem_addr_text(m.addr)}")
 
     assert_eq(out.join("\n"), "LsLb load 8/16 sign d [a+o]\nLsLbu load 8/16 zero d [a+o]\nLsLh load 16/16 none d [a+o]\nLsSb store 8/16 low v [a+o]\nLsSh store 16/16 none v [a+o]")
+
+// The toy with each halfword access requiring `half` of its address, written by the test, and the rest as they are;
+// but where `twins`, `lbu` and `sb` are a second halfword load and store, dearer, that require nothing.
+private ls_requiring(half: &Fn(Sem, SV, bool) -> (), twins: bool = false) -> TargetDesc[LsOp, LsCls]
+    var t = ls_target([])
+
+    t.forms = describe_forms(op ->
+        val s = new_sem()
+        val at = s.add(s.r("a", 16), s.r("o", 16))
+
+        op match
+            LsLh(_) ->
+                half(s, at, true)
+                s.set("d", s.load(at, 16))
+                ls_shape(op).with_sem(s)
+            LsSh(_) ->
+                half(s, at, false)
+                s.store(at, s.r("v", 16))
+                ls_shape(op).with_sem(s)
+            LsLbu(_) if twins ->
+                s.set("d", s.load(at, 16))
+                ls_shape(op).with_sem(s).costing(3)
+            LsSb(_) if twins ->
+                s.store(at, s.r("v", 16))
+                ls_shape(op).with_sem(s).costing(3)
+            _ -> ls_shape(op).with_sem(ls_sem(op)))
+    t
+
+// What the halfword forms of `t` need, `load/store`, `-` where it is no memory form.
+private half_needs(t: TargetDesc[LsOp, LsCls]) -> string
+    val text = (op: LsOp) -> mem_form(t, op) match
+        Some(m) -> s"${m.need}"
+        None -> "-"
+
+    s"${text(LsLh(0))}/${text(LsSh(0))}"
+
+// A memory form states the alignment it needs, and any other requirement makes it none (D3011).
+@test
+ls_a_memory_form_states_the_alignment_it_needs()
+    assert_eq(half_needs(ls_target([])), "1/1")
+    assert_eq(half_needs(ls_requiring((s, at, load) -> s.aligned(at, 2))), "2/2")
+    assert_eq(half_needs(ls_requiring((s, at, load) -> s.aligned(at, 1))), "1/1")
+    assert_eq(half_needs(ls_requiring((s, at, load) -> if load then s.aligned(at, 4))), "4/1")
+    // Two of them: the stricter, whichever is first.
+    assert_eq(half_needs(ls_requiring((s, at, load) ->
+        s.aligned(at, if load then 2 else 4)
+        s.aligned(at, if load then 4 else 2))), "4/4")
+
+    val held = (of: &Fn(Sem, SV) -> SV) -> half_needs(ls_requiring((s, at, load) -> s.need(of(s, at), "x")))
+    val zero = (s: Sem) -> s.k(0, 16)
+
+    // As `aligned` writes it, and then one thing changed: the mask no low bits, the remainder not 0, the relation,
+    // another address, the operands the other way round, and a condition of something else.
+    assert_eq(held((s, at) -> s.cmp(CcEq, s.band(at, s.k(1, 16)), zero(s))), "2/2")
+    assert_eq(held((s, at) -> s.cmp(CcEq, s.band(at, s.k(2, 16)), zero(s))), "-/-")
+    assert_eq(held((s, at) -> s.cmp(CcEq, s.band(at, s.k(1, 16)), s.k(1, 16))), "-/-")
+    assert_eq(held((s, at) -> s.cmp(CcNe, s.band(at, s.k(1, 16)), zero(s))), "-/-")
+    assert_eq(held((s, at) -> s.cmp(CcEq, s.band(s.r("a", 16), s.k(1, 16)), zero(s))), "-/-")
+    assert_eq(held((s, at) -> s.cmp(CcEq, s.bor(at, s.k(1, 16)), zero(s))), "-/-")
+    assert_eq(held((s, at) -> s.cmp(CcEq, s.band(at, s.r("o", 16)), zero(s))), "-/-")
+    assert_eq(held((s, at) -> s.cmp(CcEq, at, zero(s))), "-/-")
+    assert_eq(held((s, at) -> s.k(1, 1)), "-/-")
+
+private needs_text(ns: Buf[AccessNeed]) -> string
+    var out: Buf[string] = buf()
+
+    for n in ns
+        out.push(s"i${n.bits} ${n.align}")
+
+    out.join(", ")
+
+// The table's needs are the forms': the least of the forms that load, the least of those that store, and of the two
+// the more; none for a width no form restricts, nor for one only a frame's form reaches.
+@test
+ls_a_width_needs_what_its_easiest_form_does()
+    assert_eq(needs_text(access_needs(ls_target([]))), "")
+    assert_eq(needs_text(access_needs(ls_requiring((s, at, load) -> s.aligned(at, if load then 2 else 4)))), "i16 4")
+    assert_eq(needs_text(access_needs(ls_requiring((s, at, load) -> s.aligned(at, if load then 4 else 2)))), "i16 4")
+    assert_eq(needs_text(access_needs(ls_requiring((s, at, load) -> if load then s.aligned(at, 2)))), "i16 2")
+    assert_eq(needs_text(access_needs(ls_requiring((s, at, load) -> if !load then s.aligned(at, 2)))), "i16 2")
+
+    // A second form of each that loads or stores anywhere: nothing is needed.
+    assert_eq(needs_text(access_needs(ls_requiring((s, at, load) -> s.aligned(at, 2), true))), "")
+
+@test
+ls_a_table_that_disagrees_with_its_forms_is_named()
+    val strict = ls_requiring((s, at, load) -> s.aligned(at, 2))
+    var lt = ls_table()
+
+    assert_eq(need_errors(ls_target([]), lt), "")
+    assert_eq(need_errors(strict, lt), "loadstore-toy: an access of i16 needs alignment 1 by the table and 2 by its forms")
+    lt.needs = access_needs(strict)
+    assert_eq(need_errors(strict, lt), "")
+    assert_eq(need_errors(ls_target([]), lt), "loadstore-toy: an access of i16 needs alignment 2 by the table and 1 by its forms")
 
 // The plan for `x`: its forms in order, with their immediates.
 private plan_text(x: u64, named: bool) -> string

@@ -5,7 +5,7 @@ import org.emitcode.backend.{Desc, OperandDesc, BankDesc, ClassDesc, StateDesc, 
     def, use, usedef, imm, pred, label, bind, bind_part, bank_desc, class_desc, state_desc, entry_state, sub_reg, describe_forms, Roles, FrameDesc,
     reg_named, RegName, copy_role, call_role, slot_role, access_role, frame_role, slot, syntax_desc, def_any, uses, defs, preg, pregs, sym, attr, Placed,
     FamilyDesc, family}
-import org.emitcode.ir.{SlotId, SymFunc, FuncId}
+import org.emitcode.ir.{SlotId, SymFunc, FuncId, BoBig}
 
 // 64-bit PowerPC as description data (`docs/ppc.md`): its register file, its states, and each form's
 // operands, syntax, encoding and semantics, from the Power ISA 2.07, Books I and appendices. A form's
@@ -195,6 +195,8 @@ ppc_families() -> Buf[FamilyDesc[POp]]
 ppc_target() -> TargetDesc[POp, PpcCls]
     var t = TargetDesc("ppc", ppc_banks(), ppc_classes(), describe_forms(op -> ppc_describe(op)), ppc_states(), 64)
 
+    // ELFv2 on Linux is little-endian too; what is described here is the big-endian one.
+    t.order = BoBig
     t.roles = ppc_roles()
     t.families = ppc_families()
     t.preds = ppc_preds()
@@ -497,6 +499,10 @@ private mem_shape(word: string, v: OperandDesc[PpcCls], update: bool, x: bool, s
 
     desc(ops, syntax, pattern, [bind("d", v.name), bind("a", "base"), if x then bind("b", "index") else bind("i", "off")])
 
+// An indexed memory form whose base is written 0: `v` and the index.
+private index_shape(word: string, v: OperandDesc[PpcCls], num: u64) -> Desc[PpcCls] =
+    desc([v, use("index", KG)], word + " {" + v.name + "}, 0, {index}", x_fmt(D5, "00000", B5, num), [bind("d", v.name), bind("b", "index")])
+
 private load_shape(k: PLoadK) -> Desc[PpcCls]
     val ds = k == LWa || k == LD
     val pattern = if ds then ds_fmt(58, D5, A5, if k == LWa then 2 else 0) else d_fmt(load_num(k), D5, A5)
@@ -652,6 +658,7 @@ private shape(op: POp) -> Desc[PpcCls] = op match
     PLoadV(k, _) -> mem_shape(load_word(viewed(k)), def("d", KW), false, false, 1, "")
     PLoadVX(k) -> mem_shape(load_word(viewed(k)) + "x", def("d", KW), false, true, 1, "")
     PLoadRev(k) -> mem_shape(rev_word(k, true), def("d", KG), false, true, 1, x_fmt(D5, A5, B5, rev_num(k, true)))
+    PLoadRevZ(k) -> index_shape(rev_word(k, true), def("d", if k == RD then KG else KW), rev_num(k, true))
     PStore(k, _) ->
         mem_shape(store_word(k), use("v", store_cls(k)), false, false, if k == SD then 4 else 1, if k == SD then ds_fmt(62, D5, A5, 0) else d_fmt(store_num(k), D5, A5))
     PStoreX(k) -> mem_shape(store_word(k) + "x", use("v", store_cls(k)), false, true, 1, x_fmt(D5, A5, B5, store_x_num(k)))
@@ -660,6 +667,7 @@ private shape(op: POp) -> Desc[PpcCls] = op match
             if k == SD then ds_fmt(62, D5, A5, 1) else d_fmt(store_num(k) + 1, D5, A5))
     PStoreUX(k) -> mem_shape(store_word(k) + "ux", use("v", store_cls(k)), true, true, 1, x_fmt(D5, A5, B5, store_x_num(k) + 32))
     PStoreRev(k) -> mem_shape(rev_word(k, false), use("v", if k == RD then KG else KW), false, true, 1, x_fmt(D5, A5, B5, rev_num(k, false)))
+    PStoreRevZ(k) -> index_shape(rev_word(k, false), use("v", if k == RD then KG else KW), rev_num(k, false))
     PMr(w) -> syntax_desc([def("d", dst(w)), use("a", dst(w))], "mr {d}, {a}")
     PLoadF(w, _, _) -> syntax_desc([def("d", dst(w)), slot[PpcCls]("s"), frame_off()], (if w == WD then "ld" else "lwz") + " {d}, {off}({s})")
     PStoreF(w, _, _) -> syntax_desc([use("v", dst(w)), slot[PpcCls]("s"), frame_off()], (if w == WD then "std" else "stw") + " {v}, {off}({s})")

@@ -2,7 +2,7 @@ module org.emitcode.k48
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{verify_target, state_units, state_ops_of, NOREG, reg_units, reg_name_of, slot_bytes_of, copy_of, is_call_of, preg_or_none,
+import org.emitcode.backend.{need_errors, mem_forms, verify_target, state_units, state_ops_of, NOREG, reg_units, reg_name_of, slot_bytes_of, copy_of, is_call_of, preg_or_none,
     JumpTableRole, TbJump, FrameDesc, set_role, spill_of, reload_of, access_role, families_text, fold_table, family_check}
 import org.emitcode.ir.{SlotId}
 
@@ -194,3 +194,21 @@ k48_families_are_derived()
     assert_eq(r.members, 10)
     assert_eq(r.runs, 1176)
     assert_eq(fold_table(t).len(), 0)
+
+// The 48K faults on an access at no multiple of its size, which its forms say and the table takes from them (D3011).
+// Its loads and stores are memory forms for all that.
+@test
+k48_the_tables_alignments_are_its_forms()
+    val t = k48_table()
+
+    assert_eq((t.need(8), t.need(16), t.need(32)), (1, 2, 4))
+    assert_eq(need_errors(k48_target(), t), "")
+
+    var out: Buf[string] = buf()
+
+    for m in mem_forms(k48_target())
+        out.push(s"${if m.load then "load" else "store"} ${m.bits}/${m.need}")
+
+    out.sort_stable()
+    out.dedup()
+    assert_eq(out.join(", "), "load 16/2, load 32/4, load 8/1, store 16/2, store 32/4, store 8/1")

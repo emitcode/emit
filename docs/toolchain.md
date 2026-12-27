@@ -31,7 +31,7 @@ waits for the first library EMIT builds.
 
 An EMIT object is a **header and a directory of tables**. Every table is an array of fixed-size
 records (or a blob) at an 8-aligned offset, so a reader can use a mapped file in place with no
-parsing pass; every number is little-endian. A file is self-describing: it carries its target's
+parsing pass; every number of the tables is little-endian, whatever the target. A file is self-describing: it carries its target's
 relocation kinds and the code the linker synthesises for it (§ The target block).
 
 **Decided (Claude, 2026-12-12, D562):** a header and a directory of typed, fixed-record tables,
@@ -156,7 +156,11 @@ per-target code**: they read the table. Every input of a link must carry an iden
 
 Target record (32 bytes): u32 name (`aarch64-darwin`), u8 log₂ pointer size, u8 log₂ page size (the
 page of the page formulas), u16 the pointer kind (an absolute relocation of the pointer's size), u16
-the kind count, 22 bytes reserved.
+the kind count, u8 the byte order of the target's memory (0 little-endian, 1 big-endian), 21 bytes
+reserved. **Decided (Claude, 2026-12-27, D3025):** the order is of what the sections hold and of the
+bytes a relocation patches; the file's own tables have one order, so one reader reads every object. An
+ELF object is written in the target's order throughout, as ELF asks. A Mach-O image, and the small
+machines' formats, refuse a big-endian target.
 
 A **relocation kind** (32 bytes) says how the value is computed and where its bits go:
 
@@ -187,8 +191,8 @@ of S's GOT entry, and Page(x) = x with its low log₂-page bits cleared:
 | 5 | `got.pageoff` | G mod page; A must be 0 |
 
 Applying a kind is one routine for every target: compute the value, check it is a multiple of
-2^scale, shift, check it fits `bits` (signed or unsigned), then clear each field in the little-endian
-patched bytes and write the value's bits there. A value out of range is a link error naming the
+2^scale, shift, check it fits `bits` (signed or unsigned), then clear each field in the
+patched bytes, read as one number in the target's byte order, and write the value's bits there. A value out of range is a link error naming the
 object, the place, the symbol, the kind, the value and the range.
 
 **Decided (Claude, 2026-12-12, D565):** six formulas, a scale, a width with a check, and up to four

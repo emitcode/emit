@@ -12,7 +12,7 @@ floating point (not begun), and the HVX vectors.
   forms and hardware loops are left out. (D2950)
 - **A predicate is a class of one bit**, bit 0, which every scalar form reads. (D2951)
 - **32-bit values alone in the legal table.** The pairs' forms are described and wait. (D2952)
-- **An access's alignment is not stated**, because a memory form cannot carry it. (D2953)
+- **An access states the alignment it needs**, its own size, and one that is not so aligned is cut before selection. (D3011)
 - **Three authored rules**, the shifts by a register, and a level-1 table of 15 that the search makes. (D2954)
 - **The C convention** is read off clang's code. The even pair of an 8-byte argument cannot be said. (D2955)
 - A template leaves the destination out, `add ({a},{b})`, because it must start with a word and Hexagon's text starts with the destination.
@@ -64,11 +64,11 @@ differences are selection's. The IR, each function's code and the counts are in 
 | loops (5, 10, 19) | `sum` 11 / 7 | EMIT's loop is 8 instructions a turn, clang's 4: `memw(p++#4)`, `cmp` with 0, no extra jump |
 | 64 bits (12) | `add64` — / 2; `mulhi` 20 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
 | constants and counts (14, 15) | `ret_neg` 2 / 2; `leading` 2 / 2 | `r0=#-7`; `cl0` |
-| nothing missing | `choose` 3 / 3; `smin` 2 / 2; `absolute` 2 / 2; `cond_mov` 3 / 3; `two_ways` 6 / 5; `big` 2 / 2; `mask` 2 / 2; `neg_const` 2 / 2; `var_shift` 3 / 3; `sel_const` 3 / 3; `sel_and` 3 / 3; `joined` 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
+| nothing missing | `choose` 3 / 3; `smin` 2 / 2; `absolute` 2 / 2; `cond_mov` 3 / 3; `two_ways` 6 / 5; `big` 2 / 2; `mask` 2 / 2; `neg_const` 2 / 2; `var_shift` 3 / 3; `sel_const` 3 / 3; `sel_and` 3 / 3; `joined` 5 / 6; `misaligned` 8 / 10 | as clang, but for `two_ways`, where it runs one side under a predicate, `joined`, where it uses two selections, and `misaligned`, where it shifts two bytes on their own and copies the result |
 | not compared | `call_it` 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
 
-— is a refusal: 5 of the 43. Over the 35 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 114 instructions and
-clang 101. `misaligned` is wrong code (13).
+— is a refusal: 5 of the 43. Over the 36 others compared (without `call_it` and `mulhi`) EMIT writes 122 instructions and
+clang 111.
 
 **What another target did for this one.** The first measurement refused 8, and wrote 121 instructions where clang writes 95 over the 32 others. Those 32 were then 111. The work
 was done in shared code for RISC-V, by somebody who had not seen Hexagon: a match priced by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and
@@ -93,7 +93,7 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 | 10 | `x = load p; q = ptr.add p, 4` | `memw; add` | `x = memw(p++#4)` | A form with a second result tied to its base, for two operations not joined in the graph. | no: named in its table, given no mechanism |
 | 11 | `br.if k, ^s, ^n; ^s: store v, p; br ^n` | a branch, two jumps | `if (p) memw(p) = v` | An effect under a condition, in the semantics' vocabulary first, then a small region folded into its branch. | no |
 | 12 | `r = add i64 a, b` | refused: `selection has no rule for it on i32` | `add(r1:0,r3:2)` | A register pair as the place of a 64-bit value. The legal table has one widest width, which every argument then takes, and the legaliser splits before selection can choose. 20 rules wait. | no: it speaks of pairs for the allocator only |
-| 13 | `load i32, p, align 1` | `memw`, which traps | four `memub`, joined | A memory form that states its alignment (`mem_form` refuses a form with a requirement), and a legaliser that asks. | no |
+| 13 | `load i32, p, align 1` | four `memub`, joined, since D3011 | four `memub`, joined | Nothing now. No form could state the alignment it needs, and `memw` was selected, which traps. | not a matter of places |
 | 14 | `r = clz x` | `cl0(x)`, since RISC-V asked for the counts | `cl0(x)` | Nothing now for `clz` and `ctz`, whose rules were derived all along. `bitrev` and `bswap` are not tried here. | not a matter of places |
 | 15 | `ret i32 −7`; `xor k, i1 1` | `r0 = #-7`, since D2929; `not(p)`, since D3032 | `r0 = #-7`; `not(p)` | Nothing now. (The first was a constant read as an unsigned number; the second a constant of one bit, which no form makes and a `not` needs none of.) | `Constants` covers the first |
 | 16 | `b = load i8, p; r = ext.u b` | `memub(p)` at every level, since D3032 | `memub(p)` | Nothing now: the load's semantics says that the upper bits are 0. | `Reg(class, upper)` |
@@ -105,13 +105,13 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 | 22 | any form | the template starts with a word | `d = add(a,b)` | A syntax whose destination comes first. | not a matter of places |
 | 23 | a counted loop; `cmp` and `jump` | — | `loop0`; `if (cmp.eq(r.new,#0)) jump`; packets | A trip count; and a scheduler. Out of scope here. | no |
 
-Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ends and takes over 20 GB. Which
-function does it was not looked into. A table the legaliser cannot serve should be refused.
+Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ended and took over 20 GB. The function
+was `byte`: a byte was cut into accesses that fit it, and there were none. Such a table is now refused by name (D3010).
 
-The size of it: 1,798 lines without tests, of which 1,350 are the forms, their encodings and their semantics; three authored rules; no hooks.
+The size of it: 1,821 lines without tests, of which 1,360 are the forms, their encodings and their semantics; three authored rules; no hooks.
 
 **What places.md is missing**, in order of what it would give Hexagon: an immediate computed from the pattern's constants (4, 5); a pattern node of more than three
-operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); effects under a
-condition (11); and alignment in an address's shape (13).
+operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); and effects
+under a condition (11).
 
-**What needed no design** is done: 1, 7, 14 and the first half of 15.
+**What needed no design** is done: 1, 7, 13, 14 and the first half of 15.

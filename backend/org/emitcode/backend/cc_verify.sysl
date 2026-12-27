@@ -358,7 +358,7 @@ private copies(p: Probe, n: u32) -> Buf[CcValue]
 // Every value a rule of `cc` matches is placed: as each argument up to `reach`, named and variadic, and
 // as a result (beside the arguments a result written over one needs).
 private check_total[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], out: Buf[string])
-    val m = new_module(t.addr_bits)
+    val m = new_module(t.addr_bits, t.order)
     val p = s"convention `${cc.name}`"
     val n = reach(cc)
     var over: u32 = 0

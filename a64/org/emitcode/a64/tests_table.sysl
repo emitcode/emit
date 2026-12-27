@@ -154,3 +154,12 @@ the_target_hands_the_pipeline_aarch64_s_table()
     assert_eq(A64T.legal_table().name, "aarch64")
     assert_eq(A64T.legal_table().limb(), aarch64_table().limb())
     assert_eq(A64T.legal_table().rows_text(), aarch64_table().rows_text())
+
+// AArch64 makes a load or store of normal memory at any address, so its table states no need, and its forms none
+// (D3014): an access stays one, a volatile one with the others.
+@test
+an_access_may_be_anywhere()
+    assert_eq(org.emitcode.backend.need_errors(a64_cached(), aarch64_table()), "")
+    assert_eq(aarch64_table().needs.len(), 0)
+    assert_eq(org.emitcode.backend.access_needs(a64_cached()).len(), 0)
+    assert(org.emitcode.backend.mem_forms(a64_cached()).len() > 0)

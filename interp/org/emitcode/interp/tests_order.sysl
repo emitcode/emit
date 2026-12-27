@@ -1,0 +1,122 @@
+module org.emitcode.interp
+@tests
+
+import sysl.buf.buf
+import org.emitcode.ir.{BoLittle, BoBig, parse_module}
+
+// The byte order of memory as the interpreter runs it (`docs/interpreter.md § Memory`, D3020): each access read at one width of
+// what was written at another, in a module of either order, which is where the order shows. What is written and read at one
+// width is the same in both.
+
+// The outcome of `body`, `@main`'s, returning `results`, with a slot `%s` of 16 bytes: in a little-endian module, `|`, and in a
+// big-endian one.
+private both(results: string, body: string, globals: string = "") -> string
+    val f = s"${globals}func @main() -> ${results} {\n    slot $$s : 16 align 16\n\n    %s = addr $$s\n${body}\n}\n"
+
+    run("emit 1\n" + f) + " | " + run("emit 1\nmemory big\n" + f)
+
+@test
+order_a_narrow_load_of_a_wide_store()
+    assert_eq(both("(i8, i8, i16)", "    store i32 0x01020304, %s, align 4\n    %t = ptr.add %s, i64 3\n    %a = load i8, %s, align 1\n    %b = load i8, %t, align 1\n    %c = load i16, %s, align 2\n    ret %a, %b, %c"),
+        "ret i8 4, i8 1, i16 772 | ret i8 1, i8 4, i16 258")
+
+@test
+order_a_wide_load_of_narrow_stores()
+    assert_eq(both("i16", "    store i8 1, %s, align 1\n    %t = ptr.add %s, i64 1\n    store i8 2, %t, align 1\n    %a = load i16, %s, align 2\n    ret %a"),
+        "ret i16 513 | ret i16 258")
+
+@test
+order_one_width_is_the_same_in_both()
+    assert_eq(both("(i64, f64, i24, i1)", "    store i64 -2, %s, align 8\n    %a = load i64, %s, align 8\n    store f64 1.5, %s, align 8\n    %b = load f64, %s, align 8\n    store i24 0x010203, %s, align 1\n    %c = load i24, %s, align 1\n    store i1 1, %s, align 1\n    %d = load i1, %s, align 1\n    ret %a, %b, %c, %d"),
+        "ret i64 -2, f64 1.5, i24 66051, i1 1 | ret i64 -2, f64 1.5, i24 66051, i1 1")
+
+// An integer of no whole number of bytes: the byte its top bits share is the last in the one order, the first in the other.
+@test
+order_a_width_of_no_whole_bytes()
+    assert_eq(both("(i8, i8)", "    store i12 0xabc, %s, align 2\n    %t = ptr.add %s, i64 1\n    %a = load i8, %s, align 1\n    %b = load i8, %t, align 1\n    ret %a, %b"),
+        "ret i8 -68, i8 10 | ret i8 10, i8 -68")
+
+@test
+order_a_wide_integer()
+    assert_eq(both("(i64, i64)", "    store i128 0x00000000000000010000000000000002, %s, align 16\n    %t = ptr.add %s, i64 8\n    %a = load i64, %s, align 8\n    %b = load i64, %t, align 8\n    ret %a, %b"),
+        "ret i64 2, i64 1 | ret i64 1, i64 2")
+    assert_eq(both("(i8, i8)", "    store i100 0x9000000000000000000000001, %s, align 16\n    %t = ptr.add %s, i64 12\n    %a = load i8, %s, align 1\n    %b = load i8, %t, align 1\n    ret %a, %b"),
+        "ret i8 1, i8 9 | ret i8 9, i8 1")
+
+// A vector's lanes are by ascending address in both, each lane's bytes in the order; `bitcast` is of values, lane 0 the least
+// significant, whatever memory's order is (D3021).
+@test
+order_a_vector_and_a_bitcast()
+    assert_eq(both("(i16, i8, i32, i32)", "    store <2 x i16> [0x0102, 0x0304], %s, align 4\n    %a = load i16, %s, align 2\n    %b = load i8, %s, align 1\n    %c = load i32, %s, align 4\n    %d = bitcast i32, <2 x i16> [0x0102, 0x0304]\n    ret %a, %b, %c, %d"),
+        "ret i16 258, i8 2, i32 50594050, i32 50594050 | ret i16 258, i8 1, i32 16909060, i32 50594050")
+
+@test
+order_a_global_and_its_pieces()
+    val g = "global @g : i32 = i32 0x01020304, align 4\n"
+
+    assert_eq(both("i8", "    %a = load i8, @g, align 1\n    ret %a", g), "ret i8 4 | ret i8 1")
+
+    val p = "layout %p = struct { i16 @0, i16 @2 } size 4 align 4\nglobal @g : %p = { 0: i16 0x0102, 2: \"\\03\\04\" }, align 4\n"
+
+    assert_eq(both("i32", "    %a = load i32, @g, align 4\n    ret %a", p), "ret i32 67305730 | ret i32 16909060")
+
+// A pointer written and read is itself in both, and its number's bytes lie in the order.
+@test
+order_a_pointer()
+    assert_eq(both("i1", "    store %s, %s, align 8\n    %q = load ptr, %s, align 8\n    %c = cmp.eq %q, %s\n    ret %c"), "ret i1 1 | ret i1 1")
+
+// A number one byte of which is poison is poison, whichever byte that is, and the bytes beside it are not.
+@test
+order_poison_in_part()
+    val poisoned = "    store i32 7, %s, align 4\n    %t = ptr.add %s, i64 1\n    store poison i8, %t, align 1\n"
+
+    assert_eq(both("i32", poisoned + "    %x = load i32, %s, align 4\n    ret %x"), "ret poison i32 | ret poison i32")
+    assert_eq(both("(i8, i8)", poisoned + "    %u = ptr.add %s, i64 3\n    %x = load i8, %s, align 1\n    %y = load i8, %u, align 1\n    ret %x, %y"), "ret i8 7, i8 0 | ret i8 0, i8 7")
+
+// A pair is by ascending address, not by weight (D3023).
+@test
+order_an_atomic_pair()
+    assert_eq(both("(i64, i64)", "    store i128 0x00000000000000010000000000000002, %s, align 16\n    %a, %b = load.atomic.pair seq_cst i64, %s, align 16\n    ret %a, %b"),
+        "ret i64 2, i64 1 | ret i64 1, i64 2")
+    assert_eq(both("i128", "    store.atomic.pair release i64 1, i64 2, %s, align 16\n    %a = load i128, %s, align 16\n    ret %a"),
+        "ret i128 0x20000000000000001 | ret i128 0x10000000000000002")
+
+// The host's routines on `i128`s take and give limbs as a signature has them (D3024).
+@test
+order_the_hosts_limb_forms()
+    val div = "emit 1\nmemory big\ndecl @__udivti3(i64 limb 1 of i128, i64 limb 0 of i128, i64 limb 1 of i128, i64 limb 0 of i128) -> (i64 limb 1 of i128, i64 limb 0 of i128)\nfunc @main() -> (i64, i64) {\n    %h, %q = call @__udivti3(i64 6, i64 8, i64 0, i64 2)\n    ret %h, %q\n}\n"
+
+    assert_eq(run(div), "ret i64 3, i64 4")
+    assert_eq(host_limb_sig("__floattisf", BoBig), "(i64 limb 1 of i128, i64 limb 0 of i128) -> f32")
+    assert_eq(host_limb_sig("__fixunssfti", BoBig), "(f32) -> (i64 limb 1 of i128, i64 limb 0 of i128)")
+
+    val to = "emit 1\nmemory big\ndecl @__floatuntidf(i64 limb 1 of i128, i64 limb 0 of i128) -> f64\nfunc @main() -> f64 {\n    %r = call @__floatuntidf(i64 1, i64 0)\n    ret %r\n}\n"
+
+    assert_eq(run(to), "ret f64 18446744073709552000")
+
+    val from = "emit 1\nmemory big\ndecl @__fixdfti(f64) -> (i64 limb 1 of i128, i64 limb 0 of i128)\nfunc @main() -> (i64, i64) {\n    %h, %l = call @__fixdfti(f64 -2)\n    ret %h, %l\n}\n"
+
+    assert_eq(run(from), "ret i64 -1, i64 -2")
+end order_the_hosts_limb_forms
+
+// `memcpy` moves bytes, whatever they are the bytes of.
+@test
+order_a_copy_moves_bytes()
+    val c = "decl @memcpy(ptr, ptr, i64) -> ptr\n"
+
+    assert_eq(both("(i32, i8)", "    store i32 0x01020304, %s, align 4\n    %t = ptr.add %s, i64 8\n    %u = call @memcpy(%t, %s, i64 4)\n    %a = load i32, %t, align 4\n    %b = load i8, %t, align 1\n    ret %a, %b", c),
+        "ret i32 16909060, i8 4 | ret i32 16909060, i8 1")
+
+// A poison byte that is chosen has a value for each it may hold: four in the most significant of an `i10`, which has two of
+// its bits, and that is the byte at the lowest address in a big-endian module.
+@test
+order_a_chosen_byte_holds_the_bits_it_has()
+    val runs = (head: string, at: u32) ->
+        val m = parse_module(s"emit 1\n${head}func @main() -> i10 {\n    slot $$s : 2 align 1\n\n    %s = addr $$s\n    %p = ptr.add %s, i64 ${at}\n    store i8 5, %p, align 1\n" +
+            "    %x = load.indet i10, %s, align 1\n    ret %x\n}\n", 64).unwrap()
+
+        enumerate(m, "main", buf(), default_options(), 1000)
+
+    assert_eq(runs("", 0).text(), "ret i10 5\nret i10 261\nret i10 -507\nret i10 -251")
+    assert_eq(runs("memory big\n", 1).text(), "ret i10 5\nret i10 261\nret i10 -507\nret i10 -251")
+    assert_eq((runs("", 1).runs.len(), runs("memory big\n", 0).runs.len()), (256, 256))

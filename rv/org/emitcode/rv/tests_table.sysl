@@ -51,7 +51,7 @@ private check(width: string, short: bool, table: string, count: usize, want: str
         val e = encode_form(t, fd, vals.view()).unwrap()
         var hex = ""
 
-        for x in e.le_bytes()
+        for x in e.bytes(t.order)
             hex = hex + f"${x}%02x"
 
         if short && cols[3].len == 4 && e.width == 32

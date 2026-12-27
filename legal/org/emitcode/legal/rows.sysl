@@ -170,6 +170,8 @@ op_covered(m: &Module, t: LegalTable, op: Op, a0: TypeId, amount: Option[u64]) -
 
     op_int_family(m, op, a0, amount.is_some()) match
         Some((fam, w)) ->
+            if fam == FmByteSwap && t.swap_mem.contains(w) then return true
+
             if fam_optional(fam) then return t.leaves(fam, w)
 
             if !t.covers(fam, w) then return false
@@ -187,6 +189,45 @@ op_covered(m: &Module, t: LegalTable, op: Op, a0: TypeId, amount: Option[u64]) -
             Some((fam, w)) -> t.covers(fam, w)
             None -> true
 
+// Whether `i` is a `bswap` that only a swapping access of `t` could do and that is beside none: neither of what a load that
+// is not volatile gave, nor read by one store alone, as what it stores (D3026).
+lone_swap(m: &Module, t: LegalTable, f: &Function, i: InstId) -> bool
+    if !(f.inst_at(i).op is OpCount(CtBswap)) then return false
+
+    val v = f.arg(i, 0)
+    val w = m.int_bits(f.type_of(v))
+
+    if !t.swap_mem.contains(w) || t.leaves(FmByteSwap, w) then return false
+
+    if swappable_load(f, v) then return false
+
+    val r = f.inst_at(i).result(0)
+    var stored: u32 = 0
+
+    for jj in 0..<f.insts.len()
+        val j = InstId(u32(jj))
+        val xs = f.args(j)
+
+        for k in 0..<xs.len
+            if xs[k] == r
+                if !(f.inst_at(j).op is OpStore(_, _)) || k != 0 then return true
+
+                stored += 1
+
+        for k in 0..<f.inst_at(j).succ_len
+            for x in f.succ_args(f.succ(j, k))
+                if x == r then return true
+
+    stored != 1
+end lone_swap
+
+// Whether `v` of `f` is what a load that may be made again beside itself gives: one that is not volatile.
+swappable_load(f: &Function, v: ValueId) -> bool = f.value_at(v).def match
+    DResult(d, _) -> f.inst_at(d).op match
+        OpLoad(_, _, volatile, _) -> !volatile
+        _ -> false
+    _ -> false
+
 // Whether some operation of `f` is one `t` does not cover as it is, or a division its rows do better.
 needs_rows(m: &Module, t: LegalTable, f: &Function) -> bool
     if !f.is_defined() then return false
@@ -196,7 +237,7 @@ needs_rows(m: &Module, t: LegalTable, f: &Function) -> bool
     for ii in 0..<f.insts.len()
         val i = InstId(u32(ii))
 
-        if !covered(m, t, f, i, used) || quick_divisor(m, t, f, i).is_some() then return true
+        if !covered(m, t, f, i, used) || lone_swap(m, t, f, i) || quick_divisor(m, t, f, i).is_some() then return true
 
     false
 
@@ -241,10 +282,10 @@ impl Legaliser
         var ra: Buf[PAttr] = buf()
 
         for i in 0..<params.len
-            pa.push(if n > 1 && i < params.len / n * n then PaLimb(u32(i % n), wide) else PaNone)
+            pa.push(if n > 1 && i < params.len / n * n then PaLimb(self.m.limb_place(params[i], wide, u32(i % n)), wide) else PaNone)
 
         for i in 0..<results.len
-            ra.push(if n > 1 && i < results.len / n * n then PaLimb(u32(i % n), wide) else PaNone)
+            ra.push(if n > 1 && i < results.len / n * n then PaLimb(self.m.limb_place(results[i], wide, u32(i % n)), wide) else PaNone)
 
         val s = self.m.sig_with(params, pa.view(), results, ra.view(), false, CvC)
 
@@ -258,17 +299,18 @@ impl Legaliser
 
         Ok(self.m.func(name, s, LkExport))
 
-    // Calls the runtime's routine `name` with `args`, of types `params`; answers its results. `wide` is
-    // `routine_fn`'s.
+    // Calls the runtime's routine `name` with `args`, of types `params`; answers its results, each integer's limbs
+    // least significant first on both sides. `wide` is `routine_fn`'s.
     call_routine(*self, name: string, params: Buf[TypeId], args: Buf[ValueId], results: Buf[TypeId], wide: u32 = 0) -> Result[Buf[ValueId], string]
         val f = self.routine_fn(name, params.view(), results.view(), "the runtime's", wide)?
-        val call = self.emit(OpCall(f), args.view(), results.view())
+        val n = if wide == 0 then 0 else self.pieces(wide).len()
+        val call = self.emit(OpCall(f), self.turned(args.view(), n).view(), results.view())
         var out: Buf[ValueId] = buf()
 
         for j in 0..<results.len()
             out.push(self.b.f.inst_at(call).result(u32(j)))
 
-        Ok(out)
+        Ok(self.turned(out.view(), n))
 
     // The first `k` of `vs`.
     first_limbs(*self, vs: Buf[ValueId], k: u32) -> Buf[ValueId]
@@ -699,7 +741,7 @@ end r_shift
 
 // `clz`, `ctz`, `popcnt` at a register width no instruction covers (`count_at`), and `bswap` and `bitrev` (`r_reverse`).
 r_count(c: *Legaliser, i: InstId) -> string
-    if stays(c, i) then return copy_plain(c, i)
+    if stays(c, i) && !lone_swap(c.m, c.t, c.src, i) then return copy_plain(c, i)
 
     val kind = c.src.inst_at(i).op match
         OpCount(k) -> k

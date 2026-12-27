@@ -2,7 +2,7 @@ module org.emitcode.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.fmt
-import org.emitcode.ir.{PaSext, PaZext, Module, Function, TInt, TFloat, TPtr, float_bits}
+import org.emitcode.ir.{PaSext, PaZext, Module, Function, TInt, TFloat, TPtr, float_bits, ByteOrder}
 import org.emitcode.interp.{run_func, default_options, IVal, int_val, poison_val, float_val, poison_float, of_u64, Outcome, EReturned,
     ETrapped, EUndefined}
 
@@ -261,6 +261,8 @@ private val SLOT_GAP: u64 = 64
 // buffers' storage (D2190): a run begins by resetting all it reads, so nothing passes from run to run.
 private[backend] struct RuleHost
     float: FloatArith
+    // The target's order: its memory's bytes are compared with the template's (D3020).
+    order: ByteOrder
     widths: Buf[u32] = buf()
     // Two halves of one length: each value's bits 0 to 63, then each one's bits 64 to 127, 0 in a value no
     // wider than 64 (D2506).
@@ -338,7 +340,7 @@ impl SemHost for RuleHost
         var v: u128 = 0
 
         for k in 0..<bytes
-            v = v | (u128(self.mem[usize(addr - self.base) + usize(k)]) << u128(8 * k))
+            v = v | (u128(self.mem[usize(addr - self.base) + usize(k)]) << u128(8 * self.order.place(u64(bytes), u64(k))))
 
         Ok(v)
 
@@ -350,7 +352,7 @@ impl SemHost for RuleHost
         val at = usize(addr - self.base)
 
         for k in 0..<bytes
-            self.mem[at + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+            self.mem[at + usize(k)] = u8((v >> u128(8 * self.order.place(u64(bytes), u64(k)))) & 0xff)
 
         if at < self.lo then self.lo = at
 
@@ -366,7 +368,9 @@ impl SemHost for RuleHost
 
     sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (self.float)(FloatOp(k, w, aw, a, b, c, rm))
 
-    sem_fault(*self, kind: string) -> string = ""
+    // A template's memory is real enough to fault at an address aligned for no such access (D3011). Whatever else a
+    // machine faults for is a state the check does not keep.
+    sem_fault(*self, kind: string) -> string = if kind == MISALIGNED then kind else ""
 
     // A template's code is run before layout: an instruction has no address (D1055).
     sem_pc(*self) -> Option[u64] = None
@@ -686,6 +690,12 @@ private[backend] check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCa
 
     if c.refused != "" then return (out, 0)
 
+    val clash = order_clash(c.ir, t.name, t.order)
+
+    if clash != ""
+        out.push(s"${at}: ${clash}")
+        return (out, 0)
+
     var main: Option[&Function] = None
 
     for f in c.ir.funcs
@@ -842,7 +852,7 @@ check_rules[F, C](t: TargetDesc[F, C], rs: RuleSet[F]) -> RuleReport
 
         if m.reason == "" then r.errors.push(s"rule '${m.key}' is left to the machine model with no reason")
 
-    var h = RuleHost(rs.float)
+    var h = RuleHost(rs.float, t.order)
 
     for i in 0..<rs.cases.len()
         val c = rs.cases[i]

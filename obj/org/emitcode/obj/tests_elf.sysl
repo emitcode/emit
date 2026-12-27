@@ -3,7 +3,7 @@ module org.emitcode.obj
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.text.{str_builder}
-import org.emitcode.ir.{parse_module}
+import org.emitcode.ir.{parse_module, BoBig}
 
 // The ELF writer (D2800, D2808–D2811), read back by a reader of its own: the header, each section, each relocation and
 // each symbol, field by field. The numbers are the System V ABI's (gABI chapters 4 and 5), and for the machine, its
@@ -16,45 +16,56 @@ private val PLAIN: ElfTarget = ElfTarget(62, 5)
 
 // -- the reader -------------------------------------------------------------------------------------
 
-private name_of(b: Buf[u8], table: u64, at: u64) -> string = cstr(b, le(b, table + 24, 8) + at, 1000)
+// The `n`-byte number at `at` of `b`, in the order the file says its numbers are in.
+private num(b: Buf[u8], at: u64, n: u64) -> u64
+    var v: u64 = 0
+
+    for k in 0..<n
+        val from = if b[5] == 2 then n - 1 - k else k
+
+        v = v | (u64(b[usize(at + k)]) << (8 * from))
+
+    v
+
+private name_of(b: Buf[u8], table: u64, at: u64) -> string = cstr(b, num(b, table + 24, 8) + at, 1000)
 
 // Object `b` as text.
 private elf_dump(b: Buf[u8]) -> string
     var out = str_builder()
-    val shoff = le(b, 40, 8)
-    val n = le(b, 60, 2)
-    val names = shoff + 64 * le(b, 62, 2)
+    val shoff = num(b, 40, 8)
+    val n = num(b, 60, 2)
+    val names = shoff + 64 * num(b, 62, 2)
 
-    out.push(s"ident=${bytes_hex(b, 0, 16)}\ntype=${le(b, 16, 2)} machine=${le(b, 18, 2)} version=${le(b, 20, 4)} entry=${le(b, 24, 8)} phoff=${le(b, 32, 8)} flags=${le(b, 48, 4)} ehsize=${le(b, 52, 2)} ph=${le(b, 54, 2)}*${le(b, 56, 2)} shentsize=${le(b, 58, 2)} shnum=${n} shstrndx=${le(b, 62, 2)}\n")
-
-    for k in 0..<n
-        val s = shoff + 64 * k
-
-        out.push(s"${k} '${name_of(b, names, le(b, s, 4))}' type=${le(b, s + 4, 4)} flags=${hex(le(b, s + 8, 8))} addr=${le(b, s + 16, 8)} size=${le(b, s + 32, 8)} link=${le(b, s + 40, 4)} info=${le(b, s + 44, 4)} align=${le(b, s + 48, 8)} entsize=${le(b, s + 56, 8)}\n")
+    out.push(s"ident=${bytes_hex(b, 0, 16)}\ntype=${num(b, 16, 2)} machine=${num(b, 18, 2)} version=${num(b, 20, 4)} entry=${num(b, 24, 8)} phoff=${num(b, 32, 8)} flags=${num(b, 48, 4)} ehsize=${num(b, 52, 2)} ph=${num(b, 54, 2)}*${num(b, 56, 2)} shentsize=${num(b, 58, 2)} shnum=${n} shstrndx=${num(b, 62, 2)}\n")
 
     for k in 0..<n
         val s = shoff + 64 * k
-        val at = le(b, s + 24, 8)
 
-        if le(b, s + 4, 4) == 4
-            for j in 0..<le(b, s + 32, 8) / 24
+        out.push(s"${k} '${name_of(b, names, num(b, s, 4))}' type=${num(b, s + 4, 4)} flags=${hex(num(b, s + 8, 8))} addr=${num(b, s + 16, 8)} size=${num(b, s + 32, 8)} link=${num(b, s + 40, 4)} info=${num(b, s + 44, 4)} align=${num(b, s + 48, 8)} entsize=${num(b, s + 56, 8)}\n")
+
+    for k in 0..<n
+        val s = shoff + 64 * k
+        val at = num(b, s + 24, 8)
+
+        if num(b, s + 4, 4) == 4
+            for j in 0..<num(b, s + 32, 8) / 24
                 val r = at + 24 * j
 
-                out.push(s"rela ${le(b, s + 44, 4)}+${le(b, r, 8)} type=${le(b, r + 8, 4)} sym=${le(b, r + 12, 4)} addend=${i64.wrap(le(b, r + 16, 8))}\n")
-        elif le(b, s + 4, 4) == 2
-            for j in 0..<le(b, s + 32, 8) / 24
+                out.push(s"rela ${num(b, s + 44, 4)}+${num(b, r, 8)} type=${num(b, r + 8, 8) & 0xffffffff} sym=${num(b, r + 8, 8) >> 32} addend=${i64.wrap(num(b, r + 16, 8))}\n")
+        elif num(b, s + 4, 4) == 2
+            for j in 0..<num(b, s + 32, 8) / 24
                 val y = at + 24 * j
 
-                out.push(s"sym ${j} '${name_of(b, shoff + 64 * le(b, s + 40, 4), le(b, y, 4))}' bind=${le(b, y + 4, 1) >> 4} type=${le(b, y + 4, 1) & 15} vis=${le(b, y + 5, 1)} shndx=${le(b, y + 6, 2)} value=${le(b, y + 8, 8)} size=${le(b, y + 16, 8)}\n")
+                out.push(s"sym ${j} '${name_of(b, shoff + 64 * num(b, s + 40, 4), num(b, y, 4))}' bind=${num(b, y + 4, 1) >> 4} type=${num(b, y + 4, 1) & 15} vis=${num(b, y + 5, 1)} shndx=${num(b, y + 6, 2)} value=${num(b, y + 8, 8)} size=${num(b, y + 16, 8)}\n")
 
     out.finish()
 end elf_dump
 
 // The bytes of section `k` of object `b`.
 private section_bytes(b: Buf[u8], k: u64) -> string
-    val s = le(b, 40, 8) + 64 * k
+    val s = num(b, 40, 8) + 64 * k
 
-    bytes_hex(b, le(b, s + 24, 8), le(b, s + 32, 8))
+    bytes_hex(b, num(b, s + 24, 8), num(b, s + 32, 8))
 
 private wrote(o: Object, et: ElfTarget = ARM) -> string = write_elf(o, et) match
     Ok(b) -> elf_dump(b)
@@ -458,3 +469,46 @@ elf_only_elf_lists_what_runs_after()
     assert_eq(write_macho(o, MachoTarget(0x0100000c, 0, 1, 0xb0000, 0)).unwrap_err(),
         "section __DATA,__mod_term_func: EMIT writes none, and registers what runs after the program instead")
     assert_eq(sec_label(o.sections[0]), "fini")
+
+// -- a big-endian object ------------------------------------------------------------------------------
+
+// The object of a big-endian module: ELFDATA2MSB in the header, every number of the file most significant byte first,
+// and the data as its module lays it out. The machine is PowerPC's 64-bit, 21, whose ABI's second version is flags 2.
+@test
+elf_a_big_endian_object()
+    var o = new_object(BoBig)
+    var data = sec(SkData, [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0], 8)
+
+    data.relocs.push(Reloc(4, 0, RelocType(38, false, 3, AmRecord, "R_PPC64_ADDR64"), -2))
+    o.sections.push(data)
+    o.symbols.push(Symbol("x", DfUndefined, BdGlobal))
+
+    val b = write_elf(o, ElfTarget(21, 2)).unwrap()
+
+    // The header's own bytes: the type and the machine, the version, the flags and the counts of headers.
+    assert_eq(bytes_hex(b, 0, 24), "7f 45 4c 46 02 02 01 00 00 00 00 00 00 00 00 00 00 01 00 15 00 00 00 01")
+    assert_eq(bytes_hex(b, 48, 16), "00 00 00 02 00 40 00 00 00 00 00 40 00 07 00 06")
+    assert_eq(wrote(o, ElfTarget(21, 2)), raw"""
+        ident=7f 45 4c 46 02 02 01 00 00 00 00 00 00 00 00 00
+        type=1 machine=21 version=1 entry=0 phoff=0 flags=2 ehsize=64 ph=0*0 shentsize=64 shnum=7 shstrndx=6
+        0 '' type=0 flags=0x0 addr=0 size=0 link=0 info=0 align=0 entsize=0
+        1 '.data' type=1 flags=0x3 addr=0 size=12 link=0 info=0 align=8 entsize=0
+        2 '.note.GNU-stack' type=1 flags=0x0 addr=0 size=0 link=0 info=0 align=1 entsize=0
+        3 '.rela.data' type=4 flags=0x40 addr=0 size=24 link=4 info=1 align=8 entsize=24
+        4 '.symtab' type=2 flags=0x0 addr=0 size=48 link=5 info=1 align=8 entsize=24
+        5 '.strtab' type=3 flags=0x0 addr=0 size=3 link=0 info=0 align=1 entsize=0
+        6 '.shstrtab' type=3 flags=0x0 addr=0 size=60 link=0 info=0 align=1 entsize=0
+        rela 1+4 type=38 sym=1 addend=-2
+        sym 0 '' bind=0 type=0 vis=0 shndx=0 value=0 size=0
+        sym 1 'x' bind=1 type=0 vis=0 shndx=0 value=0 size=0
+        """)
+    // The relocation as it lies: the offset, then the symbol above the type, then the addend.
+    assert_eq(section_bytes(b, 3), "00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 26 ff ff ff ff ff ff ff fe")
+    assert_eq(section_bytes(b, 1), "01 02 03 04 00 00 00 00 00 00 00 00")
+end elf_a_big_endian_object
+
+// The other formats hold little-endian numbers alone, and say so.
+@test
+elf_the_other_formats_refuse_a_big_endian_object()
+    assert_eq(write_macho(new_object(BoBig), MachoTarget(0x0100000c, 0, 1, 0, 0)).unwrap_err(), "a Mach-O object is little-endian, and the object's bytes are big-endian")
+    assert_eq(write_small(bitty8_format(), new_object(BoBig)).unwrap_err(), s"a ${bitty8_format().name} object is little-endian, and the object's bytes are big-endian")

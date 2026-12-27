@@ -153,6 +153,21 @@ impl Legaliser
                 out
             _ -> vs
 
+    // `vs` with the limbs of each integer in it, `n` to one, turned between least significant first, as the pass
+    // holds them, and the order they have in memory, which is how they cross a call and make a `.pair` access
+    // (D3024): in a little-endian module they are as they were. What is past the last whole integer stays.
+    turned(self, vs: []const ValueId, n: usize) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        if n < 2 || self.m.order == BoLittle
+            out.extend(vs)
+            return out
+
+        for k in 0..<vs.len
+            out.push(if k < vs.len / n * n then vs[k / n * n + n - 1 - k % n] else vs[k])
+
+        out
+
     // -- limbs ------------------------------------------------------------------------------------
 
     // The limbs of `vs`, an `n`-bit value held as `h`, each the limb width, the last extended from the

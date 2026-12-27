@@ -3,7 +3,7 @@ module org.emitcode.backend
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map, Set, set}
 import org.emitcode.ir.*
-import org.emitcode.legal.{LegalTable, rpo}
+import org.emitcode.legal.{LegalTable, rpo, swappable_load}
 import org.emitcode.interp.{IVal, RVals, eval_int, int_val}
 import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mach_like, mpat_text, inverse_cc, int_op, fold_mode, pure_op, umax_of}
 
@@ -872,15 +872,17 @@ impl[L: Level] DSel[L]
             _ -> (None, p, 0)
 
     // The cheapest memory form moving `bits` bits (`load` or not), its register holding them as `ext` says,
-    // at address `p`: the form with its address's immediates and frame object set, its value operand, and the MIR
-    // value its address register reads, if it reads one.
-    mem_at(*self, i: InstId, load: bool, bits: u32, ext: MemExt, p: ValueId) -> Result[(L::Op, string, Option[ValueId]), string]
+    // at address `p`, a multiple of `align`, which is at least what the form needs (D3011): the form with its address's
+    // immediates and frame object set, its value operand, and the MIR value its address register reads, if it reads one.
+    // `swap` asks for one swapping the bytes on their way. One that extends may fill a wider register than the value's
+    // class, whose low part the value then is.
+    mem_at(*self, i: InstId, load: bool, bits: u32, ext: MemExt, p: ValueId, align: u32, swap: bool = false) -> Result[(L::Op, string, Option[ValueId]), string]
         val (slot, base, off) = self.addr_parts(p)
         var best: Option[(L::Op, MemForm[L::Op])] = None
         var cost = ~u64(0)
 
         for mf in self.by.mem
-            if mf.load != load || mf.bits != bits || mf.ext != ext || mf.cost >= cost then continue
+            if mf.load != load || mf.bits != bits || mf.ext != ext || mf.swap != swap || mf.need > align || mf.cost >= cost then continue
 
             val got = mf.addr match
                 MaSlot(s, o) -> slot match
@@ -915,22 +917,32 @@ impl[L: Level] DSel[L]
                     self.covered[j.ix()] = false
                     self.select_one(j)?
 
-                    return self.mem_at(i, load, bits, ext, p)
+                    return self.mem_at(i, load, bits, ext, p, align, swap)
 
-                Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits there"))
+                Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits there${self.unaligned(load, bits, ext, align, swap)}"))
     end mem_at
+
+    // What a refusal adds where a form moves `bits` bits so but needs more than `align`, else "".
+    private unaligned(self, load: bool, bits: u32, ext: MemExt, align: u32, swap: bool) -> string
+        for mf in self.by.mem
+            if mf.load == load && mf.bits == bits && mf.ext == ext && mf.swap == swap && mf.need > align then return s", at an address aligned to ${align}"
+
+        ""
 
     // `load` and `store` through the memory forms.
     memory(*self, i: InstId) -> Result[(), string]
         val n = self.src.inst_at(i)
 
         n.op match
-            OpLoad(_, _, _, _) ->
+            OpLoad(_, align, _, _) ->
                 val r = n.result(0)
+
+                if self.load_swapped(i, r, align)? then return Ok(())
+
                 val wide = class_desc_of(self.t, self.vcls(r)?).bits
                 // As wide as its register, it may still be loaded extended into a wider one.
-                val ext = if self.vbits(r) < wide && self.vbits(r) > 1 then self.load_ext(r) else self.wide_ext(r)
-                val (op, value, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0))?
+                val ext = if self.vbits(r) < wide && self.vbits(r) > 1 then self.load_ext(r, wide, align) else self.wide_ext(r, align)
+                val (op, value, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0), align)?
                 var args: Buf[ValueId] = buf()
 
                 addr match
@@ -939,12 +951,22 @@ impl[L: Level] DSel[L]
 
                 // A form that extends into a wider register leaves the value as its low part.
                 self.bind(r, self.low_part(self.emit1(op, args.view(), self.cls(operand_width(self.t, desc_of(self.t, op), value))?), wide)?)
-            OpStore(_, _) ->
-                val v = self.src.arg(i, 0)
+            OpStore(align, _) ->
+                val given = self.src.arg(i, 0)
+                // A `bswap` only stored is the store's.
+                val swapped = self.def_of(given) match
+                    Some(j) -> self.src.inst_at(j).op is OpCount(CtBswap) && self.covered[j.ix()] && self.vals[given.ix()] == NO_VAL && self.swaps(self.vbits(given))
+                    None -> false
+                val v = if swapped
+                    val j = self.def_of(given).unwrap()
+
+                    self.absorb(j)
+                    self.src.arg(j, 0)
+                else given
                 val wide = class_desc_of(self.t, self.vcls(v)?).bits
                 val narrow = self.vbits(v) < wide && self.vbits(v) > 1
                 val x = self.reg(v)?
-                val (op, value, addr) = self.mem_at(i, false, if narrow then self.vbits(v) else wide, if narrow then MxLow else MxNone, self.src.arg(i, 1))?
+                val (op, value, addr) = self.mem_at(i, false, if narrow then self.vbits(v) else wide, if narrow then MxLow else MxNone, self.src.arg(i, 1), align, swapped)?
                 val d = desc_of(self.t, op)
                 var args: Buf[ValueId] = buf()
 
@@ -962,25 +984,110 @@ impl[L: Level] DSel[L]
         self.counts[SRC_SHARED] += 1
         Ok(())
 
+    // Whether a load and a store of `bits` bits swap their bytes on their way, in a register as wide.
+    private swaps(self, bits: u32) -> bool = self.by.table.swap_mem.contains(bits)
+
+    // Load `i` of `r` made one that swaps its bytes for each `bswap` of `r` (D3026), and whether nothing else reads `r`, so
+    // that the plain load is not wanted.
+    private load_swapped(*self, i: InstId, r: ValueId, align: u32) -> Result[bool, string]
+        if !self.swaps(self.vbits(r)) || !swappable_load(self.src, r) then return Ok(false)
+
+        var of: Buf[InstId] = buf()
+
+        for j in 0..<self.src.insts.len()
+            val x = InstId(u32(j))
+
+            if self.src.inst_at(x).op is OpCount(CtBswap) && self.src.arg(x, 0) == r && self.uses[self.src.inst_at(x).result(0).ix()] != 0 then of.push(x)
+
+        if of.is_empty() then return Ok(false)
+
+        val (op, _, addr) = self.mem_at(i, true, self.vbits(r), MxNone, self.src.arg(i, 0), align, true)?
+        var args: Buf[ValueId] = buf()
+
+        addr match
+            Some(a) -> args.push(a)
+            None -> ()
+
+        for j in of
+            self.absorb(j)
+
+        val v = self.emit1(op, args.view(), self.vcls(r)?)
+
+        for j in of
+            self.bind(self.src.inst_at(j).result(0), v)
+
+        self.counts[SRC_SHARED] += 1
+        Ok(self.uses[r.ix()] == u32(of.len()))
+    end load_swapped
+
+    // `bswap` where only an access swaps bytes: made already beside its load; else, where what legalisation left beside an
+    // access is so no longer, through a frame object, stored as it is and loaded swapped (D3026).
+    private swap_bytes(*self, i: InstId) -> Result[(), string]
+        val r = self.src.inst_at(i).result(0)
+        val bits = self.vbits(r)
+
+        if self.vals[r.ix()] != NO_VAL then return Ok(())
+
+        if !self.swaps(bits) || self.best_rule(i, false).is_some() then return self.by_rule(i)
+
+        val role = self.t.roles.frame_addr match
+            Some(x) -> x
+            None -> return Err(self.refuse(i, "the description has no frame address role"))
+        val x = self.reg(self.src.arg(i, 0))?
+        val s = self.f.slot("", u64(bits / 8), bits / 8)
+        val at = with_operand(role.form, slot_operand(desc_of(self.t, role.form)), OvId("Slot", u32(s))).and_then(x -> with_operand(x, role.offset, OvInt(0))) match
+            Some(o) -> self.emit1(o, [], self.cls(self.m.ptr_bits)?)
+            None -> return Err(self.refuse(i, s"form '${form_name(role.form)}' cannot hold its frame object"))
+
+        for load in [false, true]
+            var form: Option[MemForm[L::Op]] = None
+
+            for mf in self.by.mem
+                if form.is_none() && mf.load == load && mf.swap == load && mf.bits == bits && mf.ext == MxNone
+                    mf.addr match
+                        MaReg(_) | MaRegOff(_, _) -> form = Some(mf)
+                        _ -> ()
+
+            val mf = form match
+                Some(f) -> f
+                None -> return Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits at a register"))
+            val op = mf.addr match
+                MaRegOff(_, o) -> with_operand(mf.op, o, OvInt(0)).unwrap()
+                _ -> mf.op
+
+            if load
+                self.bind(r, self.emit1(op, [at], self.vcls(r)?))
+            else
+                var args: Buf[ValueId] = buf()
+
+                for o in desc_of(self.t, op).operands
+                    if reads_value(o) then args.push(if o.name == mf.value then x else at)
+
+                self.emit(op, args.view(), [])
+
+        self.counts[SRC_SHARED] += 1
+        Ok(())
+    end swap_bytes
+
     // How a load of `r`, narrower than its register, is extended: by the sign where that is what its readers wish and a
     // form does it, else by zeros. Legalisation leaves a narrow load to extensions alone (D101).
-    private load_ext(self, r: ValueId) -> MemExt
+    private load_ext(self, r: ValueId, wide: u32, align: u32) -> MemExt
         val n = self.vbits(r)
 
         if self.asked.wish[r.ix()] == ext_code(n, true)
             for mf in self.by.mem
-                if mf.load && mf.bits == n && mf.ext == MxSign then return MxSign
+                if mf.load && !mf.swap && mf.need <= align && mf.wide >= wide && mf.bits == n && mf.ext == MxSign then return MxSign
 
         MxZero
 
     // How a load of `r`, as wide as its register, is extended into a wider one: as its readers wish, where a form does it.
-    private wide_ext(self, r: ValueId) -> MemExt
+    private wide_ext(self, r: ValueId, align: u32) -> MemExt
         val n = self.vbits(r)
 
         for (signed, e) in [(true, MxSign), (false, MxZero)]
             if self.asked.wish[r.ix()] == ext_code(n, signed)
                 for mf in self.by.mem
-                    if mf.load && mf.bits == n && mf.ext == e then return e
+                    if mf.load && !mf.swap && mf.need <= align && mf.bits == n && mf.ext == e then return e
 
         MxNone
 
@@ -1160,6 +1267,7 @@ impl[L: Level] DSel[L]
                 if self.vbits(a) == 1 then return self.ext_bool(i, signed)
 
                 self.by_rule(i)
+            OpCount(CtBswap) -> self.swap_bytes(i)
             OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpCmp(_) | OpTrunc(_, _) | OpPtrAdd(_) | OpDiv(_, _) | OpCount(_) |
                 OpMinMax(_) | OpMulHigh(_) -> self.by_rule(i)
             OpSelect -> self.select(i)
@@ -1346,18 +1454,21 @@ impl[L: Level] DSel[L]
             val c = self.vcls(p)?
             val v = self.own.params[k] match
                 PsReg(_) -> self.narrow(ValueId(arrived[k]), limb, bits)?
-                PsStack(off, _) ->
+                PsStack(off, bytes) ->
+                    // What is loaded is as wide as the parameter's class, and its low bytes are the parameter's.
+                    val wide = class_desc_of(self.t, c).bits
+                    val at = i128(off) + (if self.t.order == BoBig then i128(bytes) - i128(wide / 8) else 0)
                     var got: Option[L::Op] = None
 
                     for mf in self.by.mem
-                        if mf.load && got.is_none() && mf.ext is MxNone && mf.bits == class_desc_of(self.t, c).bits
+                        if mf.load && !mf.swap && got.is_none() && mf.ext is MxNone && mf.bits == wide && at % i128(mf.need) == 0
                             mf.addr match
-                                MaIn(o) -> got = with_operand(mf.op, o, OvInt(i128(off))).and_then(x -> if imms_in_range(self.t, x) then Some(x) else None)
+                                MaIn(o) -> got = with_operand(mf.op, o, OvInt(at)).and_then(x -> if imms_in_range(self.t, x) then Some(x) else None)
                                 _ -> ()
 
                     val op = got match
                         Some(x) -> x
-                        None -> return Err(s"@${self.src.name}: parameter ${k} is ${off} bytes into the incoming area, and no memory form loads ${bits} bits from there")
+                        None -> return Err(s"@${self.src.name}: parameter ${k} is ${at} bytes into the incoming area, and no memory form loads ${bits} bits from there")
 
                     self.emit1(op, [], c)
                 ps -> return Err(s"@${self.src.name}: parameter ${k} travels as `${pass_text(ps)}`, which the shared selector does not receive")
@@ -1675,6 +1786,9 @@ select_desc[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Modu
     var out: Buf[&Func[L]] = buf()
     var loose: Buf[Buf[u64]] = buf()
     var counts: Buf[u32] = buf_filled(4, u32(0))
+    val clash = order_clash(m, t.name, t.order)
+
+    if clash != "" then return Err(clash)
 
     // A declaration has no body to select; as A64's selection does, it is left out.
     for f in m.funcs

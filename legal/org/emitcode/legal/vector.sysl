@@ -646,13 +646,13 @@ impl Legaliser
 
     // The parts register `r` of a vector of `n` lanes, `k` to a register and each of `w` bits, is moved to
     // and from memory in: the lanes of the first, a whole register, a carrier or one lane, after which
-    // each lane is moved by itself.
-    private first_part(self, n: u32, k: u32, w: u32, r: u32) -> u32
+    // each lane is moved by itself. Of those, the first whose access may be made at an address aligned to `align`.
+    private first_part(self, n: u32, k: u32, w: u32, r: u32, align: u32) -> u32
         val left = min(k, n - r * k)
 
-        if left == k then k
-        else if w < 64 && left * w >= 64 then 64 / w
-        else if w < 32 && left * w >= 32 then 32 / w
+        if left == k && self.t.need(k * w) <= align then k
+        else if w < 64 && left * w >= 64 && self.t.need(64) <= align then 64 / w
+        else if w < 32 && left * w >= 32 && self.t.need(32) <= align then 32 / w
         else 1
 
     private load_part(*self, t: TypeId, p: ValueId, off: u64, align: u32, volatile: bool, indet: bool) -> ValueId =
@@ -668,8 +668,8 @@ impl Legaliser
                 val w = u32(step) * 8
 
                 for r in 0..<self.vec_width(t)
-                    val c = self.first_part(n, k, w, r)
                     val at = u64(r * k) * step
+                    val c = self.first_part(n, k, w, r, align_past(align, at))
 
                     if c == k
                         out.push(self.load_part(self.vty(k, e), p, at, align, volatile, indet))
@@ -702,8 +702,8 @@ impl Legaliser
                 val w = u32(step) * 8
 
                 for r in 0..<u32(have.len())
-                    val c = self.first_part(n, k, w, r)
                     val at = u64(r * k) * step
+                    val c = self.first_part(n, k, w, r, align_past(align, at))
                     val x = have[usize(r)]
 
                     if c == k
@@ -1398,8 +1398,10 @@ impl Legaliser
 
         n.op match
             OpVaArg(t) -> self.v_va_arg(i, t)
-            OpLoad(t, align, volatile, indet) -> self.v_load(i, t, align, volatile, indet)
-            OpStore(align, volatile) -> self.v_store(i, align, volatile)
+            OpLoad(t, align, volatile, indet) ->
+                self.v_load(i, t, self.settled(self.src.arg(i, 0), self.m.store_size(t), align), volatile, indet)
+            OpStore(align, volatile) ->
+                self.v_store(i, self.settled(self.src.arg(i, 1), self.m.store_size(self.arg_ty(i, 0)), align), volatile)
             OpBitcast(t) -> self.v_bitcast(i, t)
             OpVecExtract -> self.v_extract(i)
             OpVecInsert -> self.v_insert(i)

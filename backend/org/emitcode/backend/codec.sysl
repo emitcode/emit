@@ -1,7 +1,7 @@
 module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{count_of}
+import org.emitcode.ir.{count_of, ByteOrder}
 
 // The generic encoder and the reference decoder over a target's encodings (`docs/backends.md §
 // Encoding`, D1000, D1050–D1052). An instance is a form and its operands' values in the description's
@@ -18,12 +18,13 @@ struct Encoded derives Eq
     width: u32
     index: usize
 
-    // The bytes, least significant first, as a little-endian machine stores them.
-    le_bytes(self) -> Buf[u8]
+    // The bytes by ascending address, as a machine whose memory is in `order` stores them.
+    bytes(self, order: ByteOrder) -> Buf[u8]
+        val n = u64(self.width / 8)
         var out: Buf[u8] = buf()
 
-        for i in 0..<self.width / 8
-            out.push(u8((self.bits >> u64(8 * i)) & 0xff))
+        for i in 0..<n
+            out.push(u8((self.bits >> (8 * order.place(n, i))) & 0xff))
 
         out
 

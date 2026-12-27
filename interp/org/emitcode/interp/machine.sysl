@@ -673,9 +673,9 @@ private struct Machine
             for k in sig.params.len()..<args.len()
                 val (align, slot) = at.attr(k) match
                     PaByval(l) -> self.layout_slot(l)
-                    // The low limb of an integer legalisation expanded starts the integer's slot, which
+                    // The limb at the lowest address starts the slot of an integer legalisation expanded, which
                     // is aligned as the integer's own would be (D2111).
-                    PaLimb(0, bits) if bits > 64 -> (16u64, self.va_slot(fr.f.type_of(ids[skip + k])).1)
+                    PaLimb(j, bits) if bits > 64 && self.m.limb_place(fr.f.type_of(ids[skip + k]), bits, j) == 0 -> (16u64, self.va_slot(fr.f.type_of(ids[skip + k])).1)
                     _ -> self.va_slot(fr.f.type_of(ids[skip + k]))
 
                 size = align_up(size, align)
@@ -1036,17 +1036,24 @@ private struct Machine
 
         val got = sig_text(self.m, g.sig)
 
-        if got != want && got != host_limb_sig(g.name) then return RUb(6, s"@${g.name} is declared ${got}, but the host's is ${want}")
+        if got != want && got != host_limb_sig(g.name, self.m.order) then return RUb(6, s"@${g.name} is declared ${got}, but the host's is ${want}")
 
         for k in 0..<args.len()
             if args[k].poison then return RUb(3, s"argument ${k} of @${g.name} is poison")
 
+        // An `i128` declared as its limbs has them as memory would (D3024), and the routines take the low one first.
+        val turned = got != want && self.m.order == BoBig
+        val low_first = if turned then halves_turned(args) else args
+        val given = (r: Res) -> r match
+            RVals(vs) if turned -> RVals(halves_turned(vs))
+            _ -> r
+
         wide_division(g.name) match
-            Some(k) -> return wide_divide(g.name, k, args)
+            Some(k) -> return given(wide_divide(g.name, k, low_first))
             None -> ()
 
         wide_conversion(g.name) match
-            Some((from_int, signed, f)) -> return wide_convert(g.name, from_int, signed, f, args, got != want)
+            Some((from_int, signed, f)) -> return given(wide_convert(g.name, from_int, signed, f, low_first, got != want))
             None -> ()
 
         g.name match
@@ -1699,11 +1706,11 @@ private struct Machine
         val a = self.mem.at(k)
 
         for j in off..<off + n
-            if a.poisoned[usize(j)] && !a.fresh[usize(j)] then return one(read_val(a, off, bits, n, ptr))
+            if a.poisoned[usize(j)] && !a.fresh[usize(j)] then return one(read_val(self.mem.order, a, off, bits, n, ptr))
 
         val picks = self.pick_bytes(a, off, n, if ptr || fp then 0 else bits)
 
-        one(read_val(a, off, bits, n, ptr, Some(picks)))
+        one(read_val(self.mem.order, a, off, bits, n, ptr, Some(picks)))
     end load_indet
 
     // A value for each poison byte among the `n` bytes of `a` from `off`, by its place; 0 for the others.
@@ -1733,8 +1740,8 @@ private struct Machine
 
             return picks
 
-        // The bits of the value in the poison byte: 8 but in its last byte, whose others are ignored.
-        val held = min(u64(8), u64(bits) - 8 * at)
+        // The bits of the value in the poison byte: 8 but in its most significant byte, whose others are ignored.
+        val held = min(u64(8), u64(bits) - 8 * self.mem.order.place(n, at))
         val k = self.choose(u32(1) << u32(held), false, what)
 
         picks[usize(at)] = u8((u64(picks[usize(at)]) + u64(k)) & ((u64(1) << held) - 1))
@@ -1814,7 +1821,7 @@ private struct Machine
             RVals(_) -> two(old, bool_val(true))
             r -> r
 
-    // The two `n`-bit halves at `p`, low first, read as one access of `2n` bits at alignment `align`.
+    // The two `n`-bit halves at `p`, by ascending address, read as one access of `2n` bits at alignment `align`.
     private load_pair(*self, n: u32, p: IVal, align: u32) -> Res
         val bytes = store_bytes(n)
         val (k, off) = self.mem.check(p, 2 * bytes, align, false, "") match
@@ -1824,8 +1831,8 @@ private struct Machine
 
         self.settle(p, 2 * bytes, 0)
         self.mem.expose_fragments(k, off, 2 * bytes)
-        two(self.mem.seen_val(read_val(self.mem.at(k), off, n, bytes, false), 0, bytes),
-            self.mem.seen_val(read_val(self.mem.at(k), off + bytes, n, bytes, false), bytes, bytes))
+        two(self.mem.seen_val(read_val(self.mem.order, self.mem.at(k), off, n, bytes, false), 0, bytes),
+            self.mem.seen_val(read_val(self.mem.order, self.mem.at(k), off + bytes, n, bytes, false), bytes, bytes))
 
     // Stores halves `lo` and `hi` at `p` as one access at alignment `align`.
     private store_pair(*self, lo: IVal, hi: IVal, p: IVal, align: u32) -> Res
@@ -1835,8 +1842,8 @@ private struct Machine
             ABad(item, detail) -> return RUb(item, detail)
             ANotYet(what) -> return RNotYet(what)
 
-        write_val(self.mem.at(k), off, lo, bytes)
-        write_val(self.mem.at(k), off + bytes, hi, bytes)
+        write_val(self.mem.order, self.mem.at(k), off, lo, bytes)
+        write_val(self.mem.order, self.mem.at(k), off + bytes, hi, bytes)
         RVals(buf())
 
     // `cmpxchg.pair` over `args` (the address, the expected halves, the new halves): the old halves
@@ -2332,7 +2339,7 @@ private struct Machine
         CFloat(t, ws) ->
             val n = self.m.store_size(t)
 
-            write_val(a, off, int_val(u32(n) * 8, ws), n)
+            write_val(self.mem.order, a, off, int_val(u32(n) * 8, ws), n)
         CVec(t, lanes) ->
             val step = self.m.store_size(self.m.lanes(t).1)
 
@@ -2341,8 +2348,8 @@ private struct Machine
         CPoison(t) ->
             val n = self.m.store_size(t)
 
-            write_val(a, off, poison_val(u32(n) * 8), n)
-        x -> write_val(a, off, self.consts[c.ix()], self.m.store_size(const_type(x)))
+            write_val(self.mem.order, a, off, poison_val(u32(n) * 8), n)
+        x -> write_val(self.mem.order, a, off, self.consts[c.ix()], self.m.store_size(const_type(x)))
 
     // By function, how many labels it has: its `br.label`'s, or, where it has none, as many as the
     // module's constants name.
@@ -2686,19 +2693,29 @@ host_sig(name: string, pb: u32) -> string = name match
         None -> ""
 
 // The second signature the host takes function `name` with, or "": compiler-rt's `i128` divisions
-// and conversions also as legalisation declares them (D95, D1783), each `i128` two `i64` limbs, least
-// significant first, each marked as such (D1760), which is how Darwin's convention passes it.
-host_limb_sig(name: string) -> string
-    if wide_division(name) is Some(_) then return HOST_LIMB_SIG
+// and conversions also as legalisation declares them (D95, D1783), each `i128` two `i64` limbs in the
+// order `o` of its bytes in memory (D3024), each marked as such (D1760), which is how Darwin's convention
+// passes it.
+host_limb_sig(name: string, o: ByteOrder) -> string
+    val limbs = if o == BoBig then "i64 limb 1 of i128, i64 limb 0 of i128" else "i64 limb 0 of i128, i64 limb 1 of i128"
+
+    if wide_division(name) is Some(_) then return s"(${limbs}, ${limbs}) -> (${limbs})"
 
     wide_conversion(name) match
-        Some((true, _, f)) -> s"(${LIMBS_128}) -> f${f}"
-        Some((false, _, f)) -> s"(f${f}) -> (${LIMBS_128})"
+        Some((true, _, f)) -> s"(${limbs}) -> f${f}"
+        Some((false, _, f)) -> s"(f${f}) -> (${limbs})"
         None -> ""
 
-private val LIMBS_128 = "i64 limb 0 of i128, i64 limb 1 of i128"
+// `vs` with the two of each pair exchanged, or as they are where they are not pairs.
+private halves_turned(vs: Buf[IVal]) -> Buf[IVal]
+    if vs.len() % 2 != 0 then return vs
 
-private val HOST_LIMB_SIG = "(i64 limb 0 of i128, i64 limb 1 of i128, i64 limb 0 of i128, i64 limb 1 of i128) -> (i64 limb 0 of i128, i64 limb 1 of i128)"
+    var out: Buf[IVal] = buf()
+
+    for k in 0..<vs.len()
+        out.push(vs[if k % 2 == 0 then k + 1 else k - 1])
+
+    out
 
 // The conversion compiler-rt's routine `name` makes between `i128` and a float format, if it is one
 // of the eight the host gives: whether it converts from the integer, whether the integer is signed,
@@ -2950,7 +2967,7 @@ run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, scrip
             Ok(f) -> fs.push(f)
             Err(why) -> return stopped_run(EError(why), buf())
 
-    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(m.ptr_bits, opts.max_bytes), buf(), buf(), 0)
+    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(m.ptr_bits, m.order, opts.max_bytes), buf(), buf(), 0)
 
     mc.script = script
 

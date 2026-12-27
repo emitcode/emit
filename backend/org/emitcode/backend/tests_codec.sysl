@@ -2,6 +2,7 @@ module org.emitcode.backend
 @tests
 
 import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{BoLittle, BoBig}
 
 // A form's several encodings, their guards and their split fields (`codec.sysl`, `verify.sysl`; D1000,
 // D1050–D1052): what the checks refuse, by exact message; which encoding the encoder writes; and what the
@@ -407,17 +408,24 @@ codec_one_byte_and_eight_byte_encodings()
     assert_eq(encode_with(t, fd, 2, [3, 3]), Ok(Encoded(0x8000000000000006, 64, 2)))
     assert(decode_form(t, 0x83, 8) == Some(Decoded(T_MOV, 1, buf_of([3, 3]))))
     assert(decode_form(t, 0x8000000000000006, 64) == Some(Decoded(T_MOV, 2, buf_of([3, 3]))))
-    assert_eq(Encoded(0x83, 8, 0).le_bytes().len(), 1)
-    assert_eq(Encoded(0x83, 8, 0).le_bytes()[0], 0x83)
+    assert_eq(Encoded(0x83, 8, 0).bytes(BoLittle).len(), 1)
+    assert_eq(Encoded(0x83, 8, 0).bytes(BoLittle)[0], 0x83)
 
-    val b = Encoded(0x0102030405060708, 64, 0).le_bytes()
+    val b = Encoded(0x0102030405060708, 64, 0).bytes(BoLittle)
 
     assert_eq(b.len(), 8)
     assert(b[0] == 8 && b[1] == 7 && b[6] == 2 && b[7] == 1)
 
-    val h = Encoded(0x8002, 16, 0).le_bytes()
+    val h = Encoded(0x8002, 16, 0).bytes(BoLittle)
 
     assert(h.len() == 2 && h[0] == 0x02 && h[1] == 0x80)
+
+    // A big-endian machine stores the same bits the other way round.
+    val c = Encoded(0x0102030405060708, 64, 0).bytes(BoBig)
+
+    assert_eq(c.len(), 8)
+    assert(c[0] == 1 && c[1] == 2 && c[6] == 7 && c[7] == 8)
+    assert(Encoded(0x8002, 16, 0).bytes(BoBig)[0] == 0x80 && Encoded(0x83, 8, 0).bytes(BoBig)[0] == 0x83)
 
 // -- decoding --------------------------------------------------------------------------------------------------
 

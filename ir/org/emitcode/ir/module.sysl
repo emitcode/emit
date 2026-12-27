@@ -199,11 +199,13 @@ struct Module
     files: Buf[string]
     // The functions run around the program, in the order they were written.
     hooks: Buf[Hook] = buf()
+    // The order a number's bytes have in the module's memory (D3020).
+    order: ByteOrder = BoLittle
 
     // A module with the same tables, each ID naming in it what it names here, to add to without touching this one.
     // The two share their functions, so one that is to change is written again.
     copy(self) -> &Module
-        val m = new_module(self.ptr_bits)
+        val m = new_module(self.ptr_bits, self.order)
 
         for t in self.types
             m.ty(t)
@@ -222,6 +224,13 @@ struct Module
         m.hooks.extend(self.hooks.view())
         m
     end copy
+
+    // Which of the limbs of type `t` an integer of `bits` bits is written as, counted from the first written,
+    // limb `k` is; and which limb the `k`th written is, the same number (D3024).
+    limb_place(self, t: TypeId, bits: u32, k: u32) -> u32
+        val w = self.int_bits(t)
+
+        u32(self.order.place(u64((bits + w - 1) / w), u64(k)))
 
     // The hooks of time `t` by ascending priority, those of one priority in the module's order: the order
     // `init`s run in, and the reverse of the order `fini`s do.
@@ -429,8 +438,9 @@ end Module
 scalar_global(name: string, ty: TypeId, init: Option[ConstId], align: u32, constant: bool, linkage: Linkage) -> Global =
     Global(name, ty, init, align, constant, linkage)
 
-// A module for a target whose pointers are `ptr_bits` wide.
-new_module(ptr_bits: u32) -> &Module = Module(ptr_bits, buf(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), buf())
+// A module for a target whose pointers are `ptr_bits` wide and whose memory has a number's bytes in `order`.
+new_module(ptr_bits: u32, order: ByteOrder = BoLittle) -> &Module
+    Module(ptr_bits, buf(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), buf(), buf(), order)
 
 // `xs`, or nothing when every one is `PaNone`.
 private attrs_of(xs: []const PAttr) -> Buf[PAttr]

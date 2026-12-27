@@ -3,7 +3,7 @@ module org.emitcode.rv
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{parse_module}
-import org.emitcode.backend.{pipeline_compile, checked, desc_func_text}
+import org.emitcode.backend.{need_errors, pipeline_compile, checked, desc_func_text}
 
 // RISC-V's selection through the shared selector: legal IR to selected MIR, verified at the level the
 // description makes, printed from the forms' templates.
@@ -268,3 +268,28 @@ truth_values_are_worked_on_in_their_registers()
     assert_eq(two("%r = xor %c, %d"), "%r:x = xor %r, %c, %d\nret a0: %r")
     assert_eq(two("%r = not %c"), "%r:x = xori %r, %c, 1\nret a0: %r")
     assert_eq(two("%r = xor i1 1, %d"), "%r:x = xori %r, %d, 1\nret a0: %r")
+
+// The base has every implementation make an aligned access and lets one trap on another, so a word at an odd address
+// is bytes, as clang writes it for `rv64gc` (D3014); and what is known of an address is used.
+// The pieces of the `i16` are joined in a whole register, whose upper bits the loads left clear, so it is not extended.
+@test
+an_access_is_made_of_ones_its_address_allows()
+    assert_eq(rv_body(["rv64"], rv_func("%p: ptr", "i64", "%x = load i16, %p, align 1\n%r = ext.u i64, %x\nret %r")),
+        "%0:x = lbu %0, 0(%p)\n%1:x = lbu %1, 1(%p)\n%2:x = slli %2, %1, 8\n%x:x = or %x, %0, %2\nret a0: %x")
+    assert_eq(rv_body(["rv64"], rv_func("%p: ptr, %v: i64", "i64", "store %v, %p, align 4\nret %v")),
+        "sw %v, 0(%p)\n%0:x = srli %0, %v, 32\nsw %0, 4(%p)\nret a0: %v")
+    assert(rv_body(["rv64"], rv_func("%p: ptr", "i32", "%r = load i32, %p, align 4\nret %r")).starts_with("%r:x = lw"))
+    assert(rv_body(["rv64"], rv_func("%v: i32", "i32", "slot $s : 8 align 8\n%p = addr $s\nstore %v, %p, align 1\nret %v")).contains("sw "))
+
+@test
+the_tables_alignments_are_its_forms()
+    for width in ["rv64", "rv32"]
+        for ext in ["m", "c", "zbb"]
+            rv_use([width, ext]).unwrap()
+
+            val t = rv_legal()
+            val double: u32 = if width == "rv64" then 8 else 1
+
+            assert_eq(need_errors(rv_desc(), t), "")
+            assert_eq((t.need(8), t.need(16), t.need(32), t.need(64)), (u32(1), u32(2), u32(4), double))
+            assert_eq(need_errors(rv_desc(), rv_table(rv_select([width, ext]).unwrap())), "")

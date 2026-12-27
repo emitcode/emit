@@ -317,6 +317,11 @@ row_text(r: Row) -> string
     s"${fam_name(r.fam)}: ${if parts.is_empty() then "none" else parts.join("; ")}"
 end row_text
 
+// What an access of `bits` bits needs of its address: a multiple of `align` bytes.
+struct AccessNeed derives Eq
+    bits: u32
+    align: u32
+
 struct LegalTable
     // The target's name, as a refusal writes it.
     name: string
@@ -371,6 +376,21 @@ struct LegalTable
     // ask once legalised: legalisation makes one that asks for more an aligned address inside a larger
     // one (`align.sysl`, D2553). 0 where the target states none, and nothing is rewritten.
     slot_align: u32 = 0
+    // The alignment in bytes an access needs, for each width that needs one (D3011): the machine traps, or may, at
+    // an address that is no multiple of it. A width not listed may be anywhere. Legalisation cuts an access whose
+    // address is not known to be so aligned into ones that are. A target reads this from its description
+    // (`access_needs`), where each form says what it needs.
+    needs: Buf[AccessNeed] = buf()
+    // The widths a load and a store swap the bytes of on their way (D3026): a `bswap` with no instruction of its own stays
+    // where it is of what a load gave, or only stored, for selection to make one access of the two.
+    swap_mem: Buf[u32] = buf()
+
+    // The alignment in bytes an access of `bits` bits needs: 1 where it may be anywhere.
+    need(self, bits: u32) -> u32
+        for n in self.needs
+            if n.bits == bits then return n.align
+
+        1
 
     // The routine converting from `from` to `to`, the integer side at least as wide as `to`'s or
     // `from`'s and the narrowest such, of the integer's sign and the float's format; `None` when the

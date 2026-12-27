@@ -340,3 +340,9 @@ an_uncovered_operation_is_not_legal_on_bitty8()
     assert_eq(legal_errors(parse_module(by_const("shl.mod", "i16", "3"), 16).unwrap(), t), "@main: shl on i16 is not an instruction of bitty8")
     assert_eq(legal_errors(parse_module(by_const("shl.mod", "i16", "8"), 16).unwrap(), t), "")
     assert_eq(legal_errors(parse_module(un("clz", "i8"), 16).unwrap(), t), "@main: clz on i8 is not an instruction of bitty8")
+
+// Bitty8 moves a byte at a time over its bus, so a word may be anywhere, and its forms ask nothing.
+@test
+b8_an_access_may_be_anywhere()
+    assert_eq(org.emitcode.backend.need_errors(b8_cached(), bitty8_table()), "")
+    assert_eq(bitty8_table().needs.len(), 0)

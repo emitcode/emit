@@ -98,6 +98,9 @@ struct SemStep derives Eq
     op: SemOp
     w: u32
 
+// What a machine faults for where an address is not aligned as an access needs.
+val MISALIGNED = "misaligned"
+
 // A value of a semantics: step `ix`, `w` bits wide.
 struct SV derives Eq
     ix: u32
@@ -168,6 +171,11 @@ struct Sem
     store(self, addr: SV, v: SV, atomic: bool = false) = self.effect(SoStore(addr.ix, v.ix, atomic))
     // The machine faults, as `kind` says, unless `c` is 1.
     need(self, c: SV, kind: string) = self.effect(SoRequire(c.ix, kind))
+    // The machine faults unless `addr` is a multiple of `bytes`, a power of two: what an access of an address needs,
+    // read back by `mem_form`. One byte needs nothing.
+    aligned(self, addr: SV, bytes: u32)
+        if bytes > 1 then self.need(self.cmp(CcEq, self.band(addr, self.k(u128(bytes - 1), addr.w)), self.k(0, addr.w)), MISALIGNED)
+
     branch(self, label: string) = self.effect(SoBranch(label))
     branch_if(self, c: SV, label: string) = self.effect(SoBranchIf(c.ix, label))
     // Control goes to address `addr`, which the instruction computed (a jump through a register, a

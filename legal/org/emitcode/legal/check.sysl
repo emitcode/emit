@@ -14,7 +14,8 @@ import org.emitcode.ir.*
 // `fill`; the lane a `vec.extract` reads, used only by `ext`, and a `trunc.wrap` used only as the lane a
 // `vec.insert` or `vec.splat` writes; and the same for an atomic: its old value used only by `ext`, and a `trunc.wrap` used only
 // as the value it writes or compares (`ldaddb`, `casb`). An operation that rounds does so to nearest
-// or by the mode in force unless `t` names modes on instructions. No slot and no `alloca` is aligned above
+// or by the mode in force unless `t` names modes on instructions. No load or store states less alignment than
+// its width needs (D3011). No slot and no `alloca` is aligned above
 // what the stack keeps, where `t` says what that is. Answers every breach, one a line, or
 // "".
 legal_errors(m: &Module, t: LegalTable) -> string
@@ -75,6 +76,11 @@ private check_func(m: &Module, t: LegalTable, f: &Function, out: Buf[string])
         if !covered(m, t, f, i, used)
             out.push(s"@${f.name}: ${op_word(n.op)} on ${type_text(m, f.type_of(f.arg(i, 0)))} is not an instruction of ${t.name}")
 
+        access_lack(m, t, n.op, if n.args_len == 0 then TypeId(0) else f.type_of(f.arg(i, 0))) match
+            Some((ty, a, need)) ->
+                out.push(s"@${f.name}: ${op_word(n.op)} of ${type_text(m, ty)} is aligned to ${a}, and ${t.name} needs ${need}")
+            None -> ()
+
         // A lane is named by a constant, and a carrier's lanes keep their places (D2505).
         if !vec_lanes_fixed(m, t, f, i)
             out.push(s"@${f.name}: ${op_word(n.op)} names lanes no instruction of ${t.name} does")
@@ -108,7 +114,7 @@ type_held(m: &Module, t: LegalTable, ty: TypeId) -> bool = m.type_at(ty) match
 
 // Whether `op` over operands of types `args`, its second operand the constant `amount` where it is
 // one, is an operation table `t` takes as `legal_errors` judges one: no operation on `i1` but what a
-// condition does, covered by an instruction of its family's width, rounding as an instruction of
+// condition does, covered by an instruction of its family's width, an access aligned as it needs, rounding as an instruction of
 // the target can, and a `shuffle` naming the lanes one does. Its types are the caller's to judge
 // (`type_held`), and so is the index of an `extract` or an `insert`. A session on legal IR asks this of
 // every node it may write (D1251).
@@ -121,7 +127,7 @@ op_legal(m: &Module, t: LegalTable, op: Op, args: Buf[TypeId], amount: Option[u6
 
     val judged = judged_type(op, args[0], if op == OpSelect && args.len() > 1 then args[1] else args[0])
 
-    condition_takes(m, t, op, judged) && op_covered(m, t, op, args[0], amount) && rounding_takes(t, op)
+    condition_takes(m, t, op, judged) && !access_short(m, t, op, args[0]) && op_covered(m, t, op, args[0], amount) && rounding_takes(t, op)
 
 // The type operation `op` is judged at for what a condition does: its first operand's `a0`, the
 // second's `a1` for a `select`, the loaded type for a `load`, and none for an operation every type

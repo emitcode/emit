@@ -109,11 +109,13 @@ fit_reloc[C](link: LinkDesc, d: Desc[C], e: Encoding, name: string, pcrel: bool,
         if u32(h.bytes) > width then continue
 
         for at in 0..<width - u32(h.bytes) + 1
+            // The instruction's bit the patched bytes' lowest is.
+            val low = 8 * link.order.place(u64(width), u64(at), u64(h.bytes))
             var theirs: Buf[u64] = buf()
 
             for f in h.fields
                 for i in 0..<u32(f.width)
-                    theirs.push((u64(u32(h.scale) + u32(f.from) + i) << 32) | u64(8 * at + u32(f.to) + i))
+                    theirs.push((u64(u32(h.scale) + u32(f.from) + i) << 32) | low + u64(u32(f.to) + i))
 
             theirs.sort_stable()
 

@@ -2,7 +2,7 @@ module org.emitcode.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.fmt
-import org.emitcode.ir.{SlotId}
+import org.emitcode.ir.{SlotId, ByteOrder}
 
 // Location-polymorphic operands (`docs/retro-targets.md` § 2.3, D994, D1450–D1459). A use operand of a
 // form may take its value from more than a register: an immediate, a frame object, memory through an
@@ -498,6 +498,7 @@ private val STATE_PATTERNS: []const u64 = [0, 0xffffffffffffffff, 0x555555555555
 // The machine the check runs a member and its form on: the instance's values and results, the states,
 // the frame objects' bytes, the value a load anywhere else answers, and each store anywhere else.
 private struct FamHost
+    order: ByteOrder
     args: Buf[u64]
     res: Buf[u64]
     states: Buf[u64]
@@ -521,7 +522,7 @@ impl SemHost for FamHost
             var v: u128 = 0
 
             for k in 0..<bytes
-                v = v | (u128(self.mem[usize(addr - FAM_BASE) + usize(k)]) << u128(8 * k))
+                v = v | (u128(self.mem[usize(addr - FAM_BASE) + usize(k)]) << u128(8 * self.order.place(u64(bytes), u64(k))))
 
             return Ok(v)
 
@@ -530,7 +531,7 @@ impl SemHost for FamHost
     sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
         if addr >= FAM_BASE && addr + u64(bytes) <= FAM_BASE + FAM_SPAN * FAM_SLOTS
             for k in 0..<bytes
-                self.mem[usize(addr - FAM_BASE) + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+                self.mem[usize(addr - FAM_BASE) + usize(k)] = u8((v >> u128(8 * self.order.place(u64(bytes), u64(k)))) & 0xff)
         else
             self.stored.push(s"${bytes} bytes of ${v}")
 
@@ -728,8 +729,8 @@ private member_check[F, C: Eq](t: TargetDesc[F, C], fam: Family[F, C], d: Desc[C
                 for n in mnames
                     mine.push(value(n))
 
-                var hr = FamHost(buf(), buf(), states_at(t, p), buf_filled(usize(FAM_SPAN * FAM_SLOTS), u8(0)), v, buf())
-                var hm = FamHost(buf(), buf(), states_at(t, p), buf_filled(usize(FAM_SPAN * FAM_SLOTS), u8(0)), v, buf())
+                var hr = FamHost(t.order, buf(), buf(), states_at(t, p), buf_filled(usize(FAM_SPAN * FAM_SLOTS), u8(0)), v, buf())
+                var hm = FamHost(t.order, buf(), buf(), states_at(t, p), buf_filled(usize(FAM_SPAN * FAM_SLOTS), u8(0)), v, buf())
 
                 spill match
                     Some(sp) ->

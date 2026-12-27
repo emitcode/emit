@@ -149,7 +149,7 @@ private applied(t: TargetDesc, name: string, w: u64, s: u64, a: i64, p: u64) -> 
     for k in 0..<usize(h.bytes)
         b.push(u8.wrap(w >> u64(8 * k)))
 
-    apply_how(h, t.page_log2, t.ptr_log2, RelocAt(s, a, p, 0), b, 0) match
+    apply_how(h, t.page_log2, t.ptr_log2, t.order, RelocAt(s, a, p, 0), b, 0) match
         Ok(_) -> hexb(b)
         Err(e) -> e
 end applied

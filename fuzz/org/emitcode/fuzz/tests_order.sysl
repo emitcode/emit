@@ -1,0 +1,73 @@
+module org.emitcode.fuzz
+@tests
+
+import sysl.buf.buf
+import org.emitcode.ir.{Module, parse_module}
+import org.emitcode.interp.{Behaviours, FuncRun, included, InRefuted}
+import org.emitcode.opt.{O0, O1, O2, optimise_for, opt_level_name, validation_off}
+import org.emitcode.legal.legalise
+import org.emitcode.a64.{aarch64_table, address_costs}
+
+// Generated programs in a module whose memory is big-endian (D3020). No target the oracle runs is, so these go as far as the IR
+// does: the optimiser and the legaliser, which read the order from the module, against the interpreter, which does as well.
+
+private val PROGRAMS: u64 = 150
+
+private limits() -> Oracle = Oracle(0, buf(), false, None)
+
+private big(text: string) -> string = "emit 1\nmemory big\n" + text["emit 1\n".len..<text.len]
+
+// What `m`'s runs show against `wanted`: "" where each is allowed, or not decided.
+private unlike(wanted: Behaviours, m: &Module, at: string) -> string
+    val got = interp_set(m, limits())
+
+    included(wanted, got, (x: FuncRun, y: FuncRun) -> line_refines(at, outcome_line(x.outcome), outcome_line(y.outcome))) match
+        InRefuted(j, _) -> s"${at}: ${outcome_line(got.runs[usize(j)].outcome)} for ${outcome_line(wanted.runs[0].outcome)}"
+        _ -> ""
+
+// Where program `text` first gives something else at a level, or "".
+private differs(text: string) -> string
+    val wanted = interp_set(parse_module(text, 64).unwrap(), limits())
+
+    for l in [O0, O1, O2]
+        val m = parse_module(text, 64).unwrap()
+        val lv = opt_level_name(l)
+        val refused = optimise_for(m, l, true, address_costs(), _ -> "", validation_off())
+
+        if refused != "" then return s"${lv}: ${refused}"
+
+        val a = unlike(wanted, m, lv + " optimised")
+
+        if a != "" then return a
+
+        val why = legalise(m, aarch64_table())
+
+        if why != "" then return s"${lv}: ${why}"
+
+        val b = unlike(wanted, m, lv + " legalised")
+
+        if b != "" then return b
+
+    ""
+end differs
+
+@test
+order_generated_programs_mean_the_same_optimised_and_legalised()
+    for seed in 0..<PROGRAMS
+        val text = big(print_prog(generate(seed, default_config()), true))
+        val why = differs(text)
+
+        assert(why == "", s"seed ${seed}: ${why}\n${text}")
+
+// A number stored whole and its first byte read, with the module's order and without: the check sees the order.
+@test
+order_a_program_means_another_thing_in_the_other_order()
+    val text = "emit 1\nfunc @fuzz() -> i64 {\n    slot $s : 8 align 8\n    %p = addr $s\n    store i64 0x0102030405060708, %p, align 8\n    %b = load i8, %p, align 1\n    %r = ext.u i64, %b\n    ret %r\n}\n"
+    val first = (t: string) -> outcome_line(interp_set(parse_module(t, 64).unwrap(), limits()).runs[0].outcome)
+
+    assert_eq((first(text), first(big(text))), ("ret 0x8", "ret 0x1"))
+    assert_eq(differs(big(text)), "")
+
+    val m = parse_module(text, 64).unwrap()
+
+    assert_eq(unlike(interp_set(parse_module(big(text), 64).unwrap(), limits()), m, "swapped"), "swapped: ret 0x8 for ret 0x1")

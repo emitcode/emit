@@ -5,8 +5,9 @@ import org.emitcode.ir.{DvDivS, DvDivU, DvRemS, DvRemU, DivKind, CtClz, CtCtz, C
 
 // What each RISC-V form does, in the shared vocabulary (`docs/backends.md § Semantics`), from the ratified
 // unprivileged manual, at `x` bits a register: every register and address `x` bits wide, no flags. A `…w`
-// instruction computes on the low 32 bits and sign-extends. A load or store may be at any address: the base
-// lets an execution environment support misaligned ones or trap, and says nothing of which.
+// instruction computes on the low 32 bits and sign-extends. A load or store needs
+// an address that is a multiple of its size (D3014): the base has every implementation support those, and lets an
+// execution environment trap on the others, or be slow at them.
 
 // The low 32 bits of operand `n`.
 private low(s: Sem, n: string, x: u32) -> SV = s.trunc(s.r(n, x), 32)
@@ -152,6 +153,9 @@ store_bits(w: RvStoreW) -> u32 = w match
 
 private load(s: Sem, w: RvLoadW, at: SV, x: u32)
     val n = load_bits(w)
+
+    s.aligned(at, n / 8)
+
     val v = s.load(at, n)
 
     s.set("d", if n == x then v elif w == LLbu || w == LLhu || w == LLwu then s.zext(v, x) else s.sext(v, x))
@@ -159,6 +163,7 @@ private load(s: Sem, w: RvLoadW, at: SV, x: u32)
 private store(s: Sem, w: RvStoreW, at: SV, x: u32)
     val v = s.r("v", x)
 
+    s.aligned(at, store_bits(w) / 8)
     s.store(at, if store_bits(w) == x then v else s.trunc(v, store_bits(w)))
 
 rv_semantics(op: RvOp, x: u32) -> Sem

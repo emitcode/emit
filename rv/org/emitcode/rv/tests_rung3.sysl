@@ -285,3 +285,17 @@ rv_rung3_a_loop()
             s"%m = and %n, i${x} 15\nbr ^head(i${x} 0, i${x} 0)\n^head(%i: i${x}, %s: i${x}):\n%d = cmp.ult %i, %m\nbr.if %d, ^body, ^done\n^body:\n" +
                 s"%t = add.wrap %s, %i\n%j = add.wrap %i, i${x} 1\nbr ^head(%j, %t)\n^done:\nret %s"))
         rung3(x, texts)
+
+// Every width stored and read back at every alignment its address may have, through an address the compiler cannot
+// know: an access at one it needs more of would fault here.
+@test(timeout: 600)
+rv_rung3_accesses_at_any_address()
+    for x in [u32(64), 32]
+        var texts: Buf[string] = buf()
+
+        for w in widths_of(x)
+            for (off, align) in [("1", 1), ("2", 2), ("4", 4), ("6", 2), ("7", 1), ("8", 8)]
+                texts.push(at(x, w, s"slot $$s : 32 align 16\n%s = addr $$s\n%o = and %a, i${x} 0\n%q = ptr.add %s, %o\n%p = ptr.add %q, i${x} ${off}\n" +
+                    s"store %x, %p, align ${align}\n%r = load i${w}, %p, align ${align}", w))
+
+        rung3(x, texts)

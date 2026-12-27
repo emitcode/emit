@@ -2,7 +2,7 @@ module org.emitcode.interp
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.slices.align_up
-import org.emitcode.ir.{mask_top}
+import org.emitcode.ir.{ByteOrder, mask_top}
 
 // The interpreter's memory (`docs/interpreter.md § Memory`): a set of allocations laid out in a
 // simulated address space, each byte holding its value, whether it is poison and why, and, when it is
@@ -84,6 +84,8 @@ enum Access
 
 struct Memory
     ptr_bits: u32
+    // Where a number's bytes lie: the module's own order (D3020).
+    order: ByteOrder
     allocs: Buf[Alloc]
     // The address the next allocation's gap starts at.
     cursor: u64
@@ -354,7 +356,7 @@ struct Memory
             AOk(k, off) ->
                 if !ptr then self.expose_fragments(k, off, n)
 
-                one(self.seen_val(read_val(self.at(k), off, bits, n, ptr), 0, n))
+                one(self.seen_val(read_val(self.order, self.at(k), off, bits, n, ptr), 0, n))
             ABad(item, detail) -> RUb(item, detail)
             ANotYet(what) -> RNotYet(what)
 
@@ -375,12 +377,12 @@ struct Memory
         self.check(p, n, align, true, "") match
             AOk(k, off) ->
                 v.lanes match
-                    None -> write_val(self.at(k), off, v, n)
+                    None -> write_val(self.order, self.at(k), off, v, n)
                     Some(l) ->
                         val step = n / u64(l.of.len())
 
                         for j in 0..<l.of.len()
-                            write_val(self.at(k), off + u64(j) * step, l.of[j], step)
+                            write_val(self.order, self.at(k), off + u64(j) * step, l.of[j], step)
 
                 RVals(buf())
             ABad(item, detail) -> RUb(item, detail)
@@ -476,8 +478,8 @@ struct Memory
     moved(self, p: IVal, d: u64) -> IVal = IVal(p.bits, false, of_u64(p.bits, (addr_of(p) +% d) & self.top()), true, p.prov, false, 0, p.tag)
 end Memory
 
-// A memory for pointers `ptr_bits` wide holding at most `limit` bytes.
-new_memory(ptr_bits: u32, limit: u64) -> Memory = Memory(ptr_bits, buf(), first_address(ptr_bits), 0, limit, buf())
+// A memory for pointers `ptr_bits` wide holding at most `limit` bytes, a number's in `order`.
+new_memory(ptr_bits: u32, order: ByteOrder, limit: u64) -> Memory = Memory(ptr_bits, order, buf(), first_address(ptr_bits), 0, limit, buf())
 
 // The bytes a value of `bits` bits takes in memory: the whole bytes that hold it. The bits above its
 // width in the last byte are written as zero and ignored when read.
@@ -504,24 +506,26 @@ frag_of(v: IVal) -> u64 = if v.ptr && !v.poison && v.prov != 0 then (u64(v.tag) 
 frag_prov(f: u64) -> u32 = u32((f >> 8) & 0xffffffff)
 frag_tag(f: u64) -> u32 = u32(f >> 40)
 
-// Writes `v` to `n` bytes of allocation `a` from offset `off`, least significant first: its bits,
-// poison in every byte if it is poison, and for a pointer with provenance a fragment in each byte.
-write_val(a: Alloc, off: u64, v: IVal, n: u64)
+// Writes `v` to `n` bytes of allocation `a` from offset `off`, in order `o`: its bits, poison in every
+// byte if it is poison, and for a pointer with provenance a fragment in each byte, numbered by address.
+write_val(o: ByteOrder, a: Alloc, off: u64, v: IVal, n: u64)
     val f = frag_of(v)
 
     for k in 0..<n
         val i = usize(off + k)
 
-        a.data[i] = u8((v.w[usize(k / 8)] >> (8 * (k % 8))) & 255)
+        val b = o.place(n, k)
+
+        a.data[i] = u8((v.w[usize(b / 8)] >> (8 * (b % 8))) & 255)
         a.poisoned[i] = v.poison
         a.fresh[i] = false
         a.frag[i] = if f != 0 then f | k else 0
 
-// Reads a value of `bits` bits from `n` bytes of allocation `a` at offset `off`: poison if any byte
+// Reads a value of `bits` bits from `n` bytes of allocation `a` at offset `off`, in order `o`: poison if any byte
 // is, unless `picks` gives each byte nobody wrote a value, by its place; a pointer, if `ptr`, keeps its
 // provenance and its tag only when every byte is the fragment of one pointer, in order, and none is
 // poison.
-read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool, picks: Option[Buf[u8]] = None) -> IVal
+read_val(o: ByteOrder, a: Alloc, off: u64, bits: u32, n: u64, ptr: bool, picks: Option[Buf[u8]] = None) -> IVal
     val w = zeros(bits)
     val f = a.frag[usize(off)] & ~u64(255)
     var whole = true
@@ -535,7 +539,9 @@ read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool, picks: Option[Buf[u8]
 
             byte = picks.unwrap()[usize(k)]
 
-        w[usize(k / 8)] = w[usize(k / 8)] | (u64(byte) << (8 * (k % 8)))
+        val b = o.place(n, k)
+
+        w[usize(b / 8)] = w[usize(b / 8)] | (u64(byte) << (8 * (b % 8)))
 
         if a.frag[i] != f | k then whole = false
 

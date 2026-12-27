@@ -220,19 +220,18 @@ Only the bit maps compute immediates.
 The production says so (`Reg = c ← select(P, add(Reg, Reg), Reg c)`), and its price has a copy added where `c` lives on. A pattern then needs as many
 operands as the instruction has, where a node now holds three.
 
-**Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design. Mended already: an access chosen by its register's width
-(wrong code behind a refusal, D2928), arguments narrowed before all had arrived (D3001), and operations with a derived rule that the selector never asked for. Left:
+**Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design. Mended already: an access
+chosen by its register's width (wrong code behind a refusal, D2928), arguments narrowed before all had arrived (D3001), operations with a derived rule
+that the selector never asked for, a legal table without a byte access, which made compiling run past 20 GB (D3010), a word at an odd address read
+by a form that traps there (Hexagon 13, D3011), and a byte order the IR called little-endian and nothing else stated, now a fact of the module that a
+target must agree with (D3020). Left:
 
-- a legal table without a byte access makes compiling run past 20 GB. A table that cannot be served should be refused;
-- a word at an odd address is read by a form that traps there (Hexagon 13), since no form says what alignment it needs;
-- the IR says its memory is little-endian, and nothing else says anything. The byte order becomes one fact of the layout, read by the interpreter, the
-  vocabulary, legalisation and the encoder;
 - a constant form is one whose immediate *is* the constant, so `lis`, which shifts it, is not one (PowerPC 6);
-- one form, right at every width its low bits are. PowerPC repeats 71 of its 232 forms only to say so. "The low n bits of `add` are `add` of the low n
+- one form, right at every width its low bits are. PowerPC repeats 71 of its 238 forms only to say so. "The low n bits of `add` are `add` of the low n
   bits" is a fact of the vocabulary, to be proved once for each operation.
 
-**On one target only, and left until a second asks:** memory as the place of a result, an effect under a condition, the trip counter, alignment in an
-address's shape, and a value in a pair of registers.
+**On one target only, and left until a second asks:** memory as the place of a result, an effect under a condition, the trip counter, and a
+value in a pair of registers.
 
 **What a price cannot say.** Joining two conditions or branching twice depends on how well each branch is predicted, and on whether the second comparison
 may be made early. The cover prices instructions, so it would always join. The `||` chain that got slower with fewer instructions on AArch64 is this. The choice needs the price of a mispredicted

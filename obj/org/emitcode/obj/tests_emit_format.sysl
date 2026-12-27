@@ -2,6 +2,7 @@ module org.emitcode.obj
 @tests
 
 import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{BoLittle, BoBig}
 
 // EMIT's object format (`docs/toolchain.md § The object format`, D562–D564): what the writer lays out,
 // byte for byte where the layout is the subject, that every object reads back as it was written, every
@@ -39,6 +40,25 @@ private refused(o: Object) -> string = write_emit(o, sample_target()) match
 @test
 emit_a_full_object_reads_back_as_it_was_written()
     assert_eq(read_text(file_of(full_object())), FULL)
+
+// The target record's byte 10 is the order (D3025): 0, as a file written before there was one says, or 1. The object read
+// back has its target's.
+@test
+emit_the_byte_order_is_the_targets()
+    var t = sample_target()
+    val little = file_of(new_object())
+
+    assert_eq(little[usize(table_at(little, TAG_TARGET) + 10)], 0)
+    assert(read_emit(little.view()).unwrap().obj.order == BoLittle)
+    assert_eq(write_emit(new_object(BoBig), t).unwrap_err(), "the object's bytes are big-endian and aarch64-darwin's little-endian")
+    t.order = BoBig
+    assert_eq(write_emit(new_object(), t).unwrap_err(), "the object's bytes are little-endian and aarch64-darwin's big-endian")
+
+    val big = write_emit(new_object(BoBig), t).unwrap()
+    val f = read_emit(big.view()).unwrap()
+
+    assert_eq(big[usize(table_at(big, TAG_TARGET) + 10)], 1)
+    assert(f.target == t && f.obj.order == BoBig)
 
 @test
 emit_a_file_read_and_written_again_is_the_same_bytes()
@@ -393,7 +413,9 @@ emit_reader_refuses_a_bad_target_record()
 
     assert_eq(with_u64(b, te + 16, 0), at(b, "the target table has 0 records, and it has one", te + 16))
     assert_eq(with_u16(b, ta + 8, 5), at(b, "the target names 5 relocation kinds, and the table has 6", ta + 8))
-    assert_eq(with_u8(b, ta + 31, 1), at(b, "reserved target bytes are not zero", ta + 10))
+    assert_eq(with_u8(b, ta + 31, 1), at(b, "reserved target bytes are not zero", ta + 11))
+    assert_eq(with_u8(b, ta + 11, 1), at(b, "reserved target bytes are not zero", ta + 11))
+    assert_eq(with_u8(b, ta + 10, 2), at(b, "unknown byte order 2", ta + 10))
     assert_eq(with_u8(b, ta + 4, 4), at(b, "a pointer of 2^4 bytes is wider than 8", ta))
     assert_eq(with_u8(b, ta + 5, 31), at(b, "a page of 2^31 bytes is larger than 2^30", ta))
     assert_eq(with_u16(b, ta + 6, 6), at(b, "the pointer kind is 6, and there are 6 kinds", ta))

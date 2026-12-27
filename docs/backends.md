@@ -40,7 +40,7 @@ generator's do:
 | part | what it states | section |
 |---|---|---|
 | `id` | arch, os, abi, typed features (D129) | — |
-| `layout` | the data layout: sizes, alignments, endianness, pointer width. cmit reads it (D129). | — |
+| `layout` | the data layout: sizes, alignments, pointer width. cmit reads it (D129). The byte order is `TargetDesc.order`, and a module whose own (`ir.md § Memory`) differs is refused (D3020). | — |
 | `features` | the feature enum, implications, named CPUs | Features |
 | `regs` | register units, registers, classes, sub-registers, write semantics | Register file |
 | `instrs` | one `Desc` per instruction form | Instructions |
@@ -251,7 +251,8 @@ has no selector code of its own. Bitty8's `impl Stages` is five one-line members
 - **the rules**: those derived at level 0, the target's level-1 table, then its **authored rules**;
 - **the memory and constant forms**, found in the semantics (D1515). A memory form is one load or store
   through a register, a register plus an offset, an absolute address, a frame object or the incoming
-  area; it may extend what it loads or store a register's low bits (D2928). A constant form writes one
+  area; it may extend what it loads or store a register's low bits (D2928), and may need its address aligned, which it
+  states by `aligned` in its semantics and the legal table takes from it (D3011). A constant form writes one
   register from an immediate and reads nothing but a register that always reads as zero (D2923);
 - **the selection roles** (D1512): `arg`, `ret`, `call`, `address`, `parts` and `join`, the forms for
   what no instruction says. `verify_target` checks each one's shape;
@@ -311,13 +312,13 @@ them comes a small set of machine primitives (D152):
 |---|---|
 | `r(op)`, `set(op, e)` | read or write a register operand at its class's width. The class states what a write does to the rest of the register (A64 `w`: zero to 64 bits; x86 8-bit: keep the rest; a register pair: both halves). |
 | `state(name, w)`, `set_state(name, e)` | named machine state of a declared width: A64's `nzcv` (4 bits), `fpcr` and `fpsr` (64). A target's states are declared once in its description (D932). A state may have one-bit units, listed from bit 0 (`state_desc("nzcv", 4, ["c", "v", "z", "n"])`), and `nzcv.z` names one of them; effects and semantics must agree unit by unit (D991, D1057). |
-| `load(w, addr)`, `store(w, addr, e)` | memory, in the layout's endianness |
+| `load(w, addr)`, `store(w, addr, e)` | memory, in the machine's byte order (`TargetDesc.order`): the rule checks run a form's `load` and the IR's over the same bytes, in the one order (D3020) |
 | `pc(w)`, `next(w)` | the instruction's own address and the address after it, `TargetDesc.addr_bits` wide; on a host with no addresses (MIR before layout), reading either faults with "the instruction has no address" (D1056) |
 | `branch(target)`, `branch_if(c, target)`, `jump(addr)` | control flow: to a successor, or to a computed address (D1056) |
 | `trap(kind)` | `brk`, `udf`, or an x86 `#DE` on division |
 | `call(target)`, `ret` | handed to the shared machine model, which applies the CC (D124, D128) |
 | `unspec(w)` | a result the architecture leaves unspecified: any value, chosen nondeterministically |
-| `require(c, kind)` | a condition the machine faults without, such as `sp`'s alignment; the host says what failing it means (D941) |
+| `require(c, kind)` | a condition the machine faults without, such as `sp`'s alignment; the host says what failing it means (D941). `aligned(addr, n)` is the one a memory form may have: `addr` is a multiple of `n` (D3011) |
 | `float(op, …)`, `raised(step)` | a floating-point operation by the IR's name, rounding in a mode given as an operand where it rounds; the flags it raised (D938) |
 | `frame(base, off)`, `sym(name, off)` | a frame object's or a symbol's address, which the machine model places |
 | `model(reason)` | the instruction is the machine model's (D931) |

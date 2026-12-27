@@ -93,7 +93,7 @@ ppc_the_table_has_every_form_with_an_encoding()
 
         if t.forms[f].desc.encodings.is_empty() then views.push(t.forms[f].form.name)
 
-    assert_eq((t.forms.len(), seen.len(), views.len()), (232, 161, 71))
+    assert_eq((t.forms.len(), seen.len(), views.len()), (238, 167, 71))
 
 // An update that would load over its own base is undefined, so it is no case; a store may store its base.
 @test

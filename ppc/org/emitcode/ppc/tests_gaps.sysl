@@ -76,7 +76,7 @@ ppc_a_word_crosses_extended_as_it_is_marked()
 
     // An argument, as selected: a function that calls has no frame to keep `lr` in yet.
     val passed = (ext: string) ->
-        val m = parse_module(s"emit 1\nfunc @g(%x: i32${ext}) -> i64 {\n    ret i64 1\n}\nfunc @main(%a: i32) -> i64 {\n    %r = call @g(%a)\n    ret %r\n}\n", 64).unwrap()
+        val m = parse_module(s"emit 1\nmemory big\nfunc @g(%x: i32${ext}) -> i64 {\n    ret i64 1\n}\nfunc @main(%a: i32) -> i64 {\n    %r = call @g(%a)\n    ret %r\n}\n", 64).unwrap()
 
         desc_func_text(ppc_cached(), m, ppc_select(m).unwrap().funcs[1], (v: i128, form: string) -> imm_text(v, form))
 
