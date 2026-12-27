@@ -134,7 +134,28 @@ place_what_comes_between()
     // Memory it may be.
     assert_eq(between("        store %i, %z, align 8\n"), kept)
     assert_eq(between("        %g = load i64, %z, align 8\n"), kept)
+    // A way out, on which the place is seen.
+    assert_eq(between("        %g = div.s.trap %n, %i\n"), kept)
+    assert_eq(between("        %g = div.s.poison %n, i64 3\n"), "%t in %o")
 end place_what_comes_between
+
+// A call does what its function says it may.
+@test
+place_a_call_between()
+    val between = (effects: string, body: string) -> homes_with(s"array func @g(%z: ptr) -> i64 order first${effects} {\n${body}}\n\n",
+        s"(%x: [i64; %n], %z: ptr, %o: inout [i64; %n] noalias) order first {\n${twice("t", "x")}    %g = call @g(%z)\n    write %o, %t\n    ret\n}")
+
+    assert_eq(between(" effects(reads)", "    %e = load i64, %z, align 8\n    ret %e\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    assert_eq(between(" effects()", "    ret i64 1\n"), "%t in %o")
+
+// A view of a lent array reads nothing by itself, though `%o` may be the array's memory.
+@test
+place_a_view_between()
+    val between = (op: string) -> homes("%n: i64, %x: [i64; %n], %o: out [i64; %n]",
+        s"    %t = map at (%i: %n) -> i64 {\n        yield %i\n    }\n${op}    write %o, %t\n")
+
+    assert_eq(between("    %v = view %x (%i: %n) = [%i]\n"), "%t in %o")
+    assert_eq(between(total("v", "x")), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
 
 // A write of the same array to two places: it is made in the first that it may be.
 @test
@@ -275,6 +296,9 @@ place_what_escapes()
     // Not even the place it is written to will do.
     assert_eq(folded("%x: [i64; %n], %o: out [i64; %n] noalias", twice("t", "x") + "    write %o, %t\n" + sum("u", "x", "x") + chosen, "v"),
         "%t in $0\n%u in $1\n$0: 8 bytes [%n]\n$1: 8 bytes [%n]")
+    // Nor is its buffer another's once nothing names it.
+    assert_eq(folded("%x: [i64; %n], %o: out [i64; %n]", twice("t", "x") + sum("u", "x", "x") + chosen + twice("w", "x") + "    write %o, %w\n", "v"),
+        "%t in $0\n%u in $1\n%w in $2\n$0: 8 bytes [%n]\n$1: 8 bytes [%n]\n$2: 8 bytes [%n]\n$2 ends after write 5")
 
 // Only what the entry block makes has a home, and what is read inside one of its operations is needed until that is done.
 @test

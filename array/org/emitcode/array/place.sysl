@@ -233,10 +233,8 @@ is_maker(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> bool = f.inst_at(i).op mat
 // What a buffer has been given so far.
 private struct Taken
     values: Buf[ValueId]
-    // The last operation that needs what it holds.
+    // The last operation that needs what it holds. It is after the one that made that.
     until: usize
-    // The operation that last put something there.
-    at: usize
     forever: bool
 
 private struct Placer
@@ -289,7 +287,6 @@ private struct Placer
         self.put(v, HmBuffer(b))
         self.taken[usize(b)].values.push(v)
         self.taken[usize(b)].until = l.last
-        self.taken[usize(b)].at = at
         self.taken[usize(b)].forever = l.escapes
     end settle
 
@@ -413,7 +410,7 @@ private struct Placer
                 val r = self.out.rooms[b]
                 val had = self.taken[b]
 
-                if had.forever || r.by != by || r.size != layout.size || r.align != layout.align || had.at == at then continue
+                if had.forever || r.by != by || r.size != layout.size || r.align != layout.align then continue
 
                 if over
                     if had.until == at && self.in_step(at, had.values) then return u32(b)
@@ -421,7 +418,7 @@ private struct Placer
                     return u32(b)
 
         self.out.rooms.push(Room(by, layout.size, layout.align, self.is_small(by, layout.size)))
-        self.taken.push(Taken(buf(), at, at, false))
+        self.taken.push(Taken(buf(), at, false))
         u32(self.taken.len() - 1)
     end room_for
 

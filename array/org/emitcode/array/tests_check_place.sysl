@@ -89,6 +89,45 @@ check_buffers_that_end()
     assert_eq(says(one, [("t", "$0")], ["t"], [(1, 1)]), "@f: write 1 ends $1, which is not in use")
     assert_eq(says(body(twice("t", "x") + "    write %p, %t\n" + twice("u", "x") + "    write %q, %u\n"), [("t", "$0"), ("u", "$0")], ["t"], [(1, 0)]),
         "@f: map 2 puts %u in $0, which has ended")
+    // What only turns an array's elements round reads none of them.
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n    %v = view %t (%i: %n) = [%i]\n"), [("t", "$0")], ["t"], [(1, 0)]), "")
+
+// A buffer that ends after an operation the entry block only holds ends on some ways through it.
+@test
+check_a_buffer_that_ends_inside()
+    val env = read_array("emit 1\n\narray func @f" + body(twice("t", "x") + "    write %p, %t\n    if %c {\n        put i64 1, %q[0]\n        yield\n    }\n") + "\n").unwrap()
+    val f = env.fs[0]
+    val put = f.block_at(f.region_at(f.inst_at(f.block_at(f.entry()).insts[2]).region(0)).entry()).insts[0]
+    val p = unplaced(f)
+
+    p.homes[named(f, "t").ix()] = Some(HmBuffer(0))
+    p.rooms.push(Room(extents_of(f.type_of(named(f, "t"))), 8, 8, false))
+    p.ends.push((put, 0))
+    assert_eq(misplaced(env, f, p), "@f: ret 3 is the last, and $0 ends elsewhere")
+    p.ends[0] = (f.block_at(f.entry()).insts[1], 0)
+    assert_eq(misplaced(env, f, p), "")
+end check_a_buffer_that_ends_inside
+
+// Of two things wrong with one operation the first is said.
+@test
+check_the_first_that_is_wrong()
+    assert_eq(says(body(twice("t", "x") + twice("u", "x") + "    write %p, %t\n"), [("t", "$0"), ("u", "$0")], ["t"], [(2, 1)]), "@f: write 2 reads %t, which is not in its home")
+
+// What is read is where it was, and anywhere else it is a copy like any other.
+@test
+check_a_read_into_another_place()
+    val read = (ops: string) -> says(body("    %v = read %p\n" + ops), [("v", "q")], [], [])
+
+    assert_eq(read("    write %q, %v\n"), "")
+    assert_eq(read(""), "@f: ret 1 may leave the function while %q already holds %v")
+
+// Two places that hold arrays early, and the write of one makes good that one alone.
+@test
+check_two_places_early()
+    val two = (ops: string) -> says(body(twice("t", "x") + twice("u", "x") + "    write %p, %t\n" + ops + "    write %q, %u\n"), [("t", "p"), ("u", "q")], [], [])
+
+    assert_eq(two(""), "")
+    assert_eq(two("    %g = get %q[0]\n"), "@f: get 3 may reach %q, which already holds %u")
 
 // A place that holds an array before its time is not to be seen so.
 @test
