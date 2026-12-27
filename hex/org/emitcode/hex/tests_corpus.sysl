@@ -127,8 +127,8 @@ hex_corpus_counts()
         "refused; bit_test 4 4 4; field 2 2 2; sfield 3 3 3; insert 4 4 4; absolute 2 2 2; element 3 3 3; sum 11 11 11; add_to 4 " +
         "4 4; store_k 3 3 3; byte 3 2 2; add64 refused refused refused; mulhi 24 20 20; big 2 2 2; mask 2 2 2; minus 3 3 3; " +
         "var_shift 3 3 3; leading 2 2 2; in_range 4 4 4; cond_store 6 6 6; global_load 3 3 3; call_it 3 3 3; maclast 2 2 2; " +
-        "neg_const 2 2 2; ret_neg 2 2 2; param_bool 3 3 3; br_param refused refused refused; not_bool refused 4 4; misaligned 2 " +
-        "2 2; sel_const 3 3 3; sel_and 3 3 3")
+        "neg_const 2 2 2; ret_neg 2 2 2; param_bool 3 3 3; br_param refused refused refused; not_bool refused 4 4; misaligned 8 " +
+        "8 8; sel_const 3 3 3; sel_and 3 3 3")
 
 @test
 hex_corpus_add_shl()
@@ -556,7 +556,13 @@ hex_corpus_misaligned()
     assert_eq(hex_selected(misaligned()), raw"""
         func @main {
             %p:gpr = arg r0
-            %r:gpr = memw (%p+#0)
+            %0:gpr = memub (%p+#0)
+            %1:gpr = memub (%p+#1)
+            %2:gpr = memub (%p+#2)
+            %3:gpr = memub (%p+#3)
+            %4:gpr = set %0 |= asl(%1,#8)
+            %5:gpr = set %4 |= asl(%2,#16)
+            %r:gpr = set %5 |= asl(%3,#24)
             ret r0: %r
         }
         """)

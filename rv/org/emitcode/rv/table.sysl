@@ -59,4 +59,4 @@ rv_table_of(fs: FeatureSet, needs: Buf[AccessNeed]) -> LegalTable
     if x == 64 then t.crosses_signed = 32
 
     t
-end rv_table
+end rv_table_of

@@ -277,7 +277,8 @@ the_tables_alignments_are_its_forms()
             rv_use([width, ext]).unwrap()
 
             val t = rv_legal()
+            val double: u32 = if width == "rv64" then 8 else 1
 
             assert_eq(need_errors(rv_desc(), t), "")
-            assert_eq((t.need(8), t.need(16), t.need(32), t.need(64)), (1, 2, 4, if width == "rv64" then 8 else 1))
+            assert_eq((t.need(8), t.need(16), t.need(32), t.need(64)), (u32(1), u32(2), u32(4), double))
             assert_eq(need_errors(rv_desc(), rv_table(rv_select([width, ext]).unwrap())), "")

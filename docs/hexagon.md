@@ -64,11 +64,11 @@ differences are selection's. The IR, each function's code and the counts are in 
 | loops (5, 10, 19) | `sum` 11 / 7 | EMIT's loop is 8 instructions a turn, clang's 4: `memw(p++#4)`, `cmp` with 0, no extra jump |
 | 64 bits (12) | `add64` — / 2; `mulhi` 20 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
 | constants and counts (14, 15) | `ret_neg` 2 / 2; `leading` 2 / 2 | `r0=#-7`; `cl0` |
-| nothing missing | `choose` 3 / 3; `smin` 2 / 2; `absolute` 2 / 2; `cond_mov` 3 / 3; `two_ways` 6 / 5; `big` 2 / 2; `mask` 2 / 2; `neg_const` 2 / 2; `var_shift` 3 / 3; `sel_const` 3 / 3; `sel_and` 3 / 3; `joined` 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
+| nothing missing | `choose` 3 / 3; `smin` 2 / 2; `absolute` 2 / 2; `cond_mov` 3 / 3; `two_ways` 6 / 5; `big` 2 / 2; `mask` 2 / 2; `neg_const` 2 / 2; `var_shift` 3 / 3; `sel_const` 3 / 3; `sel_and` 3 / 3; `joined` 5 / 6; `misaligned` 8 / 10 | as clang, but for `two_ways`, where it runs one side under a predicate, `joined`, where it uses two selections, and `misaligned`, where it shifts two bytes on their own and copies the result |
 | not compared | `call_it` 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
 
-— is a refusal: 5 of the 43. Over the 35 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 117 instructions and
-clang 101. `misaligned` is wrong code (13).
+— is a refusal: 5 of the 43. Over the 36 others compared (without `call_it` and `mulhi`) EMIT writes 125 instructions and
+clang 111.
 
 **What another target did for this one.** The first measurement refused 8, and wrote 121 instructions where clang writes 95 over the 32 others. Those 32 are now 111. The work
 was done in shared code for RISC-V, by somebody who had not seen Hexagon: a match priced by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and
@@ -107,10 +107,10 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ended and took over 20 GB. The function
 was `byte`: a byte was cut into accesses that fit it, and there were none. Such a table is now refused by name (D3010).
 
-The size of it: 1,798 lines without tests, of which 1,350 are the forms, their encodings and their semantics; three authored rules; no hooks.
+The size of it: 1,821 lines without tests, of which 1,360 are the forms, their encodings and their semantics; three authored rules; no hooks.
 
 **What places.md is missing**, in order of what it would give Hexagon: an immediate computed from the pattern's constants (4, 5); a pattern node of more than three
-operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); effects under a
-condition (11); and alignment in an address's shape (13).
+operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); and effects
+under a condition (11).
 
-**What needed no design** is done: 1, 7, 14 and the first half of 15.
+**What needed no design** is done: 1, 7, 13, 14 and the first half of 15.
