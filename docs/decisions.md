@@ -21155,75 +21155,6 @@ run where `EMIT_LINUX_RUN` names a command that runs an ARM64 Linux executable; 
 Neither variable set, those two parts are not run.
 **Alternatives:** *A hash of each Mach-O object in the repository* — goes stale with every change to code generation, and says nothing of what changed.
 
-## D2850. An operation with a flag is settled in the skeleton
-*2026-12-26 · `opt/…/flags.sysl` · Decided (Claude, 2026-12-26, D2850)*
-
-**Question:** arithmetic checked for overflow has two results, and the graph one a node. How do constants, algebra and facts reach it? This supersedes D1254.
-**Choice:** the walk that builds the graph settles each such operation as it meets it, and gives each result a node: constants, a carry in known 0, an unread flag, a proved rule, a fact, the same operation before. What is left is written as it was. One pass finds them all, since an operand is settled before its reader.
-**Alternatives:** *A node of a pair with two projections*, which D1254 named — every matcher, the cost model and the scheduler would learn of pairs, and a link could be scheduled away from the one whose carry it reads. What it would add is hoisting a flag operation out of a loop. *A pass of its own* — sees no facts and no classes.
-
-## D2851. In a rule, an operation with a flag stands for its flag
-*2026-12-26 · `opt/…/rules.sysl` `flag_table` · Decided (Claude, 2026-12-26, D2851)*
-
-**Question:** the rule language has terms of one result. How is a rule about a flag written and proved?
-**Choice:** the operation in a term is its overflow, an `i1`; its value is the `wrap` twin's, which needs no rule. The exhaustive tier and the solver read it so. A rule that rewrites one flag operation as another (`x * 2` as `x + x`) is proved a second time of the first results.
-**Alternatives:** *Terms of two results* — for these rules alone.
-
-## D2852. Which rules of flags apply where
-*2026-12-26 · `opt/…/rules.sysl` `FlagWhen` · Decided (Claude, 2026-12-26, D2852)*
-
-**Question:** is a borrow better as a comparison?
-**Choice:** only where nobody reads the value and before legalisation. With the value read, one instruction gives both; on legal IR the borrow is what the next link takes from the flags. A link's high half times 0 is 0, and conditions joined after widening are joined before it, so that they stay in the flags.
-**Alternatives:** *Always* — two instructions for one.
-
-## D2853. That an operation cannot overflow is judged as its `trap` twin
-*2026-12-26 · `opt/…/judge.sysl` · Decided (Claude, 2026-12-26, D2853)*
-
-**Question:** does a flag need judgments of its own?
-**Choice:** no: it is 0 exactly where the operation in `trap` mode could not trap, so the same judgment, audit and samples serve. The value becomes the `poison` twin, which keeps what is known for later rules.
-**Alternatives:** *The `wrap` twin* — forgets that it fits.
-
-## D2854. The same flag operation twice is one, except on legal IR
-*2026-12-26 · `opt/…/flags.sysl` · Decided (Claude, 2026-12-26, D2854)*
-
-**Question:** two equal operations, the first dominating: is the second dropped?
-**Choice:** before legalisation, yes. After it, no: the flag of the first would have to live in a register to reach the second's reader, which costs a `cset` and a comparison against one `adds`.
-**Alternatives:** *Always*, or *never*.
-
-## D2855. A condition is read from the flags where a `cset` just left it
-*2026-12-26 · `a64/…/flags.sysl` · Decided (Claude, 2026-12-26, D2855)*
-
-**Question:** how do a branch, a `select` and a chain reach an overflow without a register?
-**Choice:** the operation makes its `cset` as before, and a reader looks back through the block for it: where nothing since wrote the flags, it takes the condition, and the last reader removes the `cset`. A write between costs one instruction and never an answer, and the state verifier proves what is read is what was set. Two values may be names of one register (a `freeze` is its operand's); the last reader of one leaves the `cset` for the other's. It is the way carries already work (`read_flags`).
-**Alternatives:** *Defer the operation to its reader*, as a comparison is — the value has readers of its own, and moving an `adds` moves them. *A peephole after selection* — a second mechanism, blind to chains.
-
-## D2856. `adds` of a constant that only fits negated is `subs`
-*2026-12-26 · `a64/…/select.sysl` `alu` · Decided (Claude, 2026-12-26, D2856)*
-
-**Question:** `x + (−5)`, checked: is the constant put in a register?
-**Choice:** no. `subs x, 5` leaves the four flags `adds x, −5` does, for every constant but 0, whose carries differ, and the minimum, which is its own negation. Those two take a register.
-**Alternatives:** *Only where the carry is not read* — the caller would have to say.
-
-## D2857. A product's check is one comparison, and `su` a `ccmp`
-*2026-12-26 · `a64/…/rules.sysl` `mul_overflow` · Decided (Claude, 2026-12-26, D2857)*
-
-**Question:** what is the shortest check?
-**Choice:** 64 bits: the high half first, so that the low one may take a factor's register, then `cmp h, l, asr #63`. 32 bits signed: `cmp x, w, sxtw` of the product with itself, a form of its own (`cmp.fit`) so that no copy is needed. Both signs: the second check is a `ccmp`. An unsigned product nobody reads is not made. A comparison takes a shifted operand, which a product by a power of two wants.
-**Alternatives:** *clang's `smull; cmp x, w, sxtw`* is this one.
-
-## D2858. A narrow overflow is the exact result against its low bits
-*2026-12-26 · `legal/…/promote.sysl` · Decided (Claude, 2026-12-26, D2858)*
-
-**Question:** an `i8` or `i16` operation with a flag: extended operands give the exact result in 32 bits. How is the flag read?
-**Choice:** it is `r != ext(low bits of r)`, one comparison with an extended operand on A64. It holds for `s` and `u` wherever the exact result fits the register: `n` below it for `add` and `sub`, `2n` within it for `mul`. `su` keeps its older form.
-**Alternatives:** *Shift the operands to the top of the register* — two shifts, and one back.
-
-## D2859. A constant operand of a checked builtin needs the bits of its value
-*2026-12-26 · `cmit/…/lower_expr.sysl` `overflow` · Decided (Claude, 2026-12-26, D2859)*
-
-**Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
-**Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
-**Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
 ## D2820. Two extents are equal when they are one value or one number, and a check changes nothing
 *2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2820)*
 
@@ -21409,3 +21340,73 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** a view's subscripts are worked out exactly, and a body's arithmetic may wrap. Which `get`s could a view state?
 **Choice:** an index, or its negative, plus values from outside, wrapping or not: that is the view's subscript but for a multiple of 2⁶⁴, and only one of them can be inside an array. By another step, one product and one sum, both of a mode that gives poison on overflow. A `get` counts only if every element of the map comes to it, before any `fail.if`.
 **Alternatives:** *Any affine subscript* — `2 * i` may wrap back to an element that is there, where the view would be undefined.
+
+## D2850. An operation with a flag is settled in the skeleton
+*2026-12-26 · `opt/…/flags.sysl` · Decided (Claude, 2026-12-26, D2850)*
+
+**Question:** arithmetic checked for overflow has two results, and the graph one a node. How do constants, algebra and facts reach it? This supersedes D1254.
+**Choice:** the walk that builds the graph settles each such operation as it meets it, and gives each result a node: constants, a carry in known 0, an unread flag, a proved rule, a fact, the same operation before. What is left is written as it was. One pass finds them all, since an operand is settled before its reader.
+**Alternatives:** *A node of a pair with two projections*, which D1254 named — every matcher, the cost model and the scheduler would learn of pairs, and a link could be scheduled away from the one whose carry it reads. What it would add is hoisting a flag operation out of a loop. *A pass of its own* — sees no facts and no classes.
+
+## D2851. In a rule, an operation with a flag stands for its flag
+*2026-12-26 · `opt/…/rules.sysl` `flag_table` · Decided (Claude, 2026-12-26, D2851)*
+
+**Question:** the rule language has terms of one result. How is a rule about a flag written and proved?
+**Choice:** the operation in a term is its overflow, an `i1`; its value is the `wrap` twin's, which needs no rule. The exhaustive tier and the solver read it so. A rule that rewrites one flag operation as another (`x * 2` as `x + x`) is proved a second time of the first results.
+**Alternatives:** *Terms of two results* — for these rules alone.
+
+## D2852. Which rules of flags apply where
+*2026-12-26 · `opt/…/rules.sysl` `FlagWhen` · Decided (Claude, 2026-12-26, D2852)*
+
+**Question:** is a borrow better as a comparison?
+**Choice:** only where nobody reads the value and before legalisation. With the value read, one instruction gives both; on legal IR the borrow is what the next link takes from the flags. A link's high half times 0 is 0, and conditions joined after widening are joined before it, so that they stay in the flags.
+**Alternatives:** *Always* — two instructions for one.
+
+## D2853. That an operation cannot overflow is judged as its `trap` twin
+*2026-12-26 · `opt/…/judge.sysl` · Decided (Claude, 2026-12-26, D2853)*
+
+**Question:** does a flag need judgments of its own?
+**Choice:** no: it is 0 exactly where the operation in `trap` mode could not trap, so the same judgment, audit and samples serve. The value becomes the `poison` twin, which keeps what is known for later rules.
+**Alternatives:** *The `wrap` twin* — forgets that it fits.
+
+## D2854. The same flag operation twice is one, except on legal IR
+*2026-12-26 · `opt/…/flags.sysl` · Decided (Claude, 2026-12-26, D2854)*
+
+**Question:** two equal operations, the first dominating: is the second dropped?
+**Choice:** before legalisation, yes. After it, no: the flag of the first would have to live in a register to reach the second's reader, which costs a `cset` and a comparison against one `adds`.
+**Alternatives:** *Always*, or *never*.
+
+## D2855. A condition is read from the flags where a `cset` just left it
+*2026-12-26 · `a64/…/flags.sysl` · Decided (Claude, 2026-12-26, D2855)*
+
+**Question:** how do a branch, a `select` and a chain reach an overflow without a register?
+**Choice:** the operation makes its `cset` as before, and a reader looks back through the block for it: where nothing since wrote the flags, it takes the condition, and the last reader removes the `cset`. A write between costs one instruction and never an answer, and the state verifier proves what is read is what was set. Two values may be names of one register (a `freeze` is its operand's); the last reader of one leaves the `cset` for the other's. It is the way carries already work (`read_flags`).
+**Alternatives:** *Defer the operation to its reader*, as a comparison is — the value has readers of its own, and moving an `adds` moves them. *A peephole after selection* — a second mechanism, blind to chains.
+
+## D2856. `adds` of a constant that only fits negated is `subs`
+*2026-12-26 · `a64/…/select.sysl` `alu` · Decided (Claude, 2026-12-26, D2856)*
+
+**Question:** `x + (−5)`, checked: is the constant put in a register?
+**Choice:** no. `subs x, 5` leaves the four flags `adds x, −5` does, for every constant but 0, whose carries differ, and the minimum, which is its own negation. Those two take a register.
+**Alternatives:** *Only where the carry is not read* — the caller would have to say.
+
+## D2857. A product's check is one comparison, and `su` a `ccmp`
+*2026-12-26 · `a64/…/rules.sysl` `mul_overflow` · Decided (Claude, 2026-12-26, D2857)*
+
+**Question:** what is the shortest check?
+**Choice:** 64 bits: the high half first, so that the low one may take a factor's register, then `cmp h, l, asr #63`. 32 bits signed: `cmp x, w, sxtw` of the product with itself, a form of its own (`cmp.fit`) so that no copy is needed. Both signs: the second check is a `ccmp`. An unsigned product nobody reads is not made. A comparison takes a shifted operand, which a product by a power of two wants.
+**Alternatives:** *clang's `smull; cmp x, w, sxtw`* is this one.
+
+## D2858. A narrow overflow is the exact result against its low bits
+*2026-12-26 · `legal/…/promote.sysl` · Decided (Claude, 2026-12-26, D2858)*
+
+**Question:** an `i8` or `i16` operation with a flag: extended operands give the exact result in 32 bits. How is the flag read?
+**Choice:** it is `r != ext(low bits of r)`, one comparison with an extended operand on A64. It holds for `s` and `u` wherever the exact result fits the register: `n` below it for `add` and `sub`, `2n` within it for `mul`. `su` keeps its older form.
+**Alternatives:** *Shift the operands to the top of the register* — two shifts, and one back.
+
+## D2859. A constant operand of a checked builtin needs the bits of its value
+*2026-12-26 · `cmit/…/lower_expr.sysl` `overflow` · Decided (Claude, 2026-12-26, D2859)*
+
+**Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
+**Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
+**Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
