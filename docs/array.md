@@ -488,6 +488,7 @@ by comparison (below). None is needed for correctness: the plain lowering is alw
 1. C reads P's elements through views alone, or through `get` at subscripts a view could state.
 2. Nothing between them has an effect P's `reads` could notice, and no failure of P would move past a visible write, a call or an `inorder` map. P moves *later*, and no `noalias` promise lets a read of
    memory move later past a write (`ir.md` § The noalias promise), so one that reads a place or a lent array passes no write at all (**D2836**). What a `read` gave is a value, and passes.
+   Nor does a failure move past what could be undefined, such as a `select` between two arrays whose condition may be poison: one of the two must be chosen, unlike of two scalars.
 3. The limits of § 3 are respected.
 4. Each element of P is still computed once. A broadcast that reads one element many times would repeat work, so it is fused only where P's
    body costs less than a load. Halide exposes that trade to the programmer as a schedule ([Ragan-Kelley et al., 2013][halide]); here the cost
@@ -501,7 +502,7 @@ A fold takes maps in, and is never fused into the map that reads its result. TVM
 
 **Cost.** Fusing removes one stream of stores and one of loads for each temporary. It is refused when the joined body reads more arrays than
 the target follows at once, or needs more registers than it has. Both numbers come from the target description, a `Machine` given to the pass (**D2841**). A64's is 16 arrays, 26 integer and 32 float registers, 4 for a load, and 100 operations
-for the branches where checks fail. The registers are A64's less those a loop cannot have; the rest are guesses to be measured once there are loops.
+for the branches where checks fail. The registers are A64's less those a loop cannot have; the rest were guesses, and measuring them left them as they were (**D2874**).
 
 **The order of work.** The pass goes down each block. Into each map or fold it fuses the nearest map before it that may be, then again, first those it reads and then those it shares an operand with. The fused operation stands where C stood.
 Within a body, a `get` that a view could state is first made an operand.
@@ -687,6 +688,21 @@ That is shortened. `tests_nests.sysl` has it to the letter, and one of each othe
   operation and no other. A `seq` fold is done in turn. A `tree(B)` one keeps its partial sums as a binary counter does. A fold along the far axis makes all its results side by
   side, and goes along memory.
 - **What the plain lowering keeps:** a body that may do something undefined, or run for ever, when elements after a failure are done; blocks; `matmul`; and arrays made inside a region.
+
+**What it comes to.** Nanoseconds an element, on an M5 Pro with a load of about 30; the least of 25 runs, and the better of two such measurements. C is the same loop through clang `-O2`, with no contraction on either side. The first number of each pair
+is for 1024 elements, the second for 4194304.
+
+| kernel | plain lowering | fast lowering | C |
+|---|---:|---:|---:|
+| `y = a*x + y` | 0.92, 0.96 | 0.14, 0.22 | 0.12, 0.21 |
+| dot product, any order | 0.80, 0.80 | 0.12, 0.18 | 0.12, 0.18 |
+| distance of points | 1.31, 1.35 | 0.27, 0.42 | 0.29, 0.44 |
+| stencil of 3 points | 0.71, 0.71 | 0.18, 0.20 | 0.16, 0.18 |
+| `x + y - z`, three failures | 1.34, 1.37 | 0.76, 0.73 | 0.73, 0.81 |
+| sum of each row | 1.07, 6.42 | 0.09, 0.11 | 0.07, 0.11 |
+| sum of each column | 0.87, 3.95 | 0.15, 0.16 | 0.14, 0.15 |
+
+C needs `#pragma clang fp reassociate(on)` for the sums. The integers are done one at a time in both: gap 5 below.
 
 ### What EMIT must gain
 
