@@ -2,13 +2,14 @@
 
 A design for an optional layer above EMIT's IR for programs that compute with whole arrays. It fuses array
 expressions, decides where arrays live, arranges the loops, and lowers the result to EMIT IR. Each decision is logged in
-[`decisions.md`](decisions.md), D2763–D2782 and D2820–D2844. Module: `org.emitcode.array`.
+[`decisions.md`](decisions.md), D2763–D2782, D2820–D2844 and D2860–D2877. Module: `org.emitcode.array`.
 
 **What is built**: the types, the text form, the builder and the verifier of § 2, the plain lowering
-that § 3 says is the meaning of a program, the interpreter that runs it, and of the passes of § 4 `tidy`, `fuse` and the check that holds them to what
-the program did. Of the operations, `reshape`, `update`, `matmul`, `adopt`, `give`, `renew` and
+that § 3 says is the meaning of a program, the interpreter that runs it, and of the passes of § 4 `tidy`, `fuse`, the placement of straight-line code
+and the checks that hold each to what the program did; and the fast lowering of § 5, whose loops EMIT vectorises, for arrays of any rank, with the innermost axis chosen
+for matrices. Of the operations, `reshape`, `update`, `matmul`, `adopt`, `give`, `renew` and
 `nest` are not built, nor `own` parameters and `loose`; the reader refuses each by name. Placement
-and the fast loops of §§ 4 and 5 are design.
+across branches and loops, jamming, tiling and threads are design.
 
 | | in `array/` |
 |---|---|
@@ -20,7 +21,10 @@ and the fast loops of §§ 4 and 5 are design.
 | reference interpreter | `run.sysl`: `interpret`, and `made_ready` for many runs of one program |
 | passes | `tidy.sysl`: `tidy`; `fuse.sysl`: `fuse`; `cost.sysl`: `Machine`, `a64_machine` |
 | what they stand on | `known.sysl`: what holds at an operation, and what one does besides giving a value; `views.sysl`: composing views; `edit.sysl`: copying and changing a function |
-| check of a pass | `validate.sysl`: `validated`, `refines` |
+| placement | `place.sysl`: `placed`, which gives a `Placement`; `check_place.sysl`: `misplaced`, which says why one is wrong |
+| fast lowering | `fast.sysl`: `lower_fast`, which places, checks the placement and lowers; `nests.sysl`: the loops |
+| check of a pass | `validate.sysl`: `validated`, `refines`, and for the fast lowering `lowering_differs`; `random.sysl`: `random_array_program` |
+| machine code | the member `arrayrun`: `native.sysl` compiles functions, runs them and holds them to the interpreter; `array-bench` times the kernels of `kernels.sysl` |
 
 ## 1. What it is for
 
@@ -355,13 +359,19 @@ senses, and it became one of the bugs that writing its semantics down exposed ([
 **Zero extents.** A map or a nest over an empty shape does nothing and fails nowhere. A fold of nothing is `init`, in every order. The base pointer
 of an empty place is never used and may be null.
 
-**Overlap (D2771).** Values cannot overlap. Two places may, unless one of these holds: one has the `noalias` promise, exactly
-EMIT's (D2330); they are different buffers; or they are views of one place whose subscripts on some axis cannot meet. A `write` behaves as if the
+**Overlap (D2771).** Values cannot overlap. Two places may, unless one of these holds: one has the `noalias` promise; they are different buffers; or they are views of one place whose subscripts on some axis cannot meet. A `write` behaves as if the
 whole value was computed first, whatever overlaps. That is Fortran's rule for assignment: evaluation occurs "before
 any portion of the variable is defined" ([J3/24-007][f2023], 10.2.1.3 ¶1).
 
+**The `noalias` promise** is EMIT's (D2330), and one thing more (**Decided (Claude, 2026-12-26, D2860)**): an `inout` or `out` place that has it is the function's own from the moment it is called, as if the
+call wrote each of its elements with what it holds. So from the start a read of that memory another way is poison and a write undefined. EMIT's promise alone lets a read move up past a
+write and not down, and then `y = a*x + y` could not be done in `y` while `x` is read. A place without the promise may be a lent array's memory, and nothing is written there before its time while lent arrays are read.
+
 An array that is **lent** for a call has the `noalias` promise without saying so (**Decided (Claude, 2026-12-26, D2822)**). If something else writes its memory before the call ends, what the function then reads there is poison. Two lent arrays may be one, since nobody
-writes either. **A place whose own elements share memory** keeps the last one written, in element order, so a pass that writes in another order must know that they do not.
+writes either.
+
+**A `write` to a place whose own elements share memory is undefined** (**Decided (Claude, 2026-12-26, D2861)**): taking the axes longer than 1 by the size of their strides, each stride must go past all that the
+axes before it cover. The last element written used to stay, and then nothing could be written in another order, or in place, without a test nobody needs. Reading such a place is fine.
 
 **Floating point.** Operations carry their modes as in EMIT. The layer never contracts, and reorders a fold only where its order
 says so. A free order is a set of permitted results, as a NaN's payload is.
@@ -426,7 +436,8 @@ goes into the same branch, before the first (**D2840**).
 
 **A failure leaves places alone (D2769).** In `%v = map …; write %p, %v`, a failing map means `write` never ran, so `%p` holds
 what it held. Writing `%v` straight into `%p` would break that. Placement may do so only where `%p` cannot be seen after a
-failure, which the client says with `loose` on the place, or where the body cannot fail. Otherwise it has two ways out: a new buffer, or a
+failure, which the client says with `loose` on the place, or where the body cannot fail, or where `%p` is `out … noalias` and the function has
+written nothing to it yet, so that it holds poison and anything may stand there (**Decided (Claude, 2026-12-26, D2864)**). Otherwise it has two ways out: a new buffer, or a
 first loop that only checks and a second that only writes.
 
 An ordinary `nest` is a loop. Its failures happen where they stand, and earlier `put`s remain. An `independent` one reports
@@ -509,7 +520,32 @@ For each array value, the first home that is legal, in this order:
 **Legal** means that no value still to be read from that home is overwritten. An operand may share the result's home when the body
 reads it only at the element being written and no loop order can change that. A place's old value must also be safe under D2769.
 
-Where no choice avoids it, a `copy` is inserted at the write, not at the read. A value carried round a loop has one home for all trips
+**Built** is the part for the operations of a function's entry block, which run once and in order (**D2862**, **D2863**). `placed` gives a table: a home for each array, the buffers, and after which operation
+each ends. `placement_text` writes it. Of axpy it says
+
+```
+%old in %y
+%new in %y
+```
+
+and of the same function whose `%y` has no `noalias`
+
+```
+%old in %y
+%new in $0
+$0: 8 bytes [%n]
+$0 ends after write 2
+```
+
+- **What is read is not copied.** The home of a `read` is its place, until something may write there.
+- **A place is written early** where nothing between the map and its `write` may leave the function, or reach the place, and, if the place is not `noalias`, no lent array is read.
+- **An operand is written over** by a map or a `freeze` that reads it, once or several times, only at the element it writes, and that cannot fail: one that fails runs again to find where (**D2865**).
+- **Buffers** of a constant size up to 4096 bytes are in the frame. The others end after the last operation that reads them, and all that are left are released on every way out.
+- **An array that goes where it cannot be followed**, into a `select`, a loop or a block's parameter, has a buffer to the end of the function. One made inside an `if` or a loop has the plain lowering's buffer.
+
+It does not see that two views of one parameter are apart, nor use a view of the place that is made after the map; and a view of a new array that is written is copied.
+
+What follows is the design for the rest. Where no choice avoids it, a `copy` is inserted at the write, not at the read. A value carried round a loop has one home for all trips
 where possible. Buffers end where their last reader does, on each path. Where two paths bring different homes to one point and nobody
 writes afterwards, a pointer to either is passed on, and the buffer that was never made is a null that is freed for nothing.
 
@@ -518,8 +554,8 @@ handles recursive calls across functions ([Bufferization][bufferize]). A separat
 where it cannot decide ([deallocation][dealloc]). Here homes and their ends are one decision.
 
 **The checker** knows nothing of how homes were chosen. It walks forward with the set of (home, elements, value) facts that hold and refuses a read of a value whose home may
-hold another, a leak, a double end, or a write to a place a failure would expose. It runs in every checked compile. A wrong placement is then
-an internal error with a name, not a wrong number.
+hold another, a buffer that ends twice or too early, or a write to a place a failure would expose. `lower_fast` runs it on every placement and stops with its message, so a wrong placement is
+an internal error with a name, not a wrong number. That nothing leaks is not its business: the lowering releases what is in use on every way out, and the tests count it.
 
 ### Nests: order, jamming, tiling
 
@@ -587,7 +623,10 @@ EMIT's way (D1380, D272), one level up:
 - **Failures** are compared by point, operands and the contents of every place.
 - **The placement checker** (above) and a mutation pass, which breaks each legality condition and expects a red test.
 - **Random functions** (`tests_random.sysl`): 300 in every run of the tests, and as many more as `ARRAY_FROM` and `ARRAY_COUNT` ask for, each held to `tidy`, `fuse` and the two together. A test
-  counts the samples that show something, so that the comparison cannot quietly become one of nothing. A fuzzer on the model of `fuzz/` comes with the lowering to loops.
+  counts the samples that show something, so that the comparison cannot quietly become one of nothing. `random_array_program` makes another kind, with matrices, records, folds along each axis, branches,
+  and places with and without `noalias`, for placement and the lowering. Both run them in the interpreter.
+- **Machine code** (`arrayrun`, **D2875**). The same functions go through every pass, the fast lowering, `-O2`, the assembler and the linker, and run. Each is held to the plain lowering in the interpreter, on the 12 samples and on 4 with
+  axes of up to 33 elements, which the vector loops need. The host puts marks around every object and buffer and looks at them afterwards. A sample whose run froze a poison condition is left out (**D2877**).
 - **The plain lowering itself** is held to expected values written by hand, and to gfortran's and nex's interpreter's answers, since nothing else would catch a mistake in it.
 
 MLIR has had this from outside: an SMT-based validator found mismatches between its specification and implementation
@@ -596,10 +635,10 @@ MLIR has had this from outside: an SMT-based validator found mismatches between 
 ## 5. Lowering to EMIT IR
 
 An array parameter becomes, in its place among the others, a base pointer, then the extents its type is the first to name, then a stride in bytes for each axis. An extent that is a parameter itself
-stays where it is, and one already passed is not passed again. `passing` gives the list. A base pointer has no alignment promised: the plain lowering's loads and stores say `align 1`, and a fast loop
-that wants more tests for it (**Decided (Claude, 2026-12-26, D2831)**). A lent array's pointer is `noalias` (§ 3).
+stays where it is, and one already passed is not passed again. `passing` gives the list. A base pointer has no alignment promised: the loads and stores of both lowerings say `align 1`
+(**D2831**), which costs nothing where elements happen to be aligned. A lent array's pointer is `noalias` (§ 3).
 
-The plain lowering is written to be read. What follows is the design of the fast one. axpy gives:
+The plain lowering is written to be read. The fast one, `lower_fast`, is the plain one with maps, folds and copies done otherwise (**D2876**). Of axpy it makes:
 
 ```
 func @axpy(%a: f64, %x: ptr noalias, %n: i64, %x.s0: i64, %y: ptr noalias, %y.s0: i64) effects(reads, writes) {
@@ -640,10 +679,10 @@ Ordered by what blocks most. The first group blocks the first stage.
 |---|---|---|
 | 1 | **closed** (D2788): the builder, parser and printer worked only on the IR's level | nothing more: they are generic over `Layer`, a level that takes in the IR's operations whole and adds its own (`ir.md` § Layers) |
 | 2 | `noalias` is a parameter's promise, dropped when the function is inlined; `allocates` is reserved, so two fresh buffers may alias as far as EMIT knows | an `independent` promise on `loop` (foreseen in D268), with its undefined-behaviour item and interpreter check as D970 demands; and `allocates` |
-| 3 | the vectoriser takes only accesses that go up one element a trip | negative steps and small constant steps; a stride unknown until run time stays scalar, or is copied by this layer |
+| 3 | the vectoriser takes only accesses that go up one element a trip | small constant steps, so that the parts of records are lanes (clang does), and arrays that go against each other (`x[i] + x[n-1-i]`). Arrays that all go backwards need nothing: this layer turns them round (D2866). A stride unknown until run time stays scalar, or is copied by this layer |
 | 4 | no conditional store; `vec.load` and `vec.store` with masks are specified and not built | either; needed for masked assignment (`where`) |
-| 5 | failure flags: `add.flag` and an `or` of its flags round a loop are ordinary operations, but no test shows the vectoriser takes them | tests, and prices. A64 has no vector overflow flag, so an add costs several instructions, and a 64-bit multiply has no vector form at all |
-| 6 | `vec.reduce.*` specified, not built; no float `min` or `max` reductions; no division in vectors | all three |
+| 5 | **the first to close**: a `freeze` keeps a loop scalar, so every loop with a failure flag is scalar. The same loop without it is vectorised: the comparisons, the `or`s and the fold of the flags are all taken | a `freeze` lane by lane, which is what it means. Then `add.flag.s` and its kin in vectors, from a wrapping add and two `xor`s: neither clang nor EMIT has them today. A 64-bit multiply has no vector form on A64 |
+| 6 | no float `min` or `max` reductions; no conversions in vectors between integers and floats (`itof`), nor of `f32` to `f64`; the counter is no value a lane may hold, so a map that looks at its index is scalar. Integer reductions, `fadd` ones, division and roots are taken | those three; clang has all of them |
 | 7 | no alias classes | not needed: this layer states independence directly |
 | 8 | calls keep a loop scalar | vector versions of `sin`, `exp` and the like, if a client supplies them. nex requires its scalar library's bits, so not for nex |
 | 9 | no loop interchange, no parallel support | not needed in EMIT: both are done here |
@@ -739,8 +778,8 @@ loops EMIT vectorises, so they should do better than that. Nothing has been meas
 Each stage ends usable and tested. The first is the smallest worth having: it answers whether fused failures and good loops are real.
 The ARM64 Linux half of gap 10 belongs to no stage: it is built beside the first (§ 10).
 
-Of stage 1, gap 1, the level, builder, verifier, text form, operations and plain lowering are built, with `get`, `put`, `place`, `pointer`, `splat`, `elements` and `unwritten` besides, and `tidy`, `fuse` and their check. Placement for
-straight-line code is next, then the loops.
+Stage 1 is built, with `get`, `put`, `place`, `pointer`, `splat`, `elements` and `unwritten` besides, and of stage 4 the choice of the innermost axis of a matrix. Of stage 2 the checker and the random functions are. Next is
+the rest of stage 2, or nex step 1, which needs none of it.
 
 | stage | built | tested by |
 |---|---|---|

@@ -50,19 +50,19 @@ refines(before: &ArrayEnv, after: &ArrayEnv, name: string) -> string
 end refines
 
 // Why what the fast lowering for `on` makes of the functions of `env` does something `env` may not, or "".
-lowering_differs(env: &ArrayEnv, on: Machine) -> string
+lowering_differs(env: &ArrayEnv, on: Machine, samples: u32 = ARRAY_SAMPLES) -> string
     for f in env.fs
         if !f.is_defined() then continue
 
-        val why = samples_differ(env, f, made_ready(env, Some(f)), ready_by(env, Some(f), (e, m, h) -> lower_fast(e, m, h, on, true)), "lower")
+        val why = samples_differ(env, f, made_ready(env, Some(f)), ready_by(env, Some(f), (e, m, h) -> lower_fast(e, m, h, on, true)), "lower", samples)
 
         if why != "" then return why
 
     ""
 
 // Why `a`, made of function `f` of `env` by `name`, does something on a sample that `b` may not, or "".
-private samples_differ(env: &ArrayEnv, f: &ArrayFunc, b: Ready, a: Ready, name: string) -> string
-    for s in 0..<ARRAY_SAMPLES
+private samples_differ(env: &ArrayEnv, f: &ArrayFunc, b: Ready, a: Ready, name: string, samples: u32 = ARRAY_SAMPLES) -> string
+    for s in 0..<samples
         val xs = sample(env, f, s) match
             Some(xs) -> xs
             None -> break

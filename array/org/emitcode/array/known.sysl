@@ -238,6 +238,8 @@ struct Known
         OpBr -> true
         OpYield -> true
         OpBreak(_) -> true
+        // Of two arrays, unlike of two scalars, one must be chosen.
+        OpSelect if is_array(self.f.type_of(a[1])) -> self.is_defined(a[0])
         _ -> desc(op).effects == 0
 
     // Whether operation `i`, outside every body, neither fails, nor does anything that is seen, nor could be undefined, and

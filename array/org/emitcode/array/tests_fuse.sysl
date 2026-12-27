@@ -467,6 +467,17 @@ fuse_past_a_check()
             ret
         """)
 
+// So is it to choose between two arrays by it.
+@test
+fuse_keeps_a_failure_before_a_choice_that_may_be_poison()
+    val chosen = (n: string) -> s"    %d = cmp.sgt ${n}, i64 3\n    %s = select %d, %a, %b\n"
+
+    kept("    %v = map (%e = %a) -> f64 {\n        %t = fcmp.olt %e, f64 0\n        fail.if %t, 1 (%e)\n        yield %e\n    }\n" + chosen("%k") +
+        "    %w = map (%g = %v, %h = %s) -> f64 {\n        %u = fadd %g, %h\n        yield %u\n    }\n    write %p, %w\n    ret\n")
+    assert_eq(lines(STRICT + chosen("%n") + "    %w = map (%g = %v, %h = %s) -> f64 {\n        %u = fadd %g, %h\n        yield %u\n    }\n    write %p, %w\n    ret\n"),
+        chosen("%n") + "    %w = map (%h = %s, %e = %a) -> f64 {\n        %t = fcmp.olt %e, f64 0\n        fail.if %t, 1 (%e)\n        %u = fadd %e, %h\n        yield %u\n    }\n    write %p, %w\n    ret\n")
+end fuse_keeps_a_failure_before_a_choice_that_may_be_poison
+
 // `%k` may be poison, and to branch on it before the map has failed would be undefined.
 @test
 fuse_keeps_a_failure_before_a_check_of_what_may_be_poison()

@@ -80,7 +80,8 @@ private[array] struct Nest
                     if n != size then fore = false
 
                     if n != -size then back = false
-                None -> asked.push((s.strides[axis], size))
+                // A place that is read and written is two streams.
+                None -> if !asked.contains((s.strides[axis], size)) then asked.push((s.strides[axis], size))
 
         if !fore && !back || !asked.is_empty() && !self.split then return UtNever
 
