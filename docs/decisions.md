@@ -21820,6 +21820,16 @@ One table (`globals_of`) is made for a module and handed to every pass that had 
 **Choice:** a rule for `min` or `max` matches a `select` between the two values its condition compares, by the same table that reads a form's semantics as a minimum (D2927).
 **Alternatives:** *One canonical form in legalisation* — a target without the instruction would have it written out again.
 
+## D2941. A constant nothing makes costs more than any tree
+
+*2026-12-27 · `backend/…/select_desc.sysl` `UNMADE` · Decided (Claude, 2026-12-27, D2941)*
+
+**Question:** what does a rule cost that reads a constant from a register, where no form or chain makes that constant?
+**Choice:** `UNMADE`, a price above any tree's. It was 0. So the rule is taken only where no other matches, and the refusal then names the constant.
+**Alternatives:** *Refusing the match* — the operation would then be refused for having no rule, which hides that the constant is what is missing.
+**Reason:** at 0 the impossible rule was the cheapest. PowerPC's `and` with `0xff0000` has a form that takes the mask, and was refused because `and` of two registers
+won. RISC-V, where the price was built, makes every constant, so it could not show this.
+
 ## D2950. Hexagon is written one instruction a packet, and counted so
 *2026-12-27 · `hex/…/describe.sysl` · Decided (Claude, 2026-12-27, D2950)*
 

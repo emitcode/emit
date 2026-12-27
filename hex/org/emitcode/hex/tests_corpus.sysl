@@ -122,14 +122,13 @@ hex_corpus_counts()
             ("misaligned", misaligned()), ("sel_const", sel_const()), ("sel_and", sel_and())]
         out.push(s"${name} ${count(hex_selected(text))} ${count(hex_selected(text, O1))} ${count(hex_selected_larger_first(text, O1))}")
 
-    assert_eq(out.join("; "), "add_shl 3 3 2; mla 3 3 2; logic 4 4 2; choose 3 3 3; smin 2 2 2; joined 5 5 5; joined3 7 7 6; cond_add 4 4 4; " +
-        "cond_mov 3 3 3; two_ways 6 6 6; br_joined refused refused refused; is_less refused refused refused; " +
-        "is_equal refused refused refused; bit_test 5 5 4; field 3 3 2; sfield 3 3 3; insert 5 5 4; absolute 2 2 2; element 4 4 3; " +
-        "sum 11 11 11; add_to 4 4 4; store_k 3 3 3; byte refused refused refused; add64 refused refused refused; mulhi 47 26 21; " +
-        "big 2 2 2; mask 2 2 2; minus 3 3 3; var_shift 3 3 3; leading refused refused refused; in_range 4 4 4; cond_store 6 6 6; " +
-        "global_load 3 3 3; call_it 3 3 3; maclast 3 3 2; neg_const 2 2 2; ret_neg refused refused refused; " +
-        "param_bool 3 3 3; br_param refused refused refused; not_bool refused 4 4; misaligned 2 2 2; " +
-        "sel_const 3 3 3; sel_and 3 3 3")
+    assert_eq(out.join("; "), "add_shl 2 2 2; mla 2 2 2; logic 2 2 2; choose 3 3 3; smin 2 2 2; joined 5 5 5; joined3 6 6 6; cond_add 4 4 4; cond_mov " +
+        "3 3 3; two_ways 6 6 6; br_joined refused refused refused; is_less refused refused refused; is_equal refused refused " +
+        "refused; bit_test 4 4 4; field 2 2 2; sfield 3 3 3; insert 4 4 4; absolute 2 2 2; element 3 3 3; sum 11 11 11; add_to 4 " +
+        "4 4; store_k 3 3 3; byte 3 2 2; add64 refused refused refused; mulhi 24 20 20; big 2 2 2; mask 2 2 2; minus 3 3 3; " +
+        "var_shift 3 3 3; leading 2 2 2; in_range 4 4 4; cond_store 6 6 6; global_load 3 3 3; call_it 3 3 3; maclast 2 2 2; " +
+        "neg_const 2 2 2; ret_neg 2 2 2; param_bool 3 3 3; br_param refused refused refused; not_bool refused 4 4; misaligned 2 " +
+        "2 2; sel_const 3 3 3; sel_and 3 3 3")
 
 @test
 hex_corpus_add_shl()
@@ -137,8 +136,7 @@ hex_corpus_add_shl()
         func @main {
             %a:gpr = arg r0
             %b:gpr = arg r1
-            %s:gpr = asl (%b,#2)
-            %r:gpr = add (%a,%s)
+            %r:gpr = set %a += asl(%b,#2)
             ret r0: %r
         }
         """)
@@ -150,8 +148,7 @@ hex_corpus_mla()
             %d:gpr = arg r0
             %a:gpr = arg r1
             %b:gpr = arg r2
-            %m:gpr = mpyi (%a,%b)
-            %r:gpr = add (%d,%m)
+            %r:gpr = set %d += mpyi(%a,%b)
             ret r0: %r
         }
         """)
@@ -163,9 +160,7 @@ hex_corpus_logic()
             %d:gpr = arg r0
             %a:gpr = arg r1
             %b:gpr = arg r2
-            %n:gpr = sub (#-1,%b)
-            %m:gpr = and (%a,%n)
-            %r:gpr = xor (%d,%m)
+            %r:gpr = set %d ^= and(%a,~%b)
             ret r0: %r
         }
         """)
@@ -222,8 +217,7 @@ hex_corpus_joined3()
             %k:pred = set cmp.gt(%b,%a)
             %l:pred = set cmp.eq(%c,%d)
             %n:pred = set cmp.eq(%a,%c)
-            %o:pred = or (%l,%n)
-            %m:pred = and (%k,%o)
+            %m:pred = and (%k,or(%l,%n))
             %r:gpr = mux (%m,%a,%d)
             ret r0: %r
         }
@@ -292,8 +286,7 @@ hex_corpus_bit_test()
             %x:gpr = arg r0
             %a:gpr = arg r1
             %b:gpr = arg r2
-            %s:gpr = lsr (%x,#5)
-            %0:gpr = and (%s,#1)
+            %0:gpr = and (#1,lsr(%x,#5))
             %k:pred = set !cmp.eq(%0,#0)
             %r:gpr = mux (%k,%a,%b)
             ret r0: %r
@@ -305,8 +298,7 @@ hex_corpus_field()
     assert_eq(hex_selected(field()), raw"""
         func @main {
             %x:gpr = arg r0
-            %s:gpr = lsr (%x,#5)
-            %r:gpr = and (%s,#63)
+            %r:gpr = and (#63,lsr(%x,#5))
             ret r0: %r
         }
         """)
@@ -330,8 +322,7 @@ hex_corpus_insert()
             %x:gpr = arg r1
             %h:gpr = and (%d,#-2017)
             %l:gpr = and (%x,#63)
-            %s:gpr = asl (%l,#5)
-            %r:gpr = or (%h,%s)
+            %r:gpr = set %h |= asl(%l,#5)
             ret r0: %r
         }
         """)
@@ -352,8 +343,7 @@ hex_corpus_element()
         func @main {
             %a:gpr = arg r0
             %i:gpr = arg r1
-            %o:gpr = asl (%i,#2)
-            %p:gpr = add (%a,%o)
+            %p:gpr = set %a += asl(%i,#2)
             %r:gpr = memw (%p+#0)
             ret r0: %r
         }
@@ -408,7 +398,7 @@ hex_corpus_store_k()
 
 @test
 hex_corpus_byte()
-    assert_eq(hex_selected(byte()), "refused: @main: ext: selection has no rule for it on i8")
+    assert_eq(hex_selected(byte()), "func @main {\n    %p:gpr = arg r0\n    %b:gpr = memub (%p+#3)\n    %r:gpr = and (%b,#255)\n    ret r0: %r\n}\n")
 
 @test
 hex_corpus_add64()
@@ -459,7 +449,7 @@ hex_corpus_var_shift()
 
 @test
 hex_corpus_leading()
-    assert_eq(hex_selected(leading()), "refused: @main: clz: the shared selector does not select it")
+    assert_eq(hex_selected(leading()), "func @main {\n    %a:gpr = arg r0\n    %r:gpr = cl0 (%a)\n    ret r0: %r\n}\n")
 
 @test
 hex_corpus_in_range()
@@ -521,8 +511,7 @@ hex_corpus_maclast()
         func @main {
             %a:gpr = arg r0
             %b:gpr = arg r1
-            %m:gpr = mpyi (%a,%b)
-            %r:gpr = add (%m,#10)
+            %r:gpr = add (#10,mpyi(%a,%b))
             ret r0: %r
         }
         """)
@@ -539,7 +528,7 @@ hex_corpus_neg_const()
 
 @test
 hex_corpus_ret_neg()
-    assert_eq(hex_selected(ret_neg()), "refused: @main: no form makes the constant 4294967289 of 32 bits")
+    assert_eq(hex_selected(ret_neg()), "func @main {\n    %0:gpr = set #-7\n    ret r0: %0\n}\n")
 
 @test
 hex_corpus_param_bool()

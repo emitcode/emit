@@ -150,6 +150,10 @@ hex_the_memory_and_constant_forms()
     for c in const_forms(hex_cached())
         out.push(s"${form_name(c.op)} ${c.bits} ${c.imm}")
 
-    assert_eq(out.join("; "), "HLoad(LW) 32 [base+off]; HLoad(LD) 64 [base+off]; HLoadA(LW) 32 [addr]; HLoadA(LD) 64 [addr]; HStore(SW) 32 [base+off]; " +
-        "HStore(SD) 64 [base+off]; HStoreA(SW) 32 [addr]; HStoreA(SD) 64 [addr]; HLoadF(LW) 32 [slot+off]; HLoadF(LD) 64 [slot+off]; " +
-        "HStoreF(SW) 32 [slot+off]; HStoreF(SD) 64 [slot+off]; HLoadIn 32 [in+off]; HMovI 32 imm")
+    assert_eq(out.join("; "), "HLoad(LB) 8 [base+off]; HLoad(LUb) 8 [base+off]; HLoad(LH) 16 [base+off]; HLoad(LUh) 16 [base+off]; HLoad(LW) 32 " +
+        "[base+off]; HLoad(LD) 64 [base+off]; HLoadA(LB) 8 [addr]; HLoadA(LUb) 8 [addr]; HLoadA(LH) 16 [addr]; HLoadA(LUh) 16 " +
+        "[addr]; HLoadA(LW) 32 [addr]; HLoadA(LD) 64 [addr]; HStore(SB) 8 [base+off]; HStore(SH) 16 [base+off]; HStore(SW) 32 " +
+        "[base+off]; HStore(SD) 64 [base+off]; HStoreA(SB) 8 [addr]; HStoreA(SH) 16 [addr]; HStoreA(SW) 32 [addr]; HStoreA(SD) " +
+        "64 [addr]; HLoadF(LB) 8 [slot+off]; HLoadF(LUb) 8 [slot+off]; HLoadF(LH) 16 [slot+off]; HLoadF(LUh) 16 [slot+off]; " +
+        "HLoadF(LW) 32 [slot+off]; HLoadF(LD) 64 [slot+off]; HStoreF(SB) 8 [slot+off]; HStoreF(SH) 16 [slot+off]; HStoreF(SW) 32 " +
+        "[slot+off]; HStoreF(SD) 64 [slot+off]; HLoadIn 32 [in+off]; HMovI 32 imm")

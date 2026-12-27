@@ -49,27 +49,30 @@ Three things follow.
 
 ## The corpus
 
-Both compilers at `-O1`, one instruction a packet, with the return counted and the arguments' pseudo-operations not. *Ties* is today's selector given the same rules
-in another order, so that of two rules of equal cost the one covering more is taken (gap 1). clang is LLVM's own, for `-mcpu=hexagonv68` with
-`-fno-vectorize -fno-unroll-loops -fomit-frame-pointer`. EMIT's optimiser changes only `not_bool` and `mulhi` here (at `-O0` one is refused, the other 47), so the
+Both compilers at `-O1`, one instruction a packet, with the return counted and the arguments' pseudo-operations not. clang is LLVM's own, for `-mcpu=hexagonv68` with
+`-fno-vectorize -fno-unroll-loops -fomit-frame-pointer`. EMIT's optimiser changes only `not_bool`, `mulhi` and `byte` here (at `-O0` one is refused, one 24, one 3), so the
 differences are selection's. The IR, each function's code and the counts are in `tests_corpus.sysl`.
 
-| what is missing (gap) | function: EMIT / *ties* / clang | the best code |
+| what is missing (gap) | function: EMIT / clang | the best code |
 |---|---|---|
-| fused operations left apart (1) | `add_shl` 3 / 2 / 2; `mla` 3 / 2 / 2; `logic` 4 / 2 / 2; `maclast` 3 / 2 / 2; `joined3` 7 / 6 / 9 | `+= asl`, `+= mpyi`, `^= and(,~)`, `add(#10,mpyi)`, `and(p,or(p,p))`. clang branches for `joined3` |
-| immediates computed (4, 5) | `field` 3 / 2 / 2; `sfield` 3 / 3 / 2; `insert` 5 / 4 / 2; `minus` 3 / 3 / 2; `in_range` 4 / 4 / 3 | `extractu`, `extract`, `insert`, `add #-5`, `cmp.gtu(x,#9)` with the `mux` turned |
-| a bit as a condition (17) | `bit_test` 5 / 4 / 3 | `tstbit` or `bitsclr`, then `mux` |
-| addresses and memory (8, 9, 16) | `element` 4 / 3 / 2; `store_k` 3 / 3 / 2; `add_to` 4 / 4 / 2; `byte` — / — / 2; `global_load` 3 / 3 / 2 | `memw(a+i<<#2)`, `memw=#5`, `memw+=`, `memub`, one load at the symbol |
-| conditions where they are (2, 6, 7, 15) | `br_joined` — / — / 8; `is_less` — / — / 3; `is_equal` — / — / 2; `param_bool` 3 / 3 / 3; `br_param` — / — / 3; `not_bool` 4 / 4 / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument; the `mux` turned instead of a `not` |
-| things done under a predicate (3, 11) | `cond_add` 4 / 4 / 4; `cond_store` 6 / 6 / 3 | clang writes `cmp; mux(p,c,#0); add` for the first; `cmp; if (p) add` with the result tied to `d` is as short, and shorter where `d` is where the result goes. `if (p) memw` |
-| loops (5, 10, 19) | `sum` 11 / 11 / 7 | EMIT's loop is 8 instructions a turn, clang's 4: `memw(p++#4)`, `cmp` with 0, no extra jump |
-| 64 bits (12) | `add64` — / — / 2; `mulhi` 26 / 21 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
-| constants and counts (14, 15) | `ret_neg` — / — / 2; `leading` — / — / 2 | `r0=#-7`; `cl0` |
-| nothing missing | `choose` 3 / 3 / 3; `smin` 2 / 2 / 2; `absolute` 2 / 2 / 2; `cond_mov` 3 / 3 / 3; `two_ways` 6 / 6 / 5; `big` 2 / 2 / 2; `mask` 2 / 2 / 2; `neg_const` 2 / 2 / 2; `var_shift` 3 / 3 / 3; `sel_const` 3 / 3 / 3; `sel_and` 3 / 3 / 3; `joined` 5 / 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
-| not compared | `call_it` 3 / 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
+| fused operations, once left apart (1) | `add_shl` 2 / 2; `mla` 2 / 2; `logic` 2 / 2; `maclast` 2 / 2; `joined3` 6 / 9 | `+= asl`, `+= mpyi`, `^= and(,~)`, `add(#10,mpyi)`, `and(p,or(p,p))`. clang branches for `joined3` |
+| immediates computed (4, 5) | `field` 2 / 2; `sfield` 3 / 2; `insert` 4 / 2; `minus` 3 / 2; `in_range` 4 / 3 | `extractu`, `extract`, `insert`, `add #-5`, `cmp.gtu(x,#9)` with the `mux` turned |
+| a bit as a condition (17) | `bit_test` 4 / 3 | `tstbit` or `bitsclr`, then `mux` |
+| addresses and memory (8, 9, 16) | `element` 3 / 2; `store_k` 3 / 2; `add_to` 4 / 2; `byte` 2 / 2; `global_load` 3 / 2 | `memw(a+i<<#2)`, `memw=#5`, `memw+=`, `memub`, one load at the symbol |
+| conditions where they are (2, 6, 7, 15) | `br_joined` — / 8; `is_less` — / 3; `is_equal` — / 2; `param_bool` 3 / 3; `br_param` — / 3; `not_bool` 4 / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument; the `mux` turned instead of a `not` |
+| things done under a predicate (3, 11) | `cond_add` 4 / 4; `cond_store` 6 / 3 | clang writes `cmp; mux(p,c,#0); add` for the first; `cmp; if (p) add` with the result tied to `d` is as short, and shorter where `d` is where the result goes. `if (p) memw` |
+| loops (5, 10, 19) | `sum` 11 / 7 | EMIT's loop is 8 instructions a turn, clang's 4: `memw(p++#4)`, `cmp` with 0, no extra jump |
+| 64 bits (12) | `add64` — / 2; `mulhi` 20 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
+| constants and counts (14, 15) | `ret_neg` 2 / 2; `leading` 2 / 2 | `r0=#-7`; `cl0` |
+| nothing missing | `choose` 3 / 3; `smin` 2 / 2; `absolute` 2 / 2; `cond_mov` 3 / 3; `two_ways` 6 / 5; `big` 2 / 2; `mask` 2 / 2; `neg_const` 2 / 2; `var_shift` 3 / 3; `sel_const` 3 / 3; `sel_and` 3 / 3; `joined` 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
+| not compared | `call_it` 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
 
-— is a refusal: 8 of the 43. Over the 32 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 121 instructions, 111 with ties taken
-well, and clang 95. `misaligned` is wrong code (13).
+— is a refusal: 5 of the 43. Over the 35 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 117 instructions and
+clang 101. `misaligned` is wrong code (13).
+
+**What another target did for this one.** The first measurement refused 8, and wrote 121 instructions where clang writes 95 over the 32 others. Those 32 are now 111. The work
+was done in shared code for RISC-V, by somebody who had not seen Hexagon: a match priced by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and
+constants read as the immediate reads them (D2929). Nothing in `hex/` changed but the text its tests expect.
 
 ## The gap table
 
@@ -77,7 +80,7 @@ well, and clang 95. `misaligned` is wrong code (13).
 
 | # | smallest IR | today | the machine | the ability missing | places |
 |---|---|---|---|---|---|
-| 1 | `s = shl b, 2; r = add a, s` | `asl; add` | `r += asl(b,#2)` | **A match's price leaves out the work it leaves to do.** `best_rule` compares the rules' own costs, so `add(r,r)` at 1 ties with `add(r, shl(r,#))` at 1 and the first wins; the `shl` is then selected as well. 67 accumulating and compound rules are derived, and none that ties is chosen. | yes: `cost(value, place)` adds the operands' costs. Until then, let the larger pattern win a tie |
+| 1 | `s = shl b, 2; r = add a, s` | `r += asl(b,#2)`, since D2935 | `r += asl(b,#2)` | Nothing now. A match's price left out the work it left to do, so `add(r,r)` tied with `add(r, shl(r,#))` and the first won. 67 accumulating and compound rules were derived, and none that tied was chosen. | yes: `cost(value, place)` adds the operands' costs. Until then, let the larger pattern win a tie |
 | 2 | `k = cmp.slt a, b; l = cmp.eq c, d; m = and k, l; br.if m` | refused: `no rule branches on a value of 1 bits` | `cmp; cmp; and; if (p) jump` | A branch on a condition where it is. `branch_value` wants a comparison of the value with 0. An `i1` parameter is the same. | yes: readers apart from setters |
 | 3 | `s = add d, c; r = select k, s, d` | `add; mux` | `if (p) d = add(d,c)` | Graph nodes of more than three operands, and an operand tied to the result, priced by whether it lives on. 12 predicated forms and `insert` are refused for the first. | partly: `ccmp` shows `select` in a production; nothing is said of four operands or of a tie |
 | 4 | `s = shr.u x, 5; r = and s, 63` | `lsr; and` | `extractu(x,#6,#5)` | **An immediate computed from the pattern's constants**, with a condition between them: `63 = 2^6 − 1`. Also `extract`, `setbit`, `clrbit`, `togglebit`, and `insert` with 3. | no: a constant is searched for only when a register needs it |
@@ -90,9 +93,9 @@ well, and clang 95. `misaligned` is wrong code (13).
 | 11 | `br.if k, ^s, ^n; ^s: store v, p; br ^n` | a branch, two jumps | `if (p) memw(p) = v` | An effect under a condition, in the semantics' vocabulary first, then a small region folded into its branch. | no |
 | 12 | `r = add i64 a, b` | refused: `selection has no rule for it on i32` | `add(r1:0,r3:2)` | A register pair as the place of a 64-bit value. The legal table has one widest width, which every argument then takes, and the legaliser splits before selection can choose. 20 rules wait. | no: it speaks of pairs for the allocator only |
 | 13 | `load i32, p, align 1` | `memw`, which traps | four `memub`, joined | A memory form that states its alignment (`mem_form` refuses a form with a requirement), and a legaliser that asks. | no |
-| 14 | `r = clz x` | refused: `the shared selector does not select it` | `cl0(x)` | A case for `clz`, `ctz`, `bitrev`, `bswap`. The rules are derived. | not a matter of places |
-| 15 | `ret i32 −7`; `xor k, i1 1` | refused: `no form makes the constant 4294967289 of 32 bits`; `… 1 of 1 bits` | `r0 = #-7`; `not(p)` | A constant read as the immediate reads it, signed or not; an `i1`'s constant folded into the logic. | `Constants` covers the first |
-| 16 | `b = load i8, p; r = ext.u b` | refused: `selection has no rule for it on i8` | `memub(p)` | Narrow accesses with their extension. The description has the forms; the memory forms move whole registers. | yes: `Reg(class, upper)` |
+| 14 | `r = clz x` | `cl0(x)`, since RISC-V asked for the counts | `cl0(x)` | Nothing now for `clz` and `ctz`, whose rules were derived all along. `bitrev` and `bswap` are not tried here. | not a matter of places |
+| 15 | `ret i32 −7`; `xor k, i1 1` | `r0 = #-7`, since D2929; the second refused: `no form makes the constant 1 of 1 bits` | `r0 = #-7`; `not(p)` | An `i1`'s constant folded into the logic. (The first was a constant read as an unsigned number.) | `Constants` covers the first |
+| 16 | `b = load i8, p; r = ext.u b` | `memub(p); and #255` at `-O0`, `memub(p)` at `-O1`, since D2928 | `memub(p)` | That the load has cleared the upper bits already, where no optimiser ran to say so. | yes: `Reg(class, upper)` |
 | 17 | `k = trunc i1 (shr.u x, 5); select k` | `lsr; and #1; cmp; mux` | `tstbit(x,#5); mux` | An `i1` truncation kept until selection. The legaliser makes it `and` and a comparison before the derived `tstbit` rule can match. | partly: `tst` is there; the legaliser is not |
 | 18 | `select k, a, b` with `k`'s bit in `r` | refused, `unspec` | `r = p`, `p = r` | A register whose upper bits are unknown, so that a predicate can be spilled or passed. | yes: `upper` = `any` |
 | 19 | a loop that ends in `br.if c, ^loop(…), ^done` | the back edge is a block of its own: one more jump each time | the branch goes back itself | Copies for block parameters placed so the edge needs no block, and the branch turned. | no: layout |
@@ -110,4 +113,4 @@ The size of it: 1,798 lines without tests, of which 1,350 are the forms, their e
 operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); effects under a
 condition (11); and alignment in an address's shape (13).
 
-**What needs no design** and is quick: 1 (a tie), 14 and 15.
+**What needed no design** is done: 1, 7, 14 and the first half of 15.

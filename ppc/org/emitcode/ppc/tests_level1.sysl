@@ -81,9 +81,8 @@ ppc_what_covers_each_key()
         if src == "none" then none.push(k)
 
     // A word's shift by a constant is a rotate whose mask follows from the count, which no step's immediate
-    // can. A byte and a halfword are held in a word's register, and a memory form is taken only where it moves
-    // its whole register.
-    assert_eq(none.join(", "), "shl.mod(%0:32, #1:32), shr.u.mod(%0:32, #1:32), load i8, store i8, load i16, store i16")
+    // can.
+    assert_eq(none.join(", "), "shl.mod(%0:32, #1:32), shr.u.mod(%0:32, #1:32)")
     // Level 0 has eleven at each width (`add`, `and`, `or`, `xor`, `neg`, `mul`, both divisions, the
     // arithmetic shift by a constant, `clz` and `popcnt`) and `extsw`.
-    assert_eq((counts[0], counts[1], counts[2], counts[3], counts[4]), (23, 49, 11, 4, 6))
+    assert_eq((counts[0], counts[1], counts[2], counts[3], counts[4]), (23, 49, 11, 8, 2))

@@ -21,6 +21,11 @@ private val NO_VAL: u32 = 0xffffffff
 // A cost not worked out yet.
 private val NO_COST: u64 = ~u64(0)
 
+// The cost of a constant nothing makes (D2941): more than any tree of forms costs, so a rule that reads it from a
+// register is taken only where no other rule matches, and then refused by name; and far enough below `NO_COST` that
+// sums of it do not wrap.
+private val UNMADE: u64 = 1 << 40
+
 // What the selector selects by beside the description: the rules (derived, level 1 and authored, a tie
 // going to the earlier), the memory forms, the constant forms, and the legal table, whose routines name
 // their conventions and whose limb is a call's.
@@ -305,7 +310,7 @@ impl[L: Level] DSel[L]
 
     // -- costs ----------------------------------------------------------------------------------------
 
-    // What making the constant `x` of `bits` bits costs.
+    // What making the constant `x` of `bits` bits costs; `UNMADE` where nothing makes it.
     private const_cost(*self, x: u64, bits: u32) -> u64
         val key = s"${bits} ${x}"
 
@@ -317,7 +322,7 @@ impl[L: Level] DSel[L]
         val low = if w >= 64 then x else x & ((u64(1) << u64(w)) - 1)
         val c = const_plan(self.t, self.by.rules, self.by.consts, low, w, false) match
             Some(p) -> p.cost
-            None -> 0
+            None -> UNMADE
 
         self.made.put(key, c)
         c

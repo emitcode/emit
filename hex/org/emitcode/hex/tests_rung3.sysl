@@ -159,9 +159,8 @@ hex_gap_a_constant_i1()
     texts.push(hex_func("%a: i32, %b: i32", "i32", "%k = cmp.slt %a, %b\n%n = xor %k, i1 1\n%r = select %n, %a, %b\nret %r"))
     all_hold(texts)
 
-// TODO: un-ignore when a negative constant finds a signed immediate
-@test(ignore: "the shared selector asks a form for a constant's unsigned value, which no signed immediate holds")
-hex_gap_a_negative_constant()
+@test
+hex_a_negative_constant()
     var texts: Buf[string] = buf()
 
     texts.push(hex_func("%a: i32", "i32", "ret i32 -7"))
@@ -175,9 +174,8 @@ hex_gap_a_64_bit_sum()
     texts.push(hex_func("%a: i64, %b: i64", "i64", "%r = add.wrap %a, %b\nret %r"))
     all_hold(texts)
 
-// TODO: un-ignore when the shared selector selects `clz` and `ctz` by their rules
-@test(ignore: "the shared selector has no case for `clz` and `ctz`, though each is a derived rule")
-hex_gap_leading_and_trailing_zeros()
+@test
+hex_leading_and_trailing_zeros()
     var texts: Buf[string] = buf()
 
     for o in ["clz", "ctz"]
@@ -185,9 +183,8 @@ hex_gap_leading_and_trailing_zeros()
 
     all_hold(texts)
 
-// TODO: un-ignore when a memory form reads and writes a part of its register
-@test(ignore: "a memory form moves a register's whole width alone")
-hex_gap_bytes_and_halfwords()
+@test
+hex_bytes_and_halfwords()
     var texts: Buf[string] = buf()
 
     for w in ["i8", "i16"]

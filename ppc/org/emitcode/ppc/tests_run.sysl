@@ -152,5 +152,5 @@ ppc_run_the_corpus()
 
     assert_eq(r.errors.join("\n"), "")
     assert_eq(r.refused, 0)
-    assert_eq(refused.join(" "), "both-conditions condition-as-a-number is-zero insert-a-field a-wide-constant add-a-wide-constant add-two-doublewords load-a-byte store-a-byte")
-    assert_eq(texts.len(), 12)
+    assert_eq(refused.join(" "), "both-conditions condition-as-a-number is-zero insert-a-field add-two-doublewords load-a-byte")
+    assert_eq(texts.len(), 14)
