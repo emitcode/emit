@@ -80,9 +80,9 @@ A form whose semantics computes one place from others is a **production**. On AA
 `a && b` is `select(a, b, false)`, and the production covers it.
 
 **A condition is a testable fact, wherever it is kept.** Machines keep it in different places: AArch64 in one set of flags, RISC-V in a whole
-register, the invented machine (below) in one of several predicates, and Motorola's 88000 in one bit of an ordinary register, whose other bits hold
+register, Hexagon in one of several predicates, and Motorola's 88000 in one bit of an ordinary register, whose other bits hold
 the other relations of the same comparison. So `State(units, p)` is one case of "predicate `p` of some storage", and the storage may be a register that is
-allocated like any other. The 88000 is not a target; it is a case this notion has to cover on paper. If one of the four needs
+allocated like any other. If one of the four needs
 code of its own in the engine, the notion is wrong.
 
 Two kinds of production need no pattern, and join places: `cset` puts a condition in a register, and a comparison with 0
@@ -185,8 +185,8 @@ Compiling costs at most 3 % more instructions per step. A step that misses keeps
 
 ## The targets it is built against
 
-An engine built against one processor takes its shape, whatever the intention. So two more come in, chosen for what they
-test and not for who would use them: one real and one invented.
+An engine built against one processor takes its shape, whatever the intention. So more come in, chosen for what they
+test and not for who would use them.
 
 **RISC-V, now, beside step 1.** It is as current as AArch64 and opposite in style: no flags, so a comparison is a register or the branch itself;
 few fused instructions; constants in two halves. Its extensions are features of the description, each optional: a base that is
@@ -195,39 +195,32 @@ compiled with and without `zba` shows whether rules really follow the descriptio
 description may change for it. Its description needs nothing from this page, so it starts first, and what it cannot get
 from the shared selector as it is today is recorded before any step changes it.
 
-**An invented machine, next (user, 2026-12-26).** It is different enough from AArch64 that no line of description could be shared, and offers the same
-kinds of opportunity by other means. So whatever the engine does well on both, it does from the idea and not from the form:
+**Hexagon, now.** Qualcomm's signal processor gives the same kinds of opportunity as AArch64 by other means, and no line of description could be shared. So
+whatever the engine does well on both, it does from the idea and not from the form:
 
-| the opportunity | AArch64 | the invented machine |
+| the opportunity | AArch64 | Hexagon |
 |---|---|---|
-| keep a condition out of the registers | one set of flags, and sixteen codes that read it | four one-bit predicates; a comparison names its relation and the predicate it writes |
-| join conditions | `ccmp` | a comparison that is `and`ed or `or`ed into a predicate |
-| avoid a branch | `csel` | any instruction can run under a predicate |
-| fold an operand | a shift or an extension of the second register | a field of a register (`b[8:16]`), or a value in memory |
-| get an extension for nothing | a 32-bit write clears the upper half | a 32-bit write copies the sign upwards |
+| keep a condition out of the registers | one set of flags, and sixteen codes that read it | four predicate registers; a comparison names its relation and the predicate it writes |
+| join conditions | `ccmp` | comparisons and logic on predicates |
+| avoid a branch | `csel` | nearly any instruction runs under a predicate |
+| fold an operand | a shift or an extension of the second register | shift and add, into a third register or the result itself |
 | multiply and add | `madd`, four registers | adds into the register it writes |
-| build a constant | `movz` and `movk`, 16 bits in place | a 20-bit constant, and one that shifts 12 more in from below |
+| build a constant | `movz` and `movk`, 16 bits in place | any instruction with a constant can take 32 bits, for 4 more bytes |
 | address an array | base and a scaled index | the same, and a base that moves on after the access |
-| load neighbours at once | `ldp`, any two registers | two or four registers that follow each other |
-| end a loop | `subs` and `b.ne` | count down and branch, in one |
-| save space | none | instructions of 2, 4 or 6 bytes |
+| load neighbours at once | `ldp`, any two registers | two registers that follow each other |
 
-It is data in the back end's tests, with no assembler or object format of its own. Its simulator comes from its semantics: IR goes through the interpreter and
-through the selected code, and the answers must agree.
+Several rows ask more than AArch64 does: predicates are a small class of registers that must be allocated, and neighbouring registers and a result over an
+operand bind the allocator. clang compiles for it, so the code can be compared. Instructions are written one to a packet, and counted, since filling packets is a scheduler's work.
 
-Several rows ask more than AArch64 does. Predicates are a small class of registers that must be allocated, where flags are one place. Neighbouring
-registers and a result over an operand bind the allocator. A free sign extension and a free zero extension must both be the same rule.
+**The Motorola 88000, now.** For its conditions (§ Places), its bit fields, and big-endian memory. It has no compiler here to compare with, so its code is judged against
+the best that can be written by hand.
 
-**Drawn at random, later.** Once it stands, its properties can be varied: more or fewer predicates, registers and fused operands. The engine is
-then tested over machines nobody has thought of, as the fuzzer tests it over programs.
+**An invented machine, when these leave a question open (user, 2026-12-26).** It was to come first, with predicates and most of the table above, until Hexagon turned out to have
+them and a compiler to compare with. What only an invented one gives is properties **drawn at random**: more or fewer predicates, registers and fused
+operands. The engine is then tested over machines nobody has thought of, as the fuzzer tests it over programs. It needs no assembler, since the simulator
+comes from its semantics.
 
-Its limits: there is no other compiler to compare its code with, so quality is judged against the shortest sequence that an exhaustive search finds for
-small functions. And a machine we invent can be one we find convenient, which is why RISC-V stands beside it.
-
-**Real ones later, if wanted.** 32-bit ARM is the closest to AArch64 in how much one instruction does: shifted operands and conditions on nearly everything. POWER has
-eight sets of flags, and `rlwinm`, a rotate and a mask at once. The invented machine covers most of the same ground sooner.
-
-**The result to publish** for RISC-V: the size of the description, the number of authored rules and hooks, and its code beside clang's
+**The result to publish** for RISC-V and Hexagon: the size of the description, the number of authored rules and hooks, and its code beside clang's
 on the first day.
 
 ## What would show this to be wrong
