@@ -723,6 +723,76 @@ thread_an_if_that_leaves_says_what_holds_after_it()
     assert(!threaded(text).contains("cmp.sgt"))
     assert_eq(after_call(text), "break 'done")
 
+// A way out inside an `if` that leaves knows what the `if` found, and not the other side of it: where `%t && %e`
+// fails nothing is known of `%t`, and where `%t || %e` holds neither, though past the `if` each says what `%t` is.
+private leaves(cond: string) -> string = "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %t = cmp.sgt %a, i32 0\n    %e = cmp.sgt %b, i32 0\n    %r = block 'b -> i1 {\n" + cond +
+    "        if %c {\n            break 'b %t\n        }\n        break 'b %t\n    }\n    %x = if %r -> i32 {\n        yield i32 1\n    } else {\n        yield i32 2\n    }\n    ret %x\n}\n"
+
+@test
+thread_a_way_inside_an_if_that_leaves_knows_only_the_side_it_is_in()
+    val both = leaves("        %q = select %t, %e, i1 0\n        %c = not %q\n")
+    val either = leaves("        %c = select %t, i1 1, %e\n")
+
+    // Asked where the branch says nothing, and only there.
+    assert_eq(threaded(both), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 {
+            %t = cmp.sgt %a, i32 0
+            %e = cmp.sgt %b, i32 0
+            %x = block 'done -> i32 {
+                block 'b {
+                    %q = select %t, %e, i1 0
+                    %c = not %q
+                    if %c {
+                        %0 = not %t
+                        if %0 {
+                            break 'done i32 2
+                        }
+                        break 'b
+                    }
+                    break 'b
+                }
+                break 'done i32 1
+            }
+            ret %x
+        }
+        """)
+    assert_eq(threaded(either), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 {
+            %t = cmp.sgt %a, i32 0
+            %e = cmp.sgt %b, i32 0
+            %x = block 'done -> i32 {
+                block 'b {
+                    %c = select %t, i1 1, %e
+                    if %c {
+                        %0 = not %t
+                        if %0 {
+                            break 'done i32 2
+                        }
+                        break 'b
+                    }
+                    break 'done i32 2
+                }
+                break 'done i32 1
+            }
+            ret %x
+        }
+        """)
+    assert_eq(runs(both, [[1, 1], [1, 0], [0, 1], [0, 0]]), "ret i32 1; ret i32 1; ret i32 2; ret i32 2")
+    assert_eq(runs(either, [[1, 1], [1, 0], [0, 1], [0, 0]]), "ret i32 1; ret i32 1; ret i32 2; ret i32 2")
+
+// The same of a loop whose test at the bottom asks two things, as the fuzzer met it.
+@test
+thread_a_loops_bottom_test_of_two_conditions_knows_only_that_it_failed()
+    val text = "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %r = loop 'l (%i = i32 0, %g = i1 1) -> (i1) {\n        %y = cmp.slt %i, %b\n        %c = select %g, %y, i1 0\n        %n = not %c\n        if %n {\n            break 'l %g\n        }\n        %s = cmp.eq %i, i32 9\n        if %s {\n            break 'l i1 0\n        }\n        %i2 = add.wrap %i, i32 1\n        %g2 = cmp.ne %i2, %a\n        continue 'l %i2, %g2\n    }\n    %x = if %r -> i32 {\n        yield i32 1\n    } else {\n        yield i32 2\n    }\n    ret %x\n}\n"
+
+    // Left by the bound, by the flag, by the way in the middle, and at once.
+    assert_eq(runs(text, [[7, 3], [2, 5], [20, 30], [1, 0]]), "ret i32 1; ret i32 2; ret i32 2; ret i32 1")
+    assert_eq(runs(text, [[7, 3], [2, 5], [20, 30], [1, 0]], 4), "ret i32 1; ret i32 2; ret i32 2; ret i32 1")
+
 // A way out no path reaches is left out, and an arm of several blocks that all return is followed by nothing.
 @test
 thread_what_is_never_reached_is_unreachable()

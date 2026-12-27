@@ -526,8 +526,11 @@ private struct Planner
             var k = is.len()
             var seen: usize = 0
 
-            while k > 0 && is[k - 1] != i
+            // To where `i` stands: were `i` looked at too, an `if` around the way out would say its other side.
+            loop
                 k -= 1
+
+                if is[k] == i then break
 
             // An `if` before it that only one side leaves.
             while k > 0 && seen < LOOK_BACK
