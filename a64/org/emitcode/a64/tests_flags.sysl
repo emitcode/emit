@@ -79,7 +79,7 @@ flags_two_readers_read_the_same_flags()
 // What writes the flags between, whatever it is, leaves a reader the register.
 @test
 flags_a_clobber_leaves_the_register()
-    for between in ["%x = cmp.slt %a, %b\n%z = ext.u i64, %x\n", "%z, %p = sub.flag.s %b, %a\n%q = ext.u i64, %p\n%z2 = xor %z, %q\n", "%z = abs.wrap %b\n", "%z = smax %a, %b\n", "%z = call @g(%a)\n",
+    for between in ["%x = cmp.slt %a, %b\n%z = ext.u i64, %x\n", "%z, %p = sub.flag.s %b, %a\n%q = ext.u i64, %p\n%z2 = xor %z, %q\n", "%z = abs.wrap %b\n", "%z = max.s %a, %b\n", "%z = call @g(%a)\n",
             "%z, %p = cmpxchg seq_cst seq_cst %m, %a, %b, align 8\n"]
         val last = if between.contains("%z2") then "%z2" else "%z"
         val text = s"emit 1\ndecl @g(i64) -> i64\nfunc @main(%a: i64, %b: i64, %m: ptr) -> i64 export {\n%v, %o = add.flag.s %a, %b\n${between}%w = xor %v, ${last}\n%r = select %o, %a, %w\nret %r\n}\n"
@@ -181,7 +181,7 @@ flags_every_reader_runs_as_the_ir_does()
         for op in ["add", "sub", "mul"]
             for s in ["s", "u", "su"]
                 for tail in [s"%r = select %o, ${t} 1, %v\nret %r", s"%n = not %o\n%r = select %n, %v, %b\nret %r", s"br.if %o, ^t, ^f\n^t:\nret ${t} 77\n^f:\nret %v",
-                        s"%c = cmp.slt %a, %b\n%p = or %o, %c\n%r = select %p, ${t} 3, %v\nret %r", s"%m = smax %a, %v\n%r = select %o, %m, %v\nret %r"]
+                        s"%c = cmp.slt %a, %b\n%p = or %o, %c\n%r = select %p, ${t} 3, %v\nret %r", s"%m = max.s %a, %v\n%r = select %o, %m, %v\nret %r"]
                     runs(func_text(s"%a: ${t}, %b: ${t}", t, s"%v, %o = ${op}.flag.${s} %a, %b\n${tail}"), pairs(n))
 
         for op in ["neg.flag.s", "neg.flag.u", "abs.flag.s"]
@@ -214,8 +214,8 @@ flags_the_product_that_just_fits()
     for (a, b) in [(65536i64, 32768i64), (65536, -32768), (46340, 46341), (46341, 46341), (-65536, 32768), (2147483647, 1), (-2147483648, 1), (-2147483648, -1), (1073741824, 2), (1073741824, -2)]
         var row: Buf[u64] = buf()
 
-        row.push(u64(a) & 0xffffffff)
-        row.push(u64(b) & 0xffffffff)
+        row.push(u64(a & 0xffffffff))
+        row.push(u64(b & 0xffffffff))
         cases.push(row)
 
     for s in ["s", "u", "su"]

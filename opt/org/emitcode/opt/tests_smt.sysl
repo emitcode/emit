@@ -196,3 +196,22 @@ smt_every_assignment_of_the_widths_where_the_types_fit()
     assert_eq(rule_queries(t[117], SOLVER_WIDTHS).len(), 10)
     assert_eq(rule_queries(t[6], SOLVER_WIDTHS).len(), 5)
     assert_eq(SOLVER_HEADER, "(set-logic QF_BV)\n(set-option :rlimit 400000000)\n")
+
+// An operation in a `flag` mode is its flag (D2851): 1 where the exact result does not fit, by the sign or by either.
+@test
+smt_a_flag_is_encoded()
+    val at = (s: Sign) -> rule_query(rule("r", two(OpArith(ArAdd, OvFlag(s)), XVar(0), XVar(1)), XLit(0), 2), ws([2, 2]))
+    val signed = "(distinct (bvadd ((_ sign_extend 2) x0) ((_ sign_extend 2) x1)) ((_ sign_extend 2) (bvadd x0 x1)))"
+    val unsigned = "(distinct (bvadd ((_ zero_extend 2) x0) ((_ zero_extend 2) x1)) ((_ zero_extend 2) (bvadd x0 x1)))"
+
+    assert(at(SgS).contains(s"(ite ${signed} #b1 #b0)"), at(SgS))
+    assert(at(SgU).contains(s"(ite ${unsigned} #b1 #b0)"), at(SgU))
+    assert(at(SgSU).contains(s"(ite (or ${signed} ${unsigned}) #b1 #b0)"), at(SgSU))
+    // The flag is poison where an operand is, and nowhere else.
+    assert(at(SgS).contains("(assert (not (or p0 p1)))"), at(SgS))
+
+    val neg = (m: Ovf) -> rule_query(rule("r", one(OpNeg(m), XVar(0)), XLit(0), 1), ws([2]))
+
+    assert(neg(OvFlag(SgS)).contains("(ite (distinct (bvsub ((_ sign_extend 2) #b00) ((_ sign_extend 2) x0)) ((_ sign_extend 2) (bvsub #b00 x0))) #b1 #b0)"), neg(OvFlag(SgS)))
+    assert(neg(OvFlag(SgU)).contains("(ite (distinct (bvsub ((_ zero_extend 2) #b00) ((_ zero_extend 2) x0)) ((_ zero_extend 2) (bvsub #b00 x0))) #b1 #b0)"), neg(OvFlag(SgU)))
+    assert_eq(rule_query(rule("r", one(OpAbs(OvFlag(SgS)), XVar(0)), XLit(0), 1), ws([2])), "")

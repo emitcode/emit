@@ -704,7 +704,7 @@ rule_table() -> Buf[Rule]
         val n = bitwise_name(k)
         val wide = (v: Term) -> op1(OpExt(false, to0), v)
 
-        t.push(rule_if(s"${n} (ext.u x), (ext.u y) => ext.u (${n} x, y) if x and y are i1", op2(OpBit(k), wide(x), wide(y)), wide(op2(OpBit(k), x, y)), CBool(0), 2, 1))
+        t.push(rule_all(s"${n} (ext.u x), (ext.u y) => ext.u (${n} x, y) if x and y are i1", op2(OpBit(k), wide(x), wide(y)), wide(op2(OpBit(k), x, y)), [CBool(0), CSame(1, 0)], 2, 1))
 
     // What the solver tier proved (`driver`'s `tests_solver.sysl` proves it again): every rule at every
     // solver width, but division by a constant power of two or by a shifted 1, which the solver

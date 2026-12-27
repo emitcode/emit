@@ -373,7 +373,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 173 others, the table has 233.
+  Sixty rules read facts (D699, D2727); with 179 others, the table has 239.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -652,7 +652,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 233 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 239 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 

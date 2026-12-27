@@ -253,13 +253,34 @@ solver_every_recorded_proof_is_proved()
         if v[k] != "proved" then out = out + s"${if k < wide.len() then wide[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 204)
+    assert_eq(v.len(), 210)
     assert_eq(narrow.len(), 8)
 
     for r in narrow
         assert_eq(r.solver, 32)
 
     assert_eq(verdicts(narrow, upto(32).view()).join(","), "proved,proved,proved,proved,proved,proved,proved,proved")
+
+// The rules of an overflow flag are proved the same way, and so are the first results of the ones that write another
+// flag operation (D2851).
+@test(timeout: 7200)
+solver_every_recorded_proof_of_a_flag_rule_is_proved()
+    var all: Buf[Rule] = buf()
+
+    for r in flag_table()
+        assert_eq(r.rule.solver, 64)
+        all.push(r.rule)
+
+        if r.when == FwRecast then all.push(first_results(r.rule))
+
+    assert_eq(all.len(), 31)
+    assert_eq(unproved(all, SOLVER_WIDTHS), "")
+
+    // One for the other sign is not.
+    var wrong: Buf[Rule] = buf()
+
+    wrong.push(rule("r", two(OpArith(ArMul, OvFlag(SgU)), XVar(0), XLit(2)), two(OpArith(ArAdd, OvFlag(SgS)), XVar(0), XVar(0)), 1))
+    assert_eq(unproved(wrong, [64]), "r: sat\n")
 
 // The rules only a vector is offered are proved the same way, at the widths of a lane (D2640).
 @test(timeout: 7200)
@@ -440,7 +461,7 @@ solver_the_queries_agree_with_the_interpreter_at_small_widths()
         if v[k] != "proved" then out = out + s"${if k < t.len() then t[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 233)
+    assert_eq(v.len(), 239)
 
 // -- how z3 is asked and what its answer says (D2395-D2398) ------------------------------------------
 

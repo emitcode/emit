@@ -138,14 +138,14 @@ flags_of_poison_are_poison()
 @test
 flags_a_checked_computation_of_constants_is_its_answer()
     val stop = "call @stop()\nunreachable\n}\n"
-    val text = s"emit 1\n\ndecl @stop() noreturn\n\nfunc @main() -> i64 {\n%v, %o = mul.flag.s i64 6, i64 7\nif %o {\n${stop}%w, %p = add.flag.s %v, i64 3\nif %p {\n${stop}ret %w\n}\n"
+    val text = s"emit 1\n\ndecl @stop()\n\nfunc @main() -> i64 {\n%v, %o = mul.flag.s i64 6, i64 7\nif %o {\n${stop}%w, %p = add.flag.s %v, i64 3\nif %p {\n${stop}ret %w\n}\n"
 
-    assert_eq(on_line(rewritten(text)), "emit 1; ; decl @stop() noreturn; ; func @main() -> i64 {; ret i64 45; }; ")
+    assert_eq(on_line(rewritten(text)), "emit 1; ; decl @stop(); ; func @main() -> i64 {; ret i64 45; }; ")
 
     // One that overflows goes where it says.
-    val over = s"emit 1\n\ndecl @stop() noreturn\n\nfunc @main() -> i8 {\n%v, %o = mul.flag.s i8 16, i8 8\nif %o {\n${stop}ret %v\n}\n"
+    val over = s"emit 1\n\ndecl @stop()\n\nfunc @main() -> i8 {\n%v, %o = mul.flag.s i8 16, i8 8\nif %o {\n${stop}ret %v\n}\n"
 
-    assert_eq(on_line(rewritten(over)), "emit 1; ; decl @stop() noreturn; ; func @main() -> i8 {; call @stop(); unreachable; }; ")
+    assert_eq(on_line(rewritten(over)), "emit 1; ; decl @stop(); ; func @main() -> i8 {; call @stop(); unreachable; }; ")
 
 // -- the rules ---------------------------------------------------------------------------------------------
 
@@ -281,13 +281,13 @@ private ends(got: string, want: string) = assert(got.ends_with(want), got)
 flags_facts_say_an_operation_fits()
     val low = (bits: i64, line: string) -> of("%a: i8, %b: i8", "(i8, i1)", s"%x = and %a, i8 ${bits}\n%y = and %b, i8 ${bits}\n%v, %o = ${line}\nret %v, %o\n")
 
-    ends(low(63, "add.flag.s %x, %y"), "%v = add.poison.s %x, %y; ret %v, i1 0")
+    ends(low(63, "add.flag.s %x, %y"), "%v = add.poison.s %y, %x; ret %v, i1 0")
     ends(low(127, "add.flag.s %x, %y"), "%v, %o = add.flag.s %x, %y; ret %v, %o")
-    ends(low(127, "add.flag.u %x, %y"), "%v = add.poison.u %x, %y; ret %v, i1 0")
-    ends(low(63, "add.flag.su %x, %y"), "%v = add.poison.su %x, %y; ret %v, i1 0")
+    ends(low(127, "add.flag.u %x, %y"), "%v = add.poison.u %y, %x; ret %v, i1 0")
+    ends(low(63, "add.flag.su %x, %y"), "%v = add.poison.su %y, %x; ret %v, i1 0")
     ends(low(127, "sub.flag.s %x, %y"), "%v = sub.poison.s %x, %y; ret %v, i1 0")
     ends(low(127, "sub.flag.u %x, %y"), "%v, %o = sub.flag.u %x, %y; ret %v, %o")
-    ends(low(7, "mul.flag.s %x, %y"), "%v = mul.poison.s %x, %y; ret %v, i1 0")
+    ends(low(7, "mul.flag.s %x, %y"), "%v = mul.poison.s %y, %x; ret %v, i1 0")
     ends(low(15, "mul.flag.s %x, %y"), "%v, %o = mul.flag.s %x, %y; ret %v, %o")
     ends(low(15, "mul.flag.u %x, %y"), "%v = mul.poison.u %x, %y; ret %v, i1 0")
     ends(low(127, "neg.flag.s %x"), "%v = neg.poison.s %x; ret %v, i1 0")
@@ -338,6 +338,20 @@ flags_an_unread_value_leaves_the_borrow()
     // Both are read: one instruction gives both.
     assert_eq(both("sub.flag.u %a, %b"), "%v, %o = sub.flag.u %a, %b; ret %v, %o")
     assert_eq(both("neg.flag.u %a"), "%v, %o = neg.flag.u %a; ret %v, %o")
+
+// Two flags widened and joined, as C has `f() | g()`, are joined as conditions; one beside a wider value is not.
+@test
+flags_two_conditions_are_joined_before_they_are_widened()
+    for op in ["and", "or", "xor"]
+        assert_eq(of("%a: i1, %b: i1", "i32", s"%x = ext.u i32, %a\n%y = ext.u i32, %b\n%r = ${op} %x, %y\nret %r\n"), s"%0 = ${op} %a, %b; %r = ext.u i32, %0; ret %r")
+        assert_eq(of("%a: i1, %b: i8", "i32", s"%x = ext.u i32, %a\n%y = ext.u i32, %b\n%r = ${op} %x, %y\nret %r\n"), s"%x = ext.u i32, %a; %y = ext.u i32, %b; %r = ${op} %x, %y; ret %r")
+        assert_eq(of("%a: i8, %b: i1", "i32", s"%x = ext.u i32, %a\n%y = ext.u i32, %b\n%r = ${op} %x, %y\nret %r\n"), s"%x = ext.u i32, %a; %y = ext.u i32, %b; %r = ${op} %x, %y; ret %r")
+
+    // The high half of a product by 0, or unsigned by 1.
+    for line in ["mulhi.s %a, i64 0", "mulhi.u %a, i64 0", "mulhi.u i64 1, %a"]
+        assert_eq(of("%a: i64", "i64", s"%r = ${line}\nret %r\n"), "ret i64 0")
+
+    assert_eq(of("%a: i64", "i64", "%r = mulhi.s %a, i64 1\nret %r\n"), "%r = mulhi.s %a, i64 1; ret %r")
 
 // -- the same twice ----------------------------------------------------------------------------------------
 

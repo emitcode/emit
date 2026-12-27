@@ -297,10 +297,12 @@ recur_no_wrap_comes_from_the_mode_of_the_step()
     assert_eq(recs(counted("i32", "-5", until("eq"), "", "        %j = add.trap.u %i, %m\n")), "%i = {-5, +, %m} nuw in b1")
     assert_eq(recs(counted("i32", "-5", until("eq"), "", "        %j = add.trap.su %i, %m\n")), "%i = {-5, +, %m} nsw nuw in b1")
 
-// A step in a `flag` mode has two results and is no step of a recurrence.
+// A step in a `flag` mode whose flag is read has two results and is no step of a recurrence; one whose flag nobody
+// reads is the wrapping step.
 @test
 recur_a_step_in_a_flag_mode_is_no_recurrence()
-    assert_eq(recs(counted("i32", "5", until("eq"), "", "        %j, %o = add.flag.s %i, i32 1\n")), "")
+    assert_eq(recs(counted("i32", "5", until("eq"), "", "        %j, %o = add.flag.s %i, i32 1\n        if %o {\n            trap\n        }\n")), "")
+    assert_eq(recs(counted("i32", "5", until("eq"), "", "        %j, %o = add.flag.s %i, i32 1\n")), "%i = {5, +, 1} in b1\n%j = {6, +, 1} in b1")
 
 // One that starts at a constant that is not negative, steps by one that is not negative and does not
 // wrap as signed does not wrap as unsigned either; from a negative start or by a negative step it may.
@@ -505,13 +507,13 @@ recur_a_subtraction_and_a_product_keep_signed_no_wrap_the_same_way()
     assert_eq(flagged("%m", "mul.poison.s %i, i32 3"), "%v = {(mul.wrap %m 3), +, 3} in b1")
 
 // A negation starts at the start negated and goes the other way, and keeps no word on wrapping: the
-// minimum has no negation. A mode that answers a flag has two results, so it is no node and carries nothing on.
+// minimum has no negation. A mode that answers a flag somebody reads has two results, so it is no node and carries nothing on.
 @test
 recur_a_negation_goes_the_other_way()
     assert_eq(flagged("0", "neg.wrap %i"), "%v = {0, +, -1} in b1")
     assert_eq(flagged("5", "neg.poison.s %i"), "%v = {-5, +, -1} in b1")
     assert_eq(flagged("%m", "sub.wrap i32 0, %i"), "%v = {(sub.wrap 0 %m), +, -1} in b1")
-    assert(!recs(counted("i32", "0", until("eq"), "        %v, %o = neg.flag.s %i\n", STEP1)).contains("%v ="))
+    assert(!recs(counted("i32", "0", until("eq"), "        %v, %o = neg.flag.s %i\n        if %o {\n            trap\n        }\n", STEP1)).contains("%v ="))
 
 // An unsigned mode keeps "does not wrap as unsigned" of a sum and a product, which only grow; of a
 // difference only where the constants say the first value does not go below zero.
