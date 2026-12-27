@@ -8,11 +8,10 @@ import org.emitcode.backend.{CallConv, call_conv, cc_pool, cc_rule, any_int, any
 // stack, a doubleword each; a result of up to two doublewords in r3 and r4, and a larger one through an
 // address the caller passes first.
 //
-// Three facts of the ABI have no words here, so what crosses in them differs from it. A struct may be
+// Two facts of the ABI have no words here, so what crosses in them differs from it. A struct may be
 // split between the last registers and the stack, where this places it whole on the stack. An argument's
-// stack slot is counted as though the registers' arguments had slots too, after a header of 32 bytes. And
-// the caller extends an integer narrower than a doubleword by its type, where the shared selector
-// extends every one with zeros.
+// stack slot is counted as though the registers' arguments had slots too, after a header of 32 bytes. An
+// integer narrower than a doubleword is extended by whoever sends it, as its mark says.
 ppc_c() -> CallConv[PpcCls]
     var args: Buf[PReg] = buf()
 

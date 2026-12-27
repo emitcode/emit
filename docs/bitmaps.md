@@ -1,6 +1,6 @@
 # EMIT — bit maps
 
-**Status: step 2 of [`places.md`](places.md), built for the targets of the shared selector (Claude, 2026-12-27, D3030–D3044). AArch64 has not got it yet. The design was written
+**Status: step 2 of [`places.md`](places.md), built for the targets of the shared selector (Claude, 2026-12-27, D3030–D3045). AArch64 has not got it yet. The design was written
 before the code, and § As built says what differs.**
 
 ## In one paragraph
@@ -168,6 +168,9 @@ register holding a word twice, and the low half of that map, which is a rotate o
 - A value with several readers is not looked through (D3041).
 - A field may be extended with no shift: `(v ^ top) − top`. That sum carries, and is a map all the same, so the map of a sum knows it. Hexagon's `extract` is described that way.
 - A rule and a mover of one price: the rule is taken. A rule that also leaves the extension some reader wants is taken before one that does not.
+
+**Two mistakes it found.** A receiver that goes by a mark is only right if every sender does. RV64 extends every word by its sign, one marked `zext` too, so the marking covers those as well
+(D3035). And the shared selector extended a word that is a class of its own by zeros where the signature said `sext`, on PowerPC and Bitty8. It goes by the mark now (D3045). Functions made at random showed both.
 
 **Three questions the design had to answer:**
 

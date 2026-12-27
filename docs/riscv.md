@@ -61,7 +61,7 @@ Each of these is in shared code, and says nothing of RISC-V.
 | loads that extend and stores of low bits as memory forms | D2928 | the 48K once its loads carry no alignment `need` |
 | constants found by running the rules backwards | D2929 | any load-store target |
 | rules at a promoted width spelled as legalisation spells them | D2931 | any target with one register width |
-| what only moves bits, what is known above a value, and what a reader demands ([`bitmaps.md`](bitmaps.md)) | D3030–D3044 | every target of the shared selector |
+| what only moves bits, what is known above a value, and what a reader demands ([`bitmaps.md`](bitmaps.md)) | D3030–D3045 | every target of the shared selector |
 | a match priced by its whole tree | D2935 | Bitty8, the 48K |
 | truth values worked on in their registers | D2936 | the 48K |
 | nothing selected that nothing reads, constants folded | D2937 | Bitty8, the 48K |
