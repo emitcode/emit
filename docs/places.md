@@ -173,9 +173,9 @@ Numbers are the rows of each page's table; RISC-V's are counted from its top.
 
 | ability | RISC-V | Hexagon | PowerPC | AArch64 today | where it goes |
 |---|---|---|---|---|---|
-| what the bits above a value hold, and which bits a reader reads | 1–6 | 16 | 9, 13 | `extend` | bit maps |
+| what the bits above a value hold, and which bits a reader reads | 1–6 | 16 | 9, 13 | `extend` | bit maps, done |
 | a comparison, sum or logic with a constant: one off, negated, or a bit's number | 7–9 | 4, 5 | 7 | `rules` | alternatives, bit maps |
-| a shift, a rotate, a mask, a field: one instruction | 14 | 4, 17 | 5 | `extend`, and rows of `rules` | bit maps |
+| a shift, a rotate, a mask, a field: one instruction | 14 | 4, 17 | 5 | `extend`, and rows of `rules` | bit maps, done |
 | constants by search | done (D2929); 11, 12 | 15 | 6 | `materialise` | constants |
 | a price that counts the operands still to be made | done (D2935) | 1 | 11, 17 | hand-kept orders | the cover (§ Selection) |
 | a branch or a joined condition on a condition where it is | done for registers (D2936) | 2 | 3 | `conds` | conditions |
@@ -188,7 +188,8 @@ Numbers are the rows of each page's table; RISC-V's are counted from its top.
 | two values computed apart that meet (`select` from two `czero`, `abs` from `neg` and `max`) | 15, 16 | — | 4 | — | the level-1 search |
 
 **The first three rows are one ability, and the only one every target asks for.** On RV64 it is worth more than the rest of its table together, since
-every `i32` pays. It was step 4 of this page's order, because on AArch64 it looked like a detail of `uxtw`. It is now step 2.
+every `i32` pays. It was step 4 of this page's order, because on AArch64 it looked like a detail of `uxtw`. It became step 2, and is built: the gaps named in the first and third rows are closed on all three, but for a branch or a `select`
+on one bit (Hexagon 17) and an amount known to be below 32 (the first of RISC-V's), which were not about maps.
 
 **Four things change in the design.**
 
@@ -255,7 +256,7 @@ Each step ends with a hand-written file deleted. [`exceptions.md`](exceptions.md
 | step | what | goes |
 |---|---|---|
 | 1 | **done:** `labels` moved to shared code, unchanged (D2900); the list of exceptions, held by a test (D2901) | `labels` |
-| 2 | bit maps: what is known above a value, which bits a reader demands, fields and rotates; results over an operand | `extend`, and the field rules |
+| 2 | **done for the shared selector** ([`bitmaps.md`](bitmaps.md), D3030–D3045): bit maps: what is known above a value, which bits a reader demands, fields and rotates; results over an operand | nothing yet: `extend` and the field rules are asked by AArch64's own selector, and go with step 7 (D3042) |
 | 3 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
 | 4 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
 | 5 | addresses, with the moved base and the width of the access; constants | `address`, `materialise` |

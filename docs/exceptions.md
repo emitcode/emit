@@ -53,10 +53,10 @@ All of them are AArch64's, in files older than the rule, so nothing else was tri
 | code | lines | what it does | what takes it out |
 |---|---|---|---|
 | `a64/select.sysl` | 907 | the selector: which operation waits for its reader, addresses folded into accesses, constants made of `movz` and `movk`, comparisons shared, and what the convention refuses | step 5 takes `address` and `materialise`, step 7 the rest |
-| `a64/rules.sysl` | 472 | a rule written by hand for each operation: arithmetic, fields and shifts, extensions, selects, branches, loads and stores | step 2 takes the fields, step 5 the accesses, step 7 the rest |
+| `a64/rules.sysl` | 472 | a rule written by hand for each operation: arithmetic, fields and shifts, extensions, selects, branches, loads and stores | step 5 the accesses, step 7 the rest, the fields among it (D3042) |
 | `a64/conds.sysl` | 183 | comparisons joined by *and* and *or*, as `cmp` and `ccmp` | step 4 |
 | `a64/zero.sysl` | 135 | comparisons with 0 as `tst`, `cbz` and `tbz` | step 4 |
-| `a64/extend.sysl` | 136 | extensions that cost nothing: in the operand that reads them, in the load, or already done by a `w` instruction | step 2 |
+| `a64/extend.sysl` | 136 | extensions that cost nothing: in the operand that reads them, in the load, or already done by a `w` instruction | step 7: step 2 built the ability in the shared selector, which this one cannot ask (D3042) |
 | `a64/flags.sysl` | 50 | a condition read from the flags that still hold it | step 3 |
 | `a64/carry.sysl` | 168 | `adc` and `sbc` reading the carry the link below left | step 3 |
 | `a64/pairs.sysl` | 106 | two accesses of neighbouring bytes as one `ldp` or `stp` | step 6 |
