@@ -9,8 +9,9 @@ import org.emitcode.interp.{IVal, run_func, default_options}
 // shape, and what is left as it was. Every rewrite here is validated by running the function before and after, and
 // checked for the places it holds, as `run_pass` does.
 
-// `text` after pass `pass` for a target whose sides may cost `choose`: the module, or what refused it.
-private after(text: string, pass: string, choose: u32) -> string
+// `text` after pass `pass` for a target whose sides may cost `choose` and whose flags take `conds` conditions as one:
+// the module, or what refused it.
+private after(text: string, pass: string, choose: u32, conds: u32 = 8) -> string
     val m = parsed(text)
     val before = verify_text(m)
 
@@ -20,6 +21,7 @@ private after(text: string, pass: string, choose: u32) -> string
 
     pm.validation = validation_on()
     pm.costs.choose = choose
+    pm.costs.conds = conds
 
     val e = run_pass(pm, pass)
 
@@ -47,6 +49,7 @@ private runs(text: string, cases: []const []const i64, choose: u32 = 0) -> strin
 
     pm.validation = validation_on()
     pm.costs.choose = choose
+    pm.costs.conds = 8
 
     for pass in ["thread", "rotate", "exits"]
         val e = run_pass(pm, pass)
@@ -697,6 +700,111 @@ thread_a_branch_says_what_it_found()
     assert(kept(knows("    %e = cmp.eq %a, i32 4\n    %c = select %t, i1 1, %e\n", "%a", "    %d = cmp.sgt %r, i32 0\n"), "thread"))
     assert(kept(knows("    %e = cmp.eq %a, i32 4\n    %c = select %t, %e, i1 1\n", "%a", "    %d = cmp.sgt %r, i32 0\n"), "thread"))
 
+// What stands after the first arm's call: it leaves where the `if` is found to be skipped, and falls where it is not.
+private after_call(text: string) -> string = threaded(text).split("call @f(i32 1)\n")[1].split("\n")[0].trim()
+
+@test
+thread_what_a_comparison_found_is_not_its_opposite()
+    val c = "    %c = cmp.slt %a, %b\n"
+
+    assert_eq(after_call(knows(c, "%a", "    %d = cmp.slt %r, %b\n")), "yield")
+    assert_eq(after_call(knows(c, "%a", "    %d = cmp.sge %r, %b\n")), "break 'done")
+    // Of the second side the comparison failed.
+    val turned = (d: string) -> knows("    %q = cmp.slt %a, %b\n    %c = not %q\n", "%a", s"    %d = cmp.${d} %r, %b\n")
+
+    assert_eq(after_call(turned("slt")), "break 'done")
+    assert_eq(after_call(turned("sge")), "yield")
+
+// Past an `if` one side of which leaves, the other side's outcome holds: `%a` is 4, so nothing is tested again.
+@test
+thread_an_if_that_leaves_says_what_holds_after_it()
+    val text = "emit 1\n\ndecl @f(i32) -> i32\n\nfunc @main(%a: i32) -> i32 {\n    %c = cmp.ne %a, i32 4\n    %r = block 'b -> i32 {\n        if %c {\n            break 'b i32 9\n        }\n        %1 = call @f(i32 1)\n        break 'b %a\n    }\n    %d = cmp.sgt %r, i32 4\n    if %d {\n        %3 = call @f(i32 3)\n        yield\n    }\n    ret i32 0\n}\n"
+
+    assert(!threaded(text).contains("cmp.sgt"))
+    assert_eq(after_call(text), "break 'done")
+
+// A way out no path reaches is left out, and an arm of several blocks that all return is followed by nothing.
+@test
+thread_what_is_never_reached_is_unreachable()
+    val dead = decided("        br.if %0, ^off, ^on\n    ^off:\n        if %0 {\n            ret i32 1\n        } else {\n            ret i32 2\n        }\n        yield i1 1\n    ^on:\n        yield i1 0\n", "", PLAIN)
+    val rets = decided("        yield i1 0\n", "", "    if %1 {\n        br.if %0, ^x, ^y\n    ^x:\n        ret i32 1\n    ^y:\n        ret i32 2\n    } else {\n        %5 = call @f(i32 2)\n        yield\n    }\n    ret i32 0\n")
+
+    assert(threaded(dead).contains("ret i32 2\n            }\n            unreachable\n        ^on:\n            break 'done\n"))
+    // The arm's `block`, which nothing leaves, and then the end of the `block` the other arm follows.
+    assert_eq(threaded(rets), raw"""
+        emit 1
+
+        decl @f(i32) -> i32
+
+        func @main(%a: i32, %b: i32) -> i32 {
+            %0 = cmp.ne %a, i32 0
+            block 'other {
+                %1 = not %0
+                if %1 {
+                    break 'other
+                }
+                %2 = call @f(%b)
+                %3 = cmp.ne %2, i32 0
+                %4 = not %3
+                if %4 {
+                    break 'other
+                }
+                block 'arm {
+                    br.if %0, ^x, ^y
+                ^x:
+                    ret i32 1
+                ^y:
+                    ret i32 2
+                }
+                unreachable
+            }
+            %5 = call @f(i32 2)
+            ret i32 0
+        }
+        """)
+
+// `a || (b && c)`: once `a` is out of the way the test stands right after `b && c`, and the next round finds it there.
+@test
+thread_a_condition_inside_another_is_threaded_in_its_turn()
+    val text = "emit 1\n\ndecl @f(i32) -> i32\n\nfunc @main(%a: i32) -> i32 {\n    %0 = cmp.ne %a, i32 0\n    %1 = if %0 -> i1 {\n        yield i1 1\n    } else {\n        %2 = call @f(i32 5)\n        %3 = cmp.ne %2, i32 0\n        %4 = if %3 -> i1 {\n            %5 = call @f(i32 6)\n            %6 = cmp.ne %5, i32 0\n            yield %6\n        } else {\n            yield i1 0\n        }\n        yield %4\n    }\n    if %1 {\n        %7 = call @f(i32 7)\n        yield\n    }\n    ret i32 0\n}\n"
+
+    assert(!threaded(text).contains("i1"))
+
+// `n` ways out that do not know, and one that does; four operations are worked out on each.
+private many(n: i32) -> string
+    var ways = "        %k = cmp.slt %b, i32 0\n        if %k {\n            break 'b i32 9\n        }\n"
+
+    for i in 1..<n
+        ways = ways + s"        %c${i} = cmp.eq %b, i32 ${i}\n        if %c${i} {\n            break 'b %a\n        }\n"
+
+    "emit 1\n\ndecl @f(i32) -> i32\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %r = block 'b -> i32 {\n" + ways +
+        "        break 'b %b\n    }\n    %x = add.wrap %r, i32 3\n    %y = mul.wrap %x, i32 5\n    %z = xor %y, i32 1\n    %d = cmp.sgt %z, i32 4\n    if %d {\n        %3 = call @f(i32 3)\n        yield\n    }\n    ret i32 0\n}\n"
+
+@test
+thread_what_computes_the_condition_is_copied_sixteen_operations_at_most()
+    assert_eq(THREAD_COPIES, 16)
+    assert(!kept(many(4), "thread"))
+    assert(kept(many(5), "thread"))
+
+// A condition that is not 0 is 1.
+@test
+thread_a_condition_compared_with_0_is_known_either_way()
+    val c = (cc: string) -> knows(s"    %c = cmp.${cc} %t, i1 0\n", "i32 1", "    %e = ext.u i32, %t\n    %d = cmp.eq %r, %e\n")
+
+    assert_eq(after_call(c("ne")), "yield")
+    assert_eq(after_call(c("eq")), "break 'done")
+
+// The arm two ways take: written on each of two pure operations, and once of three.
+@test
+thread_an_arm_of_two_operations_is_copied_and_one_of_three_is_not()
+    val text = (more: string, last: string) -> threaded(decided("        yield i1 0\n", "", "    %w = if %1 -> i32 {\n        %4 = call @f(i32 1)\n        yield %4\n    } else {\n        %5 = mul.wrap %b, i32 7\n        %6 = xor %5, %a\n" + more + s"        yield ${last}\n    }\n    ret %w\n"))
+
+    assert_eq(THREAD_ARM, 2)
+    assert_eq(count(text("", "%6"), "mul.wrap"), 2)
+    assert(!text("", "%6").contains("block 'other"))
+    assert_eq(count(text("        %7 = add.wrap %6, i32 3\n", "%7"), "mul.wrap"), 1)
+    assert(text("        %7 = add.wrap %6, i32 3\n", "%7").contains("block 'other"))
+
 // -- loops -----------------------------------------------------------------------------------------------
 
 // A search that says whether it found, its test at the bottom.
@@ -746,6 +854,9 @@ thread_a_loops_ways_out_wait_for_rotation()
 @test
 thread_a_loop_whose_bottom_test_does_not_know_is_left()
     assert(kept(search("%t", "        %t = cmp.sgt %0, i32 2\n"), "exits"))
+    // Gone round from two places, a loop has no one test at its bottom.
+    assert(!kept(search("%t", "        %t = cmp.sgt %0, i32 2\n        %k = cmp.eq %0, i32 3\n        if %k {\n            continue 'l %2\n        }\n"), "exits"))
+    assert(!kept(search("i1 0", "        %t = cmp.sgt %0, i32 2\n        %k = cmp.eq %0, i32 3\n        if %k {\n            %u = cmp.slt %0, i32 9\n            if %u {\n                break 'l %t\n            }\n            continue 'l %2\n        }\n"), "exits"))
 
 // -- joining ---------------------------------------------------------------------------------------------
 
@@ -774,11 +885,22 @@ join_a_cheap_side_is_computed_always_and_picked()
     // A target without a `select` keeps the branch, and threads it.
     assert(!threaded(cheap).contains("select"))
 
+// Two sides that each work something out are no `and` and no `or`: which is computed is `choice`'s to say.
 @test
-join_a_side_costs_three_at_most()
-    assert_eq(JOIN_COST, 3)
-    assert(joined(pure("        %y = mul.wrap %b, %b\n        %x = cmp.sgt %y, i32 7\n")).contains("select %0, %x, i1 0"))
-    assert(!joined(pure("        %y = mul.wrap %b, %b\n        %z = add.wrap %y, %a\n        %x = cmp.sgt %z, i32 7\n")).contains("select"))
+join_an_if_with_no_side_decided_is_left()
+    val text = "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i1 {\n    %0 = cmp.slt %a, i32 5\n    %1 = if %0 -> i1 {\n        %x = cmp.sgt %b, i32 7\n        yield %x\n    } else {\n        %y = cmp.slt %b, i32 1\n        yield %y\n    }\n    ret %1\n}\n"
+
+    assert(kept(text, "thread", 4))
+
+@test
+join_a_side_costs_what_the_target_gives_for_a_select_at_most()
+    // A product is two, a comparison one: three.
+    val square = pure("        %y = mul.wrap %b, %b\n        %x = cmp.sgt %y, i32 7\n")
+
+    assert(after(square, "thread", 3).contains("select %0, %x, i1 0"))
+    assert(!after(square, "thread", 2).contains("select"))
+    assert(joined(pure("        %y = mul.wrap %b, %b\n        %z = add.wrap %y, %a\n        %x = cmp.sgt %z, i32 7\n")).contains("select %0, %x, i1 0"))
+    assert(!joined(pure("        %y = mul.wrap %b, %b\n        %z = add.wrap %y, %a\n        %u = xor %z, %b\n        %x = cmp.sgt %u, i32 7\n")).contains("select"))
     // A condition made a number and tested again is that condition, and a `not` is nothing.
     assert(joined(pure("        %y = mul.wrap %b, %b\n        %w = cmp.sgt %y, i32 7\n        %v = ext.u i32, %w\n        %u = cmp.ne %v, i32 0\n        %x = xor %u, i1 1\n")).contains("select %0, %x, i1 0"))
 
@@ -789,7 +911,7 @@ join_a_side_that_may_do_something_is_threaded()
     assert(!joined(pure("        %y = div.s.poison %a, i32 3\n        %x = cmp.sgt %y, i32 7\n")).contains("select"))
 
 @test
-join_conditions_are_joined_eight_deep_at_most()
+join_as_many_conditions_are_joined_as_a_target_takes_as_one()
     val chain = (n: u32) ->
         var body = "    %c0 = cmp.slt %a, i32 0\n"
 
@@ -798,7 +920,10 @@ join_conditions_are_joined_eight_deep_at_most()
 
         "emit 1\n\nfunc @main(%a: i32) -> i32 {\n" + body + s"    %r = ext.u i32, %c${n - 1}\n    ret %r\n}\n"
 
-    assert_eq(JOIN_MOST, 7)
+    // A target that takes three, and one that takes one: none is joined there.
+    assert_eq(count(after(chain(3), "thread", 4, 3), "select"), 2)
+    assert_eq(s"${count(after(chain(4), "thread", 4, 3), "select")} ${count(after(chain(4), "thread", 4, 3), "= if")}", "2 1")
+    assert_eq(count(after(chain(3), "thread", 4, 1), "select"), 0)
     assert_eq(count(joined(chain(3)), "select"), 2)
     assert_eq(s"${count(joined(chain(8)), "select")} ${count(joined(chain(8)), "= if")}", "7 0")
     assert_eq(s"${count(joined(chain(9)), "select")} ${count(joined(chain(9)), "= if")}", "7 1")

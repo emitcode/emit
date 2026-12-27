@@ -21422,7 +21422,7 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 *2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2881)*
 
 **Question:** `a < 5 && b > 7`: a jump, or both comparisons?
-**Choice:** both, where the second side costs three operations at most, has no effect and cannot trap: the `if` becomes a `select`, of which selection makes `ccmp` (D2599), as it did. At most eight conditions join, since that many chain in the flags (`JOIN_MOST`). Conditions are counted, not their cost, so a chain of comparisons against constants, each free to compare, is counted too. A target whose `Costs.choose` is 0 has no `select` to give it to, and gets the jumps.
+**Choice:** both, where the second side has no effect, cannot trap, and costs no more than the target gives for a `select` (`Costs.choose`, the judgement `choice` makes of every other `if`, D2545): the `if` becomes a `select`, of which selection makes `ccmp` (D2599), as it did. As many conditions join as the target's flags take as one, a new price, `Costs.conds`: 8 on AArch64, read from the limit its selection has, and 1 on a target that says nothing, which is then given the jumps. Conditions are counted, not their cost, so a chain of comparisons against constants, each free to compare, is counted too.
 **Alternatives:** *Always jump* — clang -O2 joins too, and a branch guessed wrong costs more than three operations. *Leave it to `choice`* — it runs on legal IR, after rotation has looked at the loop's test.
 
 ## D2882. What is known on a way out
@@ -21460,12 +21460,12 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Choice:** the whole run in one copy of the function, settled from the last back. Four rounds at most follow, for what a round makes known.
 **Alternatives:** *One pair a round* — a copy of the function for each `&&`.
 
-## D2887. `x mod d` against 0 needs only the remainder
+## D2887. No rule for `x mod d` against 0
 *2026-12-26 · `opt/…/rules.sysl` · Decided (Claude, 2026-12-26, D2887)*
 
-**Question:** Pascal's `n mod d <> 0` is `r = n rem d; (r < 0 ? r + d : r) <> 0`. Is the raise needed?
-**Choice:** no. Where `r < 0`, `r + d` is 0 only if `d = -r`, and a remainder is nearer to 0 than the divisor. Four rules, `eq` and `ne`, the sum in `wrap` and in `poison.s`, proved by the exhaustive tier and the solver. At 64 bits the solver finds "nearer than the divisor" from the circuit of the division with 290 million of its 400 million units, so the query states it: every signed remainder an operation reads is asserted to be nearer to 0 than its divisor, which is what division means at any width. The check then takes 2 million. A planted wrong rule over a remainder is still refused, so the assertion does not make a proof of anything.
-**Alternatives:** *Facts about the size of a remainder* — more than the one shape needs.
+**Question:** Pascal's `n mod d <> 0` is `r = n rem d; (r < 0 ? r + d : r) <> 0`. The raise is not needed: a remainder is nearer to 0 than its divisor, so `r + d` is 0 only where `r` is. Does a rule say so?
+**Choice:** no. Four rules did, proved to 64 bits, and were taken out: they knew the one expression a front end writes for `mod`, and nothing followed from them for any other. What is missing is general: a fact that relates two values, `|x rem d| < |d|`, beside the facts of one value the graph has (D693), and a comparison of a `select` decided side by side. Then this falls out, and so does a bounds check of `i mod n` against `n`. It is an item of its own. Until then such a test costs an addition, a comparison and a `csel`.
+**Alternatives:** *Keep the rules* — improves one program and teaches the optimiser nothing.
 
 ## D2888. A `select` with the constant poison on a side is the other side
 *2026-12-26 · `opt/…/rules.sysl` `CIll` · Decided (Claude, 2026-12-26, D2888)*

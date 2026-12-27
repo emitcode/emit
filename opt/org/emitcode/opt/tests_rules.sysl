@@ -20,8 +20,8 @@ every_rule_of_the_table_is_proved()
         total += p.cases
 
     assert_eq(bad, "")
-    assert_eq(rule_table().len(), 245)
-    assert_eq(total, 4112786)
+    assert_eq(rule_table().len(), 241)
+    assert_eq(total, 3759154)
 
 private two(op: Op, a: Term, b: Term) -> Term
     var ts: Buf[Term] = buf()
@@ -161,20 +161,6 @@ rules_a_side_said_to_be_poison_may_be_dropped()
     assert_eq(prove(rule_if("good", sel, XVar(0), CIll(1), 3, 0)).refusal, "")
     assert_eq(prove(rule("bad", sel, XVar(0), 3)).refusal, "rule 'bad' is no refinement at %0 = i1 1, %1 = i1 0, %2 = i1 0: the left side is i1 0 and the right side is i1 1")
     assert_eq(prove(rule_if("bad", sel, XVar(1), CIll(1), 3, 0)).refusal, "rule 'bad' is no refinement at %0 = i1 0, %1 = i1 poison, %2 = i1 1: the left side is i1 0 and the right side is i1 poison")
-
-// Raised to 0 or more by the divisor, a remainder is 0 where it was: raised by another number, or by a remainder of
-// no sign, it need not be (D2887).
-@test
-rules_a_raised_remainder_is_0_where_it_was()
-    val rem = two(OpDiv(DvRemS, DmPoison), XVar(0), XVar(1))
-    val up = (by: Term) -> two(OpCmp(CcEq), three(OpSelect, two(OpCmp(CcSlt), rem, XLit(0)), two(OpArith(ArAdd, OvWrap), rem, by), rem), XLit(0))
-    val to = two(OpCmp(CcEq), rem, XLit(0))
-
-    assert_eq(prove(rule("good", up(XVar(1)), to, 2)).refusal, "")
-    // 3-bit numbers: -3 rem 2 is -1, and 1 more is 0.
-    assert(prove(rule("bad", up(XLit(1)), to, 2)).refusal.starts_with("rule 'bad' is no refinement at "))
-    // At or above 0, `<` is not `=`.
-    assert(prove(rule("bad", up(XVar(1)), two(OpCmp(CcSle), rem, XLit(0)), 2)).refusal.starts_with("rule 'bad' is no refinement at "))
 
 @test
 rules_a_slot_width_is_a_constant_of_the_place_it_stands_in()

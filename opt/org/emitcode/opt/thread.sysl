@@ -16,11 +16,14 @@ import org.emitcode.ir.*
 //         break 'l
 //     }
 //
-// Two things are done with it.
+// The principle is **a branch whose condition a way in settles is taken on that way**. It is legal where all that
+// stands between has no effect and is read by nothing else, and pays where what is copied is within a bound; what
+// wrote the condition is not asked, so `&&` is only the shape most met.
 //
-// **Joining** (D2881). Where what the second side computes is cheap and has no effect, both sides are computed
-// and the `if` is a `select`, which a target with conditional compares makes no branch of. Only a target whose
-// `Costs.choose` says it has a `select` is given these.
+// **Joining** (D2881) comes first, since a branch not made is better than one well placed. Where what the second
+// side computes has no effect and costs no more than the target gives for a `select` (`Costs.choose`), both sides
+// are computed and the `if` is a `select`; up to as many conditions as the target's flags take as one
+// (`Costs.conds`), so a target that has no such chain is given none.
 //
 // **Threading** (D2880). Elsewhere, an `if` whose condition is known on some ways out of the structured operation
 // before it is decided on those ways: each goes straight to the arm it takes. Only the ways on which the
@@ -43,10 +46,6 @@ import org.emitcode.ir.*
 // **Chains.** The arms of one `if` may be the ways out that decide the next, as in `a && b || c`, so each run of
 // them is written at once, from the last back.
 
-// The most a second side may cost to be computed always, and the most conditions joined to a first: eight in all,
-// which are as many as a target chains.
-val JOIN_COST: u32 = 3
-val JOIN_MOST: u32 = 7
 // The most operations between the two, and copies of them.
 val THREAD_BETWEEN: usize = 6
 val THREAD_COPIES: usize = 16
@@ -773,7 +772,7 @@ private struct Planner
 
                 val x = self.f.inst_at(is[usize(node.last) - 1])
 
-                if x.op != OpIf || x.nregions != 1 || !single(self.f, x.region(0)) then return None
+                if x.op != OpIf then return None
 
                 val e = self.f.block_at(self.f.region_at(x.region(0)).entry()).insts[0]
 
@@ -1016,10 +1015,10 @@ private struct Planner
 
                         any = true
                     None ->
-                        if self.costs.choose != 0
+                        if self.costs.choose != 0 && self.costs.conds > 1
                             val c = self.sides(i)
 
-                            if c <= JOIN_COST && self.links(f.inst_at(i).result(0), i, JOIN_MOST + 1) <= JOIN_MOST
+                            if c <= self.costs.choose && self.links(f.inst_at(i).result(0), i, self.costs.conds) < self.costs.conds
                                 self.joins(i)
                                 any = true
 

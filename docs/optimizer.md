@@ -373,7 +373,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 185 others, the table has 245.
+  Sixty rules read facts (D699, D2727); with 181 others, the table has 241.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -654,7 +654,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 245 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 241 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -976,7 +976,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 185 of them (245 with the rules that read facts, D699), each proved by the exhaustive tier in every
+- rules as one term language (D342), 181 of them (241 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
@@ -1122,13 +1122,16 @@ effects (D400), though the order of the blocks still ends such a loop in its tes
 
 #### Conditions that skip
 
-**Decided and built (Claude, 2026-12-26, D2880–D2886), in `opt/`'s `thread.sysl`.** A front end writes `a && b` as an
-`if` whose result is an `i1`, and reads that in another `if` or a loop's test. The skeleton pass `thread`, between
-`selfcalls` and `rotate`, leaves no such `i1`:
+**Decided and built (Claude, 2026-12-26, D2880–D2886), in `opt/`'s `thread.sysl`.** The principle: **a branch whose
+condition a way in settles is taken on that way.** It is legal where what stands between has no effect and nothing else
+reads it, and pays where what is copied is within a bound. The pass asks what a way knows, not what wrote the condition.
+The shape most met is `a && b`, which a front end writes as an `if` whose result is an `i1`, and reads in another `if` or a
+loop's test. The skeleton pass `thread` runs between `selfcalls` and `rotate`:
 
 - **A second side that is cheap and pure is computed always** (D2881), and the `if` is a `select`, which selection chains in the
-  flags. At most three operations a side and eight conditions, on a target that has a `select`.
-- **Any other is jumped over** (D2880). Each way out of the first `if` that settles the second goes to the arm it takes.
+  flags. Two of the target's prices judge it: what a `select` is worth (`Costs.choose`), and how many conditions its flags take as
+  one (`Costs.conds`).
+- **Any other branch is threaded** (D2880). Each way out of the operation before that settles the condition goes to the arm it takes.
 
 ```
 %c = if %a -> i1 {                    if (not %a) {
