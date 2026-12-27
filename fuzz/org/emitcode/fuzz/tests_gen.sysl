@@ -195,6 +195,21 @@ gen_a_family_alone_makes_no_other_familys_operations()
     assert_eq(made("arith", ["= cmp.", "= div.", "= alloca", "if %v"]), 0)
     assert_eq(made("float", ["= add.", "= div.", "= alloca", "if %v", "call"]), 0)
 
+// Checked arithmetic makes each operation with a flag, each link and each reader (`gen_flags.sysl`), and each program of
+// it does at both levels what the interpreter gives it as written.
+@test
+gen_checked_arithmetic_is_made_and_judged()
+    for w in ["= add.flag.", "= sub.flag.", "= mul.flag.", "= neg.flag.", "= abs.flag.", "= add.carry.flag.", "= sub.borrow.flag.", "= add.carry.wrap ", "= sub.borrow.wrap ",
+            "= cmp.borrow.", "= select ", "= not ", "= or ", "= xor ", "= abs.wrap "]
+        assert(made("checked", [w]) > 0, w)
+
+    assert_eq(made("checked", ["= div.", "= load", "call", "if %v"]), 0)
+
+    for seed in 0u64..<120
+        val j = judge(print_prog(generate(seed, only("checked")), true), full_oracle(None))
+
+        assert(j.verdict != VDisagree && j.verdict != VInvalid && j.verdict != VRefused, s"seed ${seed}: ${j.first}")
+
 @test
 gen_each_memory_family_is_made()
     // A load through a pointer value of a width the checksum does not read.

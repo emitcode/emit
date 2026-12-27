@@ -11,6 +11,9 @@ import org.emitcode.ir.*
 // reader compares the register with 0, so a clobber costs an instruction and can never cost the right answer,
 // and the state verifier proves that what is read is what was set (D1181).
 
+// How many folded operations deep a value is followed to the register it may share.
+private val ALIAS_REACH: u32 = 4
+
 impl Selector
     // Where in the current block the `cset` of `v` is, and its condition, where the flags still are what it read.
     private stood(self, v: ValueId) -> Option[(usize, Cond)]
@@ -47,11 +50,25 @@ impl Selector
             Some(c)
         None -> None
 
-    // One reader of `v` has read it from the flags: the `cset` goes with the last.
+    // One reader of `v` has read it from the flags: the `cset` goes with the last, unless it was made for another
+    // value, which `v` is a name of (a `freeze` is its operand's register) and which has readers of its own.
     read_flags(*self, v: ValueId)
-        if self.uses[v.ix()] == 1 then self.unmake(ValueId(self.vals[v.ix()]))
+        if self.uses[v.ix()] == 1 && !self.made_for_another(v, self.vals[v.ix()], 0) then self.unmake(ValueId(self.vals[v.ix()]))
 
         self.uses[v.ix()] -= 1
+
+    // Whether register `r`, which holds `v`, held something `v` is computed from before: an operand, or an operand of
+    // one that was folded and so has no register. Past a few of those the answer is yes, which costs a `cset`.
+    private made_for_another(self, v: ValueId, r: u32, deep: u32) -> bool
+        if deep > ALIAS_REACH then return true
+
+        self.src.value_at(v).def match
+            DResult(i, _) ->
+                for u in self.src.args(i)
+                    if self.vals[u.ix()] == r || (self.vals[u.ix()] == NO_ID && self.made_for_another(u, r, deep + 1)) then return true
+
+                false
+            _ -> false
 
     // The branch on `v`, which the flags hold for this reader alone, where they are of a register compared with 0:
     // `cbnz` or `cbz` of the register, and the comparison goes too.
@@ -60,7 +77,7 @@ impl Selector
             Some(s) -> s
             None -> return None
 
-        if k == 0 || self.uses[v.ix()] != 1 || (c != CoNe && c != CoEq) then return None
+        if k == 0 || self.uses[v.ix()] != 1 || self.made_for_another(v, self.vals[v.ix()], 0) || (c != CoNe && c != CoEq) then return None
 
         val insts = self.f.block_at(self.cur).insts
         val set = insts[k - 1]

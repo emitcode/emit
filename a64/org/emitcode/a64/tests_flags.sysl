@@ -89,6 +89,21 @@ flags_a_clobber_leaves_the_register()
         assert(got.contains("cmp.w %o, 0"), got)
         assert(got.contains(", ne") || got.contains(", eq"), got)
 
+// A `freeze` read more than once is its operand's register: its last reader leaves the `cset`, which the operand's
+// readers read still, here and in other blocks. The operand's last reader leaves it for the `freeze`'s too.
+@test
+flags_a_second_name_of_a_flag_keeps_its_register()
+    val branch = "br.if %o, ^t, ^f\n^t:\nret %y\n^f:\n%e = ext.u i64, %o\nret %e"
+
+    for op in ["add.flag.s %a, %b", "mul.flag.u %a, %b", "sub.flag.u %a, %b"]
+        for tail in ["%x = select %z, %a, %v\n%y = select %z, %x, %b\n" + branch, "%x = select %z, %a, %v\n%y = select %o, %x, %b\n%e = ext.u i64, %z\n%s = xor %y, %e\nret %s"]
+            for l in [O0, O1]
+                runs(func_text(TWO, "i64", s"%v, %o = ${op}\n%z = freeze %o\n${tail}"), pairs(64))
+                assert(code_at(TWO, "i64", s"%v, %o = ${op}\n%z = freeze %o\n${tail}", l).contains("cset.w"))
+
+    // The carry of a link is read the same way.
+    runs(func_text(TWO, "i64", "%v, %o = add.flag.u %a, %b\n%z = freeze %o\n%x = add.carry.wrap %a, %b, %z\n%y = add.carry.wrap %x, %v, %z\n" + branch), pairs(64))
+
 // Another block does not see the flags, though nothing writes them on the way.
 @test
 flags_another_block_reads_the_register()
@@ -115,6 +130,11 @@ flags_an_unsigned_product_branches_on_its_high_half()
     assert_eq(code(TWO, "i64", line + "%r = select %o, %a, %v\nret %r"), "%0 = umulh %a, %b; %v = mul.x %a, %b; cmp.x %0, 0; %r = csel.x %a, %v, ne; ret x0: %r")
     // Nobody reads the product, so there is none.
     assert_eq(count(code(TWO, "i1", line + "ret %o"), "mul.x"), 0)
+    // A reader in another block keeps the register, and so the comparison it is made of.
+    val later = line + "br.if %o, ^t, ^f\n^t:\nret %v\n^f:\n%e = ext.u i64, %o\nret %e"
+
+    assert(code(TWO, "i64", later).starts_with("%0 = umulh %a, %b; %v = mul.x %a, %b; cmp.x %0, 0; %o = cset.w ne; b.ne ^t, ^f; "), code(TWO, "i64", later))
+    runs(func_text(TWO, "i64", later), pairs(64))
     // Two readers of the comparison keep it.
     assert(code(TWO, "i64", line + "%x = select %o, %a, %v\nbr.if %o, ^t, ^f\n^t:\nret %x\n^f:\nret %v").contains("cmp.x %0, 0; %x = csel.x %a, %v, ne; b.ne ^t, ^f"))
 

@@ -855,10 +855,10 @@ lower_overflow_of_a_constant_is_no_wider_than_its_value()
     assert_eq(overflow_op("add", "int a", "a", "5u", "int"), "add.flag.s %2, i32 5")
     assert_eq(overflow_op("add", "int a", "a", "2147483647", "int"), "add.flag.s %2, i32 2147483647")
     // 2^31 takes 32 bits and an `int` a sign, so 33.
-    assert(overflow_op("add", "int a", "a", "2147483648u", "int").starts_with("add.flag.s %3, i33 "))
-    assert(overflow_op("add", "unsigned a", "a", "4294967296", "unsigned").starts_with("add.flag.u %3, i33 "))
+    assert(overflow_op("add", "int a", "a", "2147483648u", "int").starts_with("add.flag.s %4, i33 "))
+    assert(overflow_op("add", "unsigned a", "a", "4294967296", "unsigned").starts_with("add.flag.u %4, i33 "))
     // -1 beside an `unsigned`.
-    assert(overflow_op("add", "unsigned a", "a", "-1", "unsigned").starts_with("add.flag.s %3, i33 -1"))
+    assert(overflow_op("add", "unsigned a", "a", "-1", "unsigned").starts_with("add.flag.s %4, i33 -1"))
     assert_eq(overflow_op("add", "long a", "a", "-1", "long"), "add.flag.s %2, i64 -1")
     assert_eq(overflow_op("sub", "int a", "a", "-2147483647-1", "int"), "sub.flag.s %2, i32 -2147483648")
 
