@@ -143,7 +143,7 @@ judge_an_unchecked_compile_keeps_no_earlier_round()
     val f = subject(m)
     val g = flow_of(f)
     val d = dominators(g)
-    val s = session_in(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), false)
+    val s = session_in(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), false)
 
     assert_eq(s.before.len(), 0)
 

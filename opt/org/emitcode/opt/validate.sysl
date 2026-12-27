@@ -49,7 +49,8 @@ import org.emitcode.interp.{IVal, vec_val, lanes_of, type_name, int_val, poison_
 // **Which passes (D1383).** Every rewrite the pass manager writes over a function — `promote` (with
 // `split`'s decisions), `rotate`, `carry`, and the sessions `egraph` and `back` — and the module phase's
 // `inline` (the caller, with the callee's body in the module), `constant-globals` (each function whose
-// loads it folds, and every function once a global is made constant). `prune` renumbers and removes; it
+// loads it folds, and every function once a global is made constant), and `localise` (every function, but for what
+// the globals it did away with hold at the end). `prune` renumbers and removes; it
 // is checked by text, every kept function printing as it did.
 
 // How the destructive passes are checked (D1380): whether the check runs, and a test's hands on it.
@@ -397,15 +398,36 @@ probe(m: &Module, f: &Function) -> Probe
 
     p
 
-// The function `p` probed, as `m` now holds it, run on the same samples and held to what it did then:
+// The runs of `b` without what the globals `gone` names held at their ends.
+private without_images(b: Behaviours, gone: Buf[string]) -> Behaviours
+    var runs: Buf[FuncRun] = buf()
+
+    for r in b.runs
+        var x = r
+
+        x.images = buf()
+
+        for im in r.images
+            if !gone.contains(im.name) then x.images.push(im)
+
+        runs.push(x)
+
+    var out = b
+
+    out.runs = runs
+    out
+
+// The function `p` probed, as `m` now holds it, run on the same samples and held to what it did then, but for
+// what the globals `gone` names hold at the end, which the pass says nothing reads again:
 // the refusal of pass `pass`, or "". A set of one run before and after names the two runs; otherwise
 // the refusal names the run after that no run before allows.
-checked(m: &Module, p: Probe, pass: string) -> string
+checked(m: &Module, p: Probe, pass: string, gone: Buf[string] = buf()) -> string
     validated += 1
 
     for x in 0..<p.samples.len()
-        val b = p.runs[x]
-        val a = run_set(m, p.name, p.args[x])
+        val b = if gone.is_empty() then p.runs[x] else without_images(p.runs[x], gone)
+        val now = run_set(m, p.name, p.args[x])
+        val a = if gone.is_empty() then now else without_images(now, gone)
         val refuted = included(b, a, pair_refines) match
             InRefuted(_, why) -> why
             _ -> continue
@@ -454,15 +476,15 @@ probe_all(m: &Module) -> Buf[Probe]
 
     out
 
-// Each probe of `ps` checked against `m` as it now holds the function, for pass `pass`; the first refusal,
-// or "".
-checked_all(m: &Module, ps: Buf[Probe], pass: string) -> string
+// Each probe of `ps` checked against `m` as it now holds the function, for pass `pass`, but for what the globals
+// `gone` names hold; the first refusal, or "".
+checked_all(m: &Module, ps: Buf[Probe], pass: string, gone: Buf[string] = buf()) -> string
     if verify_text(m) != "" then return ""
 
     for p in ps
         if p.samples.is_empty() then continue
 
-        val e = checked(m, p, pass)
+        val e = checked(m, p, pass, gone)
 
         if e != "" then return e
 

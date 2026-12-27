@@ -32,13 +32,28 @@ plain_the_convention()
         decl @g(ptr, i64, i64, i64, i64, i64, i64, ptr, i64, i64, i64, ptr, ptr, i64, i64) -> (f64, i1) weak effects(reads, writes)
         """)
 
-    // A body has the promises: those said, and that of what is only lent. An extent known already is not passed.
+    // A body has the promises: those said, and that of what is only lent. An extent known already is not passed. What is
+    // `noalias` and not lent is the function's from the start, so it is written with what it holds (D2860).
     assert_eq(lowered("emit 1\narray func @g(%n: i64, %x: [i8; %n], %y: inout [i8; %n], %z: inout [i8; %n] noalias, %p: ptr noalias, %q: ptr) order first export {\n    unreachable\n}\n"), raw"""
         emit 1
 
         func @g(%n: i64, %x: ptr noalias, %x.s0: i64, %y: ptr, %y.s0: i64, %z: ptr noalias, %z.s0: i64, %p: ptr noalias, %q: ptr) export {
             %0 = cmp.sge %n, i64 0
             assume %0
+            loop (%1 = i64 0) {
+                %2 = cmp.sge %1, %n
+                if %2 {
+                    break
+                }
+                %3 = mul.wrap %1, %z.s0
+                %4 = ptr.add %z, %3
+                %5 = load i8, %4, align 1
+                %6 = mul.wrap %1, %z.s0
+                %7 = ptr.add %z, %6
+                store %5, %7, align 1
+                %8 = add.wrap %1, i64 1
+                continue %8
+            }
             unreachable
         }
         """)

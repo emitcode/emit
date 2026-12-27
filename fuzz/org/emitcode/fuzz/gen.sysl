@@ -46,11 +46,12 @@ default_config() -> Config = Config(3, 24, 3, "")
 // enclosing region), floating point, a `trap` or `unreachable` in an arm that never runs, loops over arrays (`strip`)
 // and those inside another loop (`nest`), calls of functions that call themselves (`recur`), vectors
 // (`lanes`), arithmetic that only wraps (`wrap`), a loop that calls a function that only computes on each of a few
-// numbers, inside another (`table`), and arithmetic with a flag and what reads it (`checked`).
-val FAMILIES: [40]string =["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
+// numbers, inside another (`table`), arithmetic with a flag and what reads it (`checked`), and conditions that
+// skip their second side and what they decide (`skips`).
+val FAMILIES: [41]string =["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
     "cast", "freeze", "assume", "load", "store", "volatile", "atomic", "copy", "fill", "ptr", "alloca",
     "call", "indirect", "if", "loop", "walk", "block", "diamond", "switch", "cfgloop", "escape", "float", "dead", "labels",
-    "strip", "nest", "recur", "lanes", "wrap", "table", "checked"]
+    "strip", "nest", "recur", "lanes", "wrap", "table", "checked", "skips"]
 
 // The families of a function that only computes.
 private pure_family(f: string) -> bool = f == "count" || f == "minmax" || f == "cmp" || f == "select" || f == "cast" || f == "freeze" || f == "if" || f == "wrap"
@@ -598,18 +599,19 @@ struct Gen
             // A region family's own body still needs something to hold, an escape a region to leave,
             // and an `alloca` something to reach it.
             val o = self.cfg.only
-            val regions = o == "if" || o == "loop" || o == "walk" || o == "block" || o == "diamond" || o == "switch" || o == "labels" || o == "cfgloop" || o == "escape" || o == "dead" || o == "strip" || o == "nest" || o == "recur"
+            val regions = o == "if" || o == "loop" || o == "walk" || o == "block" || o == "diamond" || o == "switch" || o == "labels" || o == "cfgloop" || o == "escape" || o == "dead" || o == "strip" || o == "nest" || o == "recur" || o == "skips"
             val helps = (regions && f == "arith") || (o == "escape" && (f == "loop" || f == "block")) || (o == "alloca" && (f == "load" || f == "store"))
 
             if !helps then return false
 
-        val nested = f == "if" || f == "loop" || f == "walk" || f == "block" || f == "diamond" || f == "switch" || f == "labels" || f == "cfgloop" || f == "dead" || f == "escape" || f == "strip" || f == "nest" || f == "table"
+        val nested = f == "if" || f == "loop" || f == "walk" || f == "block" || f == "diamond" || f == "switch" || f == "labels" || f == "cfgloop" || f == "dead" || f == "escape" || f == "strip" || f == "nest" || f == "table" || f == "skips"
 
         if nested && (self.depth >= self.cfg.depth || self.left < 2) then return false
 
         // How often a statement may be run that runs others over again.
         val often: u64 = f match
             "loop" | "walk" | "cfgloop" | "call" | "indirect" -> 400
+            "skips" -> 400
             "strip" | "recur" | "table" -> 40
             "nest" -> 12
             _ -> 1000000
@@ -694,6 +696,7 @@ struct Gen
             "wrap" -> self.wrapping()
             "table" -> table_stmt(self)
             "checked" -> flags_stmt(self)
+            "skips" -> conds_stmt(self)
             _ -> ()
     end stmt
 
@@ -1467,8 +1470,10 @@ struct Gen
 
     // An `if`, with results or none, one or two arms; an arm may leave by a `break` or `continue` to
     // an enclosing region instead of yielding.
-    private if_stmt(*self)
-        val c = self.cond()
+    private if_stmt(*self) = self.if_on(self.cond())
+
+    // The same, on `c`.
+    if_on(*self, c: Arg)
         val ts = self.result_types()
         var mp: Buf[bool] = buf()
 
@@ -1528,8 +1533,10 @@ struct Gen
         self.emit(op(buf(), s"break '${e.label} {*}", buf(), self.values_for(e.results.view(), e.mp)))
 
     // `if c { …; break or continue }`: an escape from inside a region.
-    private escape(*self)
-        val c = self.cond()
+    private escape(*self) = self.escape_on(self.cond())
+
+    // The same, where `c` holds.
+    escape_on(*self, c: Arg)
         val r = Region(buf(), buf())
         val saved = self.enter(r)
 

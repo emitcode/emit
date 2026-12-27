@@ -863,6 +863,8 @@ struct FuncPrinter[L: Layer]
 
         if f.used then self.out.push(" used")
 
+        if f.once then self.out.push(" once")
+
         if f.inline != InlDefault then self.out.push(s" ${inlining_name(f.inline)}")
 
         if f.effects != EFF_ALL then self.out.push(s" ${effects_text(f.effects)}")

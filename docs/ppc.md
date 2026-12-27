@@ -24,7 +24,7 @@ own: `li`, `lis`, and `isel` with a 0. The carry is a state of one bit; the coun
 (D2994).
 
 **How it is checked.** `verify_target` finds nothing. 3,371 instances, each operand at its boundaries and each split field bit
-by bit, encode to the word `llvm-mc` writes and decode back (`tools/ppc-oracle`). The semantics are worked by hand from the manual, and no emulator has
+by bit, encode to the word `llvm-mc` writes and decode back (`tools/ppc-oracle`). The semantics are worked by hand from knowledge of the architecture, not checked against the manual, and no emulator has
 confirmed them. Every rule passes the check, and selected code is run against the IR interpreter.
 
 ## The corpus

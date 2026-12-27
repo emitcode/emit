@@ -238,6 +238,8 @@ struct Known
         OpBr -> true
         OpYield -> true
         OpBreak(_) -> true
+        // Of two arrays, unlike of two scalars, one must be chosen.
+        OpSelect if is_array(self.f.type_of(a[1])) -> self.is_defined(a[0])
         _ -> desc(op).effects == 0
 
     // Whether operation `i`, outside every body, neither fails, nor does anything that is seen, nor could be undefined, and
@@ -327,7 +329,7 @@ source_of(f: &ArrayFunc, v: ValueId) -> ValueId = f.value_at(v).def match
     _ -> v
 
 // The parameter of the function `v` is a view of, or is.
-private param_of(f: &ArrayFunc, v: ValueId) -> Option[u32] = f.value_at(source_of(f, v)).def match
+param_of(f: &ArrayFunc, v: ValueId) -> Option[u32] = f.value_at(source_of(f, v)).def match
     DParam(b, k) -> if b == f.entry() then Some(k) else None
     _ -> None
 
@@ -401,6 +403,13 @@ acts_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Acts
 
     ops.push(i)
     ops_within(f, i, ops)
+    acts(env, f, ops)
+
+// The same without what `i` holds.
+acts_alone(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Acts
+    var ops: Buf[InstId] = buf()
+
+    ops.push(i)
     acts(env, f, ops)
 
 // The same of all the operations of region `r`.

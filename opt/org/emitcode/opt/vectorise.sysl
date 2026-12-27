@@ -2023,13 +2023,13 @@ in_vectors(m: &Module, f: &Function, i: InstId) -> bool
     false
 end in_vectors
 
-// By allocation of `f` (`alloc_key`), whether a pointer from elsewhere may reach it; `globals` is which globals escape.
-escaped_allocations(m: &Module, f: &Function, globals: Buf[bool]) -> Buf[bool]
+// By allocation of `f` (`alloc_key`), whether a pointer from elsewhere may reach it; `globals` is what is known of the module's globals.
+escaped_allocations(m: &Module, f: &Function, globals: &GlobalReach) -> Buf[bool]
     val nslots = f.slots.len()
     var escaped: Buf[bool] = buf_filled(nslots + m.globals.len(), false)
 
     for g in 0..<m.globals.len()
-        if g >= globals.len() || globals[g] then escaped[nslots + g] = true
+        if globals.escaped[g] then escaped[nslots + g] = true
 
     for a in escapes_of(m, f)
         escaped[usize(a)] = true
@@ -2056,9 +2056,9 @@ private leaves_past(f: &Function, h: InstId, j: InstId) -> bool
 end leaves_past
 
 // Function `f` of `m` with each loop this pass takes written `lanes` trips at a time, for a target of `target`, and how
-// many there are, or `None` where there is none. `globals` is which globals escape. A loop that is given up is tried
+// many there are, or `None` where there is none. `globals` is what is known of the module's globals. A loop that is given up is tried
 // with half the lanes, down to one register of its widest.
-vectorise_func(m: &Module, f: &Function, target: Costs, globals: Buf[bool]) -> Option[(&Function, u32)]
+vectorise_func(m: &Module, f: &Function, target: Costs, globals: &GlobalReach) -> Option[(&Function, u32)]
     val costs = target.vector match
         Some(c) -> c
         None -> return None

@@ -59,7 +59,7 @@ private count(text: string, costs: Costs = unit_costs()) -> u32
     val s = manager(parsed(text))
 
     s.costs = costs
-    carry_func(s, s.m.funcs.len() - 1, escaped_globals(s.m)) match
+    carry_func(s, s.m.funcs.len() - 1, globals_of(s.m)) match
         Some((g, n)) ->
             s.m.funcs[s.m.funcs.len() - 1] = g
             assert_eq(verify_text(s.m), "")
@@ -73,7 +73,7 @@ end count
 private slotted(text: string) -> string
     val m = parsed(text)
 
-    m.funcs[m.funcs.len() - 1] = carry_func(manager(m), m.funcs.len() - 1, escaped_globals(m)).unwrap().0
+    m.funcs[m.funcs.len() - 1] = carry_func(manager(m), m.funcs.len() - 1, globals_of(m)).unwrap().0
     print_function(m, FuncId(u32(m.funcs.len() - 1)))
 
 private held(text: string) -> string = held_for(text, unit_costs())
@@ -317,8 +317,11 @@ carry_nothing_across_what_may_reach_memory()
     for x in ["%z = call @ext(%q)\n", "%z = call @pure(%i)\n", "%z = load.volatile i32, %q, align 4\n", "store.volatile %i, %q, align 4\n", "fence seq_cst\n", "fence.signal seq_cst\n",
             "%z = load.atomic relaxed i32, %q, align 4\n", "store.atomic relaxed %i, %q, align 4\n", "%z = rmw.add relaxed %q, %i, align 4\n",
             "%z = ptr.expose %q\n", "%z = stack.save\nstack.restore %z\n"]
-        for at in ["%p", "@in", "@g"]
+        for at in ["%p", "@g"]
             assert_eq(count(counted(sum_at(at) + x)), 0)
+
+        // An internal global only what runs code or orders threads (D2896).
+        assert_eq(count(counted(sum_at("@in") + x)), if x.contains("ptr.expose") || x.contains("stack.") then 1 else 0)
 
         assert_eq(count(counted(SUM + x, "%p: ptr noalias, %q: ptr, %n: i32")), 0)
         // None of them reaches a slot whose address stays in the function.
@@ -735,7 +738,7 @@ carry_weighs_what_it_saves()
     // Accesses only on a way out run once whatever the loop does.
     assert_eq(count(counted("%d = cmp.eq %i, i32 3\nif %d {\n%x = load i32, %p, align 4\nstore %i, %p, align 4\nbreak 'l\n}\n", before = "%w = load i32, %p, align 4\n")), 0)
 
-private costs_with(regs: u64, kept: u64, floats: u64, kept_floats: u64) -> Costs
+costs_with(regs: u64, kept: u64, floats: u64, kept_floats: u64) -> Costs
     var c = unit_costs()
 
     c.regs = regs

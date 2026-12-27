@@ -66,8 +66,12 @@
 //
 // - **`array/`**, the library `array` (module `org.emitcode.array`): the array layer (`docs/array.md`), a
 //   level above the IR for whole-array programs — its text, builder, verifier, plain lowering to the IR,
-//   and reference interpreter. No other member depends on it.
+//   its passes, its fast lowering, and reference interpreter. Only `arrayrun` depends on it.
+//
+// - **`arrayrun/`**, the library `arrayrun` (module `org.emitcode.arrayrun`) and the command `array-bench`:
+//   array functions compiled at -O2 and run as machine code, held to the plain lowering in the interpreter,
+//   and measured beside the same loops in C.
 //
 //     sysl test .
 
-workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "ppc", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array"]
+workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "ppc", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array", "arrayrun"]

@@ -84,7 +84,7 @@ saturating one, extended in the five places Cranelift stopped: memory, scoped fa
 refinement, and selection. A function is optimised in a **session**:
 
 ```
-skeleton passes   promote · sccp · simplify-cfg · rotate loops        (conventional, short list)
+skeleton passes   promote · sccp · simplify-cfg · thread · rotate     (conventional, short list)
 build             one walk of the skeleton in dominance order:
                     effectful operations stay in place, pure ones are hash-consed;
                     every rule that matches a new node adds an alternative
@@ -295,9 +295,10 @@ global whose address never escapes (D460: escape is any use but an access's addr
 `fill` pointer, a `ptr.add` base, `ptr.addr` or a comparison, and for a global also any such use in
 another function of the module or in an initialiser); there are no alias classes in the IR yet
 (D465). A `store`, `copy` or `fill` writes its destination's partition; anything else that writes,
-synchronises or exposes writes "everything else" **and every global's partition**, since a callee or
-another thread may name an internal global without its address escaping — the earlier reading,
-"everything else plus what escaped", missed that (D461). A join takes its dominator's version of
+synchronises or exposes writes "everything else" **and the partition of each global it may come to by name**: a callee or
+another thread may name an internal global without its address escaping (D461), and `GlobalReach` (§ (e), D2891) says
+which may. So a slot and a global are treated alike: each keeps its value past whatever cannot reach it (**Decided
+(Claude, 2026-12-26, D2898)**). A join takes its dominator's version of
 each partition no path between writes (D462). Within a partition a load walks down the versions past
 writes the alias rules say it does not touch (D463). A load in a loop is moved to the node that
 enters the loop when its partition has its version there and the program reaches it from there or
@@ -373,7 +374,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 179 others, the table has 239.
+  Sixty rules read facts (D699, D2727); with 181 others, the table has 241.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -408,6 +409,8 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `promote` | slots to SSA values (§ Promotion); again while it splits a slot, and after a session that freed one (D2649, D2650) | `-O1` |
 | `sccp` | sparse conditional constant propagation: the one optimistic analysis, which an acyclic graph cannot do across a back edge | `-O1` |
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
+| `thread` | a condition that skips its second side becomes one `select`, or branches straight to where each side leads (§ Conditions that skip, D2880) | `-O1` |
+| `exits` | the same after `rotate`, for what a loop's ways out settle (D2884) | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
 | `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
 | `share` | makes slots that are never live together one slot, on legal IR (§ Slot sharing, D2556) | `-O1` |
@@ -652,7 +655,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 239 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 241 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -974,7 +977,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 179 of them (239 with the rules that read facts, D699), each proved by the exhaustive tier in every
+- rules as one term language (D342), 181 of them (241 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
@@ -1118,6 +1121,45 @@ anything of higher degree (D402); trip counts for steps other than ±1 and for l
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400), though the order of the blocks still ends such a loop in its test (D2616).
 
+#### Conditions that skip
+
+**Decided and built (Claude, 2026-12-26, D2880–D2886), in `opt/`'s `thread.sysl`.** The principle: **a branch whose
+condition a way in settles is taken on that way.** It is legal where what stands between has no effect and nothing else
+reads it, and pays where what is copied is within a bound. The pass asks what a way knows, not what wrote the condition.
+The shape most met is `a && b`, which a front end writes as an `if` whose result is an `i1`, and reads in another `if` or a
+loop's test. The skeleton pass `thread` runs between `selfcalls` and `rotate`:
+
+- **A second side that is cheap and pure is computed always** (D2881), and the `if` is a `select`, which selection chains in the
+  flags. Two of the target's prices judge it: what a `select` is worth (`Costs.choose`), and how many conditions its flags take as
+  one (`Costs.conds`).
+- **Any other branch is threaded** (D2880). Each way out of the operation before that settles the condition goes to the arm it takes.
+
+```
+%c = if %a -> i1 {                    if (not %a) {
+    …B…                                   break 'l
+    yield %b                          }
+} else {                              …B…
+    yield i1 0                   =>   if (not %b) {
+}                                         break 'l
+if (not %c) {                         }
+    break 'l
+}
+```
+
+Up to six pure operations may stand between the two, such as `xor` with 1, `not`, an extension, a comparison or a
+`select`. A way settles the condition by the constants it passes and by the branches it stands under (D2882). An arm that does more than two pure
+operations is written once, whatever ways lead to it (D2883), so nothing with an effect is ever copied. Every jump made is a `break` outwards, so
+no loop gains an entry. A run of such `if`s is written at once (D2886).
+
+The pass runs again after `rotate`, as `exits`, for an `if` after a loop that says how the loop ended (D2884). The way out by the test at
+the bottom stays a plain `break`. `rotate` takes a test of eight operations (D2885), so a loop that tests two joined conditions
+has its test at the bottom, and one that tests a call second has the first condition there.
+
+Not threaded: a `switch`, whose cases are plain blocks no other region can jump to; an `if` that something with an
+effect stands before; a condition only the session's facts settle.
+
+#### Copies of trips and of calls
+
 **Calls that differ only from trip to trip. Decided and built (Claude, 2026-12-24, D2543), in `opt/`'s
 `unroll.sysl`.** The skeleton pass `unroll` runs between `carry` and `egraph`. A counted loop inside another, whose body does
 nothing but compute and call functions that only compute, has its first trips written out before it, where a trial
@@ -1202,6 +1244,13 @@ parameter. What it decides is about memory alone:
   the loop reads and carries already, and 4 spare. The banks are counted as the allocator splits them: only
   the registers a call keeps, where the loop calls; only those it destroys, where the function calls elsewhere.
 - **The outermost loop first** (D2451). Against LLVM and GCC: D2452. What is left out: D2453.
+- **An internal global whose address escapes nowhere** is stopped by a call only where the call may reach it (§ (e), D2891): one
+  the loop stores by a call that may read or write it, one it only loads by a call that may write it. Where neither code
+  outside the module nor another thread reaches it at all, it is loaded before the loop without further proof and stored
+  after it without a flag, since nobody could tell (**Decided (Claude, 2026-12-26, D2896)**).
+- **An operation control never comes round again from** is a way out itself: the location is stored before the first one on
+  a path that may reach it, and is memory's from there, so the loop may not touch it after that, nor meet there a path that
+  still holds it in a register. So a check that calls a function to report and stop costs the loop no memory access (**Decided (Claude, 2026-12-26, D2897)**).
 
 **Measured (`carry`):** instructions retired at `-O1` on M5 Pro, best of three, the base `970e039` and this step. The fifteen bench
 programs compile to the same object, byte for byte: nothing in them qualifies. Compiling them retires
@@ -1356,6 +1405,22 @@ initialiser holds there, and is marked `constant` unless it is thread-local (D67
 functions so changed are written again (D675), then removal runs once more. One mechanism serves
 every front end, where clang must emit `static inline` functions lazily and LLVM's GlobalDCE runs
 only in the optimising pipeline.
+
+**Decided (Claude, 2026-12-26, D2891–D2895): an internal global that is one activation's own is a slot of it**
+(`opt/globals.sysl`, `localise`), as the last step above `-O0`, when the bodies are as few and as whole as they will be.
+
+- **What a call may reach** (`GlobalReach`, D2891). A global whose address escapes nowhere is touched only by the functions
+  that name it. A call reaches it through what it calls, by name, or by leaving the module and coming back at an
+  **entry**: a function that is not `internal`, is `used`, a hook's, aliased or address-taken, or that nothing visible leads to. Another
+  thread comes in the same way, so an operation with `sync` may let it do what a call outside may. What one
+  `once` function (`ir.md` § The once promise) alone reaches is not reached so. Where another entry reaches it too, both count:
+  the other may be running when the `once` one is entered.
+- **Which** (D2892): at most 64 bytes, used by plain loads, stores, copies and fills of known bytes alone, where every byte a load
+  reads was stored before it in the same activation, on every path, with nothing between that may reach the global. The rule is
+  per function, so a loop counter that several procedures use as a scratch variable becomes a slot in each.
+- **The initialiser** (D2893): a global one `once` function alone names may be loaded before it is stored: its slot starts
+  with what the initialiser holds. In any other function what was there at the entry is some earlier activation's.
+- A `used` global escapes (D2895): what is outside the IR may write it.
 
 **Decided (Claude, 2026-12-24, D2519, D2521):** a function an `init` or `fini` names is a root. An alias is a
 declaration, so no pass knows its body or its storage: `module_phase` keeps its target while it is
@@ -1605,8 +1670,7 @@ call escapes; partitions for `alloca`s; the recurrence facts and the scoped trut
 the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
 longer than 16 steps; moving a load out of a loop whose partition the loop writes at offsets apart
 from the load's (the stores after the load are not yet values when the load is built); moving a
-load out of a branch other than by D464 (b); per-callee summaries of partitions, so every call that writes (D2541) writes
-every global's partition; dependence across iterations.
+load out of a branch other than by D464 (b); dependence across iterations.
 
 **Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of
 the merge base `4714d57` and three of this step, alternated in one job. Run time against clang -O2
@@ -1714,7 +1778,7 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
 9. **The passes outside the e-graph are checked by translation validation** (D1380–D1387).
    **Decided (Claude, 2026-12-17, D1380):** every function a pass rewrites — `promote` with `split`'s
    decisions, `rotate`, `carry`, `inline` on the caller with its callees in the module, `constant-globals`,
-   and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
+   `localise` (but for what the globals it did away with hold at the end, D2892), and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
    on eight sampled arguments (boundary integers and floats, poison, seeded random values, fresh
    objects, an aliasing pointer, `null`, a writable global; D1381). The trace, the ending, the
    results and every byte of every global and argument object must refine the reference (D1382);

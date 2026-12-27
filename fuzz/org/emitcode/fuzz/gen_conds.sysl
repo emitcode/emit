@@ -1,0 +1,162 @@
+module org.emitcode.fuzz
+
+import sysl.buf.{Buf, buf}
+
+// Conditions that skip (D2889): `a && b` and `a || b` as an `if` that gives an `i1`, their sides made of others and
+// of statements that do something, and what is decided by them at once: an `if`, an escape, and the test at the top
+// of a loop that says by its result how it ended.
+
+// The value the last structured operation gave first of its `n` results.
+private given(g: *Gen, n: usize) -> Arg = AVal(g.scope[g.scope.len() - n].v)
+
+// `first && …` where `all`, or `first || …`: an `if` whose one side is 0 or 1 and whose other works something out,
+// `depth` more of them at most among its sides.
+private joined(g: *Gen, first: Arg, all: bool, depth: u32) -> Arg
+    val bit = TInt(1)
+    var ts: Buf[Ty] = buf()
+    var mp: Buf[bool] = buf()
+    val carried = g.chance(30)
+
+    ts.push(bit)
+    mp.push(false)
+
+    // Something else is passed beside the answer now and then.
+    if carried
+        ts.push(TInt(g.width()))
+        mp.push(false)
+
+    var arms: Buf[Region] = buf()
+
+    for k in 0..<2u32
+        val r = Region(buf(), buf())
+        val saved = g.enter(r)
+        val decided = (k == 1) == all
+        var vs: Buf[Arg] = buf()
+
+        if decided then vs.push(int_const(1, u128(!all)))
+        else
+            // Work that may be done early, or that may not.
+            if g.chance(45) then g.some()
+
+            vs.push(if g.chance(10) then int_const(1, u128(g.below(2))) else skipping(g, depth))
+
+        if carried then vs.push(g.pick_clean(ts[1]))
+
+        g.emit(op(buf(), "yield {*}", buf(), vs))
+        g.leave(saved)
+        arms.push(r)
+
+    g.finish_region(KIf, ts, mp, one(first), arms, "")
+    given(g, ts.len())
+end joined
+
+// A condition, `depth` levels deep at most.
+private skipping(g: *Gen, depth: u32) -> Arg =
+    if depth == 0 || g.depth >= g.cfg.depth || g.chance(35) then g.cond() else joined(g, skipping(g, depth - 1), g.chance(50), depth - 1)
+
+// Condition `c` as a front end tests it: as it is, turned round, or by way of a number.
+private tested(g: *Gen, c: Arg) -> Arg
+    val bit = TInt(1)
+
+    g.below(6) match
+        0 -> g.def1(bit, false, "not {0}", c)
+        1 -> g.def2(bit, false, "xor {0}, {1}", c, int_const(1, 1))
+        2 -> g.def2(bit, false, "cmp.ne {0}, {1}", g.converted("ext.u", TInt(32), c), int_const(32, 0))
+        3 -> g.converted("trunc.poison.u", bit, g.converted("ext.u", TInt(8), c))
+        _ -> c
+
+// One condition that skips, and what is decided by it.
+conds_stmt(g: *Gen)
+    if g.chance(40)
+        found_loop(g)
+        return
+
+    val c = tested(g, joined(g, g.cond(), g.chance(50), 2))
+
+    if !g.exits.is_empty() && g.chance(40) then g.escape_on(c) else g.if_on(c)
+
+// A loop left at its top where a counter has come to a bound of at most 5 or something else says so, and from its
+// body, whose result says which, and an `if` on that.
+private found_loop(g: *Gen)
+    val ct = TInt(g.width_at_least(4))
+    val n = int_bits(ct)
+    val bit = TInt(1)
+    val i = g.fresh(ct)
+    val kept = g.fresh(bit)
+    val label = g.label("found")
+    val start = if g.chance(60) then int_const(1, 1) else g.pick_clean(bit)
+    val bound = if g.chance(60) then int_const(n, u128(g.below(5) + 1)) else g.masked(g.pick_clean(ct), n, 3)
+    var params: Buf[Val] = buf()
+
+    params.push(i)
+    params.push(kept)
+
+    val r = Region(params, buf())
+    val saved = g.enter(r)
+
+    g.scope.push(Avail(i, false))
+    g.scope.push(Avail(kept, false))
+
+    // `i < bound && …`, or `kept && i < bound`, which keeps the loop to its trips either way.
+    val before = g.def2(bit, false, "cmp.ult {0}, {1}", AVal(i), bound)
+    val go = if g.chance(50) then joined(g, before, true, 1)
+        else
+            var vs: Buf[Arg] = buf()
+            var ns: Buf[Arg] = buf()
+            val side = Region(buf(), buf())
+            val none = Region(buf(), buf())
+            val at = g.enter(side)
+
+            if g.chance(50) then g.some()
+
+            vs.push(g.def2(bit, false, "cmp.ult {0}, {1}", AVal(i), bound))
+            g.emit(op(buf(), "yield {*}", buf(), vs))
+            g.leave(at)
+
+            val other = g.enter(none)
+
+            ns.push(int_const(1, 0))
+            g.emit(op(buf(), "yield {*}", buf(), ns))
+            g.leave(other)
+
+            var ts: Buf[Ty] = buf()
+            var mp: Buf[bool] = buf()
+            var arms: Buf[Region] = buf()
+
+            ts.push(bit)
+            mp.push(false)
+            arms.push(side)
+            arms.push(none)
+            g.finish_region(KIf, ts, mp, one(AVal(kept)), arms, "")
+            given(g, 1)
+
+    leave_where(g, g.def1(bit, false, "not {0}", go), label, if g.chance(50) then int_const(1, 0) else AVal(kept), i)
+    g.some_over(6)
+
+    if g.chance(60) then leave_where(g, g.cond(), label, int_const(1, u128(g.below(2))), i)
+
+    val next = g.def2(ct, false, "add.wrap {0}, {1}", AVal(i), int_const(n, 1))
+    val still = g.cond()
+
+    g.emit(op(buf(), s"continue '${label} {*}", buf(), two(next, still)))
+    g.leave(saved)
+
+    var ts: Buf[Ty] = buf()
+    var mp: Buf[bool] = buf()
+
+    ts.push(bit)
+    ts.push(ct)
+    mp.push(false)
+    mp.push(false)
+    g.finish_region(KLoop, ts, mp, two(int_const(n, 0), start), one_region(r), label)
+    g.if_on(tested(g, given(g, 2)))
+end found_loop
+
+// Out of loop `label` where `c` holds, with `found` and the counter.
+private leave_where(g: *Gen, c: Arg, label: string, found: Arg, i: Val)
+    val r = Region(buf(), buf())
+    val saved = g.enter(r)
+
+    g.emit(op(buf(), s"break '${label} {*}", buf(), two(found, AVal(i))))
+    g.leave(saved)
+    g.emit(Inst(KIf, buf(), g.weights(2), buf(), one(c), buf(), one_region(r), ""))

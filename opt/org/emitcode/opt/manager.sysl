@@ -22,10 +22,10 @@ opt_level_name(l: OptLevel) -> string = l match
     O1 -> "O1"
     O2 -> "O2"
 
-// What a session wrote of function `f`, `g`, the globals of `globals` escaping, and what its audit refused, or "".
+// What a session wrote of function `f`, `g`, knowing `globals` of the module's globals, and what its audit refused, or "".
 struct JudgedFunc
     f: &Function
-    globals: Buf[bool]
+    globals: &GlobalReach
     g: &Function
     refused: string
 
@@ -62,6 +62,8 @@ struct Manager
     // By function, whether `promote` has run over it: a session of `egraph` then has a slot it freed
     // promoted (D2650).
     promoted: Buf[bool] = buf()
+    // What is known of the module's globals (`globals.sysl`, D2891), once something asked.
+    reach: Option[&GlobalReach] = None
     // Whether the last promotion made a load, a store, a copy or a fill of a slot into values or nothing,
     // and did not only drop slots nothing accesses.
     moved: bool = false
@@ -77,19 +79,19 @@ struct Manager
     judged: Buf[Option[&JudgedFunc]] = buf()
     reused: u32 = 0
 
-    // Keeps `g`, what a session with `globals` escaping wrote of `f`, which function `k` is or becomes.
-    keep_judged(*self, k: usize, f: &Function, globals: Buf[bool], g: &Function, refused: string)
+    // Keeps `g`, what a session that knew `globals` wrote of `f`, which function `k` is or becomes.
+    keep_judged(*self, k: usize, f: &Function, globals: &GlobalReach, g: &Function, refused: string)
         val j: &JudgedFunc = JudgedFunc(f, globals, g, refused)
 
         self.judged[k] = Some(j)
 
     // What a session with `globals` escaping writes of function `k` as it is, where one has read it; asked for once.
-    private take_judged(*self, k: usize, globals: Buf[bool]) -> Option[&JudgedFunc]
+    private take_judged(*self, k: usize, globals: &GlobalReach) -> Option[&JudgedFunc]
         val j = self.judged[k]?
 
         self.judged[k] = None
 
-        if j.f !== self.m.funcs[k] || j.globals != globals then return None
+        if j.f !== self.m.funcs[k] || j.globals !== globals then return None
 
         self.reused += 1
         Some(j)
@@ -125,6 +127,13 @@ struct Manager
 
         self.doms[k].unwrap()
 
+    // What is known of the module's globals, found when first asked for. It stays true whatever the passes write:
+    // they let no address escape, and make no access of a global that the function, or one it called, had not.
+    globals(*self) -> &GlobalReach
+        if self.reach.is_none() then self.reach = Some(globals_of(self.m))
+
+        self.reach.unwrap()
+
     forest(*self, k: usize) -> LoopForest
         if self.forest_at[k] != self.counts[k]
             self.forests[k] = Some(loop_forest(self.flow(k), self.dom(k)))
@@ -154,7 +163,9 @@ passes_of(level: OptLevel) -> Buf[string]
     if level != O0
         out.push("promote")
         out.push("selfcalls")
+        out.push("thread")
         out.push("rotate")
+        out.push("exits")
         out.push("carry")
         out.push("unroll")
 
@@ -198,8 +209,7 @@ back_passes_of(level: OptLevel) -> Buf[string]
 // the pass makes of its own work refused, which is a bug in EMIT; the functions before that one are
 // rewritten and that one is not.
 run_pass(pm: &Manager, name: string) -> string
-    // Which globals escape is read off the whole module once; no pass makes one escape (D460).
-    val globals = if name == "carry" || name == "unroll" || name == "vectorise" || name == "spread" || name == "egraph" || name == "slp" || name == "back" then escaped_globals(pm.m) else buf()
+    val globals = pm.globals()
 
     for k in 0..<pm.m.funcs.len()
         val refused = run_pass_on(pm, name, k, globals)
@@ -209,8 +219,8 @@ run_pass(pm: &Manager, name: string) -> string
     ""
 
 // Pass `name` run over function `k` of `pm`'s module, if it is defined, as `run_pass` runs it; `globals`
-// is which globals escape, read by `carry`, `unroll`, `vectorise`, `spread`, `slp` and the sessions.
-run_pass_on(pm: &Manager, name: string, k: usize, globals: Buf[bool]) -> string
+// is what is known of the module's globals, read by `carry`, `unroll`, `vectorise`, `spread`, `slp` and the sessions.
+run_pass_on(pm: &Manager, name: string, k: usize, globals: &GlobalReach) -> string
     if !pm.func(k).is_defined() then return ""
 
     name match
@@ -224,6 +234,8 @@ run_pass_on(pm: &Manager, name: string, k: usize, globals: Buf[bool]) -> string
             self_calls_func(pm, k) match
                 Some(g) -> return pm.rewrite(k, g, name)
                 None -> ()
+        "thread" -> return thread_rounds(pm, k, false)
+        "exits" -> return thread_rounds(pm, k, true)
         "rotate" ->
             rotate_func(pm, k) match
                 Some(g) -> return pm.rewrite(k, g, name)
@@ -276,12 +288,25 @@ private promote_layers(pm: &Manager, k: usize) -> (bool, string)
 
     (moved, "")
 
+// The conditions of function `k` that skip joined and threaded (D2880), again while that finds any, those that
+// loops decide among them where `loops`; what a check refused, or "".
+private thread_rounds(pm: &Manager, k: usize, loops: bool) -> string
+    for _ in 0..<THREAD_ROUNDS
+        thread_func(pm, k, loops) match
+            Some(g) ->
+                val refused = pm.rewrite(k, g, if loops then "exits" else "thread")
+
+                if refused != "" then return refused
+            None -> return ""
+
+    ""
+
 // The `egraph` pass: a session over function `k`, and where `promote` ran before it and the session left a
 // slot that splits — an address that escaped only in an arm it folded away, was only compared, or was
 // indexed by what it found constant — that slot promoted and another session over the values it became, up
 // to `budget.promotions` times (D2650). A slot nothing accesses goes without another session: nothing is
 // made of it. A function whose sessions free nothing runs one, as ever.
-private sessions(pm: &Manager, k: usize, globals: Buf[bool]) -> string
+private sessions(pm: &Manager, k: usize, globals: &GlobalReach) -> string
     val first = session_pass(pm, k, globals, None)
 
     if first != "" || !pm.promoted[k] then return first
@@ -300,7 +325,7 @@ private sessions(pm: &Manager, k: usize, globals: Buf[bool]) -> string
 // The calls of function `k` of `pm`'s module that nobody needs deleted (`unused.sysl`), then a session over it,
 // on legal IR where `legal` is given, audited when `pm` audits, written over the function; the audit's refusal,
 // or "".
-private session_pass(pm: &Manager, k: usize, globals: Buf[bool], legal: Option[Legality]) -> string
+private session_pass(pm: &Manager, k: usize, globals: &GlobalReach, legal: Option[Legality]) -> string
     without_unneeded(pm.m, pm.func(k)) match
         Some(g) ->
             val e = pm.rewrite(k, g, if legal.is_some() then "back" else "egraph")
@@ -366,7 +391,7 @@ audited(pm: &Manager, s: &Session) -> string
 // session, so the pass reads the function as a session leaves it, without its loop phase (D2565). Where a loop
 // was vectorised that function is kept, with the vectors in it, as one rewrite; where none was, the function
 // stays as it was.
-private vectorise_pass(pm: &Manager, k: usize, globals: Buf[bool]) -> string
+private vectorise_pass(pm: &Manager, k: usize, globals: &GlobalReach) -> string
     val f = pm.func(k)
 
     if pm.costs.vector.is_none() || !may_vectorise(pm.m, f) || !session_takes(f, pm.forest(k)) then return ""

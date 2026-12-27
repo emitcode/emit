@@ -153,11 +153,13 @@ aliases_no_weak_value_is_relied_on()
 aliases_a_global_written_through_one_is_written()
     val text = "emit 1\n\nglobal @a : i32, align 4, LINK alias @b\nglobal @b : i32 = i32 5, align 4\n\n" +
         "func @main() -> i32 export {\n    store i32 6, @a, align 4\n    %r = load i32, @b, align 4\n    ret %r\n}\n"
+    // What reads it too, without which it would be a variable of `@main`'s (D2892).
+    val see = "\nfunc @see() -> i32 export {\n    %r = load i32, @b, align 4\n    ret %r\n}\n"
     val soft = replace_all(text, "LINK", "weak,")
 
     assert_eq(phased(soft, O1), replace_all(soft, "export {", "export effects(reads, writes, exposes) {"))
-    assert_eq(phased(replace_all(text, "LINK", ""), O1),
-        "emit 1\n\nglobal @b : i32 = i32 5, align 4\n\nfunc @main() -> i32 export effects(reads, writes, exposes) {\n    store i32 6, @b, align 4\n    %r = load i32, @b, align 4\n    ret %r\n}\n")
+    assert_eq(phased(replace_all(text, "LINK", "") + see, O1),
+        "emit 1\n\nglobal @b : i32 = i32 5, align 4\n\nfunc @main() -> i32 export effects(reads, writes, exposes) {\n    store i32 6, @b, align 4\n    %r = load i32, @b, align 4\n    ret %r\n}\n" + replace_all(see, "export {", "export effects(reads, exposes) {"))
 
     // Nor is one only another object may write, by a name it sees.
     val seen = "emit 1\n\nglobal @a : i32, align 4, export, alias @b\nglobal @b : i32 = i32 5, align 4\n\nfunc @main() -> i32 export {\n    %r = load i32, @b, align 4\n    ret %r\n}\n"

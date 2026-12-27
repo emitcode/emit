@@ -34,7 +34,7 @@ import org.emitcode.ir.*
 val EFF_COMPUTES: Effects = EFF_TRAPS | EFF_CONTROL | EFF_READS | EFF_EXPOSES
 
 // Whether `op` only moves control about inside its function, whose callers see none of it.
-private moves_within(op: Op) -> bool = op match
+moves_within(op: Op) -> bool = op match
     OpIf -> true
     OpLoop -> true
     OpBlock -> true

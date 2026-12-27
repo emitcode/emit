@@ -57,7 +57,7 @@ private session_over(params: string, result: string, text: string, refused: stri
     val g = flow_of(f)
     val d = dominators(g)
 
-    (m, session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), costs, escaped_globals(m), true, Some(machine(m, refused, ms))))
+    (m, session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), costs, globals_of(m), true, Some(machine(m, refused, ms))))
 
 // The function elaborated from `s`, its body's lines joined by `; `, then ` | ` and each pick: the root,
 // the rule and the operands.
