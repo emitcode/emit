@@ -21474,3 +21474,200 @@ One table (`globals_of`) is made for a module and handed to every pass that had 
 **Question:** in the session, a slot whose address stays in the function kept its value across a call, and an internal global in the same state did not.
 **Choice:** one rule for both: memory changes where something that can reach it writes. An operation writes a global's partition only where it may lead to a function that names the global (D2891), and a call that only computes depends only on those it may read. So loads are forwarded, merged and hoisted past calls that have nothing to do with them. What is constant is written by none.
 **Alternatives:** *Partitions in the function summaries* (LLVM's GlobalsModRef has them for functions that touch no other memory) — the same bits, but they do not say what outside code may come back to.
+## D2860. A `noalias` place is the function's own from the moment it is called
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2860) · after D2330, D2771*
+
+**Question:** axpy writes `y` in place while it reads the lent `x`. By EMIT's `noalias` a write may not move before a read of another pointer, so if `x` were `y`'s memory, reading `x` and then writing `y` was defined, and in place it is not. May the pass assume that the two are apart?
+**Choice:** yes. Calling a function writes each element of an `inout … noalias` place with what it holds, as it already writes poison to an `out` one. From then on a read of that memory another way is poison and a write undefined. The plain lowering does so, and thus the interpreter reports it.
+**Alternatives:** *Keep EMIT's rule* — then axpy needs a buffer or a test at run time, whatever the client promises. *Compare the addresses at entry* — costs a test and a second loop, and says nothing for arrays with strides.
+
+## D2861. A write to a place whose own elements share memory is undefined
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2861) · replaces a rule of D2771*
+
+**Question:** the last element written, in element order, used to stay. Every write in another order, or straight from the map, then had to know that no two elements meet, and nothing in a type says so.
+**Choice:** a `write` promises it: taking the axes longer than one by the size of their strides, each stride goes past all that the axes before it cover. The plain lowering says it as an `assume`. A `put` is one element and promises nothing.
+**Alternatives:** *Keep the last* — no write could be vectorised, reversed or done in place without a test. *A test at run time* — for a case nobody has. *The exact condition* — two strides of 2 and 3 elements may never meet on short axes, and to tell costs a search.
+
+## D2862. A placement stands beside the function
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2862)*
+
+**Question:** does placement rewrite the function, or say something of it?
+**Choice:** it gives a table: a home for each array, the buffers, and after which operation each ends. The lowering reads the table. The checker reads the table and the function, and shares with the pass only what an operation does and whether two places are apart.
+**Alternatives:** *Operations for buffers in the level* — they are memory, which the level keeps out, and every pass after would have to know them. *Decide it in the lowering* — then there is nothing to check.
+
+## D2863. Which home is tried first
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2863)*
+
+**Question:** an array may live in several homes. Which?
+**Choice:** the place it is read from; the first place it is written to that may be written early; the buffer of an operand it may be written over; a buffer that is done with, of the same extents, element size and alignment; a new one. A new one of constant size up to 4096 bytes is in the frame. An operand's place is thus left alone unless the result is written there.
+**Alternatives:** *Fewest buffers by a colouring* — straight-line code has few, and the first fit is what a reader expects. *Reuse for smaller arrays* — two extents are rarely known to compare.
+
+## D2864. An `out` place nobody wrote may be written before its time, though something may fail
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2864) · after D2769, D2825*
+
+**Question:** D2769 leaves a place alone when the map before its `write` fails. Does that hold for `out`?
+**Choice:** not until the function has written to it. Until then it holds poison, which any elements may stand for, so a map that fails goes straight into an `out … noalias` place. Once the function has written any of it, the caller may look at that after a failure, and the rule holds again.
+**Alternatives:** *Never* — each failing kernel would need a buffer and a copy, about twice the time out of cache. *Always* — a random function showed the elements of an earlier `write` overwritten by a failing map.
+
+## D2865. A map that can fail is not written over its operands
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2865)*
+
+**Question:** may `t = map (x)` go over `x`, if its body can fail?
+**Choice:** no. When it fails it is run again to find the element (D2870), and must read what it read before.
+**Alternatives:** *A loop that only checks, then one that only writes* — reads everything twice when nothing fails. It is worth having for an `inout` place, where the choice today is a buffer and a copy; not built.
+
+## D2866. Elements in any order go the way memory does
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2866)*
+
+**Question:** arrays may be reversed, or lie along the axis that element order has outermost. Which way do the loops go?
+**Choice:** a map, a copy and a fold whose order is free go forwards in memory: where every stride along the innermost axis is minus the size of its element, from the other end, with the index worked back. A matrix whose elements lie side by side along the other axis alone has that axis innermost. Both are chosen as the function runs, where strides are not known before. The loop is the same one from another start, so no third copy is made.
+**Alternatives:** *A loop of step −1* — EMIT's vectoriser takes none, and its reversed lanes would cost more than another start. *Arrays in both directions at once* stay with the general loop.
+
+## D2867. One test before the loops chooses between unit strides and any
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2867)*
+
+**Question:** strides come as the function runs. Where is it asked whether they are 1 element?
+**Choice:** once before the nest, for all arrays together, and never where a constant answers. An `order(seq)` fold of floats has only the general loop, since elements side by side gain it nothing. An array that stays where it is and is only read is loaded once before the innermost loop. Alignment is not asked (compare D2831): loads that say `align 1` take the time clang's take.
+**Alternatives:** *A version for each mix of strides* — code grows as two to the number of arrays. *Copy a strided array into a buffer first* — pays where it is read again and again, so it belongs to the cost model.
+
+## D2868. Failure flags are looked at after the loop
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2868)*
+
+**Question:** `x + y - z` with three points: are the flags looked at by element, by blocks, or after the loop?
+**Choice:** after it. In C, three such checks of 64-bit integers take 0.55 ns an element with the flags looked at after, 0.50 to 0.56 by blocks of 64 to 1024, and 0.67 by element; with checks a vector unit has, in 32 bits, 0.15, 0.15 to 0.18 and 0.49 (clang -O2, M5 Pro, 1024 elements, least of 25, load 20). Blocks gain nothing where nothing fails, and are more code.
+**Alternatives:** *Blocks* — leave early where something does fail, which is once in a program's life.
+**Revisit when:** a client uses failures to end long loops.
+
+## D2869. A flag is frozen by itself, and gathered in an integer as wide as the elements
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2869) · after D2835*
+
+**Question:** what does the loop carry?
+**Choice:** an integer of an element's width, to which each element's flags are joined with `or`. Each is frozen first unless it is known to be no poison, since a poison flag must not hide another element's. The width is that of a lane, as an `i1` is none.
+**Alternatives:** *An `i1`* — the vectoriser has no lanes of it. *One `freeze` of the whole after the loop* — one poison flag would hide every failure.
+
+## D2870. The failing element is found by running the plain loops again
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2870)*
+
+**Question:** some element failed. Which, and at which point?
+**Choice:** a cold branch runs the plain lowering's loops with nothing stored: the first element in element order at the first point in the text that any element fails at, and its operands. One piece of code thus says what a failure is, in both lowerings. If it finds none the function goes on: a poison condition was frozen one way in the loop and the other way here, and both are allowed.
+**Alternatives:** *Keep the first index in the loop* — two more values for each point in every trip.
+
+## D2871. Which folds EMIT may reorder
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2871)*
+
+**Question:** when does a fold's addition get `reassoc`?
+**Choice:** where the order is `any` and the combining region is nothing but an `fadd` for each part. Integer operations need no leave. A region that does more keeps its order: a flag on one of its additions would say more than the program did.
+**Alternatives:** *Every `fadd` in the region* — `(s + t) * 0.5` is no sum.
+
+## D2872. A `tree` fold keeps its partial sums as a binary counter does
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2872)*
+
+**Question:** the plain lowering writes every block's sum to a buffer and pairs them in rounds. What does the fast one do?
+**Choice:** 64 places in the frame, one for each power of two. The sum of a block is joined to those of the blocks before it as a carry goes up a counter, and what is left at the end is joined from the last. The pairs are the same, so the bits are, and nothing is allocated. It is for vectors; a `tree` along an axis is lowered plainly.
+**Alternatives:** *The rounds* — a buffer that grows with the array.
+
+## D2873. A fold along one axis makes its elements side by side, where the kept axis is the close one
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2873)*
+
+**Question:** the sum of each column of a matrix kept by rows: one column after another, or all together?
+**Choice:** together, row after row, where every array has elements side by side along the kept axis. Each sum still takes its elements in order, so this is right for `seq` as well. Otherwise one sum after another. On 2048 × 2048 it is 0.14 ns an element against 3.8.
+**Alternatives:** *Always one after another* — a cache line for each element.
+
+## D2874. The numbers of `a64_machine`, measured
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2874) · after D2841*
+
+**Question:** 16 arrays a loop, a load costing 4, and 100 operations in cold branches were guesses. What are they?
+**Choice:** they stay. On an M5 Pro: a loop that reads 16 arrays from memory takes 0.087 ns for each, as one of 8 does, and one of 20 takes 0.185, when two loops become faster. Reading a 64-bit integer costs as much as 1 simple vector operation in the first cache and as 4 or 5 from memory. Cold branches of up to 1600 operations change nothing, so that 100 is a limit on code size and no more.
+**Alternatives:** *A load of 1* — right in cache, and then the buffer is still to be made and filled.
+**Revisit when:** a server's ARM processor or x86-64 is measured.
+
+## D2875. Machine code is tested in a member of its own
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2875) · after D2834*
+
+**Question:** to run what the lowering makes takes the optimiser, a target, a linker and a process. Where?
+**Choice:** in `arrayrun`, which depends on `array` and not the other way. It links many functions into one program, gives each the samples of `validated` and longer ones, and holds what it does to the plain lowering in the interpreter. Memory around each object and buffer is looked at too. `array-bench` measures.
+**Alternatives:** *Development dependencies of `array`* — every test of a pass would compile the back end.
+
+## D2876. The fast lowering is the plain one with some operations done otherwise
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2876)*
+
+**Question:** is it a second lowering?
+**Choice:** no. It is asked first for each operation, and what it does not take is lowered plainly: calls, `if`, loops, `get`, `put`, `select`, a map in order, a body of several failing blocks. It says none of the promises the interpreter checks, for they are written for a reader and would only stand in the optimiser's way.
+**Alternatives:** *A second whole* — twice the code for operations where nothing is to be gained.
+
+## D2877. A run that hangs on poison is held to the interpreter in the interpreter only
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2877)*
+
+**Question:** a failure flag that is poison is frozen, and may come out either way. How is one lowering compared with another?
+**Choice:** in the interpreter both choose the same, as long as the same is poison; so the fast lowering is there asked to fill `out` places with poison too. A machine has bits where poison was, so a sample whose plain run froze any poison is not given to it.
+**Alternatives:** *Enumerate the choices* — the interpreter can, at the price of many runs, for conditions no program means to have.
+
+## D2880. A branch on a value some paths settle goes straight to its arm on those paths
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2880)*
+
+**Question:** a front end writes `a && b` as an `if` that gives an `i1`, and an `if` or a loop's test that reads it. The second side skipped, the `i1` is made, passed on and tested again. Where is the jump that skips straight to the end made?
+**Choice:** in a skeleton pass, `thread`, on the structured form. An `if` right after a structured operation whose ways out settle its condition is written at those ways. Between the two stand at most six pure operations that nothing else reads. Copies are bounded: sixteen of those operations, and two operations of an arm written more than once; an arm that does anything else is written once. A `switch` that follows is left: its cases are plain blocks, and a region has no jump into another's.
+**Alternatives:** *Thread after flattening, on plain blocks*, as LLVM's JumpThreading does — every pass before it would have worked with the merged `i1`: rotation would refuse the loop, and facts, hoisting and vectorising would not see the second test. It also needs a repair of SSA form, and a check that no loop gains an entry; a `break` outwards can give it none. *In the front end* — each front end again, and it cannot see what inlining puts together. *In block layout* — it orders blocks and moves no values.
+
+## D2881. A second side that is cheap and pure is computed always
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2881)*
+
+**Question:** `a < 5 && b > 7`: a jump, or both comparisons?
+**Choice:** both, where the second side has no effect, cannot trap, and costs no more than the target gives for a `select` (`Costs.choose`, the judgement `choice` makes of every other `if`, D2545): the `if` becomes a `select`, of which selection makes `ccmp` (D2599), as it did. As many conditions join as the target's flags take as one, a new price, `Costs.conds`: 8 on AArch64, read from the limit its selection has, and 1 on a target that says nothing, which is then given the jumps. Conditions are counted, not their cost, so a chain of comparisons against constants, each free to compare, is counted too.
+**Alternatives:** *Always jump* — clang -O2 joins too, and a branch guessed wrong costs more than three operations. *Leave it to `choice`* — it runs on legal IR, after rotation has looked at the loop's test.
+
+## D2882. What is known on a way out
+*2026-12-26 · `opt/…/thread.sysl` `known_at` · Decided (Claude, 2026-12-26, D2882)*
+
+**Question:** when is the condition settled?
+**Choice:** where it follows from constants the way passes, folded through the interpreter, or from the branches the way stands under: a value tested, a comparison made again of the same operands, its opposite or its exchange. A way that is reached took no branch on poison, so a branch's side is a fact there. Nothing else is asked; the session's facts come later.
+**Alternatives:** *Ask the session's facts* — it would be a session for each pass, for conditions no program tried here has.
+
+## D2883. The arm fallen to is written after, the other where it is taken
+*2026-12-26 · `opt/…/thread.sysl` `Threads` · Decided (Claude, 2026-12-26, D2883)*
+
+**Question:** threading has two arms and several ways to each. How is that said with regions?
+**Choice:** one arm is written after the operation, and the ways that take it fall there. The other is written at the way that takes it where there is one or it is small, and else once, after a `block` that those ways leave. A `block` round it all is left where one arm must pass the other. An `if` one of whose arms never falls is written with that arm alone, `if (not c) { break }`, the form rotation takes for a test.
+**Alternatives:** *Plain blocks* — the loop passes read regions (D400).
+
+## D2884. A loop's ways out are threaded after rotation
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2884)*
+
+**Question:** `for (…) if (hit) { found = 1; break; }  if (found) …`: the loop's own ways out settle the `if`. When is that done?
+**Choice:** by the same pass run again after `rotate`, as `exits`. The way out by the test at the bottom always is the one that falls, so it stays the plain `break` counts and recurrences read; where that way does not know, the loop is left. An `if` is never written into a loop but as a jump and at most three operations.
+**Alternatives:** *Before rotation* — the arm's code at the test would make it no test.
+
+## D2885. A rotated test may take eight operations
+*2026-12-26 · `opt/…/rotate.sysl` `ROTATE_PREFIX` · Decided (Claude, 2026-12-26, D2885, over D400's four)*
+
+**Question:** `while (prime && d * d <= n)` with the two joined is a product, two comparisons, a `select` and a `not`: five. D400 took four.
+**Choice:** eight. The copies stay bounded by sixteen over a loop's `continue`s.
+**Alternatives:** *Count by cost* — what a test costs is computed a trip in either form; only the copies matter, and they are counted.
+
+## D2886. A run of decided `if`s is written at once
+*2026-12-26 · `opt/…/thread.sysl` `Chain` · Decided (Claude, 2026-12-26, D2886)*
+
+**Question:** in `a && b || c`, the first pair's arms are the second's ways out. One pair a round?
+**Choice:** the whole run in one copy of the function, settled from the last back. Four rounds at most follow, for what a round makes known.
+**Alternatives:** *One pair a round* — a copy of the function for each `&&`.
+
+## D2887. No rule for `x mod d` against 0
+*2026-12-26 · `opt/…/rules.sysl` · Decided (Claude, 2026-12-26, D2887)*
+
+**Question:** Pascal's `n mod d <> 0` is `r = n rem d; (r < 0 ? r + d : r) <> 0`. The raise is not needed: a remainder is nearer to 0 than its divisor, so `r + d` is 0 only where `r` is. Does a rule say so?
+**Choice:** no. Four rules did, proved to 64 bits, and were taken out: they knew the one expression a front end writes for `mod`, and nothing followed from them for any other. What is missing is general: a fact that relates two values, `|x rem d| < |d|`, beside the facts of one value the graph has (D693), and a comparison of a `select` decided side by side. Then this falls out, and so does a bounds check of `i mod n` against `n`. It is an item of its own. Until then such a test costs an addition, a comparison and a `csel`.
+**Alternatives:** *Keep the rules* — improves one program and teaches the optimiser nothing.
+
+## D2888. A `select` with the constant poison on a side is the other side
+*2026-12-26 · `opt/…/rules.sysl` `CIll` · Decided (Claude, 2026-12-26, D2888)*
+
+**Question:** reading a `_Bool` back is `trunc.poison.u i1`, which legalisation writes as a `select` of the value or poison. The check then stood in the condition: an `and`, a comparison and a `ccmp` more.
+**Choice:** a rule, under a new condition: a variable is the constant poison. Both tiers assert it, so the proof is of what is left.
+**Alternatives:** *Not writing the check in legalisation* — then every place that writes one must know it is useless.
+
+## D2889. The fuzzer makes conditions that skip
+*2026-12-26 · `fuzz/…/gen_conds.sysl` · Decided (Claude, 2026-12-26, D2889)*
+
+**Question:** did any generated program have an `if` that gives an `i1` with a constant side, read by another?
+**Choice:** none by design. The family `skips` makes them: chains of `and` and `or` with loads and stores in the second sides, read by an `if`, by a loop's test, through `xor`, `not`, an extension and back; loops that say how they ended; and results read later.
+**Alternatives:** *Leave it to C programs* — they make one spelling each.

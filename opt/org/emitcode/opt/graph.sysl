@@ -1033,6 +1033,9 @@ struct Session
 
                     self.type_of(x) == self.type_of(y) && facts_say(self, cc, x, y)
                 CSound(k) -> self.x.sound[usize(b[usize(k)])]
+                CIll(k) -> self.ival(b[usize(k)]) match
+                    Some(v) -> v.poison
+                    None -> false
                 CVaries(k) -> self.const_in(b[usize(k)]) == NONE
                 CBool(k) -> self.lane_bits(self.type_of(b[usize(k)])) == 1
                 CWraps(x, y) -> wraps_at(self.lane_bits(self.slot_type(x, b)), self.lane_bits(self.slot_type(y, b)))

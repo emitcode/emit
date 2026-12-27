@@ -1,0 +1,164 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// The fast lowering: what it does, held to the plain lowering on samples of every stride and of axes long enough for each of
+// its loops. What its loops look like is in `tests_nests.sysl`.
+
+// "" if every function of the program does what its plain lowering may.
+private does_the_same(func: string) -> string
+    val env = read_array(s"emit 1\n\narray func @f${func}\n") match
+        Ok(env) -> env
+        Err(e) -> return s"error: ${e}"
+    val errors = verify_array_text(env)
+
+    if errors != "" then return s"verify: ${errors}"
+
+    lowering_differs(env, a64_machine(), ARRAY_LONG_SAMPLES)
+end does_the_same
+
+private in_each_order(func: &Fn(string) -> string)
+    for order in ["first", "last"]
+        assert_eq(does_the_same(func(order)), "")
+
+// -- maps -----------------------------------------------------------------------------------------
+
+@test
+fast_map_of_matrices()
+    in_each_order(order -> s"(%x: [f64; %n, %m], %y: [i32; %n, %m], %o: out [f64; %n, %m] noalias) order ${order} {\n    %r = map at (%i, %j) (%e = %x, %g = %y) -> f64 {\n        %c = itof.s f64, %g\n        %d = itof.s f64, %i\n        %k = itof.s f64, %j\n        %s = fsub %e, %c\n        %t = fmul %s, %d\n        %u = fsub %t, %k\n        yield %u\n    }\n    write %o, %r\n    ret\n}")
+
+@test
+fast_map_of_three_axes()
+    in_each_order(order -> s"(%x: [i32; %n, %m, %k], %o: out [i32; %n, %m, %k] noalias) order ${order} {\n    %r = map at (%i, %j, %h) (%e = %x) -> i32 {\n        %a = mul.wrap %i, i64 100\n        %b = add.wrap %a, %j\n        %c = mul.wrap %b, i64 100\n        %d = add.wrap %c, %h\n        %t = trunc.wrap i32, %d\n        %s = add.wrap %t, %e\n        yield %s\n    }\n    write %o, %r\n    ret\n}")
+
+// Three points in one body: the first in the text that any element fails at, and the first element that does.
+private points(i: string) -> string =
+    s"        %a = cmp.eq %e, i32 7\n        fail.if %a, 1 (${i})\n        %b, %bf = mul.flag.s %e, i32 3\n        fail.if %bf, 2 (${i}, %e)\n        %c = cmp.eq %e, %g\n        fail.if %c, 3 (${i}, %b)\n"
+
+@test
+fast_map_that_fails()
+    in_each_order(order -> s"(%x: [i32; %n], %y: [i32; %n], %o: out [i32; %n] noalias) order ${order} {\n    %r = map at (%i) (%e = %x, %g = %y) -> i32 {\n${points("%i")}        yield %b\n    }\n    write %o, %r\n    ret\n}")
+    in_each_order(order -> s"(%x: [i32; %n, %m], %y: [i32; %n, %m], %o: inout [i32; %n, %m]) order ${order} {\n    %r = map at (%i, %j) (%e = %x, %g = %y) -> i32 {\n${points("%i, %j")}        yield %b\n    }\n    write %o, %r\n    ret\n}")
+
+// A map nobody reads is there to fail, and one that reads no array has no lane to go by.
+@test
+fast_map_there_to_fail()
+    in_each_order(order -> s"(%x: [i32; %n], %y: [i32; %n]) order ${order} {\n    %r = map at (%i) (%e = %x, %g = %y) -> i32 {\n${points("%i")}        yield %b\n    }\n    ret\n}")
+    in_each_order(order -> s"(%n: i64, %m: i64) order ${order} {\n    %r = map at (%i: %n) -> i1 {\n        %c = cmp.eq %i, %m\n        fail.if %c, 1 (%i)\n        yield %c\n    }\n    ret\n}")
+
+// A failure whose condition may be poison hides none that is none (D2835).
+@test
+fast_map_with_poison_conditions()
+    in_each_order(order -> s"(%x: [i32; %n], %o: out [i32; %n] noalias) order ${order} {\n    %r = map at (%i) (%e = %x) -> i32 {\n        %p = add.poison.s %e, i32 2147483645\n        %c = cmp.slt %p, i32 0\n        fail.if %c, 1\n        %d = cmp.eq %e, i32 3\n        fail.if %d, 2 (%i)\n        yield %e\n    }\n    write %o, %r\n    ret\n}")
+
+// Bodies the loops do not hold: a point inside an `if`, a branch on what may be poison in one that fails, elements in turn.
+@test
+fast_map_carefully()
+    val text = (order: string, kind: string, body: string) -> s"(%x: [i32; %n], %y: [i32; %n], %o: out [i32; %n] noalias) order ${order} {\n    %r, %q = map${kind} at (%i) (%e = %x, %g = %y) -> (i32, i32) {\n${body}        yield %b, %e\n    }\n    write %o, %r\n    ret\n}"
+
+    for order in ["first", "last"]
+        assert_eq(does_the_same(text(order, "", "        %b = add.wrap %e, %g\n        %c = cmp.eq %e, i32 1\n        if %c {\n            %d = cmp.eq %g, i32 2\n            fail.if %d, 1 (%i)\n            yield\n        }\n")), "")
+        assert_eq(does_the_same(text(order, "", "        %c = cmp.eq %g, i32 0\n        fail.if %c, 1 (%i)\n        %d = cmp.sgt %e, i32 2\n        %b = if %d -> i32 {\n            yield %e\n        } else {\n            yield %g\n        }\n")), "")
+        assert_eq(does_the_same(text(order, " inorder", points("%i"))), "")
+end fast_map_carefully
+
+@test
+fast_map_of_records()
+    in_each_order(order -> s"(%x: [{i32, f64}; %n], %y: [i8; %n], %o: out [{f64, i32}; %n] noalias, %p: out [i8; %n] noalias) order ${order} {\n    %r, %q = map ({%a, %b} = %x, %c = %y) -> ({f64, i32}, i8) {\n        %d = fadd %b, f64 1\n        %e = add.wrap %a, i32 1\n        %f = xor %c, i8 3\n        yield %d, %e, %f\n    }\n    write %o, %r\n    write %p, %q\n    ret\n}")
+
+// An array that stays where it is, along an axis and as a whole.
+@test
+fast_map_of_what_is_spread()
+    in_each_order(order -> s"(%x: [i32; %n], %y: [i32; %m], %z: [i32; 1], %o: out [i32; %n, %m] noalias) order ${order} {\n    %a = view %x (%i: %n, %j: %m) = [%i]\n    %b = view %y (%i: %n, %j: %m) = [%j]\n    %c = view %z (%i: %n, %j: %m) = [0]\n    %r = map (%d = %a, %e = %b, %f = %c) -> i32 {\n        %g = mul.wrap %d, %e\n        %h = add.wrap %g, %f\n        yield %h\n    }\n    write %o, %r\n    ret\n}")
+
+// -- what makes and copies arrays -----------------------------------------------------------------
+
+@test
+fast_makers()
+    in_each_order(order -> s"(%x: [i32; %n, %m], %k: i32, %o: out [i32; %n, %m], %p: out [{i32, i32}; 3], %q: out [i32; %n, %m]) order ${order} {\n    %s = splat %k, [%n, %m]\n    write %o, %s\n    %t = elements {%k, i32 1}, {i32 2, %k}, {%k, %k}\n    write %p, %t\n    %f = freeze %x\n    write %q, %f\n    %u = unwritten [i32; %n, %m]\n    write %o, %u\n    ret\n}")
+
+// Reads and writes of places that may be one memory, whole and turned round.
+@test
+fast_copies()
+    in_each_order(order -> s"(%p: inout [i32; %n], %q: inout [i32; %n]) order ${order} {\n    %a = read %p\n    %b = read %q\n    write %p, %b\n    write %q, %a\n    ret\n}")
+    in_each_order(order -> s"(%p: inout [i32; %n]) order ${order} {\n    %m = add.wrap %n, i64 -1\n    %a = read %p\n    %b = view %a (%i: %n) = [-1 * %i + %m]\n    write %p, %b\n    ret\n}")
+    in_each_order(order -> s"(%p: inout [i32; %n]) order ${order} {\n    %m = add.wrap %n, i64 -1\n    %a = read %p\n    %b = view %a (%i: %n) = [-1 * %i + %m]\n    %c = map (%d = %b, %e = %a) -> i32 {\n        %f = sub.wrap %d, %e\n        yield %f\n    }\n    write %p, %c\n    ret\n}")
+
+// -- folds ----------------------------------------------------------------------------------------
+
+private fold(shape: string, at: string, over: string, order: string, params: string, body: string, with: string) -> string =
+    s"    %r = fold${at} (%e = %x) -> ${shape} over(${over}) order(${order}) init ${params} {\n${body}        yield %e\n    } with (%s, %t) {\n        ${with}\n        yield %u\n    }\n"
+
+@test
+fast_folds_of_everything()
+    for order in ["seq", "any", "tree 1 i32 0", "tree 3 i32 0", "tree 4 i32 0"]
+        for with in ["%u = add.wrap %s, %t", "%u = max.s %s, %t", "%u = sub.wrap %t, %s"]
+            if with == "%u = sub.wrap %t, %s" && order != "seq" then continue
+
+            in_each_order(first -> s"(%x: [i32; %n, %m]) -> i32 order ${first} {\n${fold("i32", "", "all", order, "i32 5", "", with)}    ret %r\n}")
+            in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", order, "i32 5", "", with)}    ret %r\n}")
+end fast_folds_of_everything
+
+// Bits tell one order from another here: each `tree` is the plain lowering's, whatever is left over.
+@test
+fast_folds_of_floats()
+    for block in 1..9
+        in_each_order(first -> s"(%x: [f64; %n]) -> f64 order ${first} {\n${fold("f64", "", "all", s"tree ${block} f64 0", "f64 0.1", "", "%u = fadd %s, %t")}    ret %r\n}")
+
+    in_each_order(first -> s"(%x: [f64; %n]) -> f64 order ${first} {\n${fold("f64", "", "all", "seq", "f64 0.1", "", "%u = fadd %s, %t")}    ret %r\n}")
+    // Neither commutes nor associates: the sides are kept too.
+    in_each_order(first -> s"(%x: [f64; %n]) -> f64 order ${first} {\n${fold("f64", "", "all", "tree 2 f64 0", "f64 0.1", "", "%u = fsub %s, %t")}    ret %r\n}")
+
+@test
+fast_folds_along_an_axis()
+    for over in ["0", "1"]
+        val left = if over == "0" then "%m" else "%n"
+
+        for order in ["seq", "any", "tree 2 i32 0"]
+            in_each_order(first -> s"(%x: [i32; %n, %m], %o: out [i32; ${left}] noalias) order ${first} {\n${fold("i32", "", over, order, "i32 5", "", "%u = add.wrap %s, %t")}    write %o, %r\n    ret\n}")
+            in_each_order(first -> s"(%x: [i32; %n, %m], %o: out [i32; ${left}] noalias) order ${first} {\n${fold("i32", " at (%i, %j)", over, order, "i32 5", "        %a = cmp.eq %e, i32 7\n        fail.if %a, 1 (%i, %j)\n        %b = cmp.eq %j, i64 2\n        fail.if %b, 2 (%i, %e)\n", "%u = add.wrap %s, %t")}    write %o, %r\n    ret\n}")
+
+        // In turn along the axis, whichever way the loops lie.
+        in_each_order(first -> s"(%x: [f64; %n, %m], %o: out [f64; ${left}] noalias) order ${first} {\n${fold("f64", "", over, "seq", "f64 0.1", "", "%u = fsub %t, %s")}    write %o, %r\n    ret\n}")
+end fast_folds_along_an_axis
+
+@test
+fast_folds_of_three_axes()
+    for (over, left) in [("0", "%m, %k"), ("1", "%n, %k"), ("2", "%n, %m"), ("0, 2", "%m"), ("0, 1", "%k"), ("1, 2", "%n")]
+        in_each_order(first -> s"(%x: [i32; %n, %m, %k], %o: out [i32; ${left}] noalias) order ${first} {\n${fold("i32", " at (%i, %j, %h)", over, "seq", "i32 5", "        %b = cmp.eq %h, i64 9\n        fail.if %b, 2 (%i, %e)\n", "%u = sub.wrap %t, %s")}    write %o, %r\n    ret\n}")
+
+@test
+fast_folds_that_fail()
+    for order in ["seq", "any", "tree 2 i32 0"]
+        in_each_order(first -> s"(%x: [i32; %n], %y: [i32; %n]) -> i32 order ${first} {\n    %r = fold at (%i) (%e = %x, %g = %y) -> i32 over(all) order(${order}) init i32 0 {\n${points("%i")}        yield %b\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}")
+
+    // Where joining may fail, or be undefined for what a failing element gives, it is all lowered plainly.
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 0", "", "%u, %v = add.flag.s %s, %t\n        fail.if %v, 4 (%s, %t)")}    ret %r\n}")
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 9", "        %a = cmp.eq %e, i32 0\n        fail.if %a, 1\n", "%v = cmp.sgt %s, %t\n        %u = if %v -> i32 {\n            yield %s\n        } else {\n            yield %t\n        }")}    ret %r\n}")
+
+    // So it is where the body itself would do something undefined after it has failed: `%p` is poison for just the elements
+    // that fail.
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n    %r = fold (%e = %x) -> i32 over(all) order(seq) init i32 0 {\n        %a = cmp.sgt %e, i32 2\n        fail.if %a, 1 (%e)\n        %p = add.poison.s %e, i32 2147483645\n        %c = cmp.slt %p, i32 0\n        %b = if %c -> i32 {\n            yield %e\n        } else {\n            yield i32 1\n        }\n        yield %b\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}")
+end fast_folds_that_fail
+
+// A point inside an operation of the body is no flag of the loop's.
+@test
+fast_a_point_inside_a_branch()
+    val inside = "        %c = cmp.sgt %i, i64 1\n        if %c {\n            %k = cmp.eq %e, i32 3\n            fail.if %k, 1 (%i)\n            yield\n        }\n        yield %e\n"
+
+    in_each_order(first -> s"(%x: [i32; %n], %o: out [i32; %n] noalias) order ${first} {\n    %r = map at (%i) (%e = %x) -> i32 {\n${inside}    }\n    write %o, %r\n    ret\n}")
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n    %r = fold at (%i) (%e = %x) -> i32 over(all) order(seq) init i32 0 {\n${inside}    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}")
+
+// What an operation made the last time round a loop is released before it makes another.
+@test
+fast_arrays_made_in_a_loop()
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n    %r = loop (%i = i64 0, %w = i32 0) -> i32 {\n        %v = map (%e = %x) -> i32 {\n            %t = trunc.wrap i32, %i\n            %u = mul.wrap %e, %t\n            yield %u\n        }\n        %f = fold (%g = %v) -> i32 over(all) order(any) init %w {\n            yield %g\n        } with (%a, %b) {\n            %c = add.wrap %a, %b\n            yield %c\n        }\n        %j = add.wrap %i, i64 1\n        %d = cmp.eq %j, i64 3\n        if %d {\n            break %f\n        }\n        continue %j, %f\n    }\n    ret %r\n}")
+
+// Several parts, which go round the loop side by side.
+@test
+fast_folds_of_records()
+    for order in ["seq", "any", "tree 3 {f64 0, i32 0}"]
+        in_each_order(first -> s"(%x: [{f64, i32}; %n]) -> (f64, i32) order ${first} {\n    %a, %b = fold ({%c, %d} = %x) -> {f64, i32} over(all) order(${order}) init {f64 0, i32 1} {\n        yield %c, %d\n    } with ({%e, %f}, {%g, %h}) {\n        %i = fadd %e, %g\n        %j = add.wrap %f, %h\n        yield %i, %j\n    }\n    ret %a, %b\n}")

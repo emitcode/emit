@@ -46,6 +46,12 @@ private fires(k: usize, widths: Buf[u32], c: Option[i64] = None, priced: bool = 
 
         b[usize(v)] = if rule_consts(r) & (u32(1) << v) != 0 then s.const_int(m.int(widths[usize(v)]), c.unwrap_or(i64(1) << i64(widths[usize(v)] - 1))) else s.gval(subject(m).param(at * 3 + v))
 
+    // A variable a rule wants poison is that constant.
+    for d in r.conds
+        d match
+            CIll(v) -> b[usize(v)] = s.constant(m.poison(m.int(widths[usize(v)])))
+            _ -> ()
+
     for t in 0..<r.tos
         b[usize(SLOT_TO + t)] = u32(m.int(widths[usize(r.vars + t)]))
 
@@ -302,7 +308,7 @@ checks_optimise_runs_the_audit_only_with_verify()
     assert_eq(optimise_with(parsed(TWO_FUNCS), O1, false, (name: string) ->
         calls.push(name)
         ""), "")
-    assert_eq(calls.join(","), "promote,selfcalls,rotate,carry,unroll,egraph,promote,selfcalls,rotate,carry,unroll,egraph")
+    assert_eq(calls.join(","), "promote,selfcalls,thread,rotate,exits,carry,unroll,egraph,promote,selfcalls,thread,rotate,exits,carry,unroll,egraph")
     assert_eq(optimise_with(parsed(TWO_FUNCS), O0, true, (name: string) -> "never"), "")
 
 @test

@@ -1,0 +1,454 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// Placement (`docs/array.md § 4`): where each array of a function lives. It is decided for the arrays that the
+// operations of the function's entry block make, which run once and in order. An array made anywhere else, or by an
+// operation that is lowered plainly, is given no home, and then has a buffer of its own as in the plain lowering.
+//
+// A placement stands beside the function and changes nothing in it (D2862): the lowering reads it, and `misplaced`
+// holds it to the function without knowing how it was chosen.
+
+// Where an array's elements are.
+enum Home derives Eq
+    // In a place of the function's, element for element.
+    HmPlace(p: ValueId)
+    // In buffer `b` of the placement, one element after another in element order.
+    HmBuffer(b: u32)
+
+// A buffer: the extents of the arrays it holds, how large an element is and how aligned, and whether it is in the
+// function's frame rather than asked of the host.
+struct Room
+    by: Buf[Extent]
+    size: u64
+    align: u32
+    framed: bool
+
+struct Placement
+    // By value of the function.
+    homes: Buf[Option[Home]]
+    rooms: Buf[Room]
+    // The buffers that end before the function does, each after an operation of the entry block.
+    ends: Buf[(InstId, u32)]
+
+    home(self, v: ValueId) -> Option[Home] = if v.ix() < self.homes.len() then self.homes[v.ix()] else None
+
+// A placement of `f` that gives nothing a home.
+unplaced(f: &ArrayFunc) -> Placement = Placement(buf_filled(f.values.len(), None), buf(), buf())
+
+// What `p` says, a line for each home, each buffer and each end, in the order of the function.
+placement_text(env: &ArrayEnv, f: &ArrayFunc, p: Placement) -> string
+    var out: Buf[string] = buf()
+
+    for k in 0..<p.homes.len()
+        p.homes[k] match
+            Some(HmPlace(q)) -> out.push(s"${value_name(f, ValueId(u32(k)))} in ${value_name(f, q)}")
+            Some(HmBuffer(b)) -> out.push(s"${value_name(f, ValueId(u32(k)))} in $$${b}")
+            None -> ()
+
+    for b in 0..<p.rooms.len()
+        val r = p.rooms[b]
+        var by: Buf[string] = buf()
+
+        for x in r.by
+            by.push(extent_text(x, v -> value_name(f, v)))
+
+        out.push(s"$$${b}: ${r.size} bytes [${by.join(", ")}]${if r.framed then " in the frame" else ""}")
+
+        for (i, e) in p.ends
+            if e == u32(b) then out.push(s"$$${b} ends after ${ArrayLevel.word(f.inst_at(i).op)} ${index_in_block(f, i)}")
+
+    out.join("\n")
+end placement_text
+
+// -- what may overlap -----------------------------------------------------------------------------
+
+// Whether the memory of places `p` and `q` is apart, whatever the caller gave: they are, or are views of, two parameters,
+// one of them `noalias` (D2860).
+apart(f: &ArrayFunc, p: ValueId, q: ValueId) -> bool = (param_of(f, p), param_of(f, q)) match
+    (Some(a), Some(b)) -> a != b && (f.is_noalias(a) || f.is_noalias(b))
+    _ -> false
+
+// Whether place `p` is, or is a view of, a parameter that is `noalias`: then no array the caller lent meets it.
+is_own(f: &ArrayFunc, p: ValueId) -> bool = param_of(f, p) match
+    Some(a) -> f.is_noalias(a)
+    None -> false
+
+// Whether nobody sees what `p` holds once the function has failed, for as long as nothing has been written to it (D2769):
+// it is `out`, so that it holds poison until then, and shares memory with nothing else.
+is_unseen(env: &ArrayEnv, f: &ArrayFunc, p: ValueId) -> bool = param_of(f, p) match
+    Some(a) -> f.is_noalias(a) && env.head(f).modes[usize(a)] == PmOut
+    None -> false
+
+// What an operation, with all it holds, does to memory other than its results'.
+struct Touch
+    // The places it reads and writes by name, and whether it may reach others.
+    reads: Buf[ValueId]
+    writes: Buf[ValueId]
+    reads_any: bool = false
+    writes_any: bool = false
+    // Whether it may fail, at a `fail.if`; and whether it may leave the function in any other way.
+    fails: bool = false
+    leaves: bool = false
+
+    may_read(self, f: &ArrayFunc, p: ValueId) -> bool = self.reads_any || meets(f, self.reads, p)
+    may_write(self, f: &ArrayFunc, p: ValueId) -> bool = self.writes_any || meets(f, self.writes, p)
+end Touch
+
+private meets(f: &ArrayFunc, ps: Buf[ValueId], p: ValueId) -> bool
+    for q in ps
+        if !apart(f, p, q) then return true
+
+    false
+
+touch_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Touch
+    var ops: Buf[InstId] = buf()
+    var out = Touch(buf(), buf())
+
+    ops.push(i)
+    ops_within(f, i, ops)
+
+    for j in ops
+        val a = f.args(j)
+
+        f.inst_at(j).op match
+            AoFail(_) -> out.fails = true
+            AoGet(_) -> if is_place(f.type_of(a[0])) then out.reads.push(a[0])
+            AoRead -> out.reads.push(a[0])
+            AoWrite -> out.writes.push(a[0])
+            AoPut(_) -> out.writes.push(a[1])
+            AoIr(OpRet) -> out.leaves = true
+            AoIr(OpTailCall(_)) -> out.leaves = true
+            _ ->
+                val does = acts_alone(env, f, j)
+
+                // What an operation does to arrays is seen above, or by who uses them.
+                if does.changes then out.writes_any = true
+
+                if does.fails then out.leaves = true
+
+                if does.changes || reads_memory(env, f, j) then out.reads_any = true
+    end for
+
+    out
+end touch_of
+
+// Whether operation `j` by itself reads memory that is no array's.
+private reads_memory(env: &ArrayEnv, f: &ArrayFunc, j: InstId) -> bool = f.inst_at(j).op match
+    AoCall(g) -> (env.func_at(g).effects & EFF_READS) != 0
+    AoIr(OpCall(g)) -> (env.m.func_at(g).effects & EFF_READS) != 0
+    AoIr(op) -> (desc(op).effects & EFF_READS) != 0
+    _ -> false
+
+// -- who uses an array ----------------------------------------------------------------------------
+
+// How long an array of the entry block is needed: until its `last` operation there, or, where it goes somewhere it cannot
+// be followed, for as long as the function runs.
+struct Life
+    last: usize
+    escapes: bool
+    used: bool
+
+// The operation of the entry block that is `i` or holds it, by its number there.
+entry_position(f: &ArrayFunc, i: InstId) -> Option[usize]
+    var at = i
+
+    loop
+        val b = f.inst_at(at).block
+
+        if b == f.entry() then return Some(index_in_block(f, at))
+
+        holder_of(f, b) match
+            Some(p) -> at = p
+            None -> return None
+
+life_of(f: &ArrayFunc, v: ValueId) -> Life
+    var out = Life(0, false, false)
+
+    follow(f, v, &out)
+    out
+
+private follow(f: &ArrayFunc, v: ValueId, out: *Life)
+    for i in users_of(f, v)
+        if f.inst_at(i).op is AoView(_, _)
+            follow(f, f.inst_at(i).result(0), out)
+            continue
+
+        out.used = true
+
+        if !only_reads(f, i) then out.escapes = true
+
+        entry_position(f, i) match
+            Some(at) -> if at > out.last then out.last = at
+            None -> out.escapes = true
+end follow
+
+// Whether `i` is done with the arrays it is given once it has run.
+private only_reads(f: &ArrayFunc, i: InstId) -> bool = f.inst_at(i).op match
+    AoMap(_, _, _, _, _) -> true
+    AoFold(_, _, _, _, _, _, _) -> true
+    AoGet(_) -> true
+    AoWrite -> true
+    AoCall(_) -> true
+    AoIr(OpFreeze) -> true
+    _ -> false
+
+// Whether `i`, which reads `v`, reads of it only the element that it is writing, so that it may write over it: a map or a
+// `freeze` that has `v` itself for an operand and reads it no other way, and that cannot fail, since a failing one is
+// run again to find where (D2865).
+reads_in_step(env: &ArrayEnv, f: &ArrayFunc, i: InstId, v: ValueId) -> bool
+    f.inst_at(i).op match
+        AoMap(_, kind, _, _, _) -> if kind == MkInOrder || acts_of(env, f, i).fails then return false
+        AoIr(OpFreeze) -> ()
+        _ -> return false
+
+    var ops: Buf[InstId] = buf()
+
+    ops_within(f, i, ops)
+
+    for j in ops
+        for w in f.args(j)
+            if !(f.type_of(w) is AtIr(_)) && source_of(f, w) == source_of(f, v) then return false
+
+    for w in f.args(i)
+        if w != v && !(f.type_of(w) is AtIr(_)) && source_of(f, w) == source_of(f, v) then return false
+
+    true
+end reads_in_step
+
+// -- choosing -------------------------------------------------------------------------------------
+
+// Whether operation `i` makes arrays that the fast lowering can put where it is told.
+is_maker(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> bool = f.inst_at(i).op match
+    AoSplat(_) -> true
+    AoElements(_) -> true
+    AoUnwritten(_) -> true
+    AoRead -> true
+    AoIr(OpFreeze) -> is_array(f.type_of(f.arg(i, 0)))
+    AoMap(_, _, _, _, _) -> true
+    AoFold(_, over, _, _, _, _, _) -> !over.is_empty() && running_of(env, f, i) != RnPlain
+    _ -> false
+
+// What a buffer has been given so far.
+private struct Taken
+    values: Buf[ValueId]
+    // The last operation that needs what it holds. It is after the one that made that.
+    until: usize
+    forever: bool
+
+private struct Placer
+    env: &ArrayEnv
+    f: &ArrayFunc
+    on: Machine
+    ops: Buf[InstId]
+    touches: Buf[Touch]
+    lives: Buf[(ValueId, Life)]
+    out: Placement
+    taken: Buf[Taken]
+
+    private run(*self)
+        for at in 0..<self.ops.len()
+            val i = self.ops[at]
+
+            if !is_maker(self.env, self.f, i) then continue
+
+            for k in 0..<self.f.inst_at(i).nresults
+                val v = self.f.inst_at(i).result(k)
+                val l = life_of(self.f, v)
+
+                // An array nobody reads is not kept: what remains of its map is there to fail.
+                if l.used
+                    self.lives.push((v, l))
+                    self.settle(at, v, l)
+
+        for b in 0..<self.taken.len()
+            if !self.out.rooms[b].framed && !self.taken[b].forever then self.out.ends.push((self.ops[self.taken[b].until], u32(b)))
+    end run
+
+    private put(*self, v: ValueId, h: Home)
+        self.out.homes[v.ix()] = Some(h)
+
+    private settle(*self, at: usize, v: ValueId, l: Life)
+        self.place_for(at, v, l) match
+            Some(p) ->
+                self.put(v, HmPlace(p))
+                return
+            None -> ()
+
+        val b = self.room_for(at, v, l)
+
+        self.put(v, HmBuffer(b))
+        self.taken[usize(b)].values.push(v)
+        self.taken[usize(b)].until = l.last
+        self.taken[usize(b)].forever = l.escapes
+    end settle
+
+    // -- places
+
+    // The place whose memory array `v`, made by operation `at`, may be made in: the one it is read from, or one it is
+    // written to later.
+    private place_for(*self, at: usize, v: ValueId, l: Life) -> Option[ValueId]
+        val i = self.ops[at]
+
+        if l.escapes then return None
+
+        if self.f.inst_at(i).op is AoRead
+            val p = self.f.arg(i, 0)
+
+            if self.lasts(p, v, at, l.last) then return Some(p)
+
+        for j in at + 1..<self.ops.len()
+            val w = self.ops[j]
+
+            if self.f.inst_at(w).op is AoWrite && self.f.arg(w, 1) == v
+                val p = self.f.arg(w, 0)
+
+                if self.may_go_early(at, j, p, v) && self.lasts(p, v, j, l.last) then return Some(p)
+
+        None
+    end place_for
+
+    // Whether what is in place `p` after operation `from` is there still when operation `last` has read it. To write `v`
+    // where it is changes nothing.
+    private lasts(self, p: ValueId, v: ValueId, from: usize, last: usize) -> bool
+        for q in from + 1..last
+            val n = self.f.inst_at(self.ops[q])
+            val stays = n.op is AoWrite && self.f.arg(self.ops[q], 0) == p && self.f.arg(self.ops[q], 1) == v
+
+            if !stays && self.touches[q].may_write(self.f, p) then return false
+
+        true
+
+    // Whether operation `at` may put `v` into place `p`, though the program does so only at operation `j`.
+    private may_go_early(self, at: usize, j: usize, p: ValueId, v: ValueId) -> bool
+        val f = self.f
+        var unseen = is_unseen(self.env, f, p)
+
+        for q in 0..<at
+            if self.touches[q].may_write(f, p) then unseen = false
+
+        if !self.defined_before(p, at) then return false
+
+        // Between the two nothing leaves the function where `p` is seen, and nothing reaches `p`.
+        for q in at..<j
+            val t = self.touches[q]
+
+            if t.leaves || t.fails && !unseen then return false
+
+            // What `at` itself reads by name is `p`'s own elements where it is a `read` of it.
+            if t.may_read(f, p) || t.may_write(f, p) then return false
+
+            if !is_own(f, p) && self.reads_lent(self.ops[q]) then return false
+
+        // No array that lives in memory `p` may share is read after, or as it is written, but in step.
+        for (w, l) in self.lives
+            self.out.home(w) match
+                Some(HmPlace(q)) ->
+                    if w == v || apart(f, p, q) || l.last < at then continue
+
+                    // Another result of the same operation, or one that is needed later.
+                    if l.last > at || !self.reads(self.ops[at], w) then return false
+
+                    if q != p || !reads_in_step(self.env, f, self.ops[at], w) then return false
+                _ -> ()
+
+        true
+    end may_go_early
+
+    // Whether `i`, or what it holds, reads array `v` or a view of it.
+    private reads(self, i: InstId, v: ValueId) -> bool
+        var ops: Buf[InstId] = buf()
+
+        ops.push(i)
+        ops_within(self.f, i, ops)
+
+        for j in ops
+            for w in self.f.args(j)
+                if is_array(self.f.type_of(w)) && source_of(self.f, w) == v then return true
+
+        false
+
+    // Whether `i`, or what it holds, reads an array that has no home here: it may be one the caller lent.
+    private reads_lent(self, i: InstId) -> bool
+        var ops: Buf[InstId] = buf()
+
+        ops.push(i)
+        ops_within(self.f, i, ops)
+
+        for j in ops
+            if self.f.inst_at(j).op is AoView(_, _) then continue
+
+            for w in self.f.args(j)
+                if is_array(self.f.type_of(w)) && self.out.home(source_of(self.f, w)).is_none() then return true
+
+        false
+
+    private defined_before(self, v: ValueId, at: usize) -> bool = self.f.value_at(v).def match
+        DParam(b, _) -> b == self.f.entry()
+        DResult(i, _) -> self.f.inst_at(i).block == self.f.entry() && index_in_block(self.f, i) < at
+        DConst(_) -> true
+
+    // -- buffers
+
+    // The buffer for `v`, made by operation `at`: that of an operand it may write over, else one that holds nothing that is
+    // needed, else a new one.
+    private room_for(*self, at: usize, v: ValueId, l: Life) -> u32
+        val f = self.f
+        val t = f.type_of(v)
+        val layout = elem_layout(self.env.m, elem_of(t))
+        val by = extents_of(t)
+
+        for over in [true, false]
+            for b in 0..<self.taken.len()
+                val r = self.out.rooms[b]
+                val had = self.taken[b]
+
+                if had.forever || r.by != by || r.size != layout.size || r.align != layout.align then continue
+
+                if over
+                    if had.until == at && self.in_step(at, had.values) then return u32(b)
+                else if had.until < at
+                    return u32(b)
+
+        self.out.rooms.push(Room(by, layout.size, layout.align, self.is_small(by, layout.size)))
+        self.taken.push(Taken(buf(), at, false))
+        u32(self.taken.len() - 1)
+    end room_for
+
+    // Whether operation `at` reads of the arrays of one buffer only what it is writing over.
+    private in_step(self, at: usize, vs: Buf[ValueId]) -> bool
+        for w in vs
+            if !reads_in_step(self.env, self.f, self.ops[at], w) then return false
+
+        true
+
+    // Whether a buffer is of a known size that the frame has room for.
+    private is_small(self, by: Buf[Extent], size: u64) -> bool
+        var n = i128(size)
+
+        for x in by
+            x match
+                ExNumber(k) ->
+                    if k < 0 || k > i64(self.on.frame) then return false
+
+                    n *= i128(k)
+                _ -> return false
+
+        n <= i128(self.on.frame)
+    end is_small
+end Placer
+
+// Gives the arrays the entry block of `f` makes their homes.
+placed(env: &ArrayEnv, f: &ArrayFunc, on: Machine) -> Placement
+    val ops = f.block_at(f.entry()).insts
+    var touches: Buf[Touch] = buf()
+
+    for i in ops
+        touches.push(touch_of(env, f, i))
+
+    var p = Placer(env, f, on, ops, touches, buf(), unplaced(f), buf())
+
+    p.run()
+    p.out
+end placed

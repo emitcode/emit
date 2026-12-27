@@ -523,7 +523,9 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
   - what `-O2` acts on: counted loops over arrays, alone and nested (`gen_strips.sysl`, D2746);
     functions that call themselves, and loops that call a function which only computes
     (`gen_calls.sysl`, D2747); vectors, and weights on every operation that chooses
-    (`gen_lanes.sysl`, D2748).
+    (`gen_lanes.sysl`, D2748);
+  - conditions that skip their second side, read by an `if` or a loop's test, and loops that say how
+    they ended (`gen_conds.sysl`, D2889).
 
   `Config.only` restricts a program to one family. `Config.limits` leaves out what the AArch64 back
   end refuses today (D1013).

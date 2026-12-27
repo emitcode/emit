@@ -41,23 +41,23 @@ smt_widths_at_which_a_rule_has_no_types_give_no_query()
     // Two operands of one operation at two widths.
     assert_eq(rule_query(t[5], ws([2, 4])), "")
     // An `ext` to a narrower type; `trunc (ext x) => x` where the types differ.
-    assert_eq(t[117].name, "ext.s (ext.s x) => ext.s x")
-    assert_eq(rule_query(t[117], ws([8, 4, 16])), "")
-    assert(rule_query(t[117], ws([8, 16, 32])) != "")
-    assert_eq(t[120].name, "trunc.wrap (ext.s x) => x at x's type")
-    assert_eq(rule_query(t[120], ws([8, 16, 4])), "")
-    assert(rule_query(t[120], ws([8, 16, 8])) != "")
+    assert_eq(t[119].name, "ext.s (ext.s x) => ext.s x")
+    assert_eq(rule_query(t[119], ws([8, 4, 16])), "")
+    assert(rule_query(t[119], ws([8, 16, 32])) != "")
+    assert_eq(t[122].name, "trunc.wrap (ext.s x) => x at x's type")
+    assert_eq(rule_query(t[122], ws([8, 16, 4])), "")
+    assert(rule_query(t[122], ws([8, 16, 8])) != "")
 
 @test
 smt_a_condition_between_types_and_a_right_side_of_another_type_give_no_query()
     val t = rule_table()
 
-    assert_eq(t[121].name, "trunc.wrap (ext.s x) => trunc.wrap x below x's type")
-    assert_eq(rule_query(t[121], ws([8, 16, 8])), "")
-    assert(rule_query(t[121], ws([8, 16, 4])) != "")
-    assert_eq(t[122].name, "trunc.wrap (ext.s x) => ext.s x above x's type")
-    assert_eq(rule_query(t[122], ws([8, 32, 8])), "")
-    assert(rule_query(t[122], ws([8, 32, 16])) != "")
+    assert_eq(t[123].name, "trunc.wrap (ext.s x) => trunc.wrap x below x's type")
+    assert_eq(rule_query(t[123], ws([8, 16, 8])), "")
+    assert(rule_query(t[123], ws([8, 16, 4])) != "")
+    assert_eq(t[124].name, "trunc.wrap (ext.s x) => ext.s x above x's type")
+    assert_eq(rule_query(t[124], ws([8, 32, 8])), "")
+    assert(rule_query(t[124], ws([8, 32, 16])) != "")
 
     // The table's own conditions between types repeat what its right sides' types already ask. One
     // that does not: `select c, x, x => x` only where `c`'s type is narrower than `x`'s.
@@ -162,6 +162,17 @@ smt_each_fact_is_asserted_where_the_value_is_not_poison()
     val sound = rule_if("r", XVar(0), XVar(0), CSound(0), 1, 0)
 
     assert_eq(rule_query(sound, ws([1])), "(push)\n(declare-const x0 (_ BitVec 1))\n(declare-const p0 Bool)\n(assert (not p0))\n(assert (not p0))\n(assert (or p0 (distinct x0 x0)))\n(check-sat)\n(pop)\n")
+
+    // A variable said to be poison is, so what is left to prove is the other side's.
+    var arms: Buf[Term] = buf()
+
+    arms.push(XVar(2))
+    arms.push(XVar(0))
+    arms.push(XVar(1))
+
+    val ill = rule_if("r", XOp(OpSelect, arms), XVar(0), CIll(1), 3, 0)
+
+    assert_eq(rule_query(ill, ws([1, 1, 1])), "(push)\n(declare-const x0 (_ BitVec 1))\n(declare-const p0 Bool)\n(declare-const x1 (_ BitVec 1))\n(declare-const p1 Bool)\n(declare-const x2 (_ BitVec 1))\n(declare-const p2 Bool)\n(assert p1)\n(assert (not (or p2 (ite (= x2 #b1) p0 p1))))\n(assert (or p0 (distinct (ite (= x2 #b1) x0 x1) x0)))\n(check-sat)\n(pop)\n")
     // A mask of another width than the variable's, or a comparison of two widths, has no query.
     assert_eq(rule_query(rule_if("r", XVar(0), XVar(0), CDisjoint(0, 1), 2, 0), ws([2, 4])), "")
 
@@ -193,7 +204,7 @@ smt_every_assignment_of_the_widths_where_the_types_fit()
     // One type: one query a width. An `ext` chain over five widths: every strictly rising triple.
     assert_eq(rule_queries(t[0], SOLVER_WIDTHS).len(), 5)
     assert_eq(rule_queries(t[5], SOLVER_WIDTHS).len(), 5)
-    assert_eq(rule_queries(t[117], SOLVER_WIDTHS).len(), 10)
+    assert_eq(rule_queries(t[119], SOLVER_WIDTHS).len(), 10)
     assert_eq(rule_queries(t[6], SOLVER_WIDTHS).len(), 5)
     assert_eq(SOLVER_HEADER, "(set-logic QF_BV)\n(set-option :rlimit 400000000)\n")
 
