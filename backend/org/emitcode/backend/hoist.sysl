@@ -129,21 +129,26 @@ private stretch(cfg: Cfg, l: LoopBody, home: usize) -> Buf[bool]
 
     out
 
-// Whether operation `i` may be a constant, whatever it reads: one that reads nothing is one.
-constant_op[T: Stages](f: &Func[T::L], i: InstId) -> bool
+// Whether the one result of `op` is born in a register the form fixes.
+fixed_result[T: Target](op: T::L::Op) -> bool
+    val d = T.fixed_defs(op, 1)
+
+    !d.is_empty() && d[0] != NOREG
+
+// Whether operation `i` makes one value from its operands alone, so that it makes the same one wherever they
+// are held: it has no effect, touches no state, and its result is not born in a register the form fixes.
+movable_op[T: Stages](f: &Func[T::L], i: InstId) -> bool
     val n = f.inst_at(i)
 
     if n.nresults != 1 || n.succ_len != 0 || n.nregions != 0 || T::L.desc(n.op).effects != 0 then return false
 
-    if T.is_call(n.op) || T.calls_out(n.op) || T.is_copy(n.op) then return false
+    T.state_ops(n.op) == no_state() && !fixed_result[T](n.op)
 
-    val st = T.state_ops(n.op)
+// Whether operation `i` may be a constant, whatever it reads: one that reads nothing is one.
+constant_op[T: Stages](f: &Func[T::L], i: InstId) -> bool
+    val op = f.inst_at(i).op
 
-    if !st.uses.is_empty() || !st.sets.is_empty() || !st.clobbers.is_empty() then return false
-
-    val d = T.fixed_defs(n.op, 1)
-
-    d.is_empty() || d[0] == NOREG
+    !T.is_call(op) && !T.calls_out(op) && !T.is_copy(op) && movable_op[T](f, i)
 
 // Whether value `v` takes no register: `gone` holds it, or it was made after `gone` was. An empty `gone` holds
 // nothing.

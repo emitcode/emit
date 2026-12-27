@@ -1,29 +1,32 @@
-module org.emitcode.a64
+module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{BlockId, InstId, ValueId, EFF_FPENV}
-import org.emitcode.backend.{cfg_of, takeBlock, make, keep, replaceIn, no_state}
+import org.emitcode.ir.{Func, Level, BlockId, InstId, ValueId, EFF_FPENV}
 
-// What a function's dispatch computes, taken down to its labels (D2463). The optimiser writes a value that
+// What a function's dispatch computes, taken down to its labels (D2463, D2900), over any target's selected MIR. The optimiser writes a value that
 // several labels compute once, above them all, and above them all is the dispatch: every jump would then
 // compute what any label wants. Each jump has a copy of the dispatch (D2456), so that is also what makes one
 // too long to copy. So a value the dispatch does not use itself is computed where the labels' code begins,
 // once in each part of the function that reads it.
+//
+// Three facts of the target decide it: which branch goes to a block by its address (`names_blocks`), what an
+// operation does beside its values (the level's effects, the state it touches), and which results are born in
+// a register of their own (`fixed_defs`).
 
-// Takes down what the dispatch of `f`, just selected, computes for its labels. A function without a
-// `br.label` is left as it is.
-sink_dispatch(f: &MFunc)
+// Takes down what the dispatch of `f`, just selected, computes for its labels. A function no block of which
+// ends in a branch to an address is left as it is.
+sink_dispatch[T: Stages](f: &Func[T::L])
     val order = f.regions[0].blocks
 
     for b in order
         f.last(b) match
-            Some(i) -> if f.inst_at(i).op == MBrLabel then return sink_from(f, b)
+            Some(i) -> if T.names_blocks(f.inst_at(i).op) then return sink_from[T](f, b)
             None -> ()
 
-private sink_from(f: &MFunc, b: BlockId)
+private sink_from[T: Stages](f: &Func[T::L], b: BlockId)
     // An operation that reads or writes the floating-point environment holds the others in their places.
     for i in f.block_at(b).insts
-        if op_effects(f.inst_at(i).op) & EFF_FPENV != 0 then return
+        if T::L.desc(f.inst_at(i).op).effects & EFF_FPENV != 0 && !arrives[T](f, i) then return
 
     val g = cfg_of(f)
     var users = users_of(f)
@@ -35,7 +38,7 @@ private sink_from(f: &MFunc, b: BlockId)
     while k > 0
         k -= 1
 
-        if !sinks(f, old[k], users) || !sink_one(f, old[k], b, g.idom, users) then stays.push(old[k])
+        if !sinks[T](f, old[k], users) || !sink_one(f, old[k], b, g.idom, users) then stays.push(old[k])
 
     k = stays.len()
 
@@ -45,7 +48,7 @@ private sink_from(f: &MFunc, b: BlockId)
 end sink_from
 
 // The operations that read each value, each as often as it does.
-private users_of(f: &MFunc) -> Buf[Buf[InstId]]
+private users_of[L: Level](f: &Func[L]) -> Buf[Buf[InstId]]
     var out: Buf[Buf[InstId]] = buf()
 
     for _ in f.values
@@ -57,7 +60,7 @@ private users_of(f: &MFunc) -> Buf[Buf[InstId]]
 
     out
 
-private add_uses(f: &MFunc, i: InstId, users: Buf[Buf[InstId]])
+private add_uses[L: Level](f: &Func[L], i: InstId, users: Buf[Buf[InstId]])
     for v in f.args(i)
         users[v.ix()].push(i)
 
@@ -65,16 +68,22 @@ private add_uses(f: &MFunc, i: InstId, users: Buf[Buf[InstId]])
         for v in f.succ_args(f.succ(i, s))
             users[v.ix()].push(i)
 
-// Whether operation `i` of the dispatch may be computed later as well: it makes one value, from its operands
-// alone, that something reads.
-private sinks(f: &MFunc, i: InstId, users: Buf[Buf[InstId]]) -> bool
+// Whether operation `i` only brings in a value that waits in a register, as an argument does. A description leaves
+// what it does to the machine model, which counts as every effect (`desc_effects`), but it has none: it reads
+// nothing but the register.
+private arrives[T: Stages](f: &Func[T::L], i: InstId) -> bool
     val n = f.inst_at(i)
 
-    n.nresults == 1 && !(n.op is MArg(_)) && op_effects(n.op) == 0 && op_state(n.op) == no_state() && !users[n.result(0).ix()].is_empty()
+    n.nresults == 1 && n.args_len == 0 && n.succ_len == 0 && !T.is_call(n.op) && fixed_result[T](n.op)
+
+// Whether operation `i` of the dispatch may be computed later as well: it makes one value, from its operands
+// alone, that something reads.
+private sinks[T: Stages](f: &Func[T::L], i: InstId, users: Buf[Buf[InstId]]) -> bool =
+    movable_op[T](f, i) && !users[f.inst_at(i).result(0).ix()].is_empty()
 
 // Computes `i`'s value at the start of each block that `b` immediately dominates and under which it is read,
 // for the reads there; false, and nothing done, where a read is in no such block, as one in `b` itself is.
-private sink_one(f: &MFunc, i: InstId, b: BlockId, idom: Buf[i64], users: Buf[Buf[InstId]]) -> bool
+private sink_one[L: Level](f: &Func[L], i: InstId, b: BlockId, idom: Buf[i64], users: Buf[Buf[InstId]]) -> bool
     val n = f.inst_at(i)
     val v = n.result(0)
     var made: Buf[(BlockId, ValueId)] = buf()
@@ -91,7 +100,7 @@ private sink_one(f: &MFunc, i: InstId, b: BlockId, idom: Buf[i64], users: Buf[Bu
 
         if at.is_none()
             var args: Buf[ValueId] = buf()
-            var types: Buf[RegClass] = buf()
+            var types: Buf[L::Ty] = buf()
 
             args.extend(f.args(i))
             types.push(f.type_of(v))
