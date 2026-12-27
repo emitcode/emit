@@ -1,0 +1,181 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+import org.emitcode.legal.{LegalTable, HLegal, HBool, legalise}
+import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, pattern_ir}
+
+// A derived rule spelled as legal IR spells it (`docs/backends.md § The description-driven selector`, D2931).
+// A form's semantics may compute at widths its target holds no register of: RISC-V's `addw` adds 32 bits and
+// sign-extends the sum, the 48K's `SEXTB` extends 8. The IR a selector matches never does: legalisation wrote
+// every such operation in a register's width. So a pattern at a width the table does not hold is legalised by
+// the pass that legalises the function, against the same table, and read back: `addw` is `shr.s(shl(add(%0, %1),
+// 32), 32)`. Nothing says how a target's narrow operations look, and what legalisation writes otherwise tomorrow
+// the rules are spelled as tomorrow.
+
+// Whether every value of `p` is of a width `lt` holds.
+private held(lt: LegalTable, p: MPat) -> bool
+    val fine = (w: u32) -> lt.hold(w) match
+        HLegal -> true
+        HBool -> true
+        _ -> false
+
+    p match
+        MpReg(_, b) -> fine(b)
+        MpImm(_, b) -> fine(b)
+        MpLit(_, b) -> fine(b)
+        MpOp(_, b, args) ->
+            for a in args
+                if !held(lt, a) then return false
+
+            fine(b)
+
+// Whether every number `c`'s range has lies in 0 to `m`, all ones: a mask by `m` then leaves it as it is.
+private below(c: Option[ImmCheck], m: u64) -> bool = c match
+    Some(k) -> k.range match
+        Some(r) -> r.lo >= 0 && u64(r.hi) <= m && (m & (m + 1)) == 0
+        None -> false
+    None -> false
+
+// Whether every number `c`'s range has fits `n` bits signed: extending it from them leaves it as it is.
+private fits_signed(c: Option[ImmCheck], n: u32) -> bool = c match
+    Some(k) -> k.range match
+        Some(r) -> n >= 1 && n < 64 && r.lo >= -(i64(1) << i64(n - 1)) && r.hi < (i64(1) << i64(n - 1))
+        None -> false
+    None -> false
+
+// `p` with each extension of an immediate its range makes idle dropped, as the constant there would fold.
+private idle_dropped(p: MPat, checks: Buf[Option[ImmCheck]]) -> MPat = p match
+    MpOp(op, b, args) ->
+        var xs: Buf[MPat] = buf()
+
+        for a in args
+            xs.push(idle_dropped(a, checks))
+
+        op match
+            OpBit(BwAnd) ->
+                if xs[0] is MpImm(k, _) && xs[1] is MpLit(m, _) && below(checks[usize(k)], m) then return xs[0]
+            OpShift(ShShrS, _) ->
+                if xs[0] is MpOp(OpShift(ShShl, _), _, ys) && xs[1] is MpLit(n, _) && ys[1] is MpLit(n2, _) && n == n2 && ys[0] is MpImm(k, _) &&
+                        fits_signed(checks[usize(k)], b - u32(n)) then return ys[0]
+            _ -> ()
+
+        MpOp(op, b, xs)
+    _ -> p
+
+// Reads value `v` of the legalised `f` back as a pattern, parameter `k` the pattern's operand `k`; `None` where
+// it is no expression of them.
+private read_back(m: &Module, f: &Function, checks: Buf[Option[ImmCheck]], v: ValueId, depth: u32) -> Option[MPat]
+    val bits = m.type_at(f.type_of(v)) match
+        TInt(b) -> b
+        _ -> return None
+
+    // A pattern this deep is a value read many times over, which no graph has as a tree.
+    if bits > 64 || depth > 12 then return None
+
+    f.value_at(v).def match
+        DParam(_, k) -> Some(if checks[usize(k)].is_some() then MpImm(u32(k), bits) else MpReg(u32(k), bits))
+        DConst(c) -> m.const_at(c) match
+            CInt(_, w) -> Some(MpLit(w[0], bits))
+            _ -> None
+        DResult(i, _) ->
+            val n = f.inst_at(i)
+
+            // A side that is poison is one the function never takes.
+            if n.op == OpSelect
+                val poison = (x: ValueId) -> f.value_at(x).def match
+                    DConst(c) -> m.const_at(c) is CPoison(_)
+                    _ -> false
+
+                if poison(f.arg(i, 1)) then return read_back(m, f, checks, f.arg(i, 2), depth + 1)
+                if poison(f.arg(i, 2)) then return read_back(m, f, checks, f.arg(i, 1), depth + 1)
+
+            if n.nregions > 0 || n.succ_len > 0 then return None
+
+            var xs: Buf[MPat] = buf()
+
+            for a in f.args(i)
+                xs.push(read_back(m, f, checks, a, depth + 1)?)
+
+            n.op match
+                OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpCount(_) | OpMinMax(_) | OpMulHigh(_) | OpDiv(_, _) | OpCmp(_) | OpSelect |
+                    OpExt(_, _) | OpTrunc(_, _) -> Some(MpOp(n.op, bits, xs))
+                _ -> None
+end read_back
+
+// Rule `r`'s pattern as legal IR of `lt` for a module of `ptr`-bit addresses has it, with what each immediate
+// takes at the width it then has; `None` where legalisation makes no one expression of it.
+private spelled[F](lt: LegalTable, r: Derived[F], ptr: u32) -> Option[Derived[F]]
+    val m = new_module(ptr)
+    var params: Buf[TypeId] = buf()
+
+    for k in 0..<r.slots.len()
+        params.push(m.int(operand_bits(r.pat, u32(k))))
+
+    val f = m.func("main", m.sig(params.view(), [m.int(pat_bits(r.pat))], false, CvC), LkInternal)
+    val fn = m.func_at(f)
+    var ops: Buf[ValueId] = buf()
+
+    for k in 0..<r.slots.len()
+        ops.push(fn.param(u32(k)))
+
+    var b = builder(m, f)
+
+    b.ret([pattern_ir(m, fn, fn.entry(), r.pat, ops, NOWHERE)])
+
+    if legalise(m, lt) != "" then return None
+
+    val g = m.func_at(f)
+
+    // Each operand is one register still, and the one block answers one value.
+    if g.block_at(g.entry()).nparams != u32(r.slots.len()) then return None
+
+    val end = g.last(g.entry())?
+
+    if g.inst_at(end).op != OpRet || g.args(end).len != 1 then return None
+
+    var checks: Buf[Option[ImmCheck]] = buf()
+
+    for k in 0..<r.checks.len()
+        checks.push(r.checks[k] match
+            Some(c) ->
+                val w = m.type_at(g.type_of(g.param(u32(k)))) match
+                    TInt(n) -> n
+                    _ -> return None
+
+                Some(ImmCheck(c.range, c.pred, w))
+            None -> None)
+
+    val p = canonical(idle_dropped(canonical(read_back(m, g, checks, g.arg(end, 0), 0)?), checks))
+    var out = r
+
+    out.pat = p
+    out.checks = checks
+
+    if held(lt, p) && p is MpOp(_, _, _) then Some(out) else None
+end spelled
+
+// `rules` as the selector of `t` matches them against legal IR of `lt`: each whose pattern computes at a width
+// `lt` does not hold is spelled as legalisation writes it, or left out where it writes no one expression; and
+// of two that then read alike the first stands, unless a later is cheaper.
+legal_rules[F, C](t: TargetDesc[F, C], lt: LegalTable, rules: Buf[Derived[F]]) -> Buf[Derived[F]]
+    var out: Buf[Derived[F]] = buf()
+    var seen: Map[string, usize] = map()
+
+    for r in rules
+        val s = if held(lt, r.pat) then Some(r) else spelled(lt, r, t.addr_bits)
+
+        s match
+            Some(x) ->
+                val key = (if x.out is DoBranch(_) then "br " else "") + rule_key(x)
+
+                seen.get(key) match
+                    Some(k) -> if x.cost < out[k].cost then out[k] = x
+                    None ->
+                        seen.put(key, out.len())
+                        out.push(x)
+            None -> ()
+
+    out
+end legal_rules

@@ -2,21 +2,32 @@ module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
 
-// A target's features as description parameters (D159, D1410): each feature a name in a group of
-// alternatives, exactly one of a group in force, the group's default where none is asked for. An ABI
-// feature changes what crosses a call (the size of `int`, the format of `double`), so objects built under
-// different ones must not be linked together; the target says how it marks them. A feature is a parameter
-// the target's description functions read, never a second copy of the description.
+// A target's features as description parameters (D159, D1410, D2920). A feature is one of two kinds. One
+// that names a **group** is an alternative: exactly one of a group is in force, the group's default where
+// none is asked for (Bitty8's `int16` or `int32`, RISC-V's `rv32` or `rv64`). One that names no group is a
+// **switch**: off unless it is asked for or another in force implies it (RISC-V's `zbb`; `d` implies `f`). An
+// ABI feature changes what crosses a call (the size of `int`, the format of `double`), so objects built under
+// different ones must not be linked together; the target says how it marks them. A feature is a parameter the
+// target's description functions read, never a second copy of the description; a form that exists only
+// under one says so (`Desc.requires`), and is no form of the target where it is off.
 
-// One feature: its name (`int32`), the group of alternatives it belongs to (`int`), whether it changes the
-// ABI, and whether it is its group's default.
+// One feature: its name (`int32`), the group of alternatives it belongs to (`int`; "" for a switch), whether
+// it changes the ABI, whether it is its group's default, and the features it implies.
 struct FeatureDesc
     name: string
     group: string
     abi: bool
     default: bool
+    implies: Buf[string] = buf()
 
-// The features in force: one name per group of the target's.
+// The switch `name`, implying `implies`.
+feature_switch(name: string, implies: []const string = [], abi: bool = false) -> FeatureDesc
+    var is_: Buf[string] = buf()
+
+    is_.extend(implies)
+    FeatureDesc(name, "", abi, false, is_)
+
+// The features in force: one name per group of the target's, and each switch that is on.
 struct FeatureSet
     on: Buf[string] = buf()
 
@@ -28,48 +39,134 @@ impl FeatureSet
 
         false
 
+    // Whether every feature of `names` is in force.
+    has_all(self, names: Buf[string]) -> bool = self.missing(names) == ""
+
+    // The first feature of `names` that is not in force, or "".
+    missing(self, names: Buf[string]) -> string
+        for n in names
+            if !self.has(n) then return n
+
+        ""
+
     // The features in force, as `-m` options list them: `int32,double64`.
     text(self) -> string = self.on.join(",")
 
-// The features in force when `asked` are asked for of a target with `descs`: each group's asked one, else
-// its default. Refused: a name the target does not define, two of one group, and a group with neither an
-// asked feature nor a default.
+// The feature named `name` among `descs`, if one is.
+private feature_of(descs: Buf[FeatureDesc], name: string) -> Option[FeatureDesc]
+    for d in descs
+        if d.name == name then return Some(d)
+
+    None
+
+// `want` with what each of it implies, at any depth, added; why two of it exclude each other, or "".
+private imply(target: string, descs: Buf[FeatureDesc], want: Buf[string]) -> string
+    var k: usize = 0
+
+    while k < want.len()
+        for n in feature_of(descs, want[k]).unwrap().implies
+            if want.contains(n) then continue
+
+            val d = feature_of(descs, n) match
+                Some(x) -> x
+                None -> return s"${target}: `${want[k]}` implies `${n}`, which it does not define"
+
+            for w in want
+                if d.group != "" && feature_of(descs, w).unwrap().group == d.group
+                    return s"${target}: `${want[k]}` implies `${n}`, and `${w}` is the `${d.group}` in force"
+
+            want.push(n)
+
+        k += 1
+
+    ""
+
+// The features in force when `asked` are asked for of a target with `descs`: of each group, the one asked
+// for or implied, else its default; and each switch asked for or implied. They are listed in the order of
+// `descs`, a group's where its first is. Refused: a name the target does not define, two of one group,
+// asked for or implied, and a group with neither one asked for nor a default. A switch asked for twice is on.
 select_features(target: string, descs: Buf[FeatureDesc], asked: []const string) -> Result[FeatureSet, string]
-    for k in 0..<asked.len
-        val a = asked[k]
-        var group = ""
+    var want: Buf[string] = buf()
 
-        for d in descs
-            if d.name == a then group = d.group
+    for a in asked
+        val d = feature_of(descs, a) match
+            Some(x) -> x
+            None -> return Err(s"${target} has no feature `${a}`")
 
-        if group == "" then return Err(s"${target} has no feature `${a}`")
+        for w in want
+            if d.group != "" && feature_of(descs, w).unwrap().group == d.group
+                return Err(s"${target}: `${w}` and `${a}` are both `${d.group}`, and one is in force at a time")
 
-        for j in 0..<k
-            for d in descs
-                if d.name == asked[j] && d.group == group
-                    return Err(s"${target}: `${asked[j]}` and `${a}` are both `${group}`, and one is in force at a time")
+        if !want.contains(a) then want.push(a)
+
+    val asked_bad = imply(target, descs, want)
+
+    if asked_bad != "" then return Err(asked_bad)
 
     var groups: Buf[string] = buf()
 
     for d in descs
-        if !groups.contains(d.group) then groups.push(d.group)
+        if d.group == "" || groups.contains(d.group) then continue
 
-    var set = FeatureSet()
+        groups.push(d.group)
 
-    for g in groups
         var pick = ""
 
-        for k in 0..<asked.len
-            for d in descs
-                if d.name == asked[k] && d.group == g then pick = d.name
+        for e in descs
+            if e.group == d.group && want.contains(e.name) then pick = e.name
 
-        if pick == ""
-            for d in descs
-                if d.group == g && d.default then pick = d.name
+        if pick != "" then continue
 
-        if pick == "" then return Err(s"${target}: no `${g}` feature is asked for, and `${g}` has no default")
+        for e in descs
+            if e.group == d.group && e.default then pick = e.name
 
-        set.on.push(pick)
+        if pick == "" then return Err(s"${target}: no `${d.group}` feature is asked for, and `${d.group}` has no default")
+
+        want.push(pick)
+
+    val default_bad = imply(target, descs, want)
+
+    if default_bad != "" then return Err(default_bad)
+
+    var set = FeatureSet()
+    var told: Buf[string] = buf()
+
+    for d in descs
+        if d.group == ""
+            if want.contains(d.name) then set.on.push(d.name)
+        elif !told.contains(d.group)
+            told.push(d.group)
+
+            for e in descs
+                if e.group == d.group && want.contains(e.name) then set.on.push(e.name)
 
     Ok(set)
 end select_features
+
+// Every defect of the features `descs`, a line each: one with no name or named twice, one implying a feature
+// that is not there, a group with two defaults, and a switch said to be a default.
+feature_errors(descs: Buf[FeatureDesc]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<descs.len()
+        val d = descs[i]
+        var before = 0
+        var other = ""
+
+        for j in 0..<i
+            if descs[j].name == d.name then before += 1
+
+            if d.group != "" && d.default && descs[j].default && descs[j].group == d.group then other = descs[j].name
+
+        if d.name == "" then out.push("a feature has no name")
+        else if before == 1 then out.push(s"feature `${d.name}` is described more than once")
+
+        if other != "" then out.push(s"features `${other}` and `${d.name}` are both the default of `${d.group}`")
+
+        if d.group == "" && d.default then out.push(s"feature `${d.name}` is a default of no group; a switch is off until asked for")
+
+        for n in d.implies
+            if feature_of(descs, n).is_none() then out.push(s"feature `${d.name}` implies `${n}`, which is not described")
+
+    out
+end feature_errors

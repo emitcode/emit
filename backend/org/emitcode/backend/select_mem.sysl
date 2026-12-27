@@ -1,7 +1,7 @@
 module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{ArAdd}
+import org.emitcode.ir.{ArAdd, BwOr, BwXor}
 
 // A target's loads, stores and constants as the shared selector reads them from their semantics
 // (`docs/backends.md § The description-driven selector`, D1515): a form moving one register's `bits` bits
@@ -22,12 +22,22 @@ enum MemAddr derives Eq
     // The caller's argument area plus an immediate: an incoming argument.
     MaIn(off: string)
 
-// A load (`load`) or a store of `bits` bits: its form, the address, and the register operand it writes or
-// reads.
+// What a memory form does between memory and a register wider than what it moves (D2928): nothing, where they are
+// as wide; a load's extension by zeros or by the sign; a store's low bits.
+enum MemExt
+    MxNone
+    MxZero
+    MxSign
+    MxLow
+
+// A load (`load`) or a store of `bits` bits: its form, how its register's `wide` bits come of them, the address,
+// and the register operand it writes or reads.
 struct MemForm[F]
     op: F
     load: bool
     bits: u32
+    wide: u32
+    ext: MemExt
     addr: MemAddr
     value: string
     cost: u64
@@ -67,7 +77,8 @@ private addr_shape[C](d: Desc[C], s: Sem, ix: u32) -> Option[MemAddr]
 
 // Form `op` described by `d` as a memory form, or `None` where it is no plain load or store: its semantics
 // reads no state, makes one memory access and no other, branches nowhere, and moves the access's bits
-// between it and one register operand of that width.
+// between it and one register operand: as wide as they are, or wider, a load then extending them and a store
+// taking the register's low ones (D2928).
 mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
     val d = desc_of(t, op)
     val s = d.sem?
@@ -96,25 +107,37 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             if defs.len() != 1 then return None
 
-            // The register written is the loaded value as it is.
-            var direct = false
+            // The register written is the loaded value as it is, or extended to the register.
+            var ext: Option[MemExt] = None
 
             for st in s.steps
-                if st.op is SoSet(n, v) && n == defs[0] then direct = v == at
+                if st.op is SoSet(n, v) && n == defs[0]
+                    ext = if v == at then Some(MxNone)
+                        else s.steps[usize(v)].op match
+                            SoZext(x) -> if x == at then Some(MxZero) else None
+                            SoSext(x) -> if x == at then Some(MxSign) else None
+                            _ -> None
 
-            if !direct || operand_bits_of(t, d, defs[0]) != bits then return None
+            val wide = operand_bits_of(t, d, defs[0])
+            val e = ext?
+
+            if (e is MxNone) != (wide == bits) then return None
 
             val a = addr_shape(d, s, addr)?
 
-            Some(MemForm(op, true, bits, a, defs[0], d.cost))
+            Some(MemForm(op, true, bits, wide, e, a, defs[0], d.cost))
         SoStore(addr, v, _) ->
-            val name = read_name(s, v)
+            // The register stored, whole or its low bits.
+            val (name, low) = s.steps[usize(v)].op match
+                SoTrunc(x) -> (read_name(s, x), true)
+                _ -> (read_name(s, v), false)
 
             if !defs.is_empty() || name == "" || !uses.contains(name) then return None
 
             val bits = s.steps[usize(v)].w
+            val wide = operand_bits_of(t, d, name)
 
-            if operand_bits_of(t, d, name) != bits then return None
+            if low != (wide > bits) then return None
 
             val a = addr_shape(d, s, addr)?
 
@@ -126,7 +149,7 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             if base == name then return None
 
-            Some(MemForm(op, false, bits, a, name, d.cost))
+            Some(MemForm(op, false, bits, wide, if low then MxLow else MxNone, a, name, d.cost))
         _ -> None
 end mem_form
 
@@ -151,6 +174,8 @@ mem_forms[F, C: Eq](t: TargetDesc[F, C]) -> Buf[MemForm[F]]
     var out: Buf[MemForm[F]] = buf()
 
     for fd in t.forms
+        if !has_form(t, fd.desc) then continue
+
         mem_form(t, fd.form.op) match
             Some(m) -> out.push(m)
             None -> ()
@@ -158,23 +183,58 @@ mem_forms[F, C: Eq](t: TargetDesc[F, C]) -> Buf[MemForm[F]]
     out
 
 // A form making a constant (D1515): it writes one register of `bits` bits, the immediate operand `imm`
-// as it is, or the literal `lit` where `imm` is "", and nothing else but flags.
+// as it is, or the literal `lit` where `imm` is "", and nothing else but flags. `zeros` are the registers it
+// reads, each the one that always reads as zero (D2923), and `named` says that the one register it can write is
+// that register itself: its 0 is where it is already, and only a reader naming that register can have it.
 struct ConstForm[F]
     op: F
     bits: u32
     imm: string
     lit: u64
     cost: u64
+    zeros: Buf[string] = buf()
+    named: bool = false
 
-// Form `op` as a constant form, or `None` where it is none: its semantics reads no register and no state,
-// touches no memory, branches nowhere, and sets its one register to an immediate operand or a literal of
-// the register's width.
+// Whether class `c` of `t` holds a register that reads as zero (D1054), and whether it holds nothing else.
+class_zero[F, C: Eq](t: TargetDesc[F, C], c: C) -> (bool, bool)
+    val k = class_desc_of(t, c)
+
+    t.banks[usize(k.bank)].zero match
+        Some(z) -> (k.regs.contains(z), k.regs.len() == 1 && k.regs[0] == z)
+        None -> (false, false)
+
+// What step `ix` of `s` is where every register read is 0: the literal it is, or the immediate operand it is.
+private zeroed(d: &Fn(string) -> bool, s: Sem, ix: u32) -> Option[(string, u128)]
+    val lit = (r: Option[(string, u128)]) -> r match
+        Some((n, v)) -> n == "" && v == 0
+        None -> false
+
+    s.steps[usize(ix)].op match
+        SoRead(n) -> Some(if d(n) then (n, 0) else ("", 0))
+        SoConst(x) -> Some(("", x))
+        SoArith(ArAdd, a, b) | SoBitwise(BwOr, a, b) | SoBitwise(BwXor, a, b) ->
+            val x = zeroed(d, s, a)
+            val y = zeroed(d, s, b)
+
+            if lit(x) then y elif lit(y) then x else None
+        _ -> None
+
+// Form `op` as a constant form, or `None` where it is none: its semantics reads no register but ones that may
+// be the one reading as zero, and no state, touches no memory, branches nowhere, and with every such register 0
+// sets its one register to an immediate operand or a literal of the register's width.
 const_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[ConstForm[F]]
     val d = desc_of(t, op)
     val s = d.sem?
     val defs = value_names_of(d, true)
 
-    if defs.len() != 1 || !value_names_of(d, false).is_empty() then return None
+    if defs.len() != 1 then return None
+
+    val zeros = value_names_of(d, false)
+
+    for n in zeros
+        if n == defs[0] || !(operand_named(d, n).unwrap().kind match
+            OkReg(c) -> class_zero(t, c).0
+            _ -> false) then return None
 
     var made: Option[u32] = None
 
@@ -190,16 +250,25 @@ const_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[ConstForm[F]]
 
     if s.steps[usize(v)].w != bits then return None
 
-    s.steps[usize(v)].op match
-        SoRead(n) -> operand_named(d, n).and_then(o -> if is_imm_kind(o.kind) then Some(ConstForm(op, bits, n, 0, d.cost)) else None)
-        SoConst(x) -> Some(ConstForm(op, bits, "", u64.wrap(x), d.cost))
-        _ -> None
+    val named = operand_named(d, defs[0]).unwrap().kind match
+        OkReg(c) -> class_zero(t, c).1
+        _ -> false
+    val (n, x) = zeroed(n -> operand_named(d, n) match
+            Some(o) -> is_imm_kind(o.kind)
+            None -> false, s, v)?
+
+    // An operation on two zeros is no way to make one, and one on a zero and itself is the literal's.
+    if n == "" && !zeros.is_empty() then return None
+
+    Some(ConstForm(op, bits, n, u64.wrap(x), d.cost, zeros, named))
 
 // Every constant form of `t`, in its forms' order.
 const_forms[F, C: Eq](t: TargetDesc[F, C]) -> Buf[ConstForm[F]]
     var out: Buf[ConstForm[F]] = buf()
 
     for fd in t.forms
+        if !has_form(t, fd.desc) then continue
+
         const_form(t, fd.form.op) match
             Some(c) -> out.push(c)
             None -> ()

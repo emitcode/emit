@@ -90,6 +90,8 @@ private operand_index[C](d: Desc[C], name: string) -> i32
 instance_error[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], vals: []const i64) -> string
     val ops = fd.desc.operands
 
+    if !has_form(t, fd.desc) then return s"'${fd.form.name}' needs feature `${t.features.missing(fd.desc.requires)}`, which is off"
+
     if vals.len != ops.len() then return s"'${fd.form.name}' takes ${count_of(ops.len(), "operand")}, not ${vals.len}"
 
     for i in 0..<ops.len()
@@ -305,6 +307,8 @@ end read_operands
 decode_form[F, C: Eq](t: TargetDesc[F, C], bits: u64, width: u32) -> Option[Decoded]
     for f in 0..<t.forms.len()
         val fd = t.forms[f]
+
+        if !has_form(t, fd.desc) then continue
 
         for k in 0..<fd.desc.encodings.len()
             val e = fd.desc.encodings[k]

@@ -3,10 +3,11 @@ module org.emitcode.backend
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map}
 import sysl.text.{split}
+import sysl.slices.{sort_stable_by}
 import org.emitcode.ir.*
 import org.emitcode.interp.{IVal, int_val}
 import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mpat_text, mach_value}
-import org.emitcode.legal.{LegalTable, Fam, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, fam_name}
+import org.emitcode.legal.{LegalTable, Fam, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMulHigh, fam_name}
 
 // Level 1 (`docs/optimizer.md § Rules derived from instruction semantics`, D999, D1328–D1333): a bounded
 // search against a finite **catalogue** — every key the target's legal table admits at each width it
@@ -82,6 +83,10 @@ catalogue(lt: LegalTable) -> Buf[Entry]
 
         if native_at(lt, FmMul, w) then v(op2(OpArith(ArMul, OvWrap), w, reg(0, w), reg(1, w)))
 
+        if native_at(lt, FmMulHigh, w)
+            for signed in [false, true]
+                v(op2(OpMulHigh(signed), w, reg(0, w), reg(1, w)))
+
         if native_at(lt, FmDiv, w)
             for k in [DvDivS, DvDivU, DvRemS, DvRemU]
                 v(op2(OpDiv(k, DmPoison), w, reg(0, w), reg(1, w)))
@@ -132,6 +137,76 @@ catalogue(lt: LegalTable) -> Buf[Entry]
 
     out
 end catalogue
+
+// What legalisation writes for a value held in a register wider than it, and for a truth value (D2932): at each
+// register width `w`, each narrower width `n` memory or a register has, the low `n` bits zero-extended (`and` with
+// `n` ones) and sign-extended (`shl` then `shr.s` by `w - n`), and a value compared with 0. A target that promotes
+// has one at every use that reads the bits above, so a composition that makes one is worth finding; each is over
+// `%0` and literals, and the search takes the distance `w - n` among an immediate's constants.
+legal_idioms(lt: LegalTable) -> Buf[Entry]
+    var out: Buf[Entry] = buf()
+
+    for w in lt.regs
+        for c in [CcEq, CcNe]
+            out.push(Entry(op2(OpCmp(c), 1, reg(0, w), MpLit(0, w)), false))
+
+        for n in narrower(lt, w)
+            out.push(Entry(op2(OpBit(BwAnd), w, reg(0, w), MpLit((u64(1) << u64(n)) - 1, w)), false))
+            out.push(Entry(op2(OpShift(ShShrS, AmMod), w, op2(OpShift(ShShl, AmMod), w, reg(0, w), MpLit(u64(w - n), w)), MpLit(u64(w - n), w)), false))
+
+    out
+
+// The widths under `w` a register or a memory access of `lt` has, ascending.
+private narrower(lt: LegalTable, w: u32) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for ws in [lt.mem, lt.regs]
+        for n in ws
+            if n < w && !out.contains(n) then out.push(n)
+
+    sort_stable_by(out.view_mut(), out.copy().into_view(), (a, b) -> a < b)
+    out
+
+// Whether a level-0 rule of `rules` already is entry pattern `p` with its literals in the rule's immediates.
+private covers_literal[F](rules: Buf[Derived[F]], p: MPat) -> bool
+    for r in rules
+        if !(r.out is DoBranch(_)) && literal_fits(r, r.pat, p) then return true
+
+    false
+
+private literal_fits[F](r: Derived[F], q: MPat, p: MPat) -> bool = q match
+    MpImm(k, b) -> p match
+        MpLit(v, b2) -> b == b2 && (r.checks[usize(k)] match
+            Some(c) -> imm_takes(c, v)
+            None -> false)
+        _ -> false
+    MpOp(o, b, xs) -> p match
+        MpOp(o2, b2, ys) ->
+            if o != o2 || b != b2 || xs.len() != ys.len() then return false
+
+            for k in 0..<xs.len()
+                if !literal_fits(r, xs[k], ys[k]) then return false
+
+            true
+        _ -> false
+    _ -> mpat_text(q) == mpat_text(p)
+
+// The level-1 rules of `t` for `lt`'s idioms (D2932), found as the catalogue's are: a line for each no level-0 rule
+// already is, spelled as legal IR has it.
+search_idioms[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, level0: Derivation[F]) -> Search
+    val rules = legal_rules(t, lt, level0.rules)
+    var more: Buf[i128] = buf()
+
+    for w in lt.regs
+        for n in narrower(lt, w)
+            more.push(i128(w - n))
+
+    var want: Buf[Entry] = buf()
+
+    for e in legal_idioms(lt)
+        if !covers_literal(rules, e.pat) then want.push(e)
+
+    search_entries(t, want, usable_pieces(t, more))
 
 // The keys a coverage test holds a target to (D1331): every catalogue entry, and a load and a store at each
 // width one memory access moves, which no derivation covers yet.
@@ -431,7 +506,7 @@ private holds_zero[F, C](t: TargetDesc[F, C], cls: u32) -> bool
     false
 
 // Piece `p` of `t` as the search places it, or `None` where an immediate has no check.
-private usable_of[F, C](t: TargetDesc[F, C], p: Piece[F]) -> Option[Usable[F]]
+private usable_of[F, C](t: TargetDesc[F, C], p: Piece[F], more: Buf[i128] = buf()) -> Option[Usable[F]]
     var rb: Buf[u32] = buf()
     var wb: Buf[u32] = buf()
     var ib: Map[string, u32] = map()
@@ -468,18 +543,21 @@ private usable_of[F, C](t: TargetDesc[F, C], p: Piece[F]) -> Option[Usable[F]]
             for v in FIXED
                 if imm_takes(k, u64.wrap(v)) then cs.push(imm_value(k, u64.wrap(v)))
 
+            for v in more
+                if imm_takes(k, u64.wrap(v)) && !cs.contains(v) then cs.push(imm_value(k, u64.wrap(v)))
+
             checks.push(Some(k))
 
         consts.push(cs)
 
     Some(Usable(p, rb, wb, checks, consts, zero, divides))
 
-private usable_pieces[F, C: Eq](t: TargetDesc[F, C]) -> Buf[Usable[F]]
+private usable_pieces[F, C: Eq](t: TargetDesc[F, C], more: Buf[i128] = buf()) -> Buf[Usable[F]]
     var out: Buf[Usable[F]] = buf()
 
     for i in 0..<t.forms.len()
         piece_of(t, u32(i)) match
-            Ok(p) -> usable_of(t, p) match
+            Ok(p) -> usable_of(t, p, more) match
                 Some(u) -> out.push(u)
                 None -> ()
             Err(_) -> ()
@@ -626,13 +704,19 @@ search_level1[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, level0: Derivation[
     for r in level0.rules
         covered.put(mpat_text(r.pat), true)
 
-    val us = usable_pieces(t)
+    var want: Buf[Entry] = buf()
+
+    for e in catalogue(lt)
+        if e.branch || covered.get(mpat_text(e.pat)).is_none() then want.push(e)
+
+    search_entries(t, want, usable_pieces(t))
+
+// The cheapest composition of `us` for each entry of `want`, a line for each that has one.
+private search_entries[F, C: Eq](t: TargetDesc[F, C], want: Buf[Entry], us: Buf[Usable[F]]) -> Search
     var out = Search(buf(), 0, 0)
     var scratch: Buf[u128] = buf()
 
-    for e in catalogue(lt)
-        if !e.branch && covered.get(mpat_text(e.pat)).is_some() then continue
-
+    for e in want
         var best: Option[Derived[F]] = None
 
         // An entry over a pair searches three steps only as a branch (D1330): a pair's value takes four
@@ -652,7 +736,7 @@ search_level1[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, level0: Derivation[
             None -> ()
 
     out
-end search_level1
+end search_entries
 
 // The rule an entry's composition makes: pieces `picked` of `us`, reading `reads`, answering `out`. An
 // immediate operand of the entry takes the check of the first step reading it.
@@ -1099,6 +1183,9 @@ level1_rules[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const strin
     for e in catalogue(lt)
         entries.put(entry_text(e), e)
 
+    for e in legal_idioms(lt)
+        entries.put(entry_text(e), e)
+
     var out: Buf[Derived[F]] = buf()
 
     for line in lines
@@ -1119,6 +1206,7 @@ level1_rules[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const strin
         var us: Buf[Usable[F]] = buf()
         var picked: Buf[u32] = buf()
         var reads: Buf[Buf[DRead]] = buf()
+        var absent = false
 
         for step in split(body[0], " ; ")
             val bracket = step.index_of(" [") match
@@ -1128,6 +1216,12 @@ level1_rules[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const strin
             val form = t.forms.named(name) match
                 Some(i) -> u32(i)
                 None -> return Err(s"'${line}': no form '${name}'")
+
+            // A composition over a form of a feature that is off is not the target's (D2921).
+            if !has_form(t, t.forms[usize(form)].desc)
+                absent = true
+                break
+
             val p = piece_of(t, form) match
                 Ok(x) -> x
                 Err(why) -> return Err(s"'${line}': form '${name}' is no piece: ${why}")
@@ -1156,7 +1250,7 @@ level1_rules[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const strin
                 None -> return Err(s"'${line}': form '${name}' has an immediate with no check"))
             reads.push(rs)
 
-        out.push(comp_rule(e, us, picked, reads, o))
+        if !absent then out.push(comp_rule(e, us, picked, reads, o))
 
     Ok(out)
 end level1_rules
@@ -1184,8 +1278,12 @@ derive_all[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const string)
 
 // The level-1 table of `t` as the generated file holds it: a module header, the table as a `val` named
 // `name`, one string a line.
-level1_file[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, unit: string, name: string, member: string) -> string
+level1_file[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, unit: string, name: string, member: string, idioms: bool = false) -> string
     val found = search_level1(t, lt, derive_rules(t))
+
+    // The table of a target that promotes has legalisation's idioms after the catalogue's entries (D2932).
+    if idioms then found.lines.extend(search_idioms(t, lt, derive_rules(t)).lines.view())
+
     var out = s"module ${unit}\n\n// The level-1 rules of ${t.name} (`docs/optimizer.md § Rules derived from instruction semantics`, D999,\n" +
         "// D1328–D1333): for each entry of the catalogue no level-0 rule covers, the cheapest composition of one,\n" +
         s"// two or three forms that the search found and the check proved, a line each. Generated by `tools/derive-search`;\n" +

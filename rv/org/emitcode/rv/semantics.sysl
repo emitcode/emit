@@ -1,0 +1,248 @@
+module org.emitcode.rv
+
+import org.emitcode.backend.{Sem, SV, new_sem, BaSlot, BaIn}
+import org.emitcode.ir.{DvDivS, DvDivU, DvRemS, DvRemU, DivKind, CtClz, CtCtz, CtPopcnt, CtBswap, CcEq, CcNe, CcSlt, CcSge, CcUlt, CcUge}
+
+// What each RISC-V form does, in the shared vocabulary (`docs/backends.md § Semantics`), from the ratified
+// unprivileged manual, at `x` bits a register: every register and address `x` bits wide, no flags. A `…w`
+// instruction computes on the low 32 bits and sign-extends. A load or store may be at any address: the base
+// lets an execution environment support misaligned ones or trap, and says nothing of which.
+
+// The low 32 bits of operand `n`.
+private low(s: Sem, n: string, x: u32) -> SV = s.trunc(s.r(n, x), 32)
+
+// The low 32 bits of operand `n`, zero-extended.
+private low_u(s: Sem, n: string, x: u32) -> SV = s.zext(low(s, n, x), x)
+
+// `a` divided by `b`, `w` bits each: nothing traps. A zero divisor gives a quotient of all ones and the
+// dividend as the remainder; MIN / −1 gives MIN, and a remainder of 0.
+private divide(s: Sem, k: DivKind, a: SV, b: SV) -> SV
+    val w = a.w
+    val zero = s.cmp(CcEq, b, s.k(0, w))
+    val min = u128(1) << u128(w - 1)
+    val over = s.band(s.cmp(CcEq, a, s.k(min, w)), s.cmp(CcEq, b, s.k((u128(1) << u128(w)) - 1, w)))
+
+    k match
+        DvDivU -> s.select(zero, s.k((u128(1) << u128(w)) - 1, w), s.div(k, a, b))
+        DvDivS -> s.select(zero, s.k((u128(1) << u128(w)) - 1, w), s.select(over, s.k(min, w), s.div(k, a, b)))
+        DvRemU -> s.select(zero, a, s.div(k, a, b))
+        DvRemS -> s.select(zero, a, s.select(over, s.k(0, w), s.div(k, a, b)))
+
+// The high `x` bits of the product of `a` and `b`, each widened by its sign or by zeros.
+private mul_high(s: Sem, a: SV, b: SV, sa: bool, sb: bool) -> SV
+    val x = a.w
+    val wa = if sa then s.sext(a, 2 * x) else s.zext(a, 2 * x)
+    val wb = if sb then s.sext(b, 2 * x) else s.zext(b, 2 * x)
+
+    s.extract(s.mul(wa, wb), x, x)
+
+// The amount or bit number `b`, its low log2(XLEN) bits.
+private amount(s: Sem, b: SV) -> SV = s.band(b, s.k(u128(b.w - 1), b.w))
+
+// The word with bit `b` set alone.
+private bit_of(s: Sem, b: SV) -> SV = s.shl(s.k(1, b.w), amount(s, b))
+
+private alu(s: Sem, op: RvAlu, a: SV, b: SV) -> SV
+    val x = a.w
+
+    op match
+        AAdd -> s.add(a, b)
+        ASub -> s.sub(a, b)
+        ASll -> s.shl(a, amount(s, b))
+        ASlt -> s.zext(s.cmp(CcSlt, a, b), x)
+        ASltu -> s.zext(s.cmp(CcUlt, a, b), x)
+        AXor -> s.bxor(a, b)
+        ASrl -> s.lshr(a, amount(s, b))
+        ASra -> s.ashr(a, amount(s, b))
+        AOr -> s.bor(a, b)
+        AAnd -> s.band(a, b)
+        AMul -> s.mul(a, b)
+        AMulh -> mul_high(s, a, b, true, true)
+        AMulhsu -> mul_high(s, a, b, true, false)
+        AMulhu -> mul_high(s, a, b, false, false)
+        ADiv -> divide(s, DvDivS, a, b)
+        ADivu -> divide(s, DvDivU, a, b)
+        ARem -> divide(s, DvRemS, a, b)
+        ARemu -> divide(s, DvRemU, a, b)
+        ASh1add -> s.add(s.shl(a, s.k(1, x)), b)
+        ASh2add -> s.add(s.shl(a, s.k(2, x)), b)
+        ASh3add -> s.add(s.shl(a, s.k(3, x)), b)
+        AAndn -> s.band(a, s.bnot(b))
+        AOrn -> s.bor(a, s.bnot(b))
+        AXnor -> s.bnot(s.bxor(a, b))
+        AMin -> s.select(s.cmp(CcSlt, a, b), a, b)
+        AMinu -> s.select(s.cmp(CcUlt, a, b), a, b)
+        AMax -> s.select(s.cmp(CcSlt, a, b), b, a)
+        AMaxu -> s.select(s.cmp(CcUlt, a, b), b, a)
+        ARol -> s.rotl(a, amount(s, b))
+        ARor -> s.rotr(a, amount(s, b))
+        ABclr -> s.band(a, s.bnot(bit_of(s, b)))
+        ABext -> s.band(s.lshr(a, amount(s, b)), s.k(1, x))
+        ABinv -> s.bxor(a, bit_of(s, b))
+        ABset -> s.bor(a, bit_of(s, b))
+        ACzeroEqz -> s.select(s.cmp(CcEq, b, s.k(0, x)), s.k(0, x), a)
+        ACzeroNez -> s.select(s.cmp(CcNe, b, s.k(0, x)), s.k(0, x), a)
+end alu
+
+private alu_w(s: Sem, op: RvAluW, x: u32) -> SV
+    val a = low(s, "a", x)
+    val b = low(s, "b", x)
+    val n = () -> s.band(b, s.k(31, 32))
+    val scaled = (k: u128) -> s.add(s.shl(low_u(s, "a", x), s.k(k, x)), s.r("b", x))
+
+    op match
+        WAdd -> s.sext(s.add(a, b), x)
+        WSub -> s.sext(s.sub(a, b), x)
+        WSll -> s.sext(s.shl(a, n()), x)
+        WSrl -> s.sext(s.lshr(a, n()), x)
+        WSra -> s.sext(s.ashr(a, n()), x)
+        WMul -> s.sext(s.mul(a, b), x)
+        WDiv -> s.sext(divide(s, DvDivS, a, b), x)
+        WDivu -> s.sext(divide(s, DvDivU, a, b), x)
+        WRem -> s.sext(divide(s, DvRemS, a, b), x)
+        WRemu -> s.sext(divide(s, DvRemU, a, b), x)
+        WAddUw -> s.add(low_u(s, "a", x), s.r("b", x))
+        WSh1addUw -> scaled(1)
+        WSh2addUw -> scaled(2)
+        WSh3addUw -> scaled(3)
+        WRol -> s.sext(s.rotl(a, n()), x)
+        WRor -> s.sext(s.rotr(a, n()), x)
+end alu_w
+
+private un(s: Sem, op: RvUn, x: u32) -> SV
+    val a = s.r("a", x)
+
+    op match
+        UClz -> s.count(CtClz, a)
+        UCtz -> s.count(CtCtz, a)
+        UCpop -> s.count(CtPopcnt, a)
+        USextb -> s.sext(s.trunc(a, 8), x)
+        USexth -> s.sext(s.trunc(a, 16), x)
+        UZexth -> s.zext(s.trunc(a, 16), x)
+        // Each byte all ones where it has a bit set, else 0.
+        UOrcb ->
+            val byte = (i: u32) -> s.select(s.cmp(CcNe, s.extract(a, 8 * i, 8), s.k(0, 8)), s.k(0xff, 8), s.k(0, 8))
+            var v = byte(0)
+
+            for i in 1..<x / 8
+                v = s.concat(byte(i), v)
+
+            v
+        URev8 -> s.count(CtBswap, a)
+
+// A count of the low 32 bits: of zeros above them less the 32 above, of zeros below a 1 set just past them,
+// or of the ones of the word zero-extended.
+private un_w(s: Sem, op: RvUnW, x: u32) -> SV = op match
+    UClzw -> s.sub(s.count(CtClz, low_u(s, "a", x)), s.k(u128(x - 32), x))
+    UCtzw -> s.count(CtCtz, s.bor(s.r("a", x), s.k(u128(1) << 32, x)))
+    UCpopw -> s.count(CtPopcnt, low_u(s, "a", x))
+
+// How many bits `w` moves.
+load_bits(w: RvLoadW) -> u32 = w match
+    LLb | LLbu -> 8
+    LLh | LLhu -> 16
+    LLw | LLwu -> 32
+    LLd -> 64
+
+store_bits(w: RvStoreW) -> u32 = w match
+    SSb -> 8
+    SSh -> 16
+    SSw -> 32
+    SSd -> 64
+
+private load(s: Sem, w: RvLoadW, at: SV, x: u32)
+    val n = load_bits(w)
+    val v = s.load(at, n)
+
+    s.set("d", if n == x then v elif w == LLbu || w == LLhu || w == LLwu then s.zext(v, x) else s.sext(v, x))
+
+private store(s: Sem, w: RvStoreW, at: SV, x: u32)
+    val v = s.r("v", x)
+
+    s.store(at, if store_bits(w) == x then v else s.trunc(v, store_bits(w)))
+
+rv_semantics(op: RvOp, x: u32) -> Sem
+    val s = new_sem()
+    // The address `off` bytes past the base, and into the frame object or the incoming area.
+    val at = () -> s.add(s.r("base", x), s.r("off", x))
+    val in_slot = () -> s.frame(BaSlot("s"), s.r("off", x))
+
+    op match
+        RAlu(a) -> s.set("d", alu(s, a, s.r("a", x), s.r("b", x)))
+        RAluW(a) -> s.set("d", alu_w(s, a, x))
+        RAluI(i, _) ->
+            val a = s.r("a", x)
+            val b = s.r("imm", x)
+
+            s.set("d", i match
+                IAddi -> s.add(a, b)
+                ISlti -> s.zext(s.cmp(CcSlt, a, b), x)
+                ISltiu -> s.zext(s.cmp(CcUlt, a, b), x)
+                IXori -> s.bxor(a, b)
+                IOri -> s.bor(a, b)
+                IAndi -> s.band(a, b))
+        RAddiw(_) -> s.set("d", s.sext(s.add(low(s, "a", x), s.r("imm", 32)), x))
+        RShI(h, _) ->
+            val a = s.r("a", x)
+            val b = amount(s, s.r("amount", x))
+
+            s.set("d", h match
+                HSlli -> s.shl(a, b)
+                HSrli -> s.lshr(a, b)
+                HSrai -> s.ashr(a, b)
+                HRori -> s.rotr(a, b)
+                HBclri -> s.band(a, s.bnot(s.shl(s.k(1, x), b)))
+                HBexti -> s.band(s.lshr(a, b), s.k(1, x))
+                HBinvi -> s.bxor(a, s.shl(s.k(1, x), b))
+                HBseti -> s.bor(a, s.shl(s.k(1, x), b)))
+        RShIW(h, _) ->
+            val a = low(s, "a", x)
+            val b = amount(s, s.r("amount", 32))
+
+            s.set("d", s.sext(h match
+                HSlliw -> s.shl(a, b)
+                HSrliw -> s.lshr(a, b)
+                HSraiw -> s.ashr(a, b)
+                HRoriw -> s.rotr(a, b), x))
+        RSlliUw(_) -> s.set("d", s.shl(low_u(s, "a", x), amount(s, s.r("amount", x))))
+        RUn(u) -> s.set("d", un(s, u, x))
+        RUnW(u) -> s.set("d", un_w(s, u, x))
+        RLui(_) -> s.set("d", s.r("imm", x))
+        RAuipc(_) -> s.set("d", s.add(s.pc(x), s.r("imm", x)))
+        RLoad(w, _) -> load(s, w, at(), x)
+        RStore(w, _) -> store(s, w, at(), x)
+        RBr(c) ->
+            val cc = c match
+                BEq -> CcEq
+                BNe -> CcNe
+                BLt -> CcSlt
+                BGe -> CcSge
+                BLtu -> CcUlt
+                BGeu -> CcUge
+
+            s.branch_if(s.cmp(cc, s.r("a", x), s.r("b", x)), "t")
+        RJal ->
+            s.set("d", s.next(x))
+            s.branch("t")
+        RJ -> s.branch("t")
+        // The target is computed before `d` is written, its bit 0 cleared.
+        RJalr(_) ->
+            val to = s.band(at(), s.bnot(s.k(1, x)))
+
+            s.set("d", s.next(x))
+            s.jump(to)
+        RFence(_, _) -> s.model("a fence orders the accesses of this hart as others see them, which one hart's run does not show")
+        REcall -> s.model("a request to the execution environment")
+        REbreak -> s.model("a transfer to a debugging environment")
+        RZero -> s.set("d", s.k(0, x))
+        RArg(_) -> s.model("an argument arrives where its convention places it, which the model knows")
+        RRetV(_) -> s.model("a return goes to the address the call left in ra, which the model knows")
+        RCallV(_, _, _, _) -> s.model("a call's results arrive where its convention places them, which the model knows")
+        RLa(_, _) -> s.set("d", s.sym("s", s.r("off", x)))
+        RLoadF(w, _, _) -> load(s, w, in_slot(), x)
+        RStoreF(w, _, _) -> store(s, w, in_slot(), x)
+        RAddrF(_, _) -> s.set("d", s.frame(BaSlot("s"), s.r("imm", x)))
+        RLoadIn(w, _) -> load(s, w, s.frame(BaIn, s.r("off", x)), x)
+
+    s
+end rv_semantics

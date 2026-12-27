@@ -1,0 +1,24 @@
+// rv-oracle: the program that writes `rv/org/emitcode/rv/tests_table64_data.sysl` and
+// `tests_table32_data.sysl`, the tables RISC-V's description is held to (`docs/riscv.md`, rung 2). It lists every
+// case `rv_cases` makes with every extension on, has LLVM's assembler, `llvm-mc`, assemble the text of each, and
+// writes each case with the bytes it wrote. It is no workspace member: it runs a program the suite does not need.
+//
+//     sysl run tools/rv-oracle -- /opt/homebrew/opt/llvm/bin/llvm-mc rv64 rv/org/emitcode/rv/tests_table64_data.sysl
+//     sysl run tools/rv-oracle -- /opt/homebrew/opt/llvm/bin/llvm-mc rv32 rv/org/emitcode/rv/tests_table32_data.sysl
+
+package {
+  name    = "rv-oracle"
+  version = "0.1.0"
+  sysl    = "0.20.0"
+}
+
+dependencies {
+  // The description and its cases.
+  rv { path = "../../rv" }
+}
+
+// **`os`** to run the assembler and write the table; **`heap`** for the cases and the text.
+requires {
+  os   = true
+  heap = true
+}

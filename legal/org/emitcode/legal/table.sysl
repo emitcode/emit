@@ -319,6 +319,9 @@ struct LegalTable
     // the bits above its width are unspecified either way (D96), and a machine with a `movn`, a `sub`
     // for adding a negative and a shifted `neg` computes with `−4` more cheaply than with `65532`.
     signed_constants: bool = false
+    // The width of a promoted integer that crosses a call or a return sign-extended whatever its sign, or 0
+    // (D2926): the RISC-V, MIPS and LoongArch 64-bit conventions keep every 32-bit integer so.
+    crosses_signed: u32 = 0
     // The float formats the target computes in software, held as integers of their width, and the
     // routines that compare and convert them (D1400): softened before the type step (`soft.sysl`).
     soft: SoftFloat = SoftFloat()

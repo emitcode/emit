@@ -1,0 +1,6 @@
+module org.emitcode.rv
+@tests
+
+val RV32C_TABLE_ROWS: usize = 0
+
+val RV32C_TABLE = ""

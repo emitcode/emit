@@ -1,0 +1,79 @@
+module org.emitcode.rv
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{CallConv, call_conv, cc_pool, cc_rule, any_int, any_float, any_struct, on_regs, on_stack, by_copy, through_hidden, NOREG,
+    PReg, FeatureDesc, FeatureSet, feature_switch, select_features}
+
+// RISC-V's features (D2920) and its C convention, the integer calling convention of the RISC-V psABI
+// (`ilp32`, `lp64`), as data.
+
+// The features: the register width, one of `rv64` and `rv32`, which changes the ABI; and each extension a
+// switch. No extension described here implies another.
+rv_features() -> Buf[FeatureDesc]
+    var out: Buf[FeatureDesc] = buf()
+
+    out.push(FeatureDesc("rv64", "xlen", true, true))
+    out.push(FeatureDesc("rv32", "xlen", true, false))
+
+    for x in RV_EXTENSIONS
+        out.push(feature_switch(x))
+
+    out
+
+// The extensions described, each with its forms in `describe.sysl`.
+val RV_EXTENSIONS: []const string = ["m", "zba", "zbb", "zbs", "zicond", "c"]
+
+// The features in force when `asked` are, or why they cannot be.
+rv_select(asked: []const string) -> Result[FeatureSet, string] = select_features("riscv", rv_features(), asked)
+
+// How many bits a register has under `fs`: XLEN.
+xlen(fs: FeatureSet) -> u32 = if fs.has("rv32") then 32 else 64
+
+// x10 to x17, `a0` to `a7`, in order.
+arg_regs() -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    for r in 10..<18
+        out.push(PReg(r))
+
+    out
+
+// The psABI's integer calling convention at `x` bits a register: a scalar or a struct of up to two registers
+// goes in the next one or two of a0 to a7, a larger struct by the address of the caller's copy, and what
+// finds no register goes on the stack in slots of a register, aligned to its own alignment up to two of
+// them; a result of up to two registers comes back in a0 and a1, a larger one through an address the caller
+// passes first. A float travels as an integer of its size: the convention is the soft one, whatever
+// extension computes on floats. The stack stays 16-byte aligned.
+//
+// Two of the psABI's rules have no rule here (`docs/riscv.md`): a value of two registers that finds one
+// left is split between it and the stack, and a variadic one aligned to two registers starts at an even
+// one. A pool gives all of a value or none of it.
+rv_c(x: u32) -> CallConv[RvCls]
+    val b = x / 8
+    val two = u64(2 * b)
+    val word = on_stack(b, b, 2 * b)
+    val named = [cc_rule(any_int().up_to(two), on_regs("a")),
+        cc_rule(any_float().up_to(two), on_regs("a")),
+        cc_rule(any_struct().up_to(two), on_regs("a")),
+        cc_rule(any_struct().up_to(two), word),
+        cc_rule(any_struct(), by_copy()),
+        cc_rule(any_int(), word),
+        cc_rule(any_float(), word)]
+    var c = call_conv("c", [cc_pool("a", RGpr, arg_regs().view()), cc_pool("r", RGpr, [10, 11])], named, named,
+        [cc_rule(any_struct().up_to(two), on_regs("r")),
+            cc_rule(any_struct(), through_hidden(NOREG)),
+            cc_rule(any_int().up_to(two), on_regs("r")),
+            cc_rule(any_float().up_to(two), on_regs("r")),
+            cc_rule(any_int(), through_hidden(NOREG)),
+            cc_rule(any_float(), through_hidden(NOREG))])
+
+    c.va_align = b
+    c.stack_align = 16
+    c
+end rv_c
+
+rv_conventions(x: u32) -> Buf[CallConv[RvCls]]
+    var out: Buf[CallConv[RvCls]] = buf()
+
+    out.push(rv_c(x))
+    out

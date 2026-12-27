@@ -28,6 +28,9 @@
 //   description data — its forms' operands, syntax in `b8as`'s dialect, encodings and semantics, its
 //   register file with D made of A and B, the flags as units and SP as state — held to `b8as`'s bytes,
 //   and its semantics to `b8emu`'s steps, by tables they generated.
+// - **`rv/`**, the library `rv` (module `org.emitcode.rv`): RISC-V (`docs/riscv.md`), RV64 and RV32 with the
+//   extensions M, Zba, Zbb, Zbs and Zicond as switches, as description data alone, selected by the shared
+//   selector — held to LLVM's assembler by tables it generated.
 // - **`obj/`**, the library `obj` (module `org.emitcode.obj`): object files, written once for every
 //   target (D36, D179) — the object model, the assembly of a module's code and data into one, the
 //   Mach-O writer, and EMIT's own format with its relocation engine (`docs/toolchain.md`, D561). It
@@ -66,4 +69,4 @@
 //
 //     sysl test .
 
-workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array"]
+workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "rv", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array"]

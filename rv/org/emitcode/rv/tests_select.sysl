@@ -1,0 +1,39 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{parse_module}
+import org.emitcode.backend.{pipeline_compile, checked, desc_func_text}
+
+// RISC-V's selection through the shared selector: legal IR to selected MIR, verified at the level the
+// description makes, printed from the forms' templates.
+
+// `text` compiled to selected MIR for `asked` and printed, each function's lines alone, or why not.
+rv_selected_text(asked: []const string, text: string) -> string
+    rv_use(asked).unwrap()
+
+    val m = parse_module(text, xlen(rv_desc().features)) match
+        Ok(m) -> m
+        Err(d) -> return "parse: " + d.message
+
+    pipeline_compile[RvT](m, checked[RvT]()) match
+        Ok(mm) ->
+            var out: Buf[string] = buf()
+
+            for f in mm.funcs
+                out.push(desc_func_text(rv_desc(), mm.m, f, (v: i128, f: string) -> rv_imm_text(i64(v), f)))
+
+            out.join("\n")
+        Err(e) -> "refused: " + e
+
+// The instructions of the one function of `text`, one a line without indentation: neither the header, nor the
+// lines that take the parameters from their registers.
+rv_body(asked: []const string, text: string) -> string
+    var out: Buf[string] = buf()
+
+    for l in rv_selected_text(asked, text).lines()
+        val s = l.trim()
+
+        if s != "" && s != "}" && !s.starts_with("func ") && !s.starts_with("ARG") then out.push(s)
+
+    out.join("\n")

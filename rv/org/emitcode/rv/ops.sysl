@@ -1,0 +1,171 @@
+module org.emitcode.rv
+
+import sysl.buf.{Buf}
+import org.emitcode.backend.{immediate, operand, PReg}
+import org.emitcode.ir.{SlotId, Sym}
+
+// RISC-V's instructions as an op type (`docs/riscv.md`): one variant for each format of instruction, its
+// parameter choosing the instruction, its immediates the numbers an instance holds. Which extension, and
+// which register width, an instruction needs is its description's to say (`describe.sysl`).
+
+// A register-register operation of the OP major opcode, of the register's width.
+enum RvAlu derives Hash
+    AAdd
+    ASub
+    ASll
+    ASlt
+    ASltu
+    AXor
+    ASrl
+    ASra
+    AOr
+    AAnd
+    AMul
+    AMulh
+    AMulhsu
+    AMulhu
+    ADiv
+    ADivu
+    ARem
+    ARemu
+    ASh1add
+    ASh2add
+    ASh3add
+    AAndn
+    AOrn
+    AXnor
+    AMax
+    AMaxu
+    AMin
+    AMinu
+    ARol
+    ARor
+    ABclr
+    ABext
+    ABinv
+    ABset
+    ACzeroEqz
+    ACzeroNez
+
+// A register-register operation of the OP-32 major opcode: on the low 32 bits, its result sign-extended, or
+// an address of an index zero-extended from them.
+enum RvAluW derives Hash
+    WAdd
+    WSub
+    WSll
+    WSrl
+    WSra
+    WMul
+    WDiv
+    WDivu
+    WRem
+    WRemu
+    WAddUw
+    WSh1addUw
+    WSh2addUw
+    WSh3addUw
+    WRol
+    WRor
+
+// An operation with a 12-bit signed immediate.
+enum RvImm derives Hash
+    IAddi
+    ISlti
+    ISltiu
+    IXori
+    IOri
+    IAndi
+
+// An operation with an immediate amount or bit number, of the register's width.
+enum RvSh derives Hash
+    HSlli
+    HSrli
+    HSrai
+    HRori
+    HBclri
+    HBexti
+    HBinvi
+    HBseti
+
+// The same on the low 32 bits, the result sign-extended.
+enum RvShW derives Hash
+    HSlliw
+    HSrliw
+    HSraiw
+    HRoriw
+
+// An operation of one register.
+enum RvUn derives Hash
+    UClz
+    UCtz
+    UCpop
+    USextb
+    USexth
+    UZexth
+    UOrcb
+    URev8
+
+// A count of the low 32 bits.
+enum RvUnW derives Hash
+    UClzw
+    UCtzw
+    UCpopw
+
+enum RvLoadW derives Hash
+    LLb
+    LLh
+    LLw
+    LLd
+    LLbu
+    LLhu
+    LLwu
+
+enum RvStoreW derives Hash
+    SSb
+    SSh
+    SSw
+    SSd
+
+enum RvCond derives Hash
+    BEq
+    BNe
+    BLt
+    BGe
+    BLtu
+    BGeu
+
+enum RvOp derives Eq, Hash
+    RAlu(op: RvAlu)
+    RAluW(op: RvAluW)
+    RAluI(op: RvImm, @immediate imm: i64)
+    RAddiw(@immediate imm: i64)
+    RShI(op: RvSh, @immediate amount: i64)
+    RShIW(op: RvShW, @immediate amount: i64)
+    RSlliUw(@immediate amount: i64)
+    RUn(op: RvUn)
+    RUnW(op: RvUnW)
+    RLui(@immediate imm: i64)
+    RAuipc(@immediate imm: i64)
+    RLoad(w: RvLoadW, @immediate off: i64)
+    RStore(w: RvStoreW, @immediate off: i64)
+    RBr(c: RvCond)
+    // `jal` writing a link register, and the plain jump, which discards it.
+    RJal
+    RJ
+    RJalr(@immediate off: i64)
+    RFence(@immediate pred: i64, @immediate succ: i64)
+    REcall
+    REbreak
+    // What no instruction says and selected code must (D1512): the register that always reads as zero, as a
+    // value; an argument where its convention places it; a return and a call over placed values; a symbol's
+    // address; and a frame object's load, store and address and the incoming area's load (D1352).
+    RZero
+    RArg(@operand r: PReg)
+    RRetV(@operand regs: Buf[PReg])
+    RCallV(@operand f: Sym, @operand args: Buf[PReg], @operand results: Buf[PReg], @operand stack: u32)
+    RLa(@operand s: Sym, @immediate off: i64)
+    RLoadF(w: RvLoadW, @operand s: SlotId, @immediate off: i64)
+    RStoreF(w: RvStoreW, @operand s: SlotId, @immediate off: i64)
+    RAddrF(@operand s: SlotId, @immediate imm: i64)
+    RLoadIn(w: RvLoadW, @immediate off: i64)
+end RvOp

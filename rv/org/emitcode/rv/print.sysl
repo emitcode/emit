@@ -1,0 +1,43 @@
+module org.emitcode.rv
+
+import org.emitcode.backend.{Desc, FormDesc, Seg, SHole, HoleText, OkReg, OkImm, OkLabel, parse_syntax, render_syntax, imm_text}
+
+// An instance of a RISC-V form as the assembler reads it: registers by their ABI names, a branch's target as its
+// distance in bytes, `lui`'s immediate as the 20 bits it holds, a fence's accesses as letters.
+
+// Immediate `v` in format `f`: RISC-V's own `hi20` and `order`, or a shared one.
+rv_imm_text(v: i64, f: string) -> string
+    if f == "hi20" then return s"${(v >> 12) & 0xfffff}"
+
+    if f != "order" then return imm_text(i128(v), f)
+
+    if v == 0 then return "0"
+
+    var out = ""
+
+    for (bit, c) in [(i64(8), "i"), (4, "o"), (2, "r"), (1, "w")]
+        if (v & bit) != 0 then out = out + c
+
+    out
+
+// Instance `vals` of form `fd` in the assembler's syntax.
+rv_text(fd: FormDesc[RvOp, RvCls], vals: []const i64) -> string
+    val d = fd.desc
+
+    render_syntax(parse_syntax(d.syntax).unwrap(), p -> hole_text(d, vals, p))
+
+private hole_text(d: Desc[RvCls], vals: []const i64, p: Seg) -> HoleText
+    p match
+        SHole(name, f) ->
+            for i in 0..<d.operands.len()
+                if d.operands[i].name == name
+                    val v = vals[i]
+
+                    return d.operands[i].kind match
+                        OkReg(_) -> HoleText(RV_NAMES[usize(v)], true)
+                        OkLabel(_) -> HoleText(s"${v}", true)
+                        OkImm(_) -> HoleText(rv_imm_text(v, f), v != 0)
+                        _ -> HoleText("", false)
+
+            HoleText("", false)
+        _ -> HoleText("", false)

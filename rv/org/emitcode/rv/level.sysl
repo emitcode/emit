@@ -1,0 +1,127 @@
+module org.emitcode.rv
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
+    op_word, value_names_of, derive_all, authored_rules, legal_rules, mem_forms, const_forms, select_desc, address_costs_of}
+import org.emitcode.legal.{LegalTable}
+import org.emitcode.opt.{Costs, Pick}
+
+// RISC-V's level of the skeleton and its place in the stage pipeline: everything the verifier and the selector
+// ask is read from the description, as Bitty8's is (D1513), and selection is the shared selector's, by the
+// derived rules, the level-1 table and the authored rules.
+
+// The machine one thread compiles for: its features, its description and table, and the rules it is selected by,
+// each made once when first asked for.
+private struct Machine
+    fs: FeatureSet
+    desc: TargetDesc[RvOp, RvCls]
+    table: LegalTable
+    by: Option[SelectBy[RvOp]]
+
+@thread_local
+private var RV_MACHINE: Option[Machine] = None
+
+private machine() -> Machine
+    if RV_MACHINE.is_none() then rv_use([]).unwrap()
+
+    RV_MACHINE.unwrap()
+
+// Compiles, on this thread, for the features `asked` from here on, or answers why they cannot be. A target is a
+// type to the shared passes, which have no value of it to hold its features in (`docs/riscv.md`).
+rv_use(asked: []const string) -> Result[(), string]
+    val fs = rv_select(asked)?
+
+    if RV_MACHINE is Some(m) && m.fs.text() == fs.text() then return Ok(())
+
+    RV_MACHINE = Some(Machine(fs, rv_target(fs), rv_table(fs), None))
+    Ok(())
+
+rv_desc() -> TargetDesc[RvOp, RvCls] = machine().desc
+
+rv_legal() -> LegalTable = machine().table
+
+// Every rule the shared selector selects by: level 0, the level-1 table and the authored rules, each spelled as
+// legal IR has it (D2931).
+rv_rules(t: TargetDesc[RvOp, RvCls], lt: LegalTable) -> Buf[Derived[RvOp]]
+    var all = derive_all(t, lt, if t.addr_bits == 64 then RV64_LEVEL1 else RV32_LEVEL1).rules
+
+    all.extend(authored_rules(t, lt, if t.addr_bits == 64 then RV64_AUTHORED else RV32_AUTHORED).unwrap().view())
+    legal_rules(t, lt, all)
+
+rv_select_by() -> SelectBy[RvOp]
+    var m = machine()
+
+    if m.by.is_none()
+        m.by = Some(SelectBy(rv_rules(m.desc, m.table), mem_forms(m.desc), const_forms(m.desc), m.table))
+        RV_MACHINE = Some(m)
+
+    m.by.unwrap()
+
+struct RvL
+end RvL
+
+type RvFunc = Func[RvL]
+
+impl Level for RvL
+    type Op = RvOp
+    type Ty = RvCls
+    // How many values an operation writes, outside a list.
+    type Rule = u32
+    // The IR module it was selected from.
+    type Env = &Module
+
+    desc(op: RvOp) -> OpDesc[u32] = desc_op_desc(rv_desc(), op, u32(value_names_of(desc_of(rv_desc(), op), true).len()))
+
+    word(op: RvOp) -> string = op_word(desc_of(rv_desc(), op), op)
+
+    ty_text(env: &Module, t: RvCls) -> string = class_text(t)
+
+    refers(c: *Checker[RvL], i: InstId) -> string = desc_refers(rv_desc(), c.env, c.f, c.f.inst_at(i).op)
+
+    check(c: *Checker[RvL], b: BlockId, i: InstId) =
+        desc_check(rv_desc(), c, b, i, c.f.inst_at(i).op, c.types_of(c.f.args(i)), c.results_of(i), k -> s"`${class_text(k)}`")
+end Level
+
+private class_text(k: RvCls) -> string
+    for c in rv_desc().classes
+        if c.class == k then return c.name
+
+    "?"
+
+// Every error of `f` at RISC-V's level, one a line, or "". It has no flags, so no use of a state to check.
+verify_rv(m: &Module, f: &RvFunc) -> string
+    var errs: Buf[VerifyError] = buf()
+    var out: Buf[string] = buf()
+
+    verify_func(m, f, errs)
+
+    for e in errs
+        out.push(error_text(e))
+
+    out.join("\n")
+
+// RISC-V as a target of the shared passes, under the features this thread compiles for.
+struct RvT
+end RvT
+
+impl Target for RvT
+    type L = RvL
+
+    description() -> TargetDesc[RvOp, RvCls] = rv_desc()
+end Target
+
+// Every function of `m` (legal and flat) selected, with how many operations each source selected.
+rv_selected(m: &Module) -> Result[DescSelected[RvL], string] = select_desc[RvL](rv_desc(), rv_select_by(), m)
+
+impl Stages for RvT
+    legal_table() -> LegalTable = rv_legal()
+
+    address_costs() -> Costs = address_costs_of(rv_desc())
+
+    select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&RvFunc], string] = Ok(rv_selected(m)?.funcs)
+
+    verify_func(m: &Module, f: &RvFunc) -> string = verify_rv(m, f)
+
+    final_check(f: &RvFunc, regs: Buf[PReg]) -> string = ""
+end Stages

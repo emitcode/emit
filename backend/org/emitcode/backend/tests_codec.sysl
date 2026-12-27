@@ -363,8 +363,19 @@ codec_a_guard_ranges_a_number_inside_its_own_range()
     assert_eq(defects(T_LD, ld(within("off", 8, 4, 4))), "form 'TLd': encoding 2: a guard's range: immediate 'off' has the empty range 8 to 4\n")
     assert_eq(defects(T_LD, ld(within("off", 0, 28, 3))),
         "form 'TLd': encoding 2: a guard's range: immediate 'off' has scale 3, which is not a power of two\n")
-    assert_eq(defects(T_LD, ld(within("d", 0, 1))), "form 'TLd': encoding 2: a guard ranges register 'd', which is not a number\n" +
-        "form 'TLd': encoding 2: field 'o' of 3 bits cannot hold immediate 'off' from -32 to 28\n")
+
+// A guard ranging a register (D2934) names a run of its class's registers, one by one.
+@test
+codec_a_guard_ranges_a_register()
+    val narrow = "form 'TLd': encoding 2: field 'o' of 3 bits cannot hold immediate 'off' from -32 to 28\n"
+
+    assert_eq(defects(T_LD, ld(within("d", 0, 1))), narrow)
+    assert_eq(defects(T_LD, ld(within("d", 3, 3))), narrow)
+    assert_eq(defects(T_LD, ld(within("d", 2, 4))), "form 'TLd': encoding 2: a guard ranges register 'd' from 2 to 4, and 4 is not in class 'gpr'\n" + narrow)
+    assert_eq(defects(T_LD, ld(within("d", -1, 1))), "form 'TLd': encoding 2: a guard ranges register 'd' from -1 to 1, and -1 is not in class 'gpr'\n" + narrow)
+    assert_eq(defects(T_LD, ld(within("d", 2, 1))), "form 'TLd': encoding 2: a guard ranges register 'd' from 2 to 1, which is empty\n" + narrow)
+    assert_eq(defects(T_LD, ld(within("d", 0, 2, 2))),
+        "form 'TLd': encoding 2: a guard ranges register 'd' in steps of 2, and registers are numbered one by one\n" + narrow)
 
 @test
 codec_a_guard_ranges_an_operand_once()

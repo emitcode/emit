@@ -1,0 +1,79 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Derivation, derive_rules, search_level1, search_idioms, check_derived, coverage_errors}
+
+// The keys of RISC-V's legal table no rule covers, each with why (D1331). Memory is selected by the
+// description's memory forms, not by a rule.
+private uncovered(fs: Buf[string], x: u32) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    if !fs.contains("zicond") then out.push((s"select(%0:1, %1:${x}, %2:${x})", SELECT))
+
+    for w in [8u32, 16, 32, 64]
+        if w > x then break
+
+        out.push((s"load i${w}", MEMORY))
+        out.push((s"store i${w}", MEMORY))
+
+    out
+
+private val SELECT = "the base has no conditional move, and a select is a branch: a composition does not make blocks"
+private val MEMORY = "a memory form of the description selects it"
+
+// The sets of features the rules are made and checked for, at width `x`.
+private sets(x: u32) -> Buf[Buf[string]]
+    var out: Buf[Buf[string]] = buf()
+
+    for k in 0..RV_EXTENSIONS.len + 1
+        var one: Buf[string] = buf()
+
+        one.push(s"rv${x}")
+
+        for i in 0..<RV_EXTENSIONS.len
+            if k == RV_EXTENSIONS.len + 1 || k == i + 1 then one.push(RV_EXTENSIONS[i])
+
+        out.push(one)
+
+    out
+
+private all_rules() -> Derivation[RvOp] = Derivation(rv_rules(rv_desc(), rv_legal()), derive_rules(rv_desc()).table, buf())
+
+// The checked-in tables are what the search finds now, on the base alone.
+private searched(x: u32) -> string
+    rv_use([s"rv${x}"]).unwrap()
+
+    val t = rv_desc()
+    var lines = search_level1(t, rv_legal(), derive_rules(t)).lines
+
+    lines.extend(search_idioms(t, rv_legal(), derive_rules(t)).lines.view())
+    lines.join("\n")
+
+@test(timeout: 1800)
+level1_the_rv64_table_is_what_the_search_finds()
+    assert_eq(searched(64), RV64_LEVEL1.join("\n"))
+
+@test(timeout: 1800)
+level1_the_rv32_table_is_what_the_search_finds()
+    assert_eq(searched(32), RV32_LEVEL1.join("\n"))
+
+// Every rule in force for each set of features, derived, searched, spelled again and authored, refines its
+// template at every assignment the check makes.
+@test(timeout: 1800)
+level1_every_rv_rule_passes_the_check()
+    for x in [64u32, 32]
+        for fs in sets(x)
+            rv_use(fs.view()).unwrap()
+
+            val r = check_derived(rv_desc(), all_rules())
+
+            assert_eq((fs.join(" "), r.errors.join("\n"), r.refused), (fs.join(" "), "", 0))
+
+// Every key of the legal table has a rule for each set of features, or is listed with why.
+@test(timeout: 600)
+level1_every_rv_legal_key_is_covered()
+    for x in [64u32, 32]
+        for fs in sets(x)
+            rv_use(fs.view()).unwrap()
+            assert_eq((fs.join(" "), coverage_errors(rv_legal(), all_rules(), uncovered(fs, x)).join("\n")), (fs.join(" "), ""))

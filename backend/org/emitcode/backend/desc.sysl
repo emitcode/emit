@@ -186,6 +186,19 @@ struct Desc[C]
     // What one instance costs, in the units extraction weighs (`docs/backends.md § Scheduling and cost`):
     // 1 where the form states nothing (D1298).
     cost: u64 = 1
+    // The features the form exists under, every one of them (D2921): where one is off, the form is described
+    // but is none of the target's (`has_form`).
+    requires: Buf[string] = buf()
+
+    // This description, of a form that exists only where every feature of `names` is in force too.
+    needing(self, names: []const string) -> Desc[C]
+        var d = self
+        var rs: Buf[string] = buf()
+
+        rs.extend(self.requires.view())
+        rs.extend(names)
+        d.requires = rs
+        d
 
     // This description, costing `c` an instance.
     costing(self, c: u64) -> Desc[C]
@@ -466,6 +479,14 @@ struct TargetDesc[F, C]
     // The bytes of an instruction whose form states no encoding, on a target whose own encoder writes them
     // all one length (A64's 4); 0 where every form's encodings say (D2366).
     word_bytes: u64 = 0
+    // The features the target may have, and those in force (D159, D2920): a form requiring one that is off is
+    // not the target's (D2921).
+    feature_descs: Buf[FeatureDesc] = buf()
+    features: FeatureSet = FeatureSet()
+
+// Whether the form `d` describes is `t`'s: every feature it requires is in force (D2921). Nothing derives,
+// selects, encodes, decodes or checks one that is not.
+has_form[F, C](t: TargetDesc[F, C], d: Desc[C]) -> bool = t.features.has_all(d.requires)
 
 // An immediate predicate: its name, whether it takes the value `v` in an operand `bits` bits wide, and
 // values it takes that a derived rule's check tries (D1297).

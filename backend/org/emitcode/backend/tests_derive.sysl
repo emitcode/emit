@@ -202,7 +202,7 @@ derive_the_toy_targets_rules()
         "DTied: sub.wrap(%0:64, %1:64) cost 1\n" +
         "DExtr: ext.u:64(trunc.wrap:16(shr.u.mod(%0:64, 0x8:64))) cost 1\n" +
         "DSext: ext.s:64(%0:32) cost 1\n" +
-        "DSel: select(cmp.ult(%0:64, %1:64), %0:64, %1:64) cost 1\n" +
+        "DSel: min.u(%0:64, %1:64) cost 1\n" +
         "DCmp: ext.u:64(cmp.eq(%0:64, %1:64)) cost 1\n" +
         "DCmp i1: cmp.eq(%0:64, %1:64) cost 1\n" +
         "DRor: rotr(%0:64, #1:64) cost 1\n" +

@@ -1,0 +1,169 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.opt.{MPat, MpReg, MpImm, MpOp}
+
+// How the shared selector makes a constant (`docs/backends.md § The description-driven selector`, D1515,
+// D2929): by one constant form where one holds it, else by a chain of the target's own rules over one. A rule
+// whose pattern is an operation on a register and an immediate runs backwards: what an `add`, a `shl` or a
+// `shr.u` must have been given to answer a number is another number, nearer one a form holds. So `lui` and
+// `addi`, or `addi` and `slli`, are found from what the forms say, and no table of a target's constants is
+// written.
+
+// One step of a chain: rule `rule` over the value before it, its register operand `reg`, its immediate
+// operand `slot` holding `imm`.
+struct ConstStep
+    rule: usize
+    reg: u32
+    slot: u32
+    imm: i128
+
+// A constant made: the constant form with its immediate, the registers it reads as zero, whether it is the
+// register that always reads as zero itself, and the steps after it in order.
+struct ConstPlan[F]
+    op: F
+    zeros: Buf[string]
+    named: bool
+    steps: Buf[ConstStep]
+
+// The most steps a chain has: a 64-bit constant is at most eight instructions of 12-bit immediates and shifts.
+private val MOST_STEPS: usize = 7
+
+private low(x: u64, w: u32) -> u64 = if w >= 64 then x else x & ((u64(1) << u64(w)) - 1)
+
+// `x`, `w` bits, as a signed number.
+private signed(x: u64, w: u32) -> i64 = if w >= 64 then i64.wrap(x) else i64.wrap(x << u64(64 - w)) >> i64(64 - w)
+
+// The cheapest of `forms` making `x`, `w` bits wide.
+private one_form[F, C: Eq](t: TargetDesc[F, C], forms: Buf[ConstForm[F]], x: u64, w: u32, named: bool) -> Option[ConstPlan[F]]
+    var best: Option[ConstPlan[F]] = None
+    var cost = ~u64(0)
+
+    for cf in forms
+        if cf.bits != w || cf.cost >= cost || (cf.named && !named) then continue
+
+        val op = if cf.imm == "" then (if cf.lit == x then Some(cf.op) else None)
+            else
+                val below = operand_named(desc_of(t, cf.op), cf.imm) match
+                    Some(o) -> o.kind match
+                        OkImm(r) -> r.lo < 0
+                        _ -> false
+                    None -> false
+
+                with_operand(cf.op, cf.imm, OvInt(if below then i128(signed(x, w)) else i128(x))).and_then(o -> if imms_in_range(t, o) then Some(o) else None)
+
+        op match
+            Some(o) ->
+                best = Some(ConstPlan(o, cf.zeros, cf.named, buf()))
+                cost = cf.cost
+            None -> ()
+
+    best
+
+// A rule a chain may run backwards: its place, its operation, and its register and immediate operands.
+private struct Backward
+    rule: usize
+    op: Op
+    reg: u32
+    slot: u32
+    check: ImmCheck
+
+private backwards[F](rules: Buf[Derived[F]], w: u32) -> Buf[Backward]
+    var out: Buf[Backward] = buf()
+
+    for k in 0..<rules.len()
+        val r = rules[k]
+
+        if r.out is DoBranch(_) then continue
+
+        r.pat match
+            MpOp(op, b, args) ->
+                if b != w || args.len() != 2 then continue
+
+                val usable = op match
+                    OpArith(ArAdd, _) -> true
+                    OpShift(ShShl, _) -> true
+                    OpShift(ShShrU, _) -> true
+                    _ -> false
+                val (x, y) = (args[0], args[1])
+
+                if usable && x is MpReg(i, _) && y is MpImm(j, _) then out.push(Backward(k, op, i, j, r.checks[usize(j)].unwrap()))
+            _ -> ()
+
+    out
+
+// What `b`'s register must hold for it to answer `x`, with the immediate that does it: for an addition the one
+// whose immediate leaves the most low bits 0, for a shift left by the zeros at the bottom, and for a shift right by
+// those at the top, ones shifted out. `None` where none is nearer.
+private before(b: Backward, x: u64, w: u32) -> Option[(i128, u64)]
+    val got = b.op match
+        OpArith(_, _) -> b.check.range match
+            Some(r) ->
+                val span = r.hi - r.lo + r.scale
+
+                if span <= 0 || (span & (span - 1)) != 0 || r.scale != 1 then None
+                else
+                    val v = i64((i128(i64.wrap(x)) - i128(r.lo)) & i128(span - 1)) + r.lo
+
+                    if v == 0 then None else Some((i128(v), low(u64.wrap(i128(x) - i128(v)), w)))
+            None -> None
+        OpShift(ShShl, _) ->
+            var n: u32 = 0
+
+            while n < w && ((x >> u64(n)) & 1) == 0
+                n += 1
+
+            // The value above, its own sign carried down, is the one an immediate is likeliest to hold.
+            if n == 0 || n >= w then None else Some((i128(n), low(u64.wrap(signed(x, w) >> i64(n)), w)))
+        _ ->
+            var n: u32 = 0
+
+            while n < w && ((x >> u64(w - 1 - n)) & 1) == 0
+                n += 1
+
+            if n == 0 || n >= w then None else Some((i128(n), low((x << u64(n)) | ((u64(1) << u64(n)) - 1), w)))
+
+    val (v, y) = got?
+
+    if imm_takes(b.check, u64.wrap(v)) then Some((v, y)) else None
+
+// `x` made by a chain of exactly `n` steps, or `None`; `added` says the step after it is an addition, which
+// another before it would only be part of.
+private chain[F, C: Eq](t: TargetDesc[F, C], bs: Buf[Backward], forms: Buf[ConstForm[F]], x: u64, w: u32, n: usize, added: bool) -> Option[ConstPlan[F]]
+    if n == 0 then return one_form(t, forms, x, w, false)
+
+    for b in bs
+        val adds = b.op is OpArith(_, _)
+
+        if adds && added then continue
+
+        val (imm, y) = before(b, x, w) match
+            Some(g) -> g
+            None -> continue
+
+        chain(t, bs, forms, y, w, n - 1, adds) match
+            Some(p) ->
+                p.steps.push(ConstStep(b.rule, b.reg, b.slot, imm))
+                return Some(p)
+            None -> ()
+
+    None
+
+// The constant `x`, `w` bits wide, made with the fewest steps: by one of `forms`, or by a chain of `rules` over
+// one. With `named`, a 0 may be the register that always reads as one.
+const_plan[F, C: Eq](t: TargetDesc[F, C], rules: Buf[Derived[F]], forms: Buf[ConstForm[F]], x: u64, w: u32, named: bool) -> Option[ConstPlan[F]]
+    val one = one_form(t, forms, x, w, named)
+
+    if one.is_some() then return one
+
+    val bs = backwards(rules, w)
+
+    if bs.is_empty() then return None
+
+    for n in 1..<MOST_STEPS + 1
+        val p = chain(t, bs, forms, x, w, n, false)
+
+        if p.is_some() then return p
+
+    None
