@@ -206,11 +206,8 @@ private struct Fusion
             if !reading.ordered && !self.points_alike() then return false
 
         if does.fails
-            // The consumer could run for ever, and the producer's failure would not be told.
-            if !body.ends then return false
-
-            // The consumer runs for the elements before the producer has failed for one after them, and for them what is
-            // undefined would be so though the program had failed.
+            // The consumer runs for the elements before the producer has failed for one after them. For them it could be
+            // undefined, or run for ever, though the program had failed.
             if !at_c.body_harmless(self.f.inst_at(self.c).region(0)) then return false
 
         self.may_leave(does, reading) && self.may_pass(does)
@@ -803,10 +800,10 @@ private from_a_map(f: &ArrayFunc, v: ValueId, b: BlockId) -> bool = run_making(f
 // `v`, a value of the body `r`, as a subscript of a view: a step times an index, and an offset, both from outside.
 // `pen` is outside, and writes what they are made of.
 //
-// The two would differ where the arithmetic wraps and a view's does not. An index `i` is not negative, so `i + x` wraps
-// only to a negative number, which is as far outside an array as the sum is; and `x - i` only where there are more than
-// 2^62 indices or elements. So those two may wrap. A product, or a sum with one, must be of a mode that gives poison
-// instead, which no `get` may be asked for.
+// The two would differ where the arithmetic wraps and a view's does not. By a step of 1 or -1 they do not: `i + x` and
+// `x - i`, with `x` worked out by any wrapping sums, are the same but for a multiple of 2^64, and both can only be a
+// subscript of an array where that is 0. By another step the product must be of a mode that gives poison instead, which
+// no `get` may be asked for, and so must the one sum it is in: of two, the offsets together could wrap.
 private as_subscript(pen: *Pen, r: RegionId, v: ValueId) -> Option[Subscript]
     val f = pen.f
 
@@ -842,8 +839,7 @@ private as_subscript(pen: *Pen, r: RegionId, v: ValueId) -> Option[Subscript]
     val unit = extent(pen.env.m, f, step) == ExNumber(1) || extent(pen.env.m, f, step) == ExNumber(-1)
     val start = extent(pen.env.m, f, s.offset) == ExNumber(0)
 
-    // A second sum could wrap where the first did not.
-    if !exact && !(unit && start) then return None
+    if !(k == ArMul || unit) && !(exact && start) then return None
 
     k match
         ArAdd -> Some(Subscript(s.axis, Some(step), pen.plus(s.offset, w)))

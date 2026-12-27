@@ -21338,5 +21338,5 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 *2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2844)*
 
 **Question:** a view's subscripts are worked out exactly, and a body's arithmetic may wrap. Which `get`s could a view state?
-**Choice:** an index plus or minus one value from outside, wrapping or not, since a wrapped one is as far outside the array as the exact one; and any affine subscript whose operations give poison on overflow. A `get` counts only if every element of the map comes to it, before any `fail.if`.
+**Choice:** an index, or its negative, plus values from outside, wrapping or not: that is the view's subscript but for a multiple of 2⁶⁴, and only one of them can be inside an array. By another step, one product and one sum, both of a mode that gives poison on overflow. A `get` counts only if every element of the map comes to it, before any `fail.if`.
 **Alternatives:** *Any affine subscript* — `2 * i` may wrap back to an element that is there, where the view would be undefined.

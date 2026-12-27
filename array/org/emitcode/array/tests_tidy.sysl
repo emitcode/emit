@@ -226,6 +226,17 @@ tidy_folds_constants()
         }
         """)
 
+// A value compared with itself.
+@test
+tidy_folds_a_comparison_of_one_value()
+    val with = (cc: string) -> tidy_text(s"(%k: i64) -> i1 order first {\n    %c = cmp.${cc} %k, %k\n    ret %c\n}\n")
+
+    for cc in ["eq", "sle", "sge", "ule", "uge"]
+        assert_eq(with(cc), "(%k: i64) -> i1 order first {\n    ret i1 1\n}\n")
+
+    for cc in ["ne", "slt", "sgt", "ult", "ugt"]
+        assert_eq(with(cc), "(%k: i64) -> i1 order first {\n    ret i1 0\n}\n")
+
 // -- what a check proves --------------------------------------------------------------------------
 
 @test
@@ -305,6 +316,25 @@ tidy_puts_one_extent_for_another_in_types()
             ret
         """)
 
+// The array leaves the arm the check is in, where its extent is still `%m`.
+@test
+tidy_keeps_the_extent_of_what_leaves()
+    kept(raw"""
+            %s = cmp.slt %k, i64 0
+            %r = if %s -> [f64; %m] {
+                %d = cmp.ne %n, %m
+                fail.if %d, 7
+                %v = map at (%i: %m) -> f64 {
+                    yield %x
+                }
+                yield %v
+            } else {
+                yield %c
+            }
+            write %q, %r
+            ret
+        """)
+
 @test
 tidy_drops_checks_known_to_hold()
     assert_eq(lines(raw"""
@@ -348,6 +378,24 @@ tidy_keeps_what_may_fail()
             %v = map (%e = %a) -> f64 {
                 %t = fcmp.olt %e, f64 0
                 fail.if %t, 4
+                yield %e
+            }
+            ret
+        """)
+
+// Whoever waits for it waits still.
+@test
+tidy_keeps_what_may_not_end()
+    kept(raw"""
+            %v = map (%e = %a) -> f64 {
+                loop 'l (%s = f64 0) {
+                    %h = fcmp.oge %s, %e
+                    if %h {
+                        break 'l
+                    }
+                    %s2 = fadd %s, f64 1
+                    continue 'l %s2
+                }
                 yield %e
             }
             ret

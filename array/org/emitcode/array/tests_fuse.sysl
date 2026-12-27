@@ -252,6 +252,26 @@ private val FAILS = raw"""
 fuse_keeps_a_failing_map_read_backwards()
     kept(FAILS + summed("%r"))
 
+// A map that can fail, with no operand that tells which element did, read through a view with this subscript.
+private four(extent: string, subscript: string) -> string =
+    s"(%a: [f64; 4], %p: inout [f64; ${extent}]) order first {\n    %v = map (%e = %a) -> f64 {\n        %t = fcmp.olt %e, f64 0\n        fail.if %t, 1\n        yield %e\n    }\n    %r = view %v (%i: ${extent}) = [${subscript}]\n    %w = map (%g = %r) -> f64 {\n        %u = fadd %g, f64 1\n        yield %u\n    }\n    write %p, %w\n    ret\n}\n"
+
+// Backwards from the last it reads all; every other one, or the first few, are not all; and from anywhere else the view is
+// undefined, which the failure comes before.
+@test
+fuse_a_failing_map_only_where_all_is_read()
+    assert(fuse_text(four("4", "-1 * %i + 3")) != four("4", "-1 * %i + 3"))
+
+    for (extent, subscript) in [("2", "2 * %i"), ("3", "%i"), ("4", "0"), ("4", "-1 * %i + 2"), ("4", "-1 * %i + 4"), ("4", "%i + 1")]
+        assert_eq(fuse_text(four(extent, subscript)), four(extent, subscript))
+
+// `%n - 2` is not the last.
+@test
+fuse_keeps_a_failing_map_read_from_the_last_but_one()
+    val body = replace_all(replace_all(FAILS, "1 (%e)", "1"), "sub.wrap %n, i64 1", "sub.wrap %n, i64 2") + summed("%r")
+
+    kept(body)
+
 // Where the operands are one for all elements nobody can tell.
 @test
 fuse_a_failing_map_read_backwards()
@@ -641,6 +661,28 @@ fuse_keeps_kinds_apart()
     kept(STRICT + replace_all(summed("%v"), "map", "map inorder"))
     kept(replace_all(DOUBLED, "map", "map inorder") + summed("%v"))
 
+private val SUMMED = raw"""
+            %s = fold (%g = %v) -> f64 over(all) order(any) init f64 0 {
+                yield %g
+            } with (%acc, %h) {
+                %r = fadd %acc, %h
+                yield %r
+            }
+            %w = splat %s, [%n]
+            write %p, %w
+            ret
+        """
+
+@test
+fuse_into_a_fold_of_its_kind()
+    val par = (text: string, word: string) -> replace_all(text, word, word + " par")
+
+    assert(lines(DOUBLED + SUMMED) != DOUBLED + SUMMED)
+    assert(lines(par(DOUBLED, "map") + par(SUMMED, "fold")) != par(DOUBLED, "map") + par(SUMMED, "fold"))
+    kept(par(DOUBLED, "map") + SUMMED)
+    kept(DOUBLED + par(SUMMED, "fold"))
+    kept(replace_all(DOUBLED, "map", "map inorder") + SUMMED)
+
 @test
 fuse_into_a_map_in_order()
     assert_eq(lines(DOUBLED + replace_all(summed("%v"), "map", "map inorder")), raw"""
@@ -697,6 +739,34 @@ fuse_a_get_a_view_could_state()
             ret
         """)
 
+// A map that gets element `%j` of `%v`, which these lines work out.
+private getting(kind: string, subscript: string) -> string =
+    DOUBLED + s"    %w = map ${kind}at (%i: %n) -> f64 {\n${subscript}        %g = get %v[%j]\n        %u = fadd %g, %x\n        yield %u\n    }\n    write %p, %w\n    ret\n"
+
+// By a step of 1 or -1 sums may wrap; by another none may, and there is one.
+@test
+fuse_gets_a_view_states_exactly()
+    val line = (text: string) -> s"        ${text}\n"
+    val fuses = (subscript: string) -> lines(getting("", subscript)) != getting("", subscript)
+
+    assert(fuses(line("%j = add.wrap %i, %k")))
+    assert(fuses(line("%h = add.wrap %i, %k") + line("%j = sub.wrap %h, i64 1")))
+    assert(fuses(line("%h = sub.wrap %k, %i") + line("%j = add.wrap %h, %n")))
+    assert(fuses(line("%j = mul.poison.s %i, i64 2")))
+    assert(fuses(line("%h = mul.poison.s %i, i64 2") + line("%j = add.poison.s %h, %k")))
+    assert(!fuses(line("%j = mul.wrap %i, i64 2")))
+    assert(!fuses(line("%h = mul.poison.s %i, i64 2") + line("%j = add.wrap %h, %k")))
+    assert(!fuses(line("%h = mul.poison.s %i, i64 2") + line("%h2 = add.poison.s %h, %k") + line("%j = add.poison.s %h2, %k")))
+    assert(!fuses(line("%h = add.wrap %i, %k") + line("%j = mul.poison.s %h, i64 2")))
+    assert(!fuses(line("%j = add.poison.u %i, %k")))
+end fuse_gets_a_view_states_exactly
+
+// An element that failed before asks for nothing, and one in order comes after what the others did.
+@test
+fuse_keeps_a_get_not_every_element_comes_to()
+    kept(getting("", "        %h = cmp.eq %i, %k\n        fail.if %h, 3\n        %j = add.wrap %i, i64 1\n"))
+    kept(getting("inorder ", "        %j = add.wrap %i, i64 0\n"))
+
 // A subscript no view has.
 @test
 fuse_keeps_a_get_by_a_product()
@@ -734,7 +804,11 @@ fuse_keeps_to_the_arrays_a_loop_may_follow()
 @test
 fuse_keeps_to_the_registers()
     val body = s"${HEAD}${DOUBLED}${summed("%v")}}\n"
-    val on = (n: u32) -> passed(body, "fuse", env -> fuse(env, Machine(16, 26, n, 4, 100)))
+    val on = (ints: u32, floats: u32) -> passed(body, "fuse", env -> fuse(env, Machine(16, ints, floats, 4, 100)))
 
-    assert_eq(on(1), body)
-    assert(on(4) != body)
+    // `%x`, `f64 2` and the element are alive at once.
+    assert_eq(on(26, 2), body)
+    assert(on(26, 3) != body)
+    // Two pointers, and the counter and its end.
+    assert_eq(on(3, 32), body)
+    assert(on(4, 32) != body)

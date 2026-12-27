@@ -2,7 +2,9 @@ module org.emitcode.array
 
 @tests
 
+import sysl.buf.buf
 import org.emitcode.ir.*
+import org.emitcode.interp.*
 
 // The check that holds a pass to what the function did: what it must refuse, and what it must let be. The function
 // after the pass is written here by hand.
@@ -56,6 +58,28 @@ validate_refuses_other_failures()
 validate_refuses_poison_for_a_value()
     refused("    ret %k\n", "    ret poison i64\n", "poison")
     refused(body("        yield i64 1\n"), body("        yield poison i64\n"), "is poison, not 1")
+
+// Poison is no 0, though it is held as one.
+@test
+validate_refuses_poison_for_zero()
+    refused("    ret i64 0\n", "    ret poison i64\n", "before `ret i64 0`")
+
+// Some samples hold poison: only there does it matter that a `freeze` is gone.
+@test
+validate_gives_arrays_poison()
+    refused(body("        %y = freeze %x\n        yield %y\n"), body("        yield %x\n"), "is poison, not ")
+
+@test
+validate_refuses_a_place_lost_unsaid()
+    refused("    %r = add.wrap %k, i64 1  #4:5\n    ret %r\n", "    %r = add.wrap %k, i64 1\n    ret %r\n", "4:5")
+
+@test
+validate_refuses_buffers_left()
+    val none = ArrayRun("", None, Outcome(buf(), EReturned(buf()), buf()), buf(), 0)
+    val one = ArrayRun("", None, Outcome(buf(), EReturned(buf()), buf()), buf(), 1)
+
+    assert_eq(run_differs(none, none), "")
+    assert(run_differs(none, one).contains("left 1 buffers, not 0"))
 
 @test
 validate_lets_anything_be_for_poison()

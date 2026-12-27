@@ -65,8 +65,8 @@ struct Needs
     fits(self, on: Machine) -> bool = self.arrays <= on.arrays && self.ints <= on.ints && self.floats <= on.floats
 
 // What the first region of `i`, a map or a fold, needs: the arrays it reads and those it writes, and the most values
-// alive at once, each from its first use or its definition to its last use in the order of the text. Its own pointers
-// and counter are among them. A value from outside, and a float constant, is alive throughout.
+// alive before any operation, each from its definition, or for an element its first use, to its last use in the order of
+// the text. Its own pointers and counter are among them. A value from outside, and a float constant, is alive throughout.
 needs_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Needs
     val r = f.inst_at(i).region(0)
     var ops: Buf[InstId] = buf()
@@ -83,12 +83,7 @@ needs_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Needs
 
         if n.op is AoGet(_) && !arrays.contains(f.arg(ops[at], 0)) then arrays.push(f.arg(ops[at], 0))
 
-        var here = used_by(f, ops[at])
-
-        for k in 0..<n.nresults
-            here.push(n.result(k))
-
-        for v in here
+        for v in used_by(f, ops[at])
             if !(f.type_of(v) is AtIr(_)) || is_immediate(env, f, v) then continue
 
             held.index_of(v) match
@@ -97,6 +92,13 @@ needs_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Needs
                     held.push(v)
                     from.push(if defined_within(f, v, r) then at else 0)
                     to.push(at)
+
+        // A result is there for the next operation, and may have the register of an operand this one was the last to use.
+        for k in 0..<n.nresults
+            if f.type_of(n.result(k)) is AtIr(_) && !held.contains(n.result(k))
+                held.push(n.result(k))
+                from.push(at + 1)
+                to.push(at)
     end for
 
     for k in 0..<held.len()
@@ -112,7 +114,7 @@ needs_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Needs
         var y: u32 = 0
 
         for k in 0..<held.len()
-            if from[k] <= at && at < max(to[k], from[k] + 1)
+            if from[k] <= at && at <= to[k]
                 if in_float_register(env, f, held[k]) then y += 1 else x += 1
 
         ints = max(ints, x)
