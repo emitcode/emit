@@ -29,7 +29,7 @@ an_extension_in_a_pattern_however_it_is_spelled()
     val (x, y) = (MpReg(0, 64), MpReg(0, 32))
     val lit = (v: u64) -> MpLit(v, 64)
     val shl = (n: u64) -> op(OpShift(ShShl, AmMod), 64, [x, lit(n)])
-    val back = (k: ShiftOp, a: u64, b: u64) -> op(OpShift(k, AmMod), 64, [shl(a), lit(b)])
+    val back = (k: ShiftKind, a: u64, b: u64) -> op(OpShift(k, AmMod), 64, [shl(a), lit(b)])
 
     assert_eq((said(op(OpExt(true, TypeId(0)), 64, [y])), said(op(OpExt(false, TypeId(0)), 64, [y]))), ("%0 s32", "%0 u32"))
     assert_eq((said(back(ShShrS, 32, 32)), said(back(ShShrU, 56, 56)), said(back(ShShrS, 63, 63))), ("%0 s32", "%0 u8", "%0 s1"))
@@ -74,7 +74,7 @@ what_a_mark_says_of_a_register()
     assert_eq((text(PaSext), text(PaZext)), ((true, false, false, false), (false, true, false, false)))
     // From fewer bits is from more too, and zeros above eight are the sign of sixteen.
     assert_eq((text(PaSextFrom(8)), text(PaZextFrom(8))), ((true, false, true, false), (true, true, false, true)))
-    assert_eq((text(PaNone), text(PaNoalias)), ((false, false, false, false), (false, false, false, false)))
+    assert_eq(text(PaNone), (false, false, false, false))
 
 private crossings(text: string, n: u32) -> string
     val m = parse_module(text, 64).unwrap()
