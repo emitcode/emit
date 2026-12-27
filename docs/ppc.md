@@ -45,29 +45,30 @@ included. EMIT's count includes copies an allocator might remove. *Best* is the 
 | compare-with-a-constant | 5 | 3 | 3 | 2, 7 |
 | add-and-test | 6 | 3 | 3 | 2, 7, 8 |
 | bit-test | 6 | 3 | 3 | 2, 7, 8 |
-| shift-by-a-constant | 5 | 2 | 2 | 5, 9 |
-| field-of-a-word | 6 | 2 | 2 | 5, 9 |
-| field-of-a-doubleword | 4 | 2 | 2 | 5 |
+| shift-by-a-constant | 2 | 2 | 2 | — |
+| field-of-a-word | 2 | 2 | 2 | — |
+| field-of-a-doubleword | 2 | 2 | 2 | — |
 | clear-the-low-bits | 2 | 2 | 2 | — |
-| insert-a-field | refused | 3 | 2 | 6, then 5 |
-| rotate | 9 | 2 | 2 | 5, 9 |
+| insert-a-field | 2 | 3 | 2 | — |
+| rotate | 2 | 2 | 2 | — |
 | shift-by-a-register | 3 | 2 | 2 | 10 |
 | a-wide-constant | 4 | 3 | 3 | 6 |
 | add-a-wide-constant | 4 | 4 | 3 | 6 |
 | and-not | 2 | 2 | 2 | 11 |
 | subtract-from-a-constant | 2 | 2 | 2 | — |
 | add-two-doublewords | refused | 4 | 4 | 12 |
-| load-a-byte | refused | 2 | 2 | 13 |
-| load-and-extend | 3 | 2 | 2 | 13 |
+| load-a-byte | 2 | 2 | 2 | — |
+| load-and-extend | 2 | 2 | 2 | — |
 | load-an-element | 4 | 3 | 3 | 14 |
-| store-a-byte | 3 | 2 | 2 | 13 |
+| store-a-byte | 2 | 2 | 2 | — |
 | sum-an-array | 18 | 11 | 11 | 2, 7, 14, 15 |
 
-EMIT selects 21 of the 27, in 114 instructions where clang writes 69. Clearing low bits, subtracting from a constant, `and-not` and `add-a-wide-constant` are
-as good as clang's, with nobody having written a rule for any of them.
+EMIT selects 23 of the 27, in 100 instructions where clang writes 74. Eleven are as short as clang's and `insert-a-field` is one shorter, with nobody having written a rule for
+any of them. A narrow parameter or result carries the mark the C's type gives it (`zext` for `unsigned`). Without it an insertion is 3, since its answer has to be cleaned.
 
 The first measurement selected 18, in 104 instructions to 60. Three more select and `and-not` is shorter because of what RISC-V needed from the shared engine: a match priced
 by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and constants found by running the rules backwards (D2929). Nothing in `ppc/` changed but its tests.
+That made 21 functions, in 114 instructions to 69. Bit maps ([`bitmaps.md`](bitmaps.md)) made them 96, and two more select. Again nothing in `ppc/` changed but its tests, the marks in the corpus and a comment.
 
 ## The gaps
 
@@ -153,8 +154,10 @@ that do not overlap, `trunc`, `ext` and `bswap` all have that form, and so does 
    (which bits are not 0), and ask the operand's codec for the fields, or for "none".
 
 Two sources give `rlwimi`, `rldimi` and AArch64's `bfi` and `extr`; one gives `rlwinm`, `ubfx`, `ubfiz`, RISC-V's `slli` and Hexagon's
-`extractu`; a sign gives `sbfx` and `extsw`; whole bytes give `lwbrx`. The codec is an addition to the description: a
-mask operand that stands for two fields, with its map both ways, so the views of D2992 disappear.
+`extractu`; a sign gives `sbfx` and `extsw`; whole bytes give `lwbrx`.
+
+**This is built** ([`bitmaps.md`](bitmaps.md), D3030–D3045). Step 3 needs no codec: the fields are read back from the form's own semantics, so `rlwinm`, `rldicl`, `rldicr`, `rldic`, `rlwimi` and `rldimi` are found as
+their encodings have them. The views of D2992 stay for the rules that name a mask: the six shifts by a register, and one row of the level-1 table.
 
 ## What big-endian memory finds
 
