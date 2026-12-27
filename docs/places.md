@@ -1,6 +1,6 @@
 # EMIT — places
 
-**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and PowerPC found). None of the steps is built.** The direction is agreed (user, 2026-12-26), and so is
+**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and PowerPC found). Step 1 is built.** The direction is agreed (user, 2026-12-26), and so is
 bringing in RISC-V beside it, early. The details are open to change until each step's decisions are in
 [`decisions.md`](decisions.md) (D2900 on).
 
@@ -21,9 +21,9 @@ out of it is what EMIT is for. So:
 - a target states what its instructions do and cost. Which to use, and when, is the engine's to work out;
 - an opportunity found on one target is built as a general ability, and shown to work on a second target that shares no description with the first;
 - where that proves impossible, the code stays in the target as a listed exception, with what was tried and why it failed;
-- a test holds that list, for every target. New selection code in a target fails it until the exception is written down.
+- a test holds that list, [`exceptions.md`](exceptions.md), for every target. New selection code in a target fails it until the exception is written down (D2901).
 
-The length of that list is the measure of this design. It starts long, for AArch64, and each step below has to shorten it.
+The length of that list is the measure of this design. It starts at 3,317 lines, all AArch64's, and each step below has to shorten it.
 
 ## What prompted it
 
@@ -50,7 +50,7 @@ cause in common.
 | `zero` | `tst`, `cbz`, `tbz` | the flags, or none: the branch itself |
 | `extend` | an extension that costs nothing | a register whose upper bits are known |
 | `pairs` | two accesses in one `ldp` or `stp` | none; a pass over any target's accesses |
-| `labels` | moves a computation to the labels that want it | none; it knows nothing of AArch64 |
+| `labels` | moves a computation to the labels that want it | none; it knew nothing of AArch64, and is `backend/dispatch.sysl` now (D2900) |
 
 And in `select.sysl`, `address` needs the place *an address* and `materialise` a search for constants.
 
@@ -250,17 +250,28 @@ is one more shape. They come after the integers, with their own design.
 
 ## The order of work
 
-Each step ends with a hand-written file deleted.
+Each step ends with a hand-written file deleted. [`exceptions.md`](exceptions.md) says of each file what it does.
 
 | step | what | goes |
 |---|---|---|
-| 1 | `labels` moves to shared code, unchanged | `labels` |
+| 1 | **done:** `labels` moved to shared code, unchanged (D2900); the list of exceptions, held by a test (D2901) | `labels` |
 | 2 | bit maps: what is known above a value, which bits a reader demands, fields and rotates; results over an operand | `extend`, and the field rules |
 | 3 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
 | 4 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
 | 5 | addresses, with the moved base and the width of the access; constants | `address`, `materialise` |
-| 6 | the pass over neighbouring accesses | `pairs` |
+| 6 | the passes over machine code: neighbouring accesses, and a dispatch copied to the jumps that go to it (§ below) | `pairs`, and the copying in `encode` |
 | 7 | AArch64's integers on the shared selector | most of `rules` and `select` |
+| 8 | floating point and vectors, by their own design (§ What stays a target's own) | `float`, `vector` |
+| 9 | calls by the shared `call_lower`, as the other targets' are; atomics, once the vocabulary says how an access is ordered | `calls`, `atomic`, and what is left of `select` |
+
+**The copying of a dispatch** (D2456) was in no step: it is an optimisation written inside AArch64's encoder, found when the list was made. It is a copy of a block made after
+allocation, so it belongs beside the pass that orders blocks, and needs of a target only which branch goes to a block by its address.
+
+**What step 1 showed.** The pass needed three facts, and every target states them already: which branch goes to a block by its address, what an operation does beside its values, and
+which results are born in a register of their own. On PowerPC it moves what it should with nothing but the first of them added. It cannot be used there yet, for no target but AArch64 selects a
+computed branch. Three things are missing on all of them: a rule for `br.label` in the shared selector, a role for the address of a block, and, for a branch with no label among its operands, a number
+of targets that is the function's to say (`desc_targets` counts the labels of the form). And where an ordinary addition writes the flags, as on Bitty8, the pass leaves it in the dispatch, since it moves
+nothing that touches the machine's state.
 
 Every step from 2 on is shown on AArch64 **and** on at least one of the three new targets, whose corpus must shorten. Before step 2 the three
 descriptions land, with the defects above mended.
