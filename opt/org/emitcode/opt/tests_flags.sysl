@@ -348,10 +348,10 @@ flags_two_conditions_are_joined_before_they_are_widened()
         assert_eq(of("%a: i8, %b: i1", "i32", s"%x = ext.u i32, %a\n%y = ext.u i32, %b\n%r = ${op} %x, %y\nret %r\n"), s"%x = ext.u i32, %a; %y = ext.u i32, %b; %r = ${op} %x, %y; ret %r")
 
     // The high half of a product by 0, or unsigned by 1.
-    for line in ["mulhi.s %a, i64 0", "mulhi.u %a, i64 0", "mulhi.u i64 1, %a"]
+    for line in ["mul.high.s %a, i64 0", "mul.high.u %a, i64 0", "mul.high.u i64 1, %a"]
         assert_eq(of("%a: i64", "i64", s"%r = ${line}\nret %r\n"), "ret i64 0")
 
-    assert_eq(of("%a: i64", "i64", "%r = mulhi.s %a, i64 1\nret %r\n"), "%r = mulhi.s %a, i64 1; ret %r")
+    assert_eq(of("%a: i64", "i64", "%r = mul.high.s %a, i64 1\nret %r\n"), "%r = mul.high.s %a, i64 1; ret %r")
 
 // -- the same twice ----------------------------------------------------------------------------------------
 

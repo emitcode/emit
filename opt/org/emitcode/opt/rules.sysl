@@ -694,9 +694,9 @@ rule_table() -> Buf[Rule]
 
     // A product with 0 or, unsigned, with 1 has no high half: what the limbs of a wide constant leave (D2852).
     for signed in [false, true]
-        t.push(rule(s"mulhi.${if signed then "s" else "u"} x, 0 => 0", op2(OpMulHigh(signed), x, XLit(0)), XLit(0), 1))
+        t.push(rule(s"mul.high.${if signed then "s" else "u"} x, 0 => 0", op2(OpMulHigh(signed), x, XLit(0)), XLit(0), 1))
 
-    t.push(rule("mulhi.u x, 1 => 0", op2(OpMulHigh(false), x, XLit(1)), XLit(0), 1))
+    t.push(rule("mul.high.u x, 1 => 0", op2(OpMulHigh(false), x, XLit(1)), XLit(0), 1))
 
     // Two conditions widened and joined, as C joins two results of `__builtin_add_overflow`, are joined as they
     // are, where a target may join them in its flags.
