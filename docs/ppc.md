@@ -80,15 +80,15 @@ was first written.
 | 2 | `select (cmp.slt %a, %b), …` | `cmpd; crmove; isel` | `cmpd; isel` | a rule's answer, or the next step's operand, may be **part** of a result | **No.** A place is a whole register or state. It needs a place *part of a register* that costs nothing |
 | 3 | `br.if (and %p, %q)` | refused | `crand; bt` | a branch on a condition already held in a register | **Yes**: a branch is a production from a condition, wherever it is kept |
 | 4 | `ext.u i64, (cmp.slt …)` | refused | `mfocrf; rlwinm`, or `isel` of 1 and 0 | putting a condition in a general register | **In part.** It has `cset`, one instruction. Here the joining production is a **composition**, with constants of its own |
-| 5 | `shl %a, 5`; `(%a >> 7) & 255`; `(%a << 7) \| (%a >> 25)`; an insertion | `li; rlwinm; slw`, and up to 9 for a rotate | one `rlwinm` or `rlwimi` | bit placement (§ Finding a rotate and a mask); an immediate computed from others | **No.** `Immediate(range)` is one constant in one operand. Nothing there relates two operands to one mask |
+| 5 | `shl %a, 5`; `(%a >> 7) & 255`; `(%a << 7) \| (%a >> 25)`; an insertion | one `rlwinm` or `rlwimi`, since D3031 | the same | nothing now: bit maps ([`bitmaps.md`](bitmaps.md)). It was up to 9 instructions for a rotate | not as first written; its step 2 since |
 | 6 | `i64 65536`; `i64 -1` | `li 1; rldic 16`; `li -1`, since D2929 | `lis`; `li -1` | `lis` as a constant form: its immediate is shifted, and only a form whose immediate is the constant is asked. So a wide constant can take one instruction too many | **Yes** for the search. The sign is a defect of today's constant forms, which read every constant as unsigned |
 | 7 | `cmp.slt %a, 100` | `li; cmpd` | `cmpdi` | a comparison's rule tried with an immediate operand | **Not said.** It follows if setters are searched over each operand's `Immediate` as well as `Reg` |
 | 8 | `%s = add …; cmp.eq %s, 0` | `add; li; subf.` | `add.` | one form giving a value and a condition on it, **in a fixed field** | **In part** ("Two results"). Not that the field is fixed, which ties two choices of allocation together |
-| 9 | an `i32` result returned | `rlwinm r, r, 0, 0, 31` | nothing | what is known of the upper bits | **Yes**, `Reg(class, upper)`. It must also say that a word view's result has the *instruction's* upper bits, which here only the encoded form states |
+| 9 | an `i32` result returned | nothing, since D3032 and D3040, where the instruction left zeros above | nothing | nothing now. The word's doubleword is remembered with what its instruction left there. A word nothing is known above is still cleaned, as the convention wants | `Reg(class, upper)` |
 | 10 | `shl.poison %a, %n` | the count masked | `sld` | a rule that may assume the count is in range | **No.** It is not about places: derivation has no key for the `poison` shift |
 | 11 | `and %a, (not %b)` | `andc`, since D2935 | `andc` | nothing now. A rule's price left out the operands it leaves to be made, so `and` tied with `andc` and the first won | **Yes**: "the form's price and the costs of its operands" is this |
 | 12 | `add.flag.u`, then `add.carry` | refused | `addc; adde` | a carry between two operations | **Yes**, `State(units, p)` and "Two results" |
-| 13 | `load i8`, then `ext.u i64`; `store i8` | the extending load refused; `store i8` is `rlwinm; stb`, since D2928 | `lbz`; `stb` | an extending load; and that a store of eight bits reads no more, so the mask before it is not needed | **No.** An extending load is `Reg(class, zero) ← load`; the page's memory productions say nothing of width |
+| 13 | `load i8`, then `ext.u i64`; `load i32`, then `ext.s i64`; `store i8` | `lbz`; `lwa`; `stb`, since D3033 | the same | nothing now: a load takes the extension its readers wish, and a store reads eight bits | not as first written |
 | 14 | `load (ptr.add %p, %i)` | `add; ld` | `ldx`; `ldu` | an index in an address; a base that moves on | **Yes** for the index. The moved base is a second *result* of a load, and is not mentioned |
 | 15 | a counted loop | `addi; cmpd; bne` | `bdnz` | a counter kept in a register that holds no other integer | **No.** It is a choice over a loop, in a place no arithmetic reads |
 | 16 | `clz`, `popcnt`, `div`, `rem` | selected, since RISC-V asked for them | one instruction (a remainder, three) | nothing now: the derived rules existed, and the selector's own list left them out | not a matter of places |
@@ -172,8 +172,8 @@ the encoder. An optimisation that splits or joins accesses must read it as well.
 
 ## What the convention cannot say
 
-ELFv2 splits a struct between the last registers and the stack; counts an argument's stack slot past 32 bytes of header as if the registers' arguments
-had slots; and has the caller extend a narrow integer by its type. `abi.sysl` states what each becomes instead. A frame would also need a link
+ELFv2 splits a struct between the last registers and the stack, and counts an argument's stack slot past 32 bytes of header as if the registers' arguments
+had slots. `abi.sysl` states what each becomes instead. A frame would also need a link
 register that is no general register, which `FrameDesc` cannot name.
 
 ## Not done

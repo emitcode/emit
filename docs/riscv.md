@@ -61,6 +61,7 @@ Each of these is in shared code, and says nothing of RISC-V.
 | loads that extend and stores of low bits as memory forms | D2928 | the 48K once its loads carry no alignment `need` |
 | constants found by running the rules backwards | D2929 | any load-store target |
 | rules at a promoted width spelled as legalisation spells them | D2931 | any target with one register width |
+| what only moves bits, what is known above a value, and what a reader demands ([`bitmaps.md`](bitmaps.md)) | D3030–D3044 | every target of the shared selector |
 | a match priced by its whole tree | D2935 | Bitty8, the 48K |
 | truth values worked on in their registers | D2936 | the 48K |
 | nothing selected that nothing reads, constants folded | D2937 | Bitty8, the 48K |
@@ -76,20 +77,13 @@ the instruction. [`places.md`](places.md) is the proposal.
 
 | IR | today | clang | what the engine lacks |
 |---|---|---|---|
-| `clz i32`, returned | `clzw`; `addiw` | `clzw` | **what is known of the bits above a value.** The count is at most 32, so extending it says nothing. Places' `Reg(class, upper)` |
-| `cmp.ult i32 %a, %b` of two parameters | `slli.uw`; `slli.uw`; `sltu` | `sltu` | the same: the convention already sign-extends both, and equal extension of both sides keeps an unsigned order |
-| `load i32`, returned | `lwu`; `addiw` | `lw` | the same: the use wants the sign, and the load picked its extension without asking |
-| `ext.s i32` of `load i8`, returned | `lbu`; `sext.b`; `addiw` | `lb` | the same, across a promoted extension |
-| `store i8` of `trunc %a` | `andi 255`; `sb` | `sb` | **which bits a user reads**, the same question asked from the other end |
-| `shl.poison i32 %a, %b` | `slli.uw`; `sll`; `addiw` | `sllw` | the same: an amount that is not poison is below 32 |
+| `shl.poison i32 %a, %b` | `sll`; `addiw` | `sllw` | **an amount that legalisation still knows is below 32.** The word becomes a double word's shift, and the poison that said so is gone |
 | `cmp.eq %a, i64 5` | `addi`; `sub`; `sltiu` | `addi`; `seqz` | **a pattern with an immediate, searched.** The catalogue compares registers, so no composition uses `addi` of the negated number |
 | `cmp.sle %a, i64 5` | `addi`; `slt`; `slti` | `slti a, 6` | **an immediate that is a function of the constant**: here one more |
-| `or %a, i64 1<<40` | `addi`; `slli`; `or` | `bseti` | the same: the bit's number. `bseti`, `bclri` and `binvi` are refused by derivation because they "compute on immediates alone" |
 | `load i64` at `%p + 2048` | `lui`; `addi`; `add`; `ld` | `addi`; `ld` | **one constant split between two immediates** |
 | `i64 0x123456789abcdef0` | 8 instructions | 2, from memory | **a constant pool**, and a cost to choose it by |
 | `i64 0x5555555555555555` | 8 instructions | 4 | **a value used twice in a constant's plan**: `x + (x << 32)` |
 | `mul %a, i64 3` | `addi`; `mul` | `sh1add` | **a product by a constant from the target's own additions and shifts**, priced against `mul` |
-| `or (shl %a, 13), (shr.u %a, 51)` | `srli`; `slli`; `add` | `rori` | the optimiser does not name a rotate. Named, it would be selected |
 | `select (%a < 0), -%a, %a` | `slt`; `sub`; `czero` ×2; `or` | `neg`; `max` | `abs` is written out by the legal table, but nothing recognises it in a `select`, and `max(a, -a)` is not searched |
 | `select %c, %a, %b` | right, but authored | the same three | **a search that joins two values computed apart.** Level 1 follows chains, so it stops at two steps that meet |
 | `ext.s i128 a × ext.u i128 b`, high half | expanded | `mulhsu` | the IR has no mixed-sign high product |
@@ -107,7 +101,9 @@ Four gaps are not about selection.
 - **A high product without M** is refused at a register's width. Nothing in EMIT makes one there, as division by a
   constant asks the table first.
 
-The first six rows are one ability. On RV64 it is worth more than all the others together, because every `i32` pays for it.
+**What bit maps closed** ([`bitmaps.md`](bitmaps.md)). Seven rows stood here and are gone: `clz` of a word returned, an unsigned comparison of two words, a word loaded and returned, a byte loaded and
+extended twice, a byte stored of a wider value, `or` with a high bit (`bseti`, and `bclri` and `binvi` with it), and a rotate written as two shifts. Each is the one instruction clang has, and `tests_facts.sysl`
+holds them. Nothing in `rv/` changed for it. The first row was `slli.uw`; `sll`; `addiw`: its operand is no longer cleaned.
 
 ## Beside clang
 
@@ -121,21 +117,21 @@ speed.
 | `a / b`, `int` | 1 | 1 | |
 | `a & -a` | 2 | 2 | |
 | average of two `unsigned`, through 64 bits | 4 | 4 | |
-| `p[(i + j) / 2]` | 7 | 6 | `srai`; `srli` for the sign bit, where one `srli` reads it |
+| `p[(i + j) / 2]` | 6 | 6 | |
 | `x * 3` | 2 | 1 | product by a constant |
-| `((a + b) * 4 - c) ^ b`, `int` | 5 | 4 | `subw` in the middle, as `xor` of extended values is extended |
+| `((a + b) * 4 - c) ^ b`, `int` | 4 | 4 | |
 | clamp to 0…255 | 4 | 3 | `max` with 0 left a `select` |
-| `p[i]`, `int` | 4 | 2 | bits above |
-| `a \| 1 << 40` | 3 | 1 | an immediate that is a bit's number |
-| rotate by 13 | 3 | 1 | the rotate is not named |
-| `(h ^ c) * prime`, `c` a byte | 6 | 4 | bits above; a bit's number |
-| three bytes to one word | 7 | 4 | bits above, three times: the convention zero-extends them |
+| `p[i]`, `int` | 2 | 2 | |
+| `a \| 1 << 40` | 1 | 1 | |
+| rotate by 13 | 1 | 1 | |
+| `(h ^ c) * prime`, `c` a byte | 5 | 4 | `bseti` in the plan of a constant |
+| three bytes to one word | 4 | 4 | |
 | `abs` | 5 | 2 | `max(a, -a)` |
 | saturating `a + b` | 6 | 3 | `min` with `~b` |
 | `a / 10`, unsigned | 10 | 6 | a constant's plan that uses a value twice |
-| `c >= '0' && c <= '9'` | 11 | 2 | a range as one comparison, and bits above |
+| `c >= '0' && c <= '9'` | 8 | 2 | a range as one comparison |
 
-None is shorter than clang's. Four are equal.
+None is shorter than clang's. Ten are equal; before bit maps four were.
 
 ## Tests
 

@@ -22038,7 +22038,7 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 *2026-12-27 · `backend/…/select_bits.sysl` `mark_crossings` · Decided (Claude, 2026-12-27, D3035)*
 
 **Question:** RV64 extends every word that crosses a call by its sign, whatever its type. Where is that a fact?
-**Choice:** In the signature, before legalisation: each unmarked parameter and result of `crosses_signed` bits is marked `sext`. Facts then have one source, and a call's result and a parameter the same rule.
+**Choice:** In the signature, before legalisation: each parameter and result of `crosses_signed` bits is marked `sext`, one marked `zext` too, since legalisation extends every such value by its sign. A receiver that took `zext` at its word would be wrong, which functions made at random showed. Facts then have one source, and a call's result and a parameter the same rule.
 **Alternatives:** *A special case where a parameter arrives* — and another for a call's result, and for the check.
 
 ## D3036. A narrow rule is a wide operation to who reads its low bits
@@ -22103,3 +22103,10 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 **Question:** A fact claimed without cause gives a wrong answer only if the bits are wrong, and an interpreter's registers are tidy. How is it seen?
 **Choice:** Selection says, for each register, which bits no reader asked for and nothing relied on; the check fills them with noise, as it does what is above an unmarked parameter and an unmarked call result, and holds the bits above a result to its mark, zeros where it has none. Functions made at random of masks, shifts, extensions and joins are held to the interpreter this way on each target.
 **Alternatives:** *Run with zeros above* — every wrong zero extension would pass.
+
+## D3045. Whoever sends a narrow value extends it as the signature marks it
+*2026-12-27 · `backend/…/select_desc.sysl` `widen` · Decided (Claude, 2026-12-27, D3045)*
+
+**Question:** where a word is a class of its own and crosses in a wider register, the shared selector extended it by zeros whatever the signature said. A receiver now goes by the mark.
+**Choice:** the sender goes by it too: `sext` by the sign, anything else by zeros, for a result and for an argument, in a register or on the stack. A register known to hold the value extended so is sent as it is. Functions made at random found the disagreement on Bitty8, and PowerPC had it too, where the third thing D2999 leaves out is now done.
+**Alternatives:** *Receivers that trust `zext` alone* — C's `int` is the commonest thing PowerPC passes, and its ABI extends it by the sign.

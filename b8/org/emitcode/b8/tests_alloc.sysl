@@ -72,7 +72,9 @@ b8_alloc_an_extension_left_out_survives_a_spill()
     val kept = (body: string) -> b8_final("emit 1\nfunc @g(%x: i16) -> i16 {\n    ret %x\n}\nfunc @main(%b: i8) -> i16 {\n    %w = ext.u i16, %b\n    %c = call @g(%w)\n" + body + "}\n")
     val plain = kept("    %r = add.wrap %w, %c\n    ret %r\n")
 
-    assert_eq(plain, "")
+    // Zeros above the byte once, by the pair; then two bytes to the frame and two back.
+    assert(plain.contains("    A = LD A, #0x00\n    D = PAIR D, A, B\n") && plain.contains("$spill3 : 2 ") && plain.contains("    ST [SP+2], Y\n    X = LD X, [SP+2]\n"), plain)
+    assert_eq(plain.split("PAIR").len, 2)
     // Extended again after the call, it is the same code.
     assert_eq(kept("    %t = trunc.wrap i8, %w\n    %x = ext.u i16, %t\n    %r = add.wrap %x, %c\n    ret %r\n"), plain)
 

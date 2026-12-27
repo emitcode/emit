@@ -87,8 +87,8 @@ only_what_the_convention_extends_is_marked()
     val text = "emit 1\nfunc @main(%a: i32, %b: i32 zext, %c: i64, %d: i8, %f: ptr) -> i32 {\n    %r = call.indirect (i32, i16) -> i32, %f(%a, i16 1)\n    ret %r\n}\n"
     val out = crossings(text, 32)
 
-    // Each unmarked word, of the function and of the call through a pointer; not one that is marked, nor another width.
-    assert(out.contains("%a: i32 sext, %b: i32 zext, %c: i64, %d: i8, %f: ptr) -> i32 sext"), out)
+    // Each word, of the function and of the call through a pointer, one marked otherwise too; and no other width.
+    assert(out.contains("%a: i32 sext, %b: i32 sext, %c: i64, %d: i8, %f: ptr) -> i32 sext"), out)
     assert(out.contains("(i32 sext, i16) -> i32 sext"), out)
     // A target that extends none leaves the module as it was.
     assert_eq(crossings(text, 0), print_module(parse_module(text, 64).unwrap()))

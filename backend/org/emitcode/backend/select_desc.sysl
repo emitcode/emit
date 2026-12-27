@@ -1024,7 +1024,7 @@ impl[L: Level] DSel[L]
 
             one.push(s"%a${k}")
             args.push(one)
-            names.push((s"%a${k}", self.widen(self.reg(a)?, self.vbits(a), if w < self.vbits(a) then self.vbits(a) else w)?))
+            names.push((s"%a${k}", self.widen(self.reg(a)?, self.vbits(a), if w < self.vbits(a) then self.vbits(a) else w, self.m.sig_at(g.sig).attr(usize(k)) is PaSext)?))
 
         for k in 0..<n.nresults
             var one: Buf[string] = buf()
@@ -1199,7 +1199,7 @@ impl[L: Level] DSel[L]
                 var vs: Buf[ValueId] = buf()
 
                 for v in self.src.args(i)
-                    vs.push(self.widen(self.reg(v)?, self.vbits(v), self.by.table.limb())?)
+                    vs.push(self.widen(self.reg(v)?, self.vbits(v), self.by.table.limb(), self.m.sig_at(self.src.sig).rattr(vs.len()) is PaSext)?)
 
                 val op = ret_form(self.t, self.own.results) match
                     Some(x) -> x
@@ -1267,19 +1267,20 @@ impl[L: Level] DSel[L]
 
         best
 
-    // MIR value `x`, an integer of `from` bits, as one of `to` bits, zero-extended where it is narrower.
-    widen(*self, x: ValueId, from: u32, to: u32) -> Result[ValueId, string]
+    // MIR value `x`, an integer of `from` bits, as one of `to` bits, extended where it is narrower: by its sign with
+    // `signed`, which is what a signature marked `sext` promises whoever receives it, and else by zeros.
+    widen(*self, x: ValueId, from: u32, to: u32, signed: bool = false) -> Result[ValueId, string]
         if class_desc_of(self.t, self.f.type_of(x)).bits >= to then return Ok(x)
 
-        // A wider register it is the low part of may hold zeros above it already.
+        // A wider register it is the low part of may hold it extended already.
         if self.wide.get(u32(x)) is Some(g)
             val r = ValueId(g)
 
-            if class_desc_of(self.t, self.f.type_of(r)).bits == to && known_extended(self.known_of(r), from, false)
+            if class_desc_of(self.t, self.f.type_of(r)).bits == to && known_extended(self.known_of(r), from, signed)
                 self.rely(r)
                 return Ok(r)
 
-        val (k, j) = self.unary_rule(o -> o is OpExt(false, _), class_desc_of(self.t, self.f.type_of(x)).bits, to) match
+        val (k, j) = self.unary_rule(o -> extends(o, signed), class_desc_of(self.t, self.f.type_of(x)).bits, to) match
             Some(r) -> r
             None -> return Err(s"@${self.src.name}: no rule widens ${from} bits to ${to}")
         var ins: Buf[u32] = buf_filled(self.by.rules[k].slots.len(), NO_VAL)
@@ -1689,3 +1690,7 @@ select_desc[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Modu
 
     Ok(DescSelected(out, counts, loose))
 
+// Whether `o` extends, by the sign or by zeros as `signed` says.
+private extends(o: Op, signed: bool) -> bool = o match
+    OpExt(s, _) -> s == signed
+    _ -> false

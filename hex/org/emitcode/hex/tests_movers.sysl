@@ -14,7 +14,7 @@ every_mover_s_map_is_its_semantics()
     val (errors, run) = check_movers(t, mvs)
 
     assert_eq(errors.join("\n"), "")
-    assert_eq((mvs.len(), run), (34, 3193))
+    assert_eq((mvs.len(), run), (35, 4219))
 
     val (missed, asked) = unread_maps(mvs)
 

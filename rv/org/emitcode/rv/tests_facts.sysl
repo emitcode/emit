@@ -289,12 +289,12 @@ facts_two_movers_in_a_row()
     val field = map_and(map_lshr(x, 7), map_const(0xffff, 64)).unwrap()
     val made = planned(field, all)
 
-    assert_eq(made, "")
+    assert_eq(made, "RShI(HSlli)[amount=41] ; RShI(HSrli)[amount=48] => %0<<57 & 0xffff :64")
     // Read on its low 16 bits only it is one shift; and what costs as much as another way is not made.
     val cost = 2 * rv_select_by().movers[0].cost
 
-    assert_eq(planned(field, 0xffff), "")
+    assert_eq(planned(field, 0xffff), "RShI(HSrli)[amount=7] => %0<<57 & 0x1ffffffffffffff :64")
     assert_eq((planned(field, all, cost), planned(field, all, cost + 1)), ("none", made))
     // The sign of a field the same way, a mask no pair makes, and a constant, which is no map of a register.
-    assert_eq(planned(map_ashr(map_shl(x, 40), 48), all), "")
+    assert_eq(planned(map_ashr(map_shl(x, 40), 48), all), "RShI(HSlli)[amount=40] ; RShI(HSrai)[amount=48] => %0<<56 & 0xffff | %0[23] & 0xffffffffffff0000 :64")
     assert_eq((planned(map_and(x, map_const(0xff0ff0ff00, 64)).unwrap(), all), planned(map_const(5, 64), all)), ("none", "none"))

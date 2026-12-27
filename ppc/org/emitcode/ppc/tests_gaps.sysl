@@ -53,13 +53,33 @@ ppc_what_only_moves_bits_is_one_instruction()
     assert_eq(body("%a: i32", "i32", "%x = shl.mod %a, i32 7\n%y = shr.u.mod %a, i32 25\n%r = or %x, %y\nret %r"),
         "    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g64 = rlwinm %1, %a, 7, 0, 31\n    %r:g32 = low %r, %1\n    blr r3: %1\n")
     assert_eq(body("%a: i64", "i64", "%x = shl.mod %a, i64 7\n%y = shr.u.mod %a, i64 57\n%r = or %x, %y\nret %r"),
-        "    %a:g64 = arg r3\n    %r:g64 = rldicl %r, %a, 7, 0xffffffffffffffff\n    blr r3: %r\n")
+        "    %a:g64 = arg r3\n    %r:g64 = rldicl %r, %a, 7, 0\n    blr r3: %r\n")
     // An insertion, over a register its sender extended and over one of which nothing is known above the word.
     val insert = (ext: string) -> body(s"%d: i32${ext}, %x: i32", "i32", "%k = and %d, i32 -16711681\n%y = and %x, i32 255\n%z = shl.mod %y, i32 16\n%r = or %k, %z\nret %r")
     val over = "    %0:g64 = arg r3\n    %1:g64 = arg r4\n    %d:g32 = low %d, %0\n    %x:g32 = low %x, %1\n    %2:g64 = rlwimi %0, %x, 16, 8, 15\n    %r:g32 = low %r, %2\n"
 
     assert_eq(insert(" zext"), over + "    blr r3: %2\n")
     assert_eq(insert(""), over + "    %3:g64 = rlwinm %3, %r, 0, 0xffffffff\n    blr r3: %3\n")
+
+// A word crosses to a caller and to a callee extended as the signature marks it, and what arrives so is not extended again.
+@test
+ppc_a_word_crosses_extended_as_it_is_marked()
+    val back = (from: string, to: string) -> body(s"%a: ${from}", to, "%r = trunc.wrap i32, %a\nret %r")
+    val whole = (from: string, to: string) -> body(s"%a: i32${from}", s"i32${to}", "ret %a")
+
+    assert_eq(whole(" sext", " sext"), "    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    blr r3: %0\n")
+    assert_eq(whole(" zext", " zext"), whole(" sext", " sext"))
+    assert_eq(whole(" zext", " sext"), "    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g64 = extsw %1, %a\n    blr r3: %1\n")
+    assert_eq(whole("", " sext"), whole(" zext", " sext"))
+    assert_eq(whole(" sext", " zext"), whole("", ""))
+    assert(back("i64", "i32 sext").contains("extsw ") && !back("i64", "i32").contains("extsw "))
+
+    // An argument.
+    val passed = (ext: string) -> ppc_compiled(s"emit 1\nfunc @g(%x: i32${ext}) -> i64 {\n    ret i64 1\n}\nfunc @main(%a: i32) -> i64 {\n    %r = call @g(%a)\n    ret %r\n}\n", O2) match
+        Ok(mm) -> ppc_written(mm)
+        Err(e) -> e
+
+    assert(passed(" sext").contains("extsw ") && !passed(" zext").contains("extsw ") && passed(" zext").contains("rlwinm "), passed(" sext"))
 
 @test
 ppc_a_constant_wider_than_an_immediate()

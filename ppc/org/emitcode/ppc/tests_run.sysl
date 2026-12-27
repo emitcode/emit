@@ -160,14 +160,28 @@ ppc_run_the_corpus()
     assert_eq(texts.len(), 15)
 
 // Functions that move bits about at random between words and doublewords, bytes and halves among them, each right whatever
-// stands in the bits nobody was promised.
+// stands in the bits nobody was promised. A constant of a word that no form makes leaves its function out (`docs/ppc.md`,
+// gap 6).
 @test
 ppc_run_functions_made_at_random()
     var texts: Buf[string] = buf()
+    var left: u32 = 0
 
     for seed in 0..<150u64
         val (ps, to, lines) = moving_func(seed, [8, 16, 32, 64], false)
 
-        texts.push(ppc_func(ps, to, lines))
+        val text = ppc_func(ps, to, lines)
 
+        val bad = refusal(text, O0) + refusal(text, O2)
+
+        if bad != ""
+            assert(bad.contains("no form makes the constant "), bad)
+            left += 1
+        else texts.push(text)
+
+    assert_eq(left, 0)
     all_right(texts)
+
+private refusal(text: string, opt: OptLevel) -> string = ppc_compiled(text, opt) match
+    Ok(_) -> ""
+    Err(e) -> e

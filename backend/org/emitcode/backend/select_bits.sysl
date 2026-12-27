@@ -820,8 +820,9 @@ private marked_code(a: PAttr) -> u32 = a match
     PaZextFrom(n) -> ext_code(n, false)
     _ -> 0
 
-// `m` with each unmarked parameter and result of `n` bits marked `sext`, `n` the width the target's convention always
-// extends by the sign (`crosses_signed`, D2926): what every sender does is then said, so a receiver may rely on it (D3035).
+// `m` with each parameter and result of `n` bits marked `sext`, `n` the width the target's convention always extends by
+// the sign (`crosses_signed`, D2926): what every sender does is then said, so a receiver may rely on it (D3035). One marked
+// `zext` is among them, since a sender does the same with it.
 // Nothing where `n` is 0.
 mark_crossings(m: &Module, n: u32)
     if n == 0 then return
@@ -832,7 +833,7 @@ mark_crossings(m: &Module, n: u32)
             var out: Buf[PAttr] = buf()
 
             for j in 0..<ts.len()
-                out.push(if attr(j) is PaNone && m.type_at(ts[j]) == TInt(n) then PaSext else attr(j))
+                out.push(if (attr(j) is PaNone || attr(j) is PaZext) && m.type_at(ts[j]) == TInt(n) then PaSext else attr(j))
 
             out
 
