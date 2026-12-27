@@ -1,0 +1,135 @@
+module org.emitcode.rv
+
+import sysl.buf.{Buf}
+import org.emitcode.backend.{Desc, Bind, Guard, bind, bind_part, same, equals, differs, within}
+
+// The C extension (`docs/riscv.md`, D2934): sixteen-bit encodings of instructions the base already has. None is
+// a form of its own: each is another way to write one (D1000), taken where its guards hold of the instance, so
+// the selector and the rules know nothing of them, and the encoder and the frame's reach read them from here.
+
+// Register fields of three bits hold x8 to x15.
+private three(letter: string, name: string) -> Bind = bind_part(letter, name, 0, 0, false, 8)
+
+private few(name: string) -> Guard = within(name, 8, 15)
+
+// A six-bit signed immediate: bit 5, then bits 4 to 0.
+private six(name: string) -> Guard = within(name, -32, 31)
+
+// `mv` is `addi`'s alone, which is the copy: one word is one form's (D1052). An `add` with x0 stays four bytes.
+private add_short(d: Desc[RvCls]) -> Desc[RvCls] =
+    d.encoded("100" + "1" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "b")], [same("d", "a"), differs("d", 0), differs("b", 0)])
+        .encoded("100" + "1" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "a")], [same("d", "b"), differs("d", 0), differs("a", 0)])
+
+// An operation of two registers of x8 to x15, `w` and `f` its codes, the result in the first source; `swaps`
+// says the sources may be exchanged.
+private two_short(d: Desc[RvCls], w: string, f: string, swaps: bool) -> Desc[RvCls]
+    val bits = "100" + w + "11" + "ddd" + f + "sss" + "01"
+    val one = d.encoded(bits, [three("d", "d"), three("s", "b")], [same("d", "a"), few("d"), few("b")])
+
+    if swaps then one.encoded(bits, [three("d", "d"), three("s", "a")], [same("d", "b"), few("d"), few("a")]) else one
+
+private addi_short(d: Desc[RvCls]) -> Desc[RvCls] =
+    // `nop`; `addi` of a register into itself; `li`; `mv`; and the two that add to sp.
+    d.encoded("000" + "0" + "00000" + "00000" + "01", [], [equals("d", 0), equals("a", 0), equals("imm", 0)])
+        .encoded("000" + "h" + "ddddd" + "iiiii" + "01", [bind("d", "d"), bind_part("i", "imm", 0), bind_part("h", "imm", 5)],
+            [same("d", "a"), differs("d", 0), six("imm"), differs("imm", 0)])
+        .encoded("010" + "h" + "ddddd" + "iiiii" + "01", [bind("d", "d"), bind_part("i", "imm", 0), bind_part("h", "imm", 5)],
+            [equals("a", 0), differs("d", 0), six("imm")])
+        .encoded("100" + "0" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "a")], [equals("imm", 0), differs("d", 0), differs("a", 0)])
+        .encoded("011" + "n" + "00010" + "ikjjl" + "01",
+            [bind_part("n", "imm", 5, 16), bind_part("j", "imm", 3, 16), bind_part("k", "imm", 2, 16), bind_part("l", "imm", 1, 16), bind_part("i", "imm", 0, 16)],
+            [equals("d", 2), equals("a", 2), within("imm", -512, 496, 16), differs("imm", 0)])
+        .encoded("000" + "iijjjjkl" + "ddd" + "00",
+            [three("d", "d"), bind_part("i", "imm", 2, 4), bind_part("j", "imm", 4, 4), bind_part("k", "imm", 0, 4), bind_part("l", "imm", 1, 4)],
+            [equals("a", 2), few("d"), within("imm", 0, 1020, 4), differs("imm", 0)])
+
+// A shift of a register into itself by 1 to `x` - 1: `srli` and `srai` of x8 to x15, `slli` of any but x0.
+private shift_short(h: RvSh, d: Desc[RvCls], x: u32) -> Desc[RvCls]
+    val high = if x == 64 then "h" else "0"
+    val on_few = (f: string) ->
+        val bits = "100" + high + f + "ddd" + "nnnnn" + "01"
+        val gs = [same("d", "a"), few("d"), differs("amount", 0)]
+
+        if x == 64 then d.encoded(bits, [three("d", "d"), bind_part("n", "amount", 0), bind_part("h", "amount", 5)], gs)
+        else d.encoded(bits, [three("d", "d"), bind("n", "amount")], gs)
+
+    h match
+        HSlli ->
+            val bits = "000" + high + "ddddd" + "nnnnn" + "10"
+            val gs = [same("d", "a"), differs("d", 0), differs("amount", 0)]
+
+            if x == 64 then d.encoded(bits, [bind("d", "d"), bind_part("n", "amount", 0), bind_part("h", "amount", 5)], gs)
+            else d.encoded(bits, [bind("d", "d"), bind("n", "amount")], gs)
+        HSrli -> on_few("00")
+        HSrai -> on_few("01")
+        _ -> d
+
+// A load or a store of a word (`wide` false) or a doubleword, `r` the register moved: at a scaled offset from
+// x8 to x15, and at a longer one from sp. `op` is its code, a store's four above a load's.
+private memory_short(d: Desc[RvCls], r: string, wide: bool, store: bool) -> Desc[RvCls]
+    val op = (if store then "11" else "01") + (if wide then "1" else "0")
+    val near =
+        if wide then d.encoded(op + "iii" + "sss" + "jj" + "ddd" + "00",
+            [three("d", r), three("s", "base"), bind_part("i", "off", 0, 8), bind_part("j", "off", 3, 8)], [few(r), few("base"), within("off", 0, 248, 8)])
+        else d.encoded(op + "iii" + "sss" + "kj" + "ddd" + "00",
+            [three("d", r), three("s", "base"), bind_part("i", "off", 1, 4), bind_part("j", "off", 4, 4), bind_part("k", "off", 0, 4)],
+            [few(r), few("base"), within("off", 0, 124, 4)])
+
+    if store
+        if wide then near.encoded(op + "iiijjj" + "ddddd" + "10", [bind("d", r), bind_part("i", "off", 0, 8), bind_part("j", "off", 3, 8)],
+            [equals("base", 2), within("off", 0, 504, 8)])
+        else near.encoded(op + "iiiijj" + "ddddd" + "10", [bind("d", r), bind_part("i", "off", 0, 4), bind_part("j", "off", 4, 4)],
+            [equals("base", 2), within("off", 0, 252, 4)])
+    else if wide then near.encoded(op + "k" + "ddddd" + "iijjj" + "10",
+        [bind("d", r), bind_part("i", "off", 0, 8), bind_part("k", "off", 2, 8), bind_part("j", "off", 3, 8)],
+        [equals("base", 2), differs(r, 0), within("off", 0, 504, 8)])
+    else near.encoded(op + "k" + "ddddd" + "iiijj" + "10",
+        [bind("d", r), bind_part("i", "off", 0, 4), bind_part("k", "off", 3, 4), bind_part("j", "off", 4, 4)],
+        [equals("base", 2), differs(r, 0), within("off", 0, 252, 4)])
+
+// A jump's twelve-bit offset in halfwords: bit 11, bit 4, bits 9 and 8, bit 10, bit 6, bit 7, bits 3 to 1, bit 5.
+private val CJ_BITS: string = "kfhhjegiiim"
+
+private jump_short(d: Desc[RvCls], op: string, guards: []const Guard) -> Desc[RvCls] = d.encoded(op + CJ_BITS + "01",
+    [bind_part("i", "t", 0), bind_part("f", "t", 3), bind_part("m", "t", 4), bind_part("e", "t", 5), bind_part("g", "t", 6), bind_part("h", "t", 7),
+        bind_part("j", "t", 9), bind_part("k", "t", 10)], guards)
+
+// A branch on x8 to x15 being 0 or not, within 256 bytes: bit 8, bits 4 and 3; then bits 7 and 6, 2 and 1, bit 5.
+// Either source may be the x0.
+private branch_short(d: Desc[RvCls], op: string) -> Desc[RvCls]
+    val one = (e: Desc[RvCls], tested: string, zero: string) -> e.encoded(op + "kjj" + "sss" + "hhiim" + "01",
+        [three("s", tested), bind_part("i", "t", 0), bind_part("j", "t", 2), bind_part("m", "t", 4), bind_part("h", "t", 5), bind_part("k", "t", 7)],
+        [few(tested), equals(zero, 0), within("t", -256, 254, 2)])
+
+    one(one(d, "a", "b"), "b", "a")
+
+// `d`, the description of `op` with registers of `x` bits, with the short encodings the C extension gives it.
+with_short(op: RvOp, d: Desc[RvCls], x: u32) -> Desc[RvCls] = op match
+    RAlu(AAdd) -> add_short(d)
+    RAlu(ASub) -> two_short(d, "0", "00", false)
+    RAlu(AXor) -> two_short(d, "0", "01", true)
+    RAlu(AOr) -> two_short(d, "0", "10", true)
+    RAlu(AAnd) -> two_short(d, "0", "11", true)
+    RAluW(WSub) -> two_short(d, "1", "00", false)
+    RAluW(WAdd) -> two_short(d, "1", "01", true)
+    RAluI(IAddi, _) -> addi_short(d)
+    RAluI(IAndi, _) -> d.encoded("100" + "h" + "10" + "ddd" + "iiiii" + "01", [three("d", "d"), bind_part("i", "imm", 0), bind_part("h", "imm", 5)],
+        [same("d", "a"), few("d"), six("imm")])
+    RAddiw(_) -> d.encoded("001" + "h" + "ddddd" + "iiiii" + "01", [bind("d", "d"), bind_part("i", "imm", 0), bind_part("h", "imm", 5)],
+        [same("d", "a"), differs("d", 0), six("imm")])
+    RShI(h, _) -> shift_short(h, d, x)
+    RLui(_) -> d.encoded("011" + "h" + "ddddd" + "iiiii" + "01", [bind("d", "d"), bind_part("i", "imm", 0), bind_part("h", "imm", 5)],
+        [differs("d", 0), differs("d", 2), within("imm", -131072, 126976, 4096), differs("imm", 0)])
+    RLoad(LLw, _) -> memory_short(d, "d", false, false)
+    RLoad(LLd, _) -> memory_short(d, "d", true, false)
+    RStore(SSw, _) -> memory_short(d, "v", false, true)
+    RStore(SSd, _) -> memory_short(d, "v", true, true)
+    RBr(BEq) -> branch_short(d, "110")
+    RBr(BNe) -> branch_short(d, "111")
+    RJ -> jump_short(d, "101", [within("t", -2048, 2046, 2)])
+    // RV64 has `c.addiw` in this place.
+    RJal -> if x == 32 then jump_short(d, "001", [equals("d", 1), within("t", -2048, 2046, 2)]) else d
+    RJalr(_) -> d.encoded("100" + "0" + "sssss" + "00000" + "10", [bind("s", "base")], [equals("d", 0), differs("base", 0), equals("off", 0)])
+        .encoded("100" + "1" + "sssss" + "00000" + "10", [bind("s", "base")], [equals("d", 1), differs("base", 0), equals("off", 0)])
+    REbreak -> d.encoded("1001000000000010", [])
+    _ -> d

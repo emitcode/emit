@@ -1,0 +1,32 @@
+// arrayrun, the array layer as machine code (`docs/array.md § 6`). Module `org.emitcode.arrayrun`: array functions
+// lowered by `array`, optimised at -O2, compiled for the machine it runs on, linked with a small host in C and run, and
+// what they do held to the plain lowering in the interpreter. It is apart from `array`, which needs no operating system.
+// `bin/array-bench.sysl` measures: `sysl build -p arrayrun` writes `arrayrun/array-bench`.
+
+package {
+  name    = "arrayrun"
+  version = "0.1.0"
+  sysl    = "0.24.0"
+}
+
+// The host, compiled by clang and never by sysl.
+exclude = ["host"]
+
+dependencies {
+  // The array functions, their two lowerings, and the samples and comparisons of `validated`.
+  array { workspace = true }
+  ir { workspace = true }
+  // The runs the machine's are held to.
+  interp { workspace = true }
+  // The optimiser: the level, and the IR it leaves for a test to look at.
+  opt { workspace = true }
+  // The machine.
+  a64 { workspace = true }
+  backend { workspace = true }
+}
+
+// **`os`** to compile, link and run; **`heap`** for the results.
+requires {
+  os   = true
+  heap = true
+}

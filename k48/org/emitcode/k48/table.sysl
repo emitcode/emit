@@ -1,7 +1,7 @@
 module org.emitcode.k48
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmFAdd, FmFSub,
+import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFAdd, FmFSub,
     FmFMul, FmFDiv, SoftFloat, CmpRoutine, libgcc_convs, native, routine, widths}
 
 // The 48K's table (`retro-targets.md` § 3, D1209), from its description and `isa79`'s `isa.md`: one
@@ -27,7 +27,7 @@ k48_table() -> LegalTable
     div.push(routine(64, ["__divdi3", "__udivdi3", "__moddi3", "__umoddi3"], "c"))
     rows.push(Row(FmDiv, widths([32]), div, true, buf()))
 
-    for f in [FmCtz, FmPopcnt]
+    for f in [FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs]
         rows.push(Row(f, buf(), buf(), true, buf()))
 
     for (f, s, d) in [(FmFAdd, "__addsf3", "__adddf3"), (FmFSub, "__subsf3", "__subdf3"), (FmFMul, "__mulsf3", "__muldf3"),

@@ -27,7 +27,7 @@ private over(m: &Module, l: Option[Legality]) -> &Session
     val g = flow_of(f)
     val d = dominators(g)
 
-    session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, l)
+    session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), true, l)
 
 // The session over `@main` as `head` declares it, with body `text`.
 private session_at(head: string, text: string, forms: u64) -> &Session

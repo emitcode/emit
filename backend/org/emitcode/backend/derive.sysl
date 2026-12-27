@@ -171,7 +171,7 @@ derive_rules[F, C: Eq](t: TargetDesc[F, C]) -> Derivation[F]
     var every: Buf[u32] = buf()
 
     for i in 0..<t.forms.len()
-        every.push(u32(i))
+        if has_form(t, t.forms[i].desc) then every.push(u32(i))
 
     derive_from(t, every, buf())
 
@@ -189,7 +189,7 @@ derive_with[F, C: Eq](t: TargetDesc[F, C], more: Buf[Derived[F]]) -> Derivation[
     var places: Buf[u32] = buf()
 
     for i in 0..<gives.len()
-        if gives[i] then places.push(u32(i))
+        if gives[i] && has_form(t, t.forms[i].desc) then places.push(u32(i))
 
     derive_from(t, places, more)
 end derive_with
@@ -280,7 +280,7 @@ private writes_no_state[F, C](t: TargetDesc[F, C], i: u32) -> bool
     true
 
 // What tells two derived rules apart: the pattern, and what each immediate takes.
-private rule_key[F](d: Derived[F]) -> string
+rule_key[F](d: Derived[F]) -> string
     var key = mpat_text(d.pat)
 
     for c in d.checks
@@ -326,6 +326,8 @@ struct Piece[F]
 piece_of[F, C: Eq](t: TargetDesc[F, C], i: u32) -> Result[Piece[F], string]
     val fd = t.forms[usize(i)]
     val d = fd.desc
+
+    if !has_form(t, d) then return Err(s"it needs feature `${t.features.missing(d.requires)}`, which is off")
 
     // A part or a join is a register's pieces renamed, which the selector writes where a rule reads a part
     // or answers a pair (D1512); as a rule it would stand for a move it does not make.
@@ -597,13 +599,13 @@ pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], b
         SoCount(k, a, b) -> if b == NO_STEP then Ok(MpOp(OpCount(k), w, one(sub(a)?))) else Ok(MpOp(OpCount(k), w, pair(sub(a)?, sub(b)?)))
         SoCmp(c, a, b) -> Ok(MpOp(OpCmp(c), w, pair(sub(a)?, sub(b)?)))
         SoSelect(c, a, b) ->
-            // A select guarding a division with a constant is the division: the IR leaves the division
-            // undefined on the inputs the guard picks the constant for (a zero divisor, MIN / -1), and
-            // the derived rule's check holds it to that (D1297).
+            // A select guarding a division with a constant or an operand (a remainder by zero is the dividend) is
+            // the division: the IR leaves the division undefined on the inputs the guard picks the other for (a
+            // zero divisor, MIN / -1), and the derived rule's check holds it to that (D1297, D2927).
             val x = sub(a)?
             val y = sub(b)?
 
-            if x is MpLit(_, _) && divides(y) then return Ok(y)
+            if given(x) && divides(y) then return Ok(y)
 
             var args: Buf[MPat] = buf()
 
@@ -615,6 +617,8 @@ pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], b
         SoSext(a) -> Ok(MpOp(OpExt(true, TypeId(0)), w, one(sub(a)?)))
         SoTrunc(a) -> Ok(MpOp(OpTrunc(TrWrap, TypeId(0)), w, one(sub(a)?)))
         SoExtract(a, lo) ->
+            if high_product(s, ix) is Some((l, r, signed)) then return Ok(MpOp(OpMulHigh(signed), w, pair(sub(l)?, sub(r)?)))
+
             val x = sub(a)?
             val aw = s.steps[usize(a)].w
             val shifted = if lo == 0 then x else MpOp(OpShift(ShShrU, AmMod), aw, pair(x, MpLit(u64(lo), aw)))
@@ -628,6 +632,13 @@ pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], b
             Ok(MpOp(OpBit(BwOr), w, pair(up, MpOp(OpExt(false, TypeId(0)), w, one(sub(lo)?)))))
         _ -> Err(s"its semantics has '${step_text(s, usize(ix))}'")
 end pattern_of
+
+// Whether `p` is a constant, an operand or an operand's low bits: what a division's guard answers in its place.
+private given(p: MPat) -> bool = p match
+    MpLit(_, _) -> true
+    MpReg(_, _) -> true
+    MpOp(OpTrunc(_, _), _, args) -> args[0] is MpReg(_, _)
+    _ -> false
 
 // Whether `p` is a division or a select of one: what a division's guard stands for.
 private divides(p: MPat) -> bool = p match
@@ -699,6 +710,18 @@ private tidy(op: Op, bits: u32, xs: Buf[MPat]) -> MPat
                     return tidy(k, bits, zs)
             _ -> ()
         OpExt(_, _) -> if pat_bits(xs[0]) == bits then return xs[0]
+        OpSelect ->
+            min_max_of(xs) match
+                Some(k) ->
+                    // The two are one either way round: the lower operand first, as a pattern is spelled.
+                    val later = xs[1] match
+                        MpReg(a, _) -> xs[2] match
+                            MpReg(b, _) -> a > b
+                            _ -> false
+                        _ -> false
+
+                    return MpOp(OpMinMax(k), bits, if later then pair(xs[2], xs[1]) else pair(xs[1], xs[2]))
+                None -> ()
         OpArith(ArAdd, _) ->
             if is_lit(xs[1], 0) then return xs[0]
 
@@ -743,6 +766,45 @@ private tidy(op: Op, bits: u32, xs: Buf[MPat]) -> MPat
 
     MpOp(op, bits, xs)
 end tidy
+
+// The high half of a product (D2933): step `ix` of `s` is bits `w` up of the product, 2`w` bits wide, of two values of
+// `w` bits extended alike; the two and whether by the sign. The IR has an operation for it (D2603), and a
+// multiplication twice as wide is one no selector's graph of a register's width holds.
+private high_product(s: Sem, ix: u32) -> Option[(u32, u32, bool)]
+    val w = s.steps[usize(ix)].w
+
+    s.steps[usize(ix)].op match
+        SoExtract(m, lo) ->
+            if lo != w || s.steps[usize(m)].w != 2 * w then return None
+
+            s.steps[usize(m)].op match
+                SoArith(ArMul, x, y) -> (s.steps[usize(x)].op, s.steps[usize(y)].op) match
+                    (SoZext(a), SoZext(b)) -> if s.steps[usize(a)].w == w && s.steps[usize(b)].w == w then Some((a, b, false)) else None
+                    (SoSext(a), SoSext(b)) -> if s.steps[usize(a)].w == w && s.steps[usize(b)].w == w then Some((a, b, true)) else None
+                    _ -> None
+                _ -> None
+        _ -> None
+
+// Which of two values comparison `c` picks, the first where it holds (`first`) or the second.
+picks(c: Cc, first: bool) -> Option[MinMax] = c match
+    CcSlt | CcSle -> Some(if first then MmMinS else MmMaxS)
+    CcUlt | CcUle -> Some(if first then MmMinU else MmMaxU)
+    CcSgt | CcSge -> Some(if first then MmMaxS else MmMinS)
+    CcUgt | CcUge -> Some(if first then MmMaxU else MmMinU)
+    _ -> None
+
+// The minimum or maximum a select of one of the two values its condition compares is (D2927): `select(x < y, x,
+// y)` is `min`, `select(x < y, y, x)` is `max`, whichever of the two is taken where they are equal.
+private min_max_of(xs: Buf[MPat]) -> Option[MinMax] = xs[0] match
+    MpOp(OpCmp(c), _, ys) ->
+        val is_ = (a: MPat, b: MPat) -> mpat_text(a) == mpat_text(b)
+        val same = is_(ys[0], xs[1]) && is_(ys[1], xs[2])
+        val crossed = is_(ys[0], xs[2]) && is_(ys[1], xs[1])
+
+        if !same && !crossed then return None
+
+        picks(c, same)
+    _ -> None
 
 // Whether the low `n` bits of `k`'s value depend only on the low `n` bits of its operands.
 private wraps_low(k: Op) -> bool = k match

@@ -94,6 +94,49 @@ role_desc[F, C](t: TargetDesc[F, C], f: F) -> Option[Desc[C]]
 
     None
 
+// Each role filled by a form whose feature is off (D2921), which nothing could then write.
+check_role_features[F, C: Eq](t: TargetDesc[F, C], out: Buf[string])
+    var named: Buf[(string, F)] = buf()
+    val r = t.roles
+    val add = (what: string, f: Option[F]) -> f match
+        Some(x) -> named.push((what, x))
+        None -> ()
+
+    for x in r.copies
+        add("a copy", Some(x.form))
+
+    for x in r.spills
+        add("a spill", Some(x.form))
+
+    for x in r.reloads
+        add("a reload", Some(x.form))
+
+    for x in r.calls
+        add("a call", Some(x.form))
+
+    for x in r.returns
+        add("a return", Some(x))
+
+    for x in r.frame_access
+        add("a frame access", Some(x.form))
+        add("a frame access's final form", Some(x.final))
+        add("a frame access's form through a register", x.via)
+
+    for x in r.symbols
+        add("a symbol twin", Some(x.form))
+
+    add("the jump", r.jump)
+    add("the argument role", r.arg)
+    add("the return role", r.ret)
+    add("the call role", r.call)
+    add("the address role", r.address)
+
+    for (what, f) in named
+        role_desc(t, f) match
+            Some(d) -> if !has_form(t, d) then out.push(s"${what}, form '${form_name(f)}', needs feature `${t.features.missing(d.requires)}`, which is off")
+            None -> ()
+end check_role_features
+
 // How many values `d` writes and reads.
 private value_counts[C](d: Desc[C]) -> (u32, u32)
     var defs: u32 = 0

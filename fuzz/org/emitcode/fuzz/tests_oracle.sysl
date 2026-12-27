@@ -65,9 +65,15 @@ private val RUNS = raw"""
     O1 looped IR
     O1 looped IR, freeze seed 1
     O1 looped IR, freeze seed 2
+    O1 threaded IR
+    O1 threaded IR, freeze seed 1
+    O1 threaded IR, freeze seed 2
     O1 rotated IR
     O1 rotated IR, freeze seed 1
     O1 rotated IR, freeze seed 2
+    O1 rethreaded IR
+    O1 rethreaded IR, freeze seed 1
+    O1 rethreaded IR, freeze seed 2
     O1 carried IR
     O1 carried IR, freeze seed 1
     O1 carried IR, freeze seed 2
@@ -102,9 +108,15 @@ private val RUNS = raw"""
     O2 looped IR
     O2 looped IR, freeze seed 1
     O2 looped IR, freeze seed 2
+    O2 threaded IR
+    O2 threaded IR, freeze seed 1
+    O2 threaded IR, freeze seed 2
     O2 rotated IR
     O2 rotated IR, freeze seed 1
     O2 rotated IR, freeze seed 2
+    O2 rethreaded IR
+    O2 rethreaded IR, freeze seed 1
+    O2 rethreaded IR, freeze seed 2
     O2 carried IR
     O2 carried IR, freeze seed 1
     O2 carried IR, freeze seed 2
@@ -217,7 +229,7 @@ oracle_every_run_finds_a_planted_disagreement()
     for s in judge(text, full_oracle(Some(n))).runs
         names.push(s.stage)
 
-    assert_eq(names.len(), 95)
+    assert_eq(names.len(), 107)
 
     for name in names
         var o = full_oracle(Some(n))
@@ -323,7 +335,7 @@ oracle_a_reference_with_a_sampled_choice_is_undecided()
     assert(j.verdict == VChoice)
     assert_eq(j.first, "the reference set is incomplete: a freeze of poison i64 at nowhere in @fuzz: freeze is sampled")
     assert_eq(j.reference, "ret 0x0")
-    assert_eq(j.runs.len(), 92)
+    assert_eq(j.runs.len(), 104)
     assert_eq(judgment_key(j), "choice (sampled)")
 
 private val CHOSEN_BIT = "    %p = add.poison.s i1 -1, i1 -1\n    %f = freeze %p\n    %x = ext.u i64, %f\n    ret %x\n"
@@ -463,7 +475,7 @@ oracle_one_level_and_no_mir()
     for s in j.runs
         names.push(s.stage)
 
-    assert_eq(names.join(", "), "O1 promoted IR, O1 looped IR, O1 rotated IR, O1 carried IR, O1 unrolled IR, O1 rewritten IR, O1 legalised IR, O1 legal IR with shared slots, O1 rewritten legal IR, O1 flattened IR")
+    assert_eq(names.join(", "), "O1 promoted IR, O1 looped IR, O1 threaded IR, O1 rotated IR, O1 rethreaded IR, O1 carried IR, O1 unrolled IR, O1 rewritten IR, O1 legalised IR, O1 legal IR with shared slots, O1 rewritten legal IR, O1 flattened IR")
 
 @test
 oracle_outcome_lines()

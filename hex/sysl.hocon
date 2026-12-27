@@ -1,0 +1,28 @@
+// hex, EMIT's description of the scalar core of Qualcomm's Hexagon V68 (`docs/hexagon.md`). Module
+// `org.emitcode.hex`: its instruction forms as description data — their operands, their syntax, every
+// encoding of each, with and without a constant extender, and their semantics in the shared vocabulary —
+// with its register file, its legal table and its calling convention. Selection is the shared selector's.
+// Its tests hold every form, at every operand boundary, to the bytes and the text of LLVM's assembler
+// and disassembler, from a table `tools/hex-oracle` wrote.
+
+package {
+  name    = "hex"
+  version = "0.1.0"
+  sysl    = "0.20.0"
+}
+
+dependencies {
+  // The level the selected code is, and the modules it is selected from.
+  ir { workspace = true }
+  // The description, its checks, the semantic vocabulary, the encoder and the shared selector.
+  backend { workspace = true }
+  // The legality table.
+  legal { workspace = true }
+  // The costs the stage pipeline asks for.
+  opt { workspace = true }
+}
+
+// **`heap`** for the description's lists and the text the printer builds.
+requires {
+  heap = true
+}

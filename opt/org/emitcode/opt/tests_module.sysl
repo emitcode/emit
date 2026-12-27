@@ -240,9 +240,12 @@ module_at_o0_no_load_is_folded()
 
     assert_eq(pruned(text), parsed_text(text))
 
+// Another function that reads `@k`, which without it `@main` alone would name and have as a slot (D2892).
+private val SEE = "\nfunc @see() -> i32 export {\n    %v = load i32, @k, align 4\n    ret %v\n}\n"
+
 @test
 module_a_global_with_a_store_is_not_folded()
-    val text = "emit 1\n\nglobal @k : i32 = i32 7, align 4\n\nfunc @main() -> i32 export {\n    store i32 1, @k, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n"
+    val text = "emit 1\n\nglobal @k : i32 = i32 7, align 4\n\nfunc @main() -> i32 export {\n    store i32 1, @k, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n" + SEE
 
     assert_eq(folded(text), parsed_text(text))
     assert_eq(report(text, O1), "0 0 0 0")
@@ -250,14 +253,14 @@ module_a_global_with_a_store_is_not_folded()
 // A store through an offset, a `copy` into it and a `fill` of it are writes too.
 @test
 module_every_kind_of_write_keeps_a_global()
-    val at_offset = "emit 1\n\nglobal @k : i64 = i64 7, align 8\n\nfunc @main() -> i32 export {\n    %p = ptr.add @k, i64 4\n    store i32 1, %p, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n"
-    val copied = "emit 1\n\nglobal @k : i32 = i32 7, align 4\nglobal @s : i32 = i32 1, align 4\n\nfunc @main() -> i32 export {\n    copy @k, @s, i64 4, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n"
-    val filled = "emit 1\n\nglobal @k : i32 = i32 7, align 4\n\nfunc @main() -> i32 export {\n    fill @k, i8 0, i64 4, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n"
+    val at_offset = "emit 1\n\nglobal @k : i64 = i64 7, align 8\n\nfunc @main() -> i32 export {\n    %p = ptr.add @k, i64 4\n    store i32 1, %p, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n" + SEE
+    val copied = "emit 1\n\nglobal @k : i32 = i32 7, align 4\nglobal @s : i32 = i32 1, align 4\n\nfunc @main() -> i32 export {\n    copy @k, @s, i64 4, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n" + SEE
+    val filled = "emit 1\n\nglobal @k : i32 = i32 7, align 4\n\nfunc @main() -> i32 export {\n    fill @k, i8 0, i64 4, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n" + SEE
 
     assert_eq(folded(at_offset), parsed_text(at_offset))
     assert_eq(report(at_offset, O1), "0 0 0 0")
     // The source of a `copy` is read, not written: `@s` is made constant, `@k` is not.
-    assert_eq(folded(copied), "emit 1\n\nglobal @k : i32 = i32 7, align 4\nglobal @s : i32 = i32 1, align 4, constant\n\nfunc @main() -> i32 export {\n    copy @k, @s, i64 4, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n")
+    assert_eq(folded(copied), "emit 1\n\nglobal @k : i32 = i32 7, align 4\nglobal @s : i32 = i32 1, align 4, constant\n\nfunc @main() -> i32 export {\n    copy @k, @s, i64 4, align 4\n    %v = load i32, @k, align 4\n    ret %v\n}\n" + SEE)
     assert_eq(folded(filled), parsed_text(filled))
 
 // An address that escapes — stored, passed to a call, returned — keeps the global as it is.

@@ -1,0 +1,159 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{verify_target, derive_rules, reg_name_of, slot_bytes_of, copy_of, is_call_of, preg_or_none, NOREG, spill_of, reload_of,
+    class_of, mem_forms, const_forms, form_name, mem_addr_text}
+import org.emitcode.ir.{SlotId}
+import org.emitcode.opt.{mpat_text}
+
+// Hexagon's description as a whole (rung 1), and what derivation makes of it.
+
+@test
+hex_the_description_is_sound()
+    assert_eq(verify_target(hex_target()).join("\n"), "")
+
+// 32 registers, the pairs made of two of them, and four predicates of one bit (D2951).
+@test
+hex_the_register_file()
+    val t = hex_target()
+
+    assert_eq((t.classes.len(), t.banks.len(), t.states.len()), (3, 2, 0))
+    assert_eq((class_of(t, HGpr).unwrap().regs.len(), class_of(t, HGpr).unwrap().bits), (32, 32))
+    assert_eq((class_of(t, HPair).unwrap().regs.len(), class_of(t, HPair).unwrap().bits), (16, 64))
+    assert_eq((class_of(t, HPred).unwrap().regs.len(), class_of(t, HPred).unwrap().bits), (4, 1))
+    assert_eq((reg_name_of(t, HGpr, 0), reg_name_of(t, HGpr, 31)), ("r0", "r31"))
+    assert_eq((reg_name_of(t, HPair, PAIR0), reg_name_of(t, HPair, PAIR0 + 30)), ("r1:0", "r31:30"))
+    assert_eq((reg_name_of(t, HPred, PRED0), reg_name_of(t, HPred, PRED0 + 3)), ("p0", "p3"))
+    assert_eq((slot_bytes_of(t, HGpr), slot_bytes_of(t, HPair)), (4, 8))
+
+    // A call keeps r16 to r27 and the pairs of them, and no predicate; sp, fp and the link register, with
+    // the pairs they are in, are never allocated.
+    assert_eq(t.banks[0].callee_saved.join(" "), "16 17 18 19 20 21 22 23 24 25 26 27 48 50 52 54 56 58")
+    assert_eq(t.banks[0].reserved.join(" "), "29 30 31 60 62")
+    assert_eq(t.banks[1].callee_saved.len(), 0)
+
+// The registers the assembler's text names, at each class's ends.
+@test
+hex_a_registers_text()
+    assert_eq((hex_reg_text(0), hex_reg_text(31)), ("r0", "r31"))
+    assert_eq((hex_reg_text(32), hex_reg_text(62)), ("r1:0", "r31:30"))
+    assert_eq((hex_reg_text(64), hex_reg_text(67)), ("p0", "p3"))
+
+@test
+hex_the_roles()
+    val t = hex_target()
+
+    assert(copy_of(t, HGpr, HGpr) == Some(HTfr))
+    assert(copy_of(t, HPred, HGpr).is_none())
+    assert(t.roles.jump == Some(HJump))
+    assert(is_call_of(t, HCall) && is_call_of(t, HCallReg) && !is_call_of(t, HJumpReg))
+    assert(spill_of(t, HGpr, SlotId(2)) == Some(HStoreF(SW, SlotId(2), 0)))
+    assert(reload_of(t, HPair, SlotId(1)) == Some(HLoadF(LD, SlotId(1), 0)))
+    assert(spill_of(t, HPred, SlotId(0)).is_none())
+    assert(t.roles.join == Some(HCombine))
+    // The machine's own return, and the selector's.
+    assert_eq(t.roles.returns.len(), 2)
+    assert(t.roles.returns[0] == HJumpReg)
+    assert_eq(t.frame.stack_align, 8)
+    assert_eq((preg_or_none(t.frame.stack_pointer), preg_or_none(t.frame.frame_pointer), preg_or_none(t.frame.link_register)), (29, 30, 31))
+    assert_eq(preg_or_none(t.frame.scratch), NOREG)
+    assert(!t.frames && !t.allocates)
+
+// How many rules derivation makes, and of the rest, each that is refused for what derivation lacks and not
+// for being memory, a jump, a role or another form's double (`docs/hexagon.md`, the gap table).
+@test
+hex_what_derivation_refuses()
+    val d = derive_rules(hex_cached())
+    var out = s"${d.rules.len()} rules, ${d.refused.len()} refused\n"
+
+    for (n, why) in d.refused
+        for part in ["4 operands", "immediates alone", "128 bits", "65 bits", "unspec", "model"]
+            if why.contains(part) then out = out + s"${n}: ${why}\n"
+
+    assert_eq(out, "181 rules, 173 refused\n" +
+        "HShR(RAsl): its semantics computes '%11:128 = select %7, %9, %10' at 128 bits\n" +
+        "HShR(RLsl): its semantics computes '%11:128 = select %7, %9, %10' at 128 bits\n" +
+        "HShR(RLsr): its semantics computes '%11:128 = select %7, %9, %10' at 128 bits\n" +
+        "HShR(RAsr): its semantics computes '%11:128 = select %7, %9, %10' at 128 bits\n" +
+        "HExt(false): it computes on its immediates alone\n" +
+        "HExt(true): it computes on its immediates alone\n" +
+        "HIns: it reads 4 operands, and a graph node has at most three\n" +
+        "HBit(BSet): it computes on its immediates alone\n" +
+        "HBit(BClr): it computes on its immediates alone\n" +
+        "HBit(BToggle): it computes on its immediates alone\n" +
+        "HPToR: its semantics has '%0:7 = unspec'\n" +
+        "HPAlu(false, QAdd): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(false, QSub): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(false, QAnd): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(false, QOr): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(false, QXor): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(true, QAdd): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(true, QSub): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(true, QAnd): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(true, QOr): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAlu(true, QXor): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAddI(false): it reads 4 operands, and a graph node has at most three\n" +
+        "HPAddI(true): it reads 4 operands, and a graph node has at most three\n" +
+        "HCarry(false): 'd': its semantics computes '%7:65 = add %4, %6' at 65 bits\n" +
+        "HCarry(true): 'd': its semantics computes '%9:65 = add %6, %8' at 65 bits\n" +
+        "HPLoad(false): its semantics has 'model an access under a predicate may not happen, which the vocabulary does not say'\n" +
+        "HPLoad(true): its semantics has 'model an access under a predicate may not happen, which the vocabulary does not say'\n" +
+        "HPStore(false): its semantics has 'model an access under a predicate may not happen, which the vocabulary does not say'\n" +
+        "HPStore(true): its semantics has 'model an access under a predicate may not happen, which the vocabulary does not say'\n" +
+        "HCall: its semantics has 'model a call writes r31, which its operands do not name'\n" +
+        "HCallReg: its semantics has 'model a call writes r31, which its operands do not name'\n")
+
+// The predicate's rules, as derivation writes them: the comparisons, the logic, the `mux` and the forms
+// under a predicate that read three operands.
+@test
+hex_the_predicates_rules()
+    var out: Buf[string] = buf()
+
+    for r in derive_rules(hex_cached()).rules
+        for w in ["HCmp(", "HTstBit(false)", "HPLog(", "HPNot", "HPLog3(JAnd, JOr", "HMux", "HPMovI", "HPUn(false, VSxtb)", "HRCmp(false)"]
+            if r.name.starts_with(w) then out.push(s"${r.name}: ${mpat_text(r.pat)}")
+
+    assert_eq(out.join("\n"), "HCmp(false, CEq): cmp.eq(%0:32, %1:32)\n" +
+        "HCmp(false, CGt): cmp.sgt(%0:32, %1:32)\n" +
+        "HCmp(false, CGtu): cmp.ugt(%0:32, %1:32)\n" +
+        "HCmp(true, CEq): cmp.ne(%0:32, %1:32)\n" +
+        "HCmp(true, CGt): cmp.sle(%0:32, %1:32)\n" +
+        "HCmp(true, CGtu): cmp.ule(%0:32, %1:32)\n" +
+        "HTstBit(false): trunc.wrap:1(shr.u.mod(%0:32, #1:32))\n" +
+        "HTstBit(false) n=0: trunc.wrap:1(%0:32)\n" +
+        "HRCmp(false): ext.u:32(cmp.eq(%0:32, %1:32))\n" +
+        "HPLog(PAnd): and(%0:1, %1:1)\n" +
+        "HPLog(POr): or(%0:1, %1:1)\n" +
+        "HPLog(PXor): xor(%0:1, %1:1)\n" +
+        "HPLog(PAndn): and(%0:1, not(%1:1))\n" +
+        "HPLog(POrn): or(%0:1, not(%1:1))\n" +
+        "HPNot: not(%0:1)\n" +
+        "HPLog3(JAnd, JOr, false): and(%0:1, or(%1:1, %2:1))\n" +
+        "HPLog3(JAnd, JOr, true): and(%0:1, or(%1:1, not(%2:1)))\n" +
+        "HMux: select(%0:1, %1:32, %2:32)\n" +
+        "HMuxRI: select(%0:1, %1:32, #2:32)\n" +
+        "HMuxIR: select(%0:1, #1:32, %2:32)\n" +
+        "HMuxII: select(%0:1, #1:32, #2:32)\n" +
+        "HPMovI(false): select(%1:1, #2:32, %0:32)\n" +
+        "HPMovI(true): select(%1:1, %0:32, #2:32)\n" +
+        "HPUn(false, VSxtb): select(%1:1, ext.s:32(trunc.wrap:8(%2:32)), %0:32)")
+
+// The forms the shared selector reaches memory and makes a constant by: every one a whole register's.
+@test
+hex_the_memory_and_constant_forms()
+    var out: Buf[string] = buf()
+
+    for m in mem_forms(hex_cached())
+        out.push(s"${form_name(m.op)} ${m.bits} ${mem_addr_text(m.addr)}")
+
+    for c in const_forms(hex_cached())
+        out.push(s"${form_name(c.op)} ${c.bits} ${c.imm}")
+
+    assert_eq(out.join("; "), "HLoad(LB) 8 [base+off]; HLoad(LUb) 8 [base+off]; HLoad(LH) 16 [base+off]; HLoad(LUh) 16 [base+off]; HLoad(LW) 32 " +
+        "[base+off]; HLoad(LD) 64 [base+off]; HLoadA(LB) 8 [addr]; HLoadA(LUb) 8 [addr]; HLoadA(LH) 16 [addr]; HLoadA(LUh) 16 " +
+        "[addr]; HLoadA(LW) 32 [addr]; HLoadA(LD) 64 [addr]; HStore(SB) 8 [base+off]; HStore(SH) 16 [base+off]; HStore(SW) 32 " +
+        "[base+off]; HStore(SD) 64 [base+off]; HStoreA(SB) 8 [addr]; HStoreA(SH) 16 [addr]; HStoreA(SW) 32 [addr]; HStoreA(SD) " +
+        "64 [addr]; HLoadF(LB) 8 [slot+off]; HLoadF(LUb) 8 [slot+off]; HLoadF(LH) 16 [slot+off]; HLoadF(LUh) 16 [slot+off]; " +
+        "HLoadF(LW) 32 [slot+off]; HLoadF(LD) 64 [slot+off]; HStoreF(SB) 8 [slot+off]; HStoreF(SH) 16 [slot+off]; HStoreF(SW) 32 " +
+        "[slot+off]; HStoreF(SD) 64 [slot+off]; HLoadIn 32 [in+off]; HMovI 32 imm")

@@ -63,10 +63,22 @@ verify_target[F, C: Eq](t: TargetDesc[F, C]) -> Buf[string]
     for c in t.classes
         check_class(t, c, out)
 
+    for m in feature_errors(t.feature_descs)
+        out.push(m)
+
+    for n in t.features.on
+        var known = false
+
+        for d in t.feature_descs
+            if d.name == n then known = true
+
+        if !known then out.push(s"feature `${n}` is in force and is not described")
+
     check_states(t.states, out)
     check_state_roles(t, out)
     check_names(t, out)
     check_roles(t, out)
+    check_role_features(t, out)
     check_frame(t, out)
     check_conventions(t, out)
     out.extend(asm_desc_errors(t).view())
@@ -81,6 +93,14 @@ verify_target[F, C: Eq](t: TargetDesc[F, C]) -> Buf[string]
         if d.desc.sem.is_some() then any_sem = true
 
     for d in t.forms
+        for n in d.desc.requires
+            if !t.feature_descs.walk().any((f) -> f.name == n) then out.push(s"form '${d.form.name}': requires feature `${n}`, which the target does not describe")
+
+        // A form under a feature that is off is none of the target's: it is checked with the feature on.
+        if !has_form(t, d.desc)
+            sound.push(false)
+            continue
+
         val bad = form_errors(t, d)
 
         if any_sem && d.desc.sem.is_none() then bad.push("has no semantics")
@@ -338,7 +358,12 @@ private check_class[F, C: Eq](t: TargetDesc[F, C], c: ClassDesc[C], out: Buf[str
     for r in c.regs
         if t.banks[c.bank].allocatable.contains(r) then any = true
 
-    if !any then out.push(s"${p} has no allocatable register")
+    // The class of the register that reads as zero and of nothing else names it, as a constant (D2923).
+    val zero = t.banks[c.bank].zero match
+        Some(z) -> c.regs.len() == 1 && c.regs[0] == z
+        None -> false
+
+    if !any && !zero then out.push(s"${p} has no allocatable register")
 
 // The index of operand `name` in `d`, or -1.
 private find_operand[C](d: Desc[C], name: string) -> i32
@@ -751,7 +776,12 @@ private check_guards[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], e: Encoding, bad
                 else
                     val k = o.unwrap().kind
 
-                    if !(k is OkImm(_)) && !(k is OkLabel(_)) then bad.push(s"a guard ranges ${kind_word(k)} '${n}', which is not a number")
+                    if k is OkReg(_)
+                        if ranged.contains(n) then bad.push(s"a guard ranges '${n}' a second time")
+                        else
+                            ranged.push(n)
+                            register_range_errors(t, o.unwrap(), r, bad)
+                    else if !(k is OkImm(_)) && !(k is OkLabel(_)) then bad.push(s"a guard ranges ${kind_word(k)} '${n}', which is not a number")
                     else if ranged.contains(n) then bad.push(s"a guard ranges '${n}' a second time")
                     else
                         ranged.push(n)
@@ -762,6 +792,22 @@ private check_guards[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], e: Encoding, bad
                         if bad_range != "" then bad.push(s"a guard's range: ${bad_range}")
                         else if range_defect(o.unwrap(), own) == "" && (r.lo < own.lo || r.hi > own.hi || r.scale % own.scale != 0)
                             bad.push(s"a guard ranges '${n}' from ${r.lo} to ${r.hi} in steps of ${r.scale}, outside its own ${own.lo} to ${own.hi} in steps of ${own.scale}")
+
+// A guard ranging the register `o` (D2934): a run of registers one by one, each in the operand's class, which is
+// what a short form's three-bit register field needs.
+private register_range_errors[F, C: Eq](t: TargetDesc[F, C], o: OperandDesc[C], r: ImmRange, bad: Buf[string])
+    if r.scale != 1 then return bad.push(s"a guard ranges register '${o.name}' in steps of ${r.scale}, and registers are numbered one by one")
+
+    if r.lo > r.hi then return bad.push(s"a guard ranges register '${o.name}' from ${r.lo} to ${r.hi}, which is empty")
+
+    o.kind match
+        OkReg(c) ->
+            class_of(t, c) match
+                Some(k) ->
+                    for v in r.lo..<r.hi + 1
+                        if v < 0 || v > 255 || !k.regs.contains(PReg(v)) then return bad.push(s"a guard ranges register '${o.name}' from ${r.lo} to ${r.hi}, and ${v} is not in class '${k.name}'")
+                None -> ()
+        _ -> ()
 
 // A guard fixing operand `n` (`o`) at or away from `v`: `n` is an operand with an encoding, and `v` a
 // value it can hold.
@@ -931,11 +977,15 @@ private operand_field_errors[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], e: Encod
             // the fields hold: not negative, on the scale, and narrow enough. The highest that is not is
             // named.
             val sc = part_scale(parts[0], o)
+            val held_here = guarded_range(d, e, oi)
             var worst: i64 = -1
 
             class_of(t, c) match
                 Some(k) ->
                     for r in k.regs
+                        // A guard may keep the encoding to some of the class (D2934).
+                        if i64(r) < held_here.lo || i64(r) > held_here.hi then continue
+
                         val v = i64(r) - parts[0].bias
                         val fits = v >= 0 && v % sc == 0 && (total >= 64 || (u64(v / sc) >> u64(total)) == 0)
 
@@ -1016,11 +1066,37 @@ private fields_of(e: Encoding, name: string) -> usize
 
     n
 
+// The most free bits every word of two encodings is tried over.
+private val MOST_FREE: u32 = 16
+
+// A word both `a` and `b` match, whose fixed bits agree: of two encodings of one width with a guard on either and at
+// most `MOST_FREE` bits both leave free, the lowest that reads as an instance of each, or `None`; of others, the
+// one with the free bits 0.
+private shared_word[F, C: Eq](t: TargetDesc[F, C], a: Enc, b: Enc) -> Option[u64]
+    val w = if a.width < b.width then a.width else b.width
+    val word = (a.value | b.value) & low(w)
+    val free = low(w) & ~(a.mask | b.mask)
+    val (fa, fb) = (t.forms[a.form], t.forms[b.form])
+    val (ea, eb) = (fa.desc.encodings[a.index], fb.desc.encodings[b.index])
+
+    if a.width != b.width || (ea.guards.is_empty() && eb.guards.is_empty()) || u32(free.count_ones()) > MOST_FREE then return Some(word)
+
+    var s: u64 = 0
+
+    loop
+        if decode_as(t, fa, ea, word | s).is_some() && decode_as(t, fb, eb, word | s).is_some() then return Some(word | s)
+
+        // The next choice of the free bits, 0 after the last.
+        s = (s -% free) & free
+
+        if s == 0 then return None
+
 // Every pair of encodings of two sound forms that one word matches: of one width, every bit both fix
 // agrees; of two widths, the shorter's bits agree with the longer's first, low bits, so that the length
 // of an instruction is not known from its start (D1052). A register field whose class excludes what the
 // other fixes there tells them apart. Encodings of one form may share words (the 48K's `MV rd, rd` and
-// `ADD rd, r0` stand for one instruction).
+// `ADD rd, r0` stand for one instruction). Where a guard is on either of two of one width and few enough bits are
+// left free, every word both patterns match is read as each, and only one that is both is a fault (D2938).
 private check_overlaps[F, C: Eq](t: TargetDesc[F, C], sound: Buf[bool], out: Buf[string])
     var es: Buf[Enc] = buf()
 
@@ -1048,7 +1124,9 @@ private check_overlaps[F, C: Eq](t: TargetDesc[F, C], sound: Buf[bool], out: Buf
 
                 if ((a.value ^ b.value) & ma & mb) == 0 && !class_excludes(t, fa, fa.desc.encodings[a.index], mb, b.value & low(w), w) &&
                         !class_excludes(t, fb, fb.desc.encodings[b.index], ma, a.value & low(w), w)
-                    val word = (a.value | b.value) & low(w)
+                    val word = shared_word(t, a, b) match
+                        Some(x) -> x
+                        None -> continue
                     val name = (e: Enc) -> if t.forms[e.form].desc.encodings.len() > 1 then s"'${t.forms[e.form].form.name}' (encoding ${e.index + 1})" else s"'${t.forms[e.form].form.name}'"
                     val how = if a.width == b.width then "both match" else "both begin"
 

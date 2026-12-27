@@ -298,6 +298,12 @@ private hold(from: u64, count: u64)
                     if name == "all"
                         before += maps_in(env)
                         after += maps_in(e)
+
+                        // The fast lowering of what the passes made, and of what they were given.
+                        for p in [e, env]
+                            val why = lowering_differs(p, a64_machine())
+
+                            if why != "" then panic(s"seed ${seed}: ${why}\n${print_layer[ArrayLevel](p)}")
                 Err(why) -> panic(s"seed ${seed}: ${why}\n${text}")
     end for
 
@@ -309,6 +315,43 @@ end hold
 @test
 random_functions()
     hold(setting("ARRAY_FROM", 0), setting("ARRAY_COUNT", 300))
+
+// The programs of `random_array_program`, through the passes and the fast lowering.
+@test
+random_matrix_functions()
+    val from = setting("ARRAY_FROM", 0)
+    val count = setting("ARRAY_COUNT", 200)
+    var into: u32 = 0
+    var over: u32 = 0
+
+    for seed in from..<from + count
+        val text = random_array_program(seed)
+        val env = read_array(text) match
+            Ok(env) -> env
+            Err(e) -> panic(s"seed ${seed}: ${e}\n${text}")
+        val errors = verify_array_text(env)
+
+        if errors != "" then panic(s"seed ${seed}: ${errors}\n${text}")
+
+        val made = validated(env, "all", e -> tidy(fuse(tidy(e), a64_machine()))) match
+            Ok(e) -> e
+            Err(why) -> panic(s"seed ${seed}: ${why}\n${text}")
+
+        for e in [env, made]
+            val why = lowering_differs(e, a64_machine())
+
+            if why != "" then panic(s"seed ${seed}: ${why}\n${print_layer[ArrayLevel](e)}")
+
+            for h in placed(e, e.fs[0], a64_machine()).homes
+                h match
+                    Some(HmPlace(_)) -> into += 1
+                    Some(HmBuffer(_)) -> over += 1
+                    None -> ()
+    end for
+
+    println(s"seeds ${from} to ${from + count}: ${into} arrays in places, ${over} in buffers")
+    assert(into > 0 && over > 0)
+end random_matrix_functions
 
 private setting(name: string, otherwise: u64) -> u64 = env.get(name) match
     Some(x) -> u64(parse_int(x).unwrap())

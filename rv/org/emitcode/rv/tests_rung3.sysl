@@ -1,0 +1,278 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import org.emitcode.ir.{Module, Func, parse_module}
+import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleReport}
+
+// Rung 3 for RISC-V: functions covering every key of the legal table, compiled to selected MIR and run by
+// the forms' semantics against the IR interpreter running the same text, at the boundary values of each
+// input. Every function takes and returns values of XLEN bits, narrowing them itself, so the widths a
+// register does not have are read and extended in the code under test; the convention that says how a
+// narrow parameter arrives is tested in `tests_select.sysl`.
+
+// The sets of features each program is compiled for, beside a width: the base, each extension, and all.
+private feature_sets() -> Buf[Buf[string]]
+    var out: Buf[Buf[string]] = buf()
+    var all: Buf[string] = buf()
+
+    out.push(buf())
+
+    for x in RV_EXTENSIONS
+        var one: Buf[string] = buf()
+
+        one.push(x)
+        out.push(one)
+        all.push(x)
+
+    out.push(all)
+    out
+
+// A module of one function `@main` of `params` returning `result` whose body is `lines`, each indented.
+rv_func(params: string, result: string, lines: string) -> string
+    var b = s"emit 1\nfunc @main(${params}) -> ${result} {\n"
+
+    for l in lines.split("\n")
+        if l != "" then b = b + "    " + l + "\n"
+
+    b + "}\n"
+
+// Each of `texts` compiled for `asked` and checked against its own text, interpreted: the report.
+private rung3_for(asked: []const string, x: u32, texts: Buf[string]) -> RuleReport
+    rv_use(asked).unwrap()
+
+    var funcs: Buf[&Func[RvL]] = buf()
+    var ir: Buf[&Module] = buf()
+
+    for text in texts
+        val m = parse_module(text, x).unwrap()
+        val mm = pipeline_compile[RvT](m, checked[RvT]()) match
+            Ok(mm) -> mm
+            Err(e) -> panic(s"${e}\n${text}")
+
+        for f in mm.funcs
+            if f.name == "main" then funcs.push(f)
+
+        ir.push(parse_module(text, x).unwrap())
+
+    check_selected(rv_desc(), funcs, ir)
+
+// `texts` checked at width `x` for every set of features: every error, and that every program was run.
+private rung3(x: u32, texts: Buf[string])
+    for fs in feature_sets()
+        var asked: Buf[string] = buf()
+
+        asked.push(if x == 64 then "rv64" else "rv32")
+        asked.extend(fs.view())
+
+        val r = rung3_for(asked.view(), x, texts)
+
+        assert_eq((asked.join(" "), r.errors.join("\n"), r.refused), (asked.join(" "), "", 0))
+        assert_eq(r.exhaustive + r.boundary, u32(texts.len()))
+
+private val CCS = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+
+// `@main(%a, %b)` of `x` bits, which narrows both to `%x` and `%y` of `w` bits, runs `body` and returns its
+// `%r` of `rw` bits, extended by `ext`.
+private at(x: u32, w: u32, body: string, rw: u32, ext: string = "ext.u") -> string
+    var b = ""
+
+    if w == x then b = replace_all(replace_all(body, "%x", "%a"), "%y", "%b")
+    // A slot is declared before the first operation.
+    elif body.starts_with("slot ")
+        val end = body.index_of("\n").unwrap()
+
+        b = body[0..<end] + s"\n%x = trunc.wrap i${w}, %a\n%y = trunc.wrap i${w}, %b" + body[end..<body.len]
+    else b = s"%x = trunc.wrap i${w}, %a\n%y = trunc.wrap i${w}, %b\n" + body
+
+    b = b + "\n" + (if rw == x then "ret %r" else s"%z = ${ext} i${x}, %r\nret %z")
+    rv_func(s"%a: i${x}, %b: i${x}", s"i${x}", b)
+
+private widths_of(x: u32) -> []const u32 = if x == 64 then [8, 16, 32, 64] else [8, 16, 32]
+
+private arithmetic(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        for op in ["add.wrap", "sub.wrap", "and", "or", "xor"]
+            texts.push(at(x, w, s"%r = ${op} %x, %y", w, "ext.s"))
+
+        texts.push(at(x, w, "%r = not %x", w))
+        texts.push(at(x, w, "%r = neg.wrap %x", w, "ext.s"))
+        texts.push(at(x, w, "%n = not %y\n%r = and %x, %n", w))
+        texts.push(at(x, w, "%n = not %y\n%r = or %x, %n", w))
+        texts.push(at(x, w, "%n = xor %x, %y\n%r = not %n", w))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_arithmetic()
+    rung3(64, arithmetic(64))
+    rung3(32, arithmetic(32))
+
+private comparisons(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        for cc in CCS
+            texts.push(at(x, w, s"%r = cmp.${cc} %x, %y", 1))
+            texts.push(at(x, w, s"%c = cmp.${cc} %x, %y\nbr.if %c, ^yes, ^no\n^yes:\nret i${x} 7\n^no:\n%r = xor %a, %b", x))
+            texts.push(at(x, w, s"%c = cmp.${cc} %x, i${w} 0\n%r = select %c, %b, %a", x))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_comparisons()
+    rung3(64, comparisons(64))
+    rung3(32, comparisons(32))
+
+private selects(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        for cc in CCS
+            texts.push(at(x, w, s"%c = cmp.${cc} %x, %y\n%r = select %c, %x, %y", w, "ext.s"))
+            texts.push(at(x, w, s"%c = cmp.${cc} %x, %y\n%r = select %c, %y, i${w} 0", w))
+            texts.push(at(x, w, s"%c = cmp.${cc} %x, %y\n%r = select %c, i${w} 0, %x", w))
+
+        texts.push(at(x, w, s"%c = trunc.wrap i1, %a\n%r = select %c, %x, %y", w))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_selects()
+    rung3(64, selects(64))
+    rung3(32, selects(32))
+
+private shifts(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        for op in ["shl", "shr.u", "shr.s"]
+            for n in [0u32, 1, w - 1]
+                texts.push(at(x, w, s"%r = ${op}.mod %x, i${w} ${n}", w))
+
+            texts.push(at(x, w, s"%r = ${op}.mod %x, %y", w, "ext.s"))
+            texts.push(at(x, w, s"%n = and %y, i${w} ${w - 1}\n%r = ${op}.poison %x, %n", w))
+
+        for n in [1, 2, 3]
+            texts.push(at(x, w, s"%s = shl.mod %x, i${w} ${n}\n%r = add.wrap %s, %y", w))
+
+        // One bit, set, cleared, turned over and read.
+        texts.push(at(x, w, s"%n = and %y, i${w} ${w - 1}\n%s = shl.mod i${w} 1, %n\n%r = or %x, %s", w))
+        texts.push(at(x, w, s"%n = and %y, i${w} ${w - 1}\n%s = shl.mod i${w} 1, %n\n%k = not %s\n%r = and %x, %k", w))
+        texts.push(at(x, w, s"%n = and %y, i${w} ${w - 1}\n%s = shl.mod i${w} 1, %n\n%r = xor %x, %s", w))
+        texts.push(at(x, w, s"%n = and %y, i${w} ${w - 1}\n%s = shr.u.poison %x, %n\n%r = and %s, i${w} 1", w))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_shifts_and_bits()
+    rung3(64, shifts(64))
+    rung3(32, shifts(32))
+
+private conversions(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        for v in widths_of(x)
+            if w < v
+                texts.push(at(x, w, s"%r = ext.u i${v}, %x", v, "ext.s"))
+                texts.push(at(x, w, s"%r = ext.s i${v}, %x", v))
+                texts.push(at(x, v, s"%t = trunc.wrap i${w}, %x\n%r = ext.s i${v}, %t", v))
+
+        for op in ["clz", "ctz", "popcnt"]
+            texts.push(at(x, w, s"%r = ${op} %x", w))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_conversions_and_counts()
+    rung3(64, conversions(64))
+    rung3(32, conversions(32))
+
+// Multiplication and division are the extension M's; without it they are calls, which the check does not run.
+// M is the first of `RV_EXTENSIONS`: M alone, and every extension.
+private products(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        texts.push(at(x, w, "%r = mul.wrap %x, %y", w, "ext.s"))
+
+        for op in ["mul.high.u", "mul.high.s"]
+            texts.push(at(x, w, s"%r = ${op} %x, %y", w, "ext.s"))
+
+        for op in ["div.u.poison", "rem.u.poison", "div.s.poison", "rem.s.poison"]
+            // The divisor is made odd, so never 0, and positive, so never -1 with the least dividend.
+            texts.push(at(x, w, s"%o = or %y, i${w} 1\n%d = shr.u.mod %o, i${w} 1\n%e = or %d, i${w} 1\n%r = ${op} %x, %e", w))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_products_and_quotients()
+    for x in [64u32, 32]
+        for n in [1usize, RV_EXTENSIONS.len]
+            var asked: Buf[string] = buf()
+
+            asked.push(s"rv${x}")
+            asked.extend(RV_EXTENSIONS[0..<n])
+
+            val texts = products(x)
+            val r = rung3_for(asked.view(), x, texts)
+
+            assert_eq((r.errors.join("\n"), r.refused), ("", 0))
+            assert_eq(r.exhaustive + r.boundary, u32(texts.len()))
+
+private memory(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for w in widths_of(x)
+        val n = w / 8
+
+        for ext in ["ext.u", "ext.s"]
+            texts.push(at(x, w, s"slot $$s : 16 align 8\n%p = addr $$s\n%q = ptr.add %p, i${x} ${n}\nstore %x, %p, align ${n}\nstore %y, %q, align ${n}\n" +
+                s"%u = load i${w}, %q, align ${n}\n%v = load i${w}, %p, align ${n}\n%r = sub.wrap %u, %v", w, ext))
+
+        // A store of zero, and one at the last offset an instruction holds and the first it does not.
+        texts.push(at(x, w, s"slot $$s : 16 align 8\n%p = addr $$s\nstore %x, %p, align ${n}\nstore i${w} 0, %p, align ${n}\n%r = load i${w}, %p, align ${n}", w))
+        texts.push(at(x, w, s"slot $$s : 4096 align 8\n%p = addr $$s\n%q = ptr.add %p, i${x} ${2048 - n}\n%t = ptr.add %p, i${x} 2048\n" +
+            s"store %x, %q, align ${n}\nstore %y, %t, align ${n}\n%u = load i${w}, %q, align ${n}\n%v = load i${w}, %t, align ${n}\n%r = xor %u, %v", w))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_memory()
+    rung3(64, memory(64))
+    rung3(32, memory(32))
+
+// Constants at each edge of what one, two and more instructions make.
+private constants(x: u32) -> Buf[string]
+    var texts: Buf[string] = buf()
+
+    for c in ["0", "1", "-1", "2047", "2048", "-2048", "-2049", "4095", "4096", "-4096", "2147481599", "2147481600", "2147483647", "-2147483648"]
+        texts.push(at(x, x, s"%r = xor %a, i${x} ${c}", x))
+        texts.push(at(x, x, s"%r = add.wrap %a, i${x} ${c}", x))
+        texts.push(at(x, x, s"%c = cmp.slt %a, i${x} ${c}\n%r = select %c, i${x} ${c}, %a", x))
+
+    if x == 64
+        for c in ["2147483648", "4294967295", "4294967296", "-2147483649", "1311768467463790320", "-9223372036854775808", "9223372036854775807",
+            "281470681808895", "6148914691236517205"]
+            texts.push(at(x, x, s"%r = xor %a, i64 ${c}", x))
+
+    texts
+
+@test(timeout: 600)
+rv_rung3_constants()
+    rung3(64, constants(64))
+    rung3(32, constants(32))
+
+@test(timeout: 600)
+rv_rung3_a_loop()
+    for x in [64u32, 32]
+        var texts: Buf[string] = buf()
+
+        texts.push(rv_func(s"%n: i${x}", s"i${x}",
+            s"%m = and %n, i${x} 15\nbr ^head(i${x} 0, i${x} 0)\n^head(%i: i${x}, %s: i${x}):\n%d = cmp.ult %i, %m\nbr.if %d, ^body, ^done\n^body:\n" +
+                s"%t = add.wrap %s, %i\n%j = add.wrap %i, i${x} 1\nbr ^head(%j, %t)\n^done:\nret %s"))
+        rung3(x, texts)

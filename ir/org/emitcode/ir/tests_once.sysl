@@ -1,0 +1,54 @@
+module org.emitcode.ir
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// `once` (`docs/ir.md § The once promise`, D2890): read, printed, carried to a copy, and refused of a declaration.
+
+// `text` parsed and printed again, or the parser's refusal.
+private round(text: string) -> string = parse_module(text, 64) match
+    Ok(m) -> print_module(m)
+    Err(d) -> s"parse error: ${d.message}"
+
+@test
+once_prints_as_it_parses()
+    val text = "emit 1\n\nfunc @a() once {\n    ret\n}\n\n" +
+        "func @b(%x: i32) -> i32 export used once inline.never effects(reads) file \"t.c\" {\n    ret %x\n}\n\n" +
+        "func @c() {\n    ret\n}\n"
+
+    assert_eq(round(text), text)
+    assert_eq(verify_text(parse_module(text, 64).unwrap()), "")
+
+@test
+once_sets_the_field_and_defaults_to_no()
+    val m = parse_module("emit 1\nfunc @a() once {\n    ret\n}\nfunc @b() {\n    ret\n}\n", 64).unwrap()
+
+    assert(m.funcs[0].once)
+    assert(!m.funcs[1].once)
+    assert(!new_function("x", SigId(0), LkInternal, []).once)
+
+// It stands anywhere among the others; written twice it is one.
+@test
+once_is_read_in_any_order_and_twice()
+    assert_eq(round("emit 1\nfunc @f() file \"x.c\" once inline.never export used {\n    ret\n}\n"),
+        "emit 1\n\nfunc @f() export used once inline.never file \"x.c\" {\n    ret\n}\n")
+    assert_eq(round("emit 1\nfunc @f() once once {\n    ret\n}\n"), "emit 1\n\nfunc @f() once {\n    ret\n}\n")
+
+@test
+once_is_refused_on_a_declaration()
+    assert_eq(round("emit 1\ndecl @f() once\n"), "parse error: a `decl` is defined elsewhere, so only its definition can be `once`")
+
+@test
+once_is_what_a_function_written_again_says_too()
+    val m = parse_module("emit 1\nfunc @a() once {\n    ret\n}\n", 64).unwrap()
+    val g = new_function("a", m.funcs[0].sig, LkInternal, [])
+
+    g.inherit(m.funcs[0])
+    assert(g.once)
+
+// It is a name like any other elsewhere.
+@test
+once_is_no_reserved_name()
+    val text = "emit 1\n\nfunc @once() {\n    ret\n}\n"
+
+    assert_eq(round(text), text)

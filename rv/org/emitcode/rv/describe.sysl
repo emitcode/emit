@@ -1,0 +1,451 @@
+module org.emitcode.rv
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Desc, OperandDesc, BankDesc, ClassDesc, TargetDesc, Bind, PReg, desc, def, use, imm, label, bind, bind_part, bank_desc,
+    class_desc, describe_forms, Roles, FrameDesc, RegName, reg_named, copy_role, call_role, access_role, frame_role, slot, syntax_desc, def_any, uses, defs, preg,
+    pregs, sym, attr, Placed, FamilyDesc, family, FeatureSet, slot_role}
+import org.emitcode.ir.{SlotId, SymFunc, FuncId}
+
+// RISC-V as description data (`docs/riscv.md`, D2922–D2925): its register file, and each form's operands,
+// syntax, encoding and the features it needs, as a function of the features in force: the register width is
+// a parameter, and a form of an extension says which. The syntax is the assembler's own, the encodings
+// those of the ratified unprivileged manual.
+
+// The register classes: every register; every register but x0, where writing x0 is another instruction (a
+// `jal` that links, which `j` is not); and x0 alone, whose value is always 0.
+enum RvCls derives Hash
+    RGpr
+    RNz
+    RZeroC
+
+private regs(lo: PReg, hi: PReg) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    for r in lo..<hi + 1
+        out.push(r)
+
+    out
+
+// The ABI's names of x0 to x31.
+val RV_NAMES: []const string = ["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
+    "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"]
+
+// One bank of 32: x0 reads as zero and discards what is written (D1054); ra, sp, gp and tp are the
+// platform's; the argument registers come first, then the temporaries, then s0 to s11, which a callee
+// keeps.
+rv_banks() -> Buf[BankDesc]
+    var banks: Buf[BankDesc] = buf()
+    var names: Buf[RegName] = buf()
+    var free: Buf[PReg] = buf()
+    var kept: Buf[PReg] = buf()
+
+    for r in 0..<RV_NAMES.len
+        names.push(reg_named(PReg(r), RV_NAMES[r]))
+
+    kept.extend(regs(8, 9).view())
+    kept.extend(regs(18, 27).view())
+    free.extend(regs(10, 17).view())
+    free.extend(regs(5, 7).view())
+    free.extend(regs(28, 31).view())
+    free.extend(kept.view())
+    banks.push(bank_desc("x", free.view(), [0, 1, 2, 3, 4], kept.view()).with_zero(0).with_names(names.view()))
+    banks
+
+private rv_classes(x: u32) -> Buf[ClassDesc[RvCls]]
+    var out: Buf[ClassDesc[RvCls]] = buf()
+
+    out.push(class_desc(RGpr, "x", 0, regs(0, 31).view(), x))
+    out.push(class_desc(RNz, "xnz", 0, regs(1, 31).view(), x))
+    out.push(class_desc(RZeroC, "x0", 0, [0], x))
+    out
+
+// The roles: a copy is `addi d, a, 0`, the jump `j`, the calls the two that link; the pseudo forms of the
+// shared selector (D1512); each frame object's loads, stores and address, which become the same through sp
+// (D1352); and a register's spill and reload.
+private rv_roles(x: u32) -> Roles[RvOp, RvCls]
+    var r: Roles[RvOp, RvCls] = Roles()
+    val call = RCallV(SymFunc(FuncId(0)), buf(), buf(), 0)
+
+    r.copies.push(copy_role(Some(RGpr), Some(RGpr), RAluI(IAddi, 0)))
+    r.jump = Some(RJ)
+    r.calls.push(call_role(RJal))
+    r.calls.push(call_role(RJalr(0)))
+    r.calls.push(call_role(call, "stack"))
+    r.arg = Some(RArg(0))
+    r.ret = Some(RRetV(buf()))
+    r.returns.push(RRetV(buf()))
+    r.call = Some(call)
+    r.address = Some(RLa(SymFunc(FuncId(0)), 0))
+    r.frame_addr = Some(access_role(RAddrF(SlotId(0), 0), RAluI(IAddi, 0), "imm").on_sp(["a"]))
+    r.addr_add = Some(frame_role(RAluI(IAddi, 0), "imm").on_addr(["d", "a"]))
+    r.sp_moves.push(frame_role(RAluI(IAddi, 0), "imm").on_sp(["d", "a"]))
+
+    for w in [LLb, LLh, LLw, LLd, LLbu, LLhu, LLwu]
+        if x == 64 || !(w == LLd || w == LLwu)
+            r.frame_access.push(access_role(RLoadF(w, SlotId(0), 0), RLoad(w, 0), "off").on_sp(["base"]).through(RLoad(w, 0), "base"))
+
+    for w in [SSb, SSh, SSw, SSd]
+        if x == 64 || w != SSd
+            r.frame_access.push(access_role(RStoreF(w, SlotId(0), 0), RStore(w, 0), "off").on_sp(["base"]).through(RStore(w, 0), "base"))
+
+    for c in [RGpr, RNz]
+        r.spills.push(slot_role(Some(c), RStoreF(if x == 64 then SSd else SSw, SlotId(0), 0)))
+        r.reloads.push(slot_role(Some(c), RLoadF(if x == 64 then LLd else LLw, SlotId(0), 0)))
+
+    r
+end rv_roles
+
+// The location-polymorphic operands (D994): an operation's second source is an immediate in its `…i` form.
+private rv_families(fs: FeatureSet) -> Buf[FamilyDesc[RvOp]]
+    var out: Buf[FamilyDesc[RvOp]] = buf()
+
+    for (a, i) in [(AAdd, IAddi), (ASlt, ISlti), (ASltu, ISltiu), (AXor, IXori), (AOr, IOri), (AAnd, IAndi)]
+        out.push(family(RAlu(a), "b", [RAluI(i, 0)]))
+
+    for (a, h) in [(ASll, HSlli), (ASrl, HSrli), (ASra, HSrai)]
+        out.push(family(RAlu(a), "b", [RShI(h, 0)]))
+
+    if fs.has("zbb") then out.push(family(RAlu(ARor), "b", [RShI(HRori, 0)]))
+
+    if fs.has("zbs")
+        for (a, h) in [(ABclr, HBclri), (ABext, HBexti), (ABinv, HBinvi), (ABset, HBseti)]
+            out.push(family(RAlu(a), "b", [RShI(h, 0)]))
+
+    out
+
+// RISC-V under the features `fs`.
+rv_target(fs: FeatureSet) -> TargetDesc[RvOp, RvCls]
+    val x = xlen(fs)
+    var formats: Buf[string] = buf()
+
+    formats.push("hi20")
+    formats.push("order")
+
+    var t = TargetDesc("riscv", rv_banks(), rv_classes(x), describe_forms(op -> rv_describe(op, x, fs.has("c"))), buf(), x, formats)
+
+    t.feature_descs = rv_features()
+    t.features = fs
+    t.roles = rv_roles(x)
+    t.families = rv_families(fs)
+    t.frame = FrameDesc(16, 0, false, Some(8), Some(1), None, Some(2))
+    t.conventions = rv_conventions(x)
+    t.int_classes.push(RGpr)
+    t.int_classes.push(RNz)
+    t
+
+// Form `op` with registers of `x` bits, and with the C extension's encodings where `short` says.
+rv_describe(op: RvOp, x: u32, short: bool = false) -> Desc[RvCls]
+    val d = shape(op, x).needing(needs(op).view()).with_sem(rv_semantics(op, x))
+
+    if short then with_short(op, d, x) else d
+
+// -- what a form needs -------------------------------------------------------------------------------------
+
+private list(a: string, b: string = "") -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if a != "" then out.push(a)
+    if b != "" then out.push(b)
+
+    out
+
+// The features `op` needs: its extension, and `rv64` where RV32 has no such instruction.
+private needs(op: RvOp) -> Buf[string] = op match
+    RAlu(a) -> list(alu_ext(a))
+    RAluW(a) -> list("rv64", a match
+        WMul | WDiv | WDivu | WRem | WRemu -> "m"
+        WAddUw | WSh1addUw | WSh2addUw | WSh3addUw -> "zba"
+        WRol | WRor -> "zbb"
+        _ -> "")
+    RAddiw(_) -> list("rv64")
+    RShI(h, _) -> list(h match
+        HRori -> "zbb"
+        HBclri | HBexti | HBinvi | HBseti -> "zbs"
+        _ -> "")
+    RShIW(h, _) -> list("rv64", if h == HRoriw then "zbb" else "")
+    RSlliUw(_) -> list("rv64", "zba")
+    RUn(_) -> list("zbb")
+    RUnW(_) -> list("rv64", "zbb")
+    RLoad(w, _) | RLoadF(w, _, _) | RLoadIn(w, _) -> list(if w == LLd || w == LLwu then "rv64" else "")
+    RStore(w, _) | RStoreF(w, _, _) -> list(if w == SSd then "rv64" else "")
+    _ -> list("")
+
+private alu_ext(a: RvAlu) -> string = a match
+    AMul | AMulh | AMulhsu | AMulhu | ADiv | ADivu | ARem | ARemu -> "m"
+    ASh1add | ASh2add | ASh3add -> "zba"
+    AAndn | AOrn | AXnor | AMax | AMaxu | AMin | AMinu | ARol | ARor -> "zbb"
+    ABclr | ABext | ABinv | ABset -> "zbs"
+    ACzeroEqz | ACzeroNez -> "zicond"
+    _ -> ""
+
+// -- patterns ----------------------------------------------------------------------------------------------
+
+// `v` in `n` binary digits.
+private bin(v: u64, n: u32) -> string
+    var out = ""
+
+    for i in 0..<n
+        out = out + (if ((v >> u64(n - 1 - i)) & 1) == 1 then "1" else "0")
+
+    out
+
+// The major opcodes.
+private val OP: string = "0110011"
+private val OP_32: string = "0111011"
+private val OP_IMM: string = "0010011"
+private val OP_IMM_32: string = "0011011"
+
+// The R format: `funct7`, then rs2 `t` (five letters or digits), rs1, `funct3`, rd and the major opcode.
+private r_fmt(f7: string, t: string, f3: u64, major: string) -> string = f7 + t + "sssss" + bin(f3, 3) + "ddddd" + major
+
+// The I format: a 12-bit immediate `i`, rs1, `funct3`, rd.
+private i_fmt(f3: u64, major: string) -> string = "iiiiiiiiiiii" + "sssss" + bin(f3, 3) + "ddddd" + major
+
+private rrr(word: string, f7: string, f3: u64, major: string) -> Desc[RvCls] =
+    desc([def("d", RGpr), use("a", RGpr), use("b", RGpr)], word + " {d}, {a}, {b}", r_fmt(f7, "ttttt", f3, major), [bind("d", "d"), bind("s", "a"), bind("t", "b")])
+
+private rr(word: string, f12: string, f3: u64, major: string) -> Desc[RvCls] =
+    desc([def("d", RGpr), use("a", RGpr)], word + " {d}, {a}", f12 + "sssss" + bin(f3, 3) + "ddddd" + major, [bind("d", "d"), bind("s", "a")])
+
+// -- words and codes ---------------------------------------------------------------------------------------
+
+// The mnemonic, `funct7` and `funct3` of an OP instruction.
+private alu_code(a: RvAlu) -> (string, string, u64) = a match
+    AAdd -> ("add", "0000000", 0)
+    ASub -> ("sub", "0100000", 0)
+    ASll -> ("sll", "0000000", 1)
+    ASlt -> ("slt", "0000000", 2)
+    ASltu -> ("sltu", "0000000", 3)
+    AXor -> ("xor", "0000000", 4)
+    ASrl -> ("srl", "0000000", 5)
+    ASra -> ("sra", "0100000", 5)
+    AOr -> ("or", "0000000", 6)
+    AAnd -> ("and", "0000000", 7)
+    AMul -> ("mul", "0000001", 0)
+    AMulh -> ("mulh", "0000001", 1)
+    AMulhsu -> ("mulhsu", "0000001", 2)
+    AMulhu -> ("mulhu", "0000001", 3)
+    ADiv -> ("div", "0000001", 4)
+    ADivu -> ("divu", "0000001", 5)
+    ARem -> ("rem", "0000001", 6)
+    ARemu -> ("remu", "0000001", 7)
+    ASh1add -> ("sh1add", "0010000", 2)
+    ASh2add -> ("sh2add", "0010000", 4)
+    ASh3add -> ("sh3add", "0010000", 6)
+    AAndn -> ("andn", "0100000", 7)
+    AOrn -> ("orn", "0100000", 6)
+    AXnor -> ("xnor", "0100000", 4)
+    AMin -> ("min", "0000101", 4)
+    AMinu -> ("minu", "0000101", 5)
+    AMax -> ("max", "0000101", 6)
+    AMaxu -> ("maxu", "0000101", 7)
+    ARol -> ("rol", "0110000", 1)
+    ARor -> ("ror", "0110000", 5)
+    ABclr -> ("bclr", "0100100", 1)
+    ABext -> ("bext", "0100100", 5)
+    ABinv -> ("binv", "0110100", 1)
+    ABset -> ("bset", "0010100", 1)
+    ACzeroEqz -> ("czero.eqz", "0000111", 5)
+    ACzeroNez -> ("czero.nez", "0000111", 7)
+end alu_code
+
+private alu_w_code(a: RvAluW) -> (string, string, u64) = a match
+    WAdd -> ("addw", "0000000", 0)
+    WSub -> ("subw", "0100000", 0)
+    WSll -> ("sllw", "0000000", 1)
+    WSrl -> ("srlw", "0000000", 5)
+    WSra -> ("sraw", "0100000", 5)
+    WMul -> ("mulw", "0000001", 0)
+    WDiv -> ("divw", "0000001", 4)
+    WDivu -> ("divuw", "0000001", 5)
+    WRem -> ("remw", "0000001", 6)
+    WRemu -> ("remuw", "0000001", 7)
+    WAddUw -> ("add.uw", "0000100", 0)
+    WSh1addUw -> ("sh1add.uw", "0010000", 2)
+    WSh2addUw -> ("sh2add.uw", "0010000", 4)
+    WSh3addUw -> ("sh3add.uw", "0010000", 6)
+    WRol -> ("rolw", "0110000", 1)
+    WRor -> ("rorw", "0110000", 5)
+end alu_w_code
+
+private imm_code(i: RvImm) -> (string, u64) = i match
+    IAddi -> ("addi", 0)
+    ISlti -> ("slti", 2)
+    ISltiu -> ("sltiu", 3)
+    IXori -> ("xori", 4)
+    IOri -> ("ori", 6)
+    IAndi -> ("andi", 7)
+
+// The mnemonic, the six bits above the amount, and `funct3`.
+private sh_code(h: RvSh) -> (string, string, u64) = h match
+    HSlli -> ("slli", "000000", 1)
+    HSrli -> ("srli", "000000", 5)
+    HSrai -> ("srai", "010000", 5)
+    HRori -> ("rori", "011000", 5)
+    HBclri -> ("bclri", "010010", 1)
+    HBexti -> ("bexti", "010010", 5)
+    HBinvi -> ("binvi", "011010", 1)
+    HBseti -> ("bseti", "001010", 1)
+
+private sh_w_code(h: RvShW) -> (string, string, u64) = h match
+    HSlliw -> ("slliw", "0000000", 1)
+    HSrliw -> ("srliw", "0000000", 5)
+    HSraiw -> ("sraiw", "0100000", 5)
+    HRoriw -> ("roriw", "0110000", 5)
+
+private load_code(w: RvLoadW) -> (string, u64) = w match
+    LLb -> ("lb", 0)
+    LLh -> ("lh", 1)
+    LLw -> ("lw", 2)
+    LLd -> ("ld", 3)
+    LLbu -> ("lbu", 4)
+    LLhu -> ("lhu", 5)
+    LLwu -> ("lwu", 6)
+
+private store_code(w: RvStoreW) -> (string, u64) = w match
+    SSb -> ("sb", 0)
+    SSh -> ("sh", 1)
+    SSw -> ("sw", 2)
+    SSd -> ("sd", 3)
+
+private br_code(c: RvCond) -> (string, u64) = c match
+    BEq -> ("beq", 0)
+    BNe -> ("bne", 1)
+    BLt -> ("blt", 4)
+    BGe -> ("bge", 5)
+    BLtu -> ("bltu", 6)
+    BGeu -> ("bgeu", 7)
+
+// -- shapes ------------------------------------------------------------------------------------------------
+
+// The reach of a 12-bit signed immediate, and of `lui`'s and `auipc`'s, a multiple of 4096.
+private val IMM_LO: i64 = -2048
+private val IMM_HI: i64 = 2047
+private val HI_LO: i64 = -2147483648
+private val HI_HI: i64 = 2147479552
+
+private un_shape(u: RvUn, x: u32) -> Desc[RvCls] = u match
+    UClz -> rr("clz", "011000000000", 1, OP_IMM)
+    UCtz -> rr("ctz", "011000000001", 1, OP_IMM)
+    UCpop -> rr("cpop", "011000000010", 1, OP_IMM)
+    USextb -> rr("sext.b", "011000000100", 1, OP_IMM)
+    USexth -> rr("sext.h", "011000000101", 1, OP_IMM)
+    // `pack` and `packw` of x0, whose major opcode is the width's.
+    UZexth -> rr("zext.h", "000010000000", 4, if x == 64 then OP_32 else OP)
+    UOrcb -> rr("orc.b", "001010000111", 5, OP_IMM)
+    // `grevi` by the width less 8.
+    URev8 -> rr("rev8", if x == 64 then "011010111000" else "011010011000", 5, OP_IMM)
+
+private upper(word: string, major: string) -> Desc[RvCls] =
+    desc([def("d", RGpr), imm("imm", HI_LO, HI_HI, 4096)], word + " {d}, {imm:hi20}", "iiiiiiiiiiiiiiiiiiii" + "ddddd" + major, [bind("d", "d"), bind("i", "imm")])
+
+// A jump's 21-bit offset in halfwords: bit 20, bits 10 to 1, bit 11, bits 19 to 12.
+private j_binds() -> Buf[Bind]
+    var out: Buf[Bind] = buf()
+
+    out.push(bind_part("k", "t", 19))
+    out.push(bind_part("i", "t", 0))
+    out.push(bind_part("j", "t", 10))
+    out.push(bind_part("h", "t", 11))
+    out
+
+private val J_BITS: string = "kiiiiiiiiiijhhhhhhhh"
+
+private j_label() -> OperandDesc[RvCls] = label("t", -1048576, 1048574, 2)
+
+private shape(op: RvOp, x: u32) -> Desc[RvCls] = op match
+    RAlu(a) ->
+        val (w, f7, f3) = alu_code(a)
+
+        rrr(w, f7, f3, OP)
+    RAluW(a) ->
+        val (w, f7, f3) = alu_w_code(a)
+
+        rrr(w, f7, f3, OP_32)
+    RAluI(i, _) ->
+        val (w, f3) = imm_code(i)
+
+        desc([def("d", RGpr), use("a", RGpr), imm("imm", IMM_LO, IMM_HI)], w + " {d}, {a}, {imm}", i_fmt(f3, OP_IMM),
+            [bind("d", "d"), bind("s", "a"), bind("i", "imm")])
+    RAddiw(_) ->
+        desc([def("d", RGpr), use("a", RGpr), imm("imm", IMM_LO, IMM_HI)], "addiw {d}, {a}, {imm}", i_fmt(0, OP_IMM_32),
+            [bind("d", "d"), bind("s", "a"), bind("i", "imm")])
+    RShI(h, _) ->
+        val (w, f6, f3) = sh_code(h)
+        val n = if x == 64 then "nnnnnn" else "0nnnnn"
+
+        desc([def("d", RGpr), use("a", RGpr), imm("amount", 0, i64(x - 1))], w + " {d}, {a}, {amount}", f6 + n + "sssss" + bin(f3, 3) + "ddddd" + OP_IMM,
+            [bind("d", "d"), bind("s", "a"), bind("n", "amount")])
+    RShIW(h, _) ->
+        val (w, f7, f3) = sh_w_code(h)
+
+        desc([def("d", RGpr), use("a", RGpr), imm("amount", 0, 31)], w + " {d}, {a}, {amount}", r_fmt(f7, "nnnnn", f3, OP_IMM_32),
+            [bind("d", "d"), bind("s", "a"), bind("n", "amount")])
+    RSlliUw(_) ->
+        desc([def("d", RGpr), use("a", RGpr), imm("amount", 0, 63)], "slli.uw {d}, {a}, {amount}", "000010" + "nnnnnn" + "sssss" + "001" + "ddddd" + OP_IMM_32,
+            [bind("d", "d"), bind("s", "a"), bind("n", "amount")])
+    RUn(u) -> un_shape(u, x)
+    RUnW(u) -> u match
+        UClzw -> rr("clzw", "011000000000", 1, OP_IMM_32)
+        UCtzw -> rr("ctzw", "011000000001", 1, OP_IMM_32)
+        UCpopw -> rr("cpopw", "011000000010", 1, OP_IMM_32)
+    RLui(_) -> upper("lui", "0110111")
+    RAuipc(_) -> upper("auipc", "0010111")
+    RLoad(w, _) ->
+        val (word, f3) = load_code(w)
+
+        desc([def("d", RGpr), use("base", RGpr), imm("off", IMM_LO, IMM_HI)], word + " {d}, {off}({base})", i_fmt(f3, "0000011"),
+            [bind("d", "d"), bind("s", "base"), bind("i", "off")])
+    RStore(w, _) ->
+        val (word, f3) = store_code(w)
+
+        desc([use("v", RGpr), use("base", RGpr), imm("off", IMM_LO, IMM_HI)], word + " {v}, {off}({base})",
+            "jjjjjjj" + "ttttt" + "sssss" + bin(f3, 3) + "iiiii" + "0100011",
+            [bind("t", "v"), bind("s", "base"), bind_part("i", "off", 0), bind_part("j", "off", 5)])
+    RBr(c) ->
+        val (word, f3) = br_code(c)
+
+        // A 13-bit offset in halfwords: bit 12, bits 10 to 5; then bits 4 to 1, bit 11.
+        desc([use("a", RGpr), use("b", RGpr), label("t", -4096, 4094, 2)], word + " {a}, {b}, {t}",
+            "kjjjjjj" + "ttttt" + "sssss" + bin(f3, 3) + "iiiih" + "1100011",
+            [bind("s", "a"), bind("t", "b"), bind_part("i", "t", 0), bind_part("j", "t", 4), bind_part("h", "t", 10), bind_part("k", "t", 11)])
+    RJal ->
+        var bs = j_binds()
+
+        bs.push(bind("d", "d"))
+        desc([def("d", RNz), j_label()], "jal {d}, {t}", J_BITS + "ddddd" + "1101111", bs.view())
+    RJ -> desc([j_label()], "j {t}", J_BITS + "00000" + "1101111", j_binds().view())
+    RJalr(_) ->
+        desc([def("d", RGpr), use("base", RGpr), imm("off", IMM_LO, IMM_HI)], "jalr {d}, {off}({base})", i_fmt(0, "1100111"),
+            [bind("d", "d"), bind("s", "base"), bind("i", "off")])
+    // An empty set of accesses is the reserved `0`, which the assembler writes as such.
+    RFence(_, _) ->
+        desc([imm("pred", 0, 15), imm("succ", 0, 15)], "fence {pred:order}, {succ:order}", "0000" + "pppp" + "ssss" + "00000" + "000" + "00000" + "0001111",
+            [bind("p", "pred"), bind("s", "succ")])
+    REcall -> desc([], "ecall", "00000000000000000000000001110011", [])
+    REbreak -> desc([], "ebreak", "00000000000100000000000001110011", [])
+    // x0 as a value costs nothing: it is where a 0 already is (D2923).
+    RZero -> syntax_desc([def("d", RZeroC)], "zero").costing(0)
+    RArg(_) -> syntax_desc([def_any[RvCls]("d"), preg("r", RGpr)], "arg {r}", [Placed("d", "r")])
+    RRetV(_) -> syntax_desc([uses[RvCls]("a"), pregs("regs", RGpr)], "ret {a@regs}", [Placed("a", "regs")])
+    RCallV(_, _, _, _) ->
+        syntax_desc([uses[RvCls]("a"), pregs("args", RGpr), defs[RvCls]("r"), pregs("results", RGpr), sym[RvCls]("f"), attr[RvCls]("stack")],
+            "call {f}({a@args}){? -> {results}}", [Placed("a", "args"), Placed("r", "results")])
+    RLa(_, _) -> syntax_desc([def("d", RGpr), sym[RvCls]("s"), imm("off", HI_LO, 2147483647)], "la {d}, {s}{? {off:+}}")
+    RLoadF(w, _, _) ->
+        val (word, _) = load_code(w)
+
+        syntax_desc([def("d", RGpr), slot[RvCls]("s"), imm("off", 0, FRAME_HI)], word + " {d}, {off}({s})")
+    RStoreF(w, _, _) ->
+        val (word, _) = store_code(w)
+
+        syntax_desc([use("v", RGpr), slot[RvCls]("s"), imm("off", 0, FRAME_HI)], word + " {v}, {off}({s})")
+    RAddrF(_, _) -> syntax_desc([def("d", RGpr), slot[RvCls]("s"), imm("imm", 0, FRAME_HI)], "addi {d}, {s}, {imm}")
+    RLoadIn(w, _) ->
+        val (word, _) = load_code(w)
+
+        syntax_desc([def("d", RGpr), imm("off", 0, FRAME_HI)], word + " {d}, {off}(args)")
+end shape
+
+// The furthest a frame twin names a byte.
+private val FRAME_HI: i64 = 2147483647

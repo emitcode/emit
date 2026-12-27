@@ -1,0 +1,99 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{verify_target, reg_name_of, copy_of, has_form, form_named, preg_or_none, instance_error, decode_form, const_forms,
+    mem_forms, mem_addr_text, class_zero}
+
+// RISC-V's description as a whole (rung 1): sound by every check of `verify_target`, semantics included, for the
+// base alone, for each extension alone on it, and for all of them, at both register widths.
+
+rv_with(asked: []const string) -> string = verify_target(rv_target(rv_select(asked).unwrap())).join("\n")
+
+@test
+rv_the_bases_are_sound()
+    assert_eq(rv_with([]), "")
+    assert_eq(rv_with(["rv32"]), "")
+
+@test
+rv_each_extension_alone_is_sound()
+    for x in RV_EXTENSIONS
+        assert_eq(rv_with([x]), "")
+        assert_eq(rv_with(["rv32", x]), "")
+
+@test
+rv_every_extension_together_is_sound()
+    assert_eq(rv_with(RV_EXTENSIONS), "")
+    assert_eq(rv_with(["rv32", "m", "zba", "zbb", "zbs", "zicond"]), "")
+
+// How many forms the target has under `asked`.
+private count(asked: []const string) -> i32
+    val t = rv_target(rv_select(asked).unwrap())
+    var n = 0
+
+    for fd in t.forms
+        if has_form(t, fd.desc) then n += 1
+
+    n
+
+// The base has 40 instructions at 32 bits (the manual's RV32I, `j` beside `jal`, less `fence.tso` and `pause`,
+// which are fences) and 15 more at 64; the rest are the selector's pseudo forms: five, a symbol's address
+// among them, a frame object's address, and the loads and stores of frame objects and the incoming area. Each
+// extension adds the instructions the manual lists for it.
+@test
+rv_each_extension_adds_its_instructions()
+    assert_eq(count(["rv32"]), 41 + 6 + 5 + 3 + 5)
+    assert_eq(count([]), 41 + 12 + 6 + 7 + 4 + 7)
+    assert_eq((count(["m"]) - count([]), count(["rv32", "m"]) - count(["rv32"])), (13, 8))
+    assert_eq((count(["zba"]) - count([]), count(["rv32", "zba"]) - count(["rv32"])), (8, 3))
+    assert_eq((count(["zbb"]) - count([]), count(["rv32", "zbb"]) - count(["rv32"])), (24, 18))
+    assert_eq((count(["zbs"]) - count([]), count(["rv32", "zbs"]) - count(["rv32"])), (8, 8))
+    assert_eq((count(["zicond"]) - count([]), count(["rv32", "zicond"]) - count(["rv32"])), (2, 2))
+
+@test
+rv_the_register_file()
+    val t = rv_target(rv_select([]).unwrap())
+
+    assert_eq((reg_name_of(t, RGpr, 0), reg_name_of(t, RNz, 1), reg_name_of(t, RGpr, 8), reg_name_of(t, RGpr, 31)), ("zero", "ra", "s0", "t6"))
+    assert(copy_of(t, RGpr, RGpr) == Some(RAluI(IAddi, 0)))
+    assert_eq((t.banks[0].allocatable.len(), t.banks[0].callee_saved.len(), t.banks[0].call_clobbered().len()), (27, 12, 15))
+    assert_eq((preg_or_none(t.frame.frame_pointer), preg_or_none(t.frame.link_register), preg_or_none(t.frame.stack_pointer)), (8, 1, 2))
+    assert(class_zero(t, RGpr) == (true, false) && class_zero(t, RNz) == (false, false) && class_zero(t, RZeroC) == (true, true))
+
+// A form of an extension that is off is not encoded, and its word decodes to nothing.
+@test
+rv_a_form_whose_extension_is_off_is_no_form()
+    val off = rv_target(rv_select([]).unwrap())
+    val on = rv_target(rv_select(["m"]).unwrap())
+    val mul = form_named[RvOp]("RAlu(AMul)").unwrap()
+
+    assert_eq(instance_error(off, off.forms[mul], [10, 11, 12]), "'RAlu(AMul)' needs feature `m`, which is off")
+    assert_eq(instance_error(on, on.forms[mul], [10, 11, 12]), "")
+    assert(decode_form(off, 0x02c58533, 32).is_none())
+    assert_eq(decode_form(on, 0x02c58533, 32).unwrap().form, mul)
+
+// The constant forms: `addi`, `xori` and `ori` of x0, `lui`, and x0 itself, which only a reader naming it takes.
+@test
+rv_the_constant_forms()
+    var out: Buf[string] = buf()
+
+    for c in const_forms(rv_target(rv_select([]).unwrap()))
+        out.push(s"${org.emitcode.backend.form_name(c.op)} ${c.imm} ${c.cost} [${c.zeros.join(" ")}]${if c.named then " named" else ""}")
+
+    assert_eq(out.join("\n"), "RAluI(IAddi) imm 1 [a]\nRAluI(IXori) imm 1 [a]\nRAluI(IOri) imm 1 [a]\nRLui imm 1 []\nRZero  0 [] named")
+
+@test
+rv_the_memory_forms_of_rv32()
+    var out: Buf[string] = buf()
+
+    for m in mem_forms(rv_target(rv_select(["rv32"]).unwrap()))
+        val e = m.ext match
+            MxNone -> "none"
+            MxZero -> "zero"
+            MxSign -> "sign"
+            MxLow -> "low"
+
+        if m.addr is MaRegOff(_, _) then out.push(s"${if m.load then "load" else "store"} ${m.bits}/${m.wide} ${e} ${mem_addr_text(m.addr)}")
+
+    assert_eq(out.join("\n"), "load 8/32 sign [base+off]\nload 16/32 sign [base+off]\nload 32/32 none [base+off]\nload 8/32 zero [base+off]\n" +
+        "load 16/32 zero [base+off]\nstore 8/32 low [base+off]\nstore 16/32 low [base+off]\nstore 32/32 none [base+off]")

@@ -1,9 +1,11 @@
 module org.emitcode.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
 import org.emitcode.ir.*
 import org.emitcode.legal.{LegalTable, rpo}
-import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mach_like, mpat_text}
+import org.emitcode.interp.{IVal, RVals, eval_int, int_val}
+import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mach_like, mpat_text, inverse_cc, int_op, fold_mode, pure_op}
 
 // The shared selector of a described target (`docs/backends.md § The description-driven selector`,
 // D1510–D1516): legal, flat IR to the target's level, from data alone. Each operation a rule covers is the
@@ -15,6 +17,14 @@ import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mach_like, mpat_text}
 // takes (D1514), which allocation narrows to an operand's.
 
 private val NO_VAL: u32 = 0xffffffff
+
+// A cost not worked out yet.
+private val NO_COST: u64 = ~u64(0)
+
+// The cost of a constant nothing makes (D2941): more than any tree of forms costs, so a rule that reads it from a
+// register is taken only where no other rule matches, and then refused by name; and far enough below `NO_COST` that
+// sums of it do not wrap.
+private val UNMADE: u64 = 1 << 40
 
 // What the selector selects by beside the description: the rules (derived, level 1 and authored, a tie
 // going to the earlier), the memory forms, the constant forms, and the legal table, whose routines name
@@ -41,7 +51,8 @@ val SRC_SHARED: usize = 3
 rule_source[F](r: Derived[F]) -> usize = if r.authored then SRC_AUTHORED else if r.level == 0 then SRC_DERIVED else SRC_LEVEL1
 
 // What one rule was matched with: register operand `k`'s IR value (or none), immediate `k`'s number, the
-// operations the pattern covered beyond its root, and what it costs with its constants made.
+// operations the pattern covered beyond its root, and what it costs with everything still to be selected for its
+// operands (D2935).
 private struct Match
     regs: Buf[u32]
     imms: Buf[i128]
@@ -85,6 +96,17 @@ private struct DSel[L: Level]
     loc: LocId
     own: Boundary
     counts: Buf[u32]
+    // By IR value: how the register a narrow load gave it in holds the bits above it (D2928), `MxNone`
+    // where nothing says.
+    held: Buf[MemExt]
+    // By IR value: the number it is, though an operation defines it (`settle`, D2937).
+    known: Buf[Option[u64]]
+    // By IR operation: what selecting it costs with all it waits on, and by rule: what its steps cost with the
+    // constants they read, each `NO_COST` until asked for (D2935).
+    trees: Buf[u64]
+    fixed: Buf[u64]
+    // By a constant's text, what making it costs.
+    made: Map[string, u64]
 
 impl[L: Level] DSel[L]
     // The refusal of operation `i`: `@f: word: why`.
@@ -145,7 +167,7 @@ impl[L: Level] DSel[L]
             CNull(_) -> Some(0)
             CPoison(_) -> Some(0)
             _ -> None
-        _ -> None
+        _ -> self.known[v.ix()]
 
     is_poison(self, v: ValueId) -> bool = self.src.value_at(v).def match
         DConst(c) -> self.m.const_at(c) is CPoison(_)
@@ -199,32 +221,39 @@ impl[L: Level] DSel[L]
     // -- values ---------------------------------------------------------------------------------------
 
     // A value of `bits` bits holding `v`: the cheapest constant form of its class's width that holds it, a
-    // literal one where it is that literal.
-    materialize(*self, v: u64, bits: u32) -> Result[ValueId, string]
+    // literal one where it is that literal; or, where none does, the cheapest chain of rules over one (D2929).
+    // With `named`, a 0 may be the register that always reads as one, which its reader names (D2923).
+    materialize(*self, v: u64, bits: u32, named: bool = false) -> Result[ValueId, string]
         val c = self.cls(bits)?
         val w = class_desc_of(self.t, c).bits
         val x = if w >= 64 then v else v & ((u64(1) << u64(w)) - 1)
-        var best: Option[L::Op] = None
-        var cost = ~u64(0)
-
-        for cf in self.by.consts
-            if cf.bits != w || cf.cost >= cost then continue
-
-            val op = if cf.imm == "" then (if cf.lit == x then Some(cf.op) else None)
-                else with_operand(cf.op, cf.imm, OvInt(i128(x))).and_then(o -> if imms_in_range(self.t, o) then Some(o) else None)
-
-            op match
-                Some(o) ->
-                    best = Some(o)
-                    cost = cf.cost
-                None -> ()
-
-        val op = best match
-            Some(o) -> o
+        val made = const_plan(self.t, self.by.rules, self.by.consts, x, w, named) match
+            Some(p) -> p
             None -> return Err(s"@${self.src.name}: no form makes the constant ${x} of ${w} bits")
 
         self.counts[SRC_SHARED] += 1
-        Ok(self.emit1(op, [], c))
+
+        val d = desc_of(self.t, made.op)
+        var zeros: Buf[ValueId] = buf()
+
+        for _ in made.zeros
+            zeros.push(self.materialize(0, w, true)?)
+
+        // The register that reads as zero is a value of its own class.
+        val own = if made.named then (operand_named(d, value_names_of(d, true)[0]).unwrap().kind match
+            OkReg(k) -> k
+            _ -> c) else c
+        var r = self.emit1(made.op, zeros.view(), own)
+
+        for s in made.steps
+            var ins: Buf[u32] = buf_filled(self.by.rules[s.rule].slots.len(), NO_VAL)
+            var imms: Buf[i128] = buf_filled(ins.len(), i128(0))
+
+            ins[usize(s.reg)] = u32(r)
+            imms[usize(s.slot)] = s.imm
+            r = self.run_rule(s.rule, ins, imms, None)?.unwrap()
+
+        Ok(r)
 
     // A symbol's address plus `off`, through the address role.
     address(*self, sym: Sym, off: i64) -> Result[ValueId, string]
@@ -248,6 +277,8 @@ impl[L: Level] DSel[L]
                 CFloat(_, _) -> Err(s"@${self.src.name}: a float constant, which the selector does not make")
                 _ -> self.materialize(self.konst(v).unwrap(), self.vbits(v))
             DResult(i, _) ->
+                if self.known[v.ix()] is Some(x) then return self.materialize(x, self.vbits(v))
+
                 if self.covered[i.ix()]
                     self.covered[i.ix()] = false
                     self.select_one(i)?
@@ -259,14 +290,98 @@ impl[L: Level] DSel[L]
                 Err(s"@${self.src.name}: a value used before it is selected")
             DParam(_, _) -> Err(s"@${self.src.name}: a parameter with no value")
 
-    // The MIR values of IR values `vs` (each `NO_VAL` or an IR value).
-    regs_of(*self, vs: Buf[u32]) -> Result[Buf[u32], string]
+    // The MIR values of the IR values `vs` matched to rule `k`'s operands (each `NO_VAL` or an IR value): a 0
+    // every reader of which can name the register that reads as zero is that register (D2923).
+    regs_of(*self, k: usize, vs: Buf[u32]) -> Result[Buf[u32], string]
         var out: Buf[u32] = buf_filled(vs.len(), NO_VAL)
 
-        for k in 0..<vs.len()
-            if vs[k] != NO_VAL then out[k] = u32(self.reg(ValueId(vs[k]))?)
+        for j in 0..<vs.len()
+            if vs[j] == NO_VAL then continue
+
+            val v = ValueId(vs[j])
+
+            out[j] = u32(if self.zero_at(self.by.rules[k], u32(j), v) then self.materialize(0, self.vbits(v), true)? else self.reg(v)?)
 
         Ok(out)
+
+    // Whether IR value `v`, matched to operand `j` of rule `r`, is a 0 its steps read from the register that
+    // always reads as zero.
+    private zero_at(self, r: Derived[L::Op], j: u32, v: ValueId) -> bool = self.konst(v) == Some(0) && names_zero(self.t, r, j)
+
+    // -- costs ----------------------------------------------------------------------------------------
+
+    // What making the constant `x` of `bits` bits costs; `UNMADE` where nothing makes it.
+    private const_cost(*self, x: u64, bits: u32) -> u64
+        val key = s"${bits} ${x}"
+
+        if self.made.get(key) is Some(c) then return c
+
+        val w = value_class(self.t, bits) match
+            Some(c) -> class_desc_of(self.t, c).bits
+            None -> bits
+        val low = if w >= 64 then x else x & ((u64(1) << u64(w)) - 1)
+        val c = const_plan(self.t, self.by.rules, self.by.consts, low, w, false) match
+            Some(p) -> p.cost
+            None -> UNMADE
+
+        self.made.put(key, c)
+        c
+
+    // What rule `k`'s steps cost, the constants they read from registers with them.
+    private rule_cost(*self, k: usize) -> u64
+        if self.fixed[k] != NO_COST then return self.fixed[k]
+
+        val r = self.by.rules[k]
+        var c = r.cost
+
+        for st in r.steps
+            for rd in st.reads
+                if rd.imm then continue
+
+                rd.src match
+                    DsConst(v) ->
+                        val d = desc_of(self.t, st.op)
+
+                        if !(v == 0 && reads_zero(self.t, d, rd.name)) then c += self.const_cost(u64.wrap(v), operand_width(self.t, d, rd.name))
+                    _ -> ()
+
+        self.fixed[k] = c
+        c
+
+    // What IR value `v` in a register still costs: nothing where it is selected already, what makes it where it is
+    // a constant, and where it is an operation waiting for this use, that operation's own cheapest selection
+    // (D2935). So of two rules matching one operation the cheaper is the one whose whole tree is.
+    private leaf_cost(*self, v: ValueId) -> u64
+        if self.vals[v.ix()] != NO_VAL then return 0
+
+        if self.konst(v) is Some(x) then return self.const_cost(x, self.vbits(v))
+
+        val i = self.def_of(v) match
+            Some(i) -> i
+            None -> return 0
+
+        if !self.covered[i.ix()] then return 0
+
+        if self.whole(v) is Some(x) then return self.leaf_cost(x)
+
+        if self.trees[i.ix()] == NO_COST
+            self.trees[i.ix()] = self.best_rule(i, false) match
+                Some((_, mt)) -> mt.cost
+                None -> 0
+
+        self.trees[i.ix()]
+
+    // The operand IR value `v`'s operation answers as it is, if it is one: a `freeze`, or a `select` with a poison side
+    // or a known condition.
+    private whole(self, v: ValueId) -> Option[ValueId]
+        val i = self.def_of(v)?
+        val op = self.src.inst_at(i).op
+
+        if op != OpFreeze && op != OpSelect then return None
+
+        val xs = reads(self.m, self.src, i, self.known)
+
+        if xs.len() == 1 then Some(xs[0]) else None
 
     // -- rules ----------------------------------------------------------------------------------------
 
@@ -284,8 +399,8 @@ impl[L: Level] DSel[L]
 
                 m.regs[usize(k)] = u32(v)
 
-                // A constant in a register is made first.
-                if self.konst(v).is_some() then m.cost += 1
+                // A 0 the reader names a register for is not made.
+                if !self.zero_at(r, k, v) then m.cost += self.leaf_cost(v)
 
                 Some(m)
             MpImm(k, b) ->
@@ -300,15 +415,56 @@ impl[L: Level] DSel[L]
                 Some(m)
             MpLit(y, b) -> if self.vbits(v) == b && self.konst(v) == Some(y) then Some(m) else None
             MpOp(_, _, _) ->
+                if self.konst(v).is_some() then return None
+
+                val i = self.def_of(v)
+
+                // What is its operand, read here alone, is looked through (D2937).
+                if self.whole(v) is Some(x) && self.uses[v.ix()] == 1 && self.covered[i.unwrap().ix()]
+                    var got = self.fits(r, p, x, m)?
+
+                    got.covered.push(i.unwrap())
+                    return Some(got)
+
                 // An inner operation is folded only where this is its one use, in the same block.
-                val i = self.def_of(v)?
+                if i.is_some() && self.uses[v.ix()] == 1 && self.src.inst_at(i.unwrap()).block == self.at && self.vals[v.ix()] == NO_VAL
+                    self.fits_op(r, p, i.unwrap(), copy_match(m)) match
+                        Some(x) ->
+                            var got = x
 
-                if self.uses[v.ix()] != 1 || self.src.inst_at(i).block != self.at || self.vals[v.ix()] != NO_VAL then return None
+                            got.covered.push(i.unwrap())
+                            return Some(got)
+                        None -> ()
 
-                var got = self.fits_op(r, p, i, m)?
+                self.fits_truth(r, p, v, m)
 
-                got.covered.push(i)
-                Some(got)
+    // `mt` with the `i1` `v` matched to `p`, a comparison of a register with 0 for difference: a register holds an
+    // `i1` as 0 or 1 (D1325), so it differs from 0 just where `v` holds, and the register is `v`'s own (D2936).
+    private fits_truth(*self, r: Derived[L::Op], p: MPat, v: ValueId, mt: Match) -> Option[Match]
+        if self.vbits(v) != 1 then return None
+
+        val (k, w, z) = p match
+            MpOp(OpCmp(CcNe), _, args) -> args[0] match
+                MpReg(k, w) -> (k, w, args[1])
+                _ -> return None
+            _ -> return None
+        var m = mt
+
+        if class_desc_of(self.t, value_class(self.t, 1)?).bits != w || m.regs[usize(k)] != NO_VAL then return None
+
+        z match
+            MpLit(0, _) -> ()
+            MpImm(j, _) ->
+                val c = r.checks[usize(j)]?
+
+                if !imm_takes(c, 0) then return None
+
+                m.imms[usize(j)] = imm_value(c, 0)
+            _ -> return None
+
+        m.regs[usize(k)] = u32(v)
+        m.cost += self.leaf_cost(v)
+        Some(m)
 
     // `mt` with operation `i` matched to the operation pattern `p`, its operands in order or, where it
     // commutes, swapped; `None` where it does not match.
@@ -318,6 +474,8 @@ impl[L: Level] DSel[L]
             _ -> return None
         val n = self.src.inst_at(i)
         val iop = match_op(n.op)
+
+        if op is OpMinMax(k) && iop == OpSelect && self.vbits(n.result(0)) == bits then return self.fits_min_max(r, k, args, i, mt)
 
         if !mach_like(op, iop) || n.nresults < 1 || self.vbits(n.result(0)) != bits then return None
 
@@ -337,11 +495,46 @@ impl[L: Level] DSel[L]
 
         if ok then return Some(m)
 
+        // A `select` is the same with its comparison inverted and its values exchanged (D2930).
+        if iop == OpSelect
+            args[0] match
+                MpOp(OpCmp(cc), cb, cs) ->
+                    m = self.fits(r, MpOp(OpCmp(inverse_cc(cc)), cb, cs), xs[0], copy_match(mt))?
+                    m = self.fits(r, args[1], xs[2], m)?
+                    return self.fits(r, args[2], xs[1], m)
+                _ -> return None
+
         if !commutes(iop) || args.len() != 2 then return None
 
         m = copy_match(mt)
         m = self.fits(r, args[0], xs[1], m)?
         self.fits(r, args[1], xs[0], m)
+
+    // `mt` with the `select` `i` matched to the minimum or maximum `k` of `args`, where it picks between the two values
+    // its condition compares (D2927).
+    private fits_min_max(*self, r: Derived[L::Op], k: MinMax, args: Buf[MPat], i: InstId, mt: Match) -> Option[Match]
+        val xs = self.src.args(i)
+        val j = self.def_of(xs[0])?
+        val cc = self.src.inst_at(j).op match
+            OpCmp(cc) -> cc
+            _ -> return None
+        val ys = self.src.args(j)
+        val is_ = (a: ValueId, b: ValueId) -> a == b || (self.konst(a).is_some() && self.konst(a) == self.konst(b) && self.vbits(a) == self.vbits(b))
+        val same = is_(ys[0], xs[1]) && is_(ys[1], xs[2])
+
+        if !same && !(is_(ys[0], xs[2]) && is_(ys[1], xs[1])) then return None
+
+        if picks(cc, same) != Some(k) then return None
+
+        var m = copy_match(mt)
+
+        m = self.fits(r, args[0], xs[1], m)?
+        m = self.fits(r, args[1], xs[2], m)?
+
+        // The comparison has no other reader, so it is not made.
+        if self.covered[j.ix()] then m.covered.push(j)
+
+        Some(m)
 
     // The cheapest rule matching operation `i`: a branch rule (`branch`) or a value rule; `None` where none
     // does.
@@ -353,7 +546,7 @@ impl[L: Level] DSel[L]
 
             if (r.out is DoBranch(_)) != branch || !(r.pat is MpOp(_, _, _)) then continue
 
-            val mt = self.fits_op(r, r.pat, i, Match(buf_filled(r.slots.len(), NO_VAL), buf_filled(r.slots.len(), i128(0)), buf(), r.cost)) match
+            val mt = self.fits_op(r, r.pat, i, Match(buf_filled(r.slots.len(), NO_VAL), buf_filled(r.slots.len(), i128(0)), buf(), self.rule_cost(k))) match
                 Some(x) -> x
                 None -> continue
             val better = best match
@@ -386,7 +579,7 @@ impl[L: Level] DSel[L]
                     DsOp(x) -> ValueId(ins[usize(x)])
                     DsRes(s, w) -> results[usize(s)][usize(w)]
                     DsPart(x, lo, _) -> self.part(ValueId(ins[usize(x)]), lo)?
-                    DsConst(v) -> self.materialize(u64.wrap(v), operand_width(self.t, d, rd.name))?)
+                    DsConst(v) -> self.materialize(u64.wrap(v), operand_width(self.t, d, rd.name), v == 0 && reads_zero(self.t, d, rd.name))?)
 
             var cs: Buf[L::Ty] = buf()
 
@@ -439,6 +632,8 @@ impl[L: Level] DSel[L]
         val (k, mt) = self.best_rule(i, false) match
             Some(b) -> b
             None ->
+                if self.on_truths(i)? then return Ok(())
+
                 val n = self.src.inst_at(i)
                 val on = if n.args_len > 0 then s" on ${type_text(self.m, self.src.type_of(self.src.arg(i, 0)))}" else ""
 
@@ -448,10 +643,80 @@ impl[L: Level] DSel[L]
             self.covered[c.ix()] = true
             self.absorb(c)
 
-        val v = self.run_rule(k, self.regs_of(mt.regs)?, mt.imms, None)?.unwrap()
+        val v = self.run_rule(k, self.regs_of(k, mt.regs)?, mt.imms, None)?.unwrap()
 
         self.bind(self.src.inst_at(i).result(0), v)
         Ok(())
+
+    // `and`, `or`, `xor` or `not` of `i1`s, by the cheapest rule for the operation at the width of the register that
+    // holds one: over 0 and 1 its answer there is 0 or 1 (D2936), and `not` is `xor` with 1. Whether one was
+    // selected.
+    private on_truths(*self, i: InstId) -> Result[bool, string]
+        val n = self.src.inst_at(i)
+
+        if n.nresults != 1 || self.vbits(n.result(0)) != 1 then return Ok(false)
+
+        val bw = n.op match
+            OpBit(k) -> k
+            OpNot -> BwXor
+            _ -> return Ok(false)
+        val xs = self.src.args(i)
+        val w = class_desc_of(self.t, self.cls(1)?).bits
+        // The operand that is a constant goes second.
+        val swap = xs.len == 2 && self.konst(xs[0]).is_some()
+        val x = if swap then xs[1] else xs[0]
+        val second = if xs.len == 2 then Some(if swap then xs[0] else xs[1]) else None
+        val number = second match
+            Some(y) -> self.konst(y)
+            None -> Some(1)
+        var best: Option[(usize, u32, u32, bool)] = None
+        var cost = NO_COST
+
+        for k in 0..<self.by.rules.len()
+            val r = self.by.rules[k]
+
+            if r.out is DoBranch(_) then continue
+
+            r.pat match
+                MpOp(OpBit(b), bits, args) ->
+                    if b != bw || bits != w then continue
+
+                    val a = args[0] match
+                        MpReg(a, _) -> a
+                        _ -> continue
+                    val (j, imm) = args[1] match
+                        MpReg(j, _) -> if j == a then continue else (j, false)
+                        MpImm(j, _) -> (j, true)
+                        _ -> continue
+                    val c = self.rule_cost(k) + (number match
+                        Some(y) -> if imm then 0 else self.const_cost(y, w)
+                        None -> 0)
+                    val takes = number match
+                        Some(y) -> !imm || imm_takes(r.checks[usize(j)].unwrap(), y)
+                        None -> !imm
+
+                    if takes && c < cost
+                        best = Some((k, a, j, imm))
+                        cost = c
+                _ -> ()
+
+        val (k, a, j, imm) = best match
+            Some(b) -> b
+            None -> return Ok(false)
+        val r = self.by.rules[k]
+        var ins: Buf[u32] = buf_filled(r.slots.len(), NO_VAL)
+        var imms: Buf[i128] = buf_filled(r.slots.len(), i128(0))
+
+        ins[usize(a)] = u32(self.reg(x)?)
+
+        if imm then imms[usize(j)] = imm_value(r.checks[usize(j)].unwrap(), number.unwrap())
+        else ins[usize(j)] = u32(number match
+            Some(y) -> self.materialize(y, w)?
+            None -> self.reg(second.unwrap())?)
+
+        self.bind(n.result(0), self.run_rule(k, ins, imms, None)?.unwrap())
+        Ok(true)
+    end on_truths
 
     // A branch on IR value `c` to `yes` where it holds and `no` where it does not, ending the block.
     branch(*self, c: ValueId, yes: BlockId, no: BlockId) -> Result[(), string]
@@ -469,7 +734,7 @@ impl[L: Level] DSel[L]
 
                             val taken = self.by.rules[k].out is DoBranch(true)
 
-                            self.run_rule(k, self.regs_of(mt.regs)?, mt.imms, Some(if taken then (yes, no) else (no, yes)))?
+                            self.run_rule(k, self.regs_of(k, mt.regs)?, mt.imms, Some(if taken then (yes, no) else (no, yes)))?
                             return Ok(())
                         None -> ()
             None -> ()
@@ -514,7 +779,7 @@ impl[L: Level] DSel[L]
                 MpLit(y, b) -> b == w && y == 0
                 MpReg(kz, b) ->
                     if b == w
-                        ins[usize(kz)] = u32(self.materialize(0, w)?)
+                        ins[usize(kz)] = u32(self.materialize(0, w, names_zero(self.t, r, kz))?)
                         true
                     else false
                 _ -> false
@@ -546,6 +811,8 @@ impl[L: Level] DSel[L]
         if self.is_poison(a) then return Ok(self.bind(r, self.reg(b)?))
 
         if self.is_poison(b) || a == b then return Ok(self.bind(r, self.reg(a)?))
+
+        if self.konst(c) is Some(x) then return Ok(self.bind(r, self.reg(if x != 0 then a else b)?))
 
         if self.best_rule(i, false).is_some() then return self.by_rule(i)
 
@@ -579,16 +846,16 @@ impl[L: Level] DSel[L]
             OpPtrAdd(_) -> (None, self.src.arg(j, 0), i64.wrap(self.konst(self.src.arg(j, 1)).unwrap()))
             _ -> (None, p, 0)
 
-    // The cheapest memory form moving `bits` bits (`load` or not) at address `p`: the form with its
-    // address's immediates and frame object set, its value operand, and the MIR value its address register
-    // reads, if it reads one.
-    mem_at(*self, i: InstId, load: bool, bits: u32, p: ValueId) -> Result[(L::Op, string, Option[ValueId]), string]
+    // The cheapest memory form moving `bits` bits (`load` or not), its register holding them as `ext` says,
+    // at address `p`: the form with its address's immediates and frame object set, its value operand, and the MIR
+    // value its address register reads, if it reads one.
+    mem_at(*self, i: InstId, load: bool, bits: u32, ext: MemExt, p: ValueId) -> Result[(L::Op, string, Option[ValueId]), string]
         val (slot, base, off) = self.addr_parts(p)
         var best: Option[(L::Op, MemForm[L::Op])] = None
         var cost = ~u64(0)
 
         for mf in self.by.mem
-            if mf.load != load || mf.bits != bits || mf.cost >= cost then continue
+            if mf.load != load || mf.bits != bits || mf.ext != ext || mf.cost >= cost then continue
 
             val got = mf.addr match
                 MaSlot(s, o) -> slot match
@@ -623,7 +890,7 @@ impl[L: Level] DSel[L]
                     self.covered[j.ix()] = false
                     self.select_one(j)?
 
-                    return self.mem_at(i, load, bits, p)
+                    return self.mem_at(i, load, bits, ext, p)
 
                 Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits there"))
     end mem_at
@@ -635,7 +902,9 @@ impl[L: Level] DSel[L]
         n.op match
             OpLoad(_, _, _, _) ->
                 val r = n.result(0)
-                val (op, _, addr) = self.mem_at(i, true, class_desc_of(self.t, self.vcls(r)?).bits, self.src.arg(i, 0))?
+                val wide = class_desc_of(self.t, self.vcls(r)?).bits
+                val ext = if self.vbits(r) < wide && self.vbits(r) > 1 then self.load_ext(r) else MxNone
+                val (op, _, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0))?
                 var args: Buf[ValueId] = buf()
 
                 addr match
@@ -643,10 +912,13 @@ impl[L: Level] DSel[L]
                     None -> ()
 
                 self.bind(r, self.emit1(op, args.view(), self.vcls(r)?))
+                self.held[r.ix()] = ext
             OpStore(_, _) ->
                 val v = self.src.arg(i, 0)
-                val x = self.reg(v)?
-                val (op, value, addr) = self.mem_at(i, false, class_desc_of(self.t, self.vcls(v)?).bits, self.src.arg(i, 1))?
+                val wide = class_desc_of(self.t, self.vcls(v)?).bits
+                val narrow = self.vbits(v) < wide && self.vbits(v) > 1
+                val x = if narrow then self.low_bits(v)? else self.reg(v)?
+                val (op, value, addr) = self.mem_at(i, false, if narrow then self.vbits(v) else wide, if narrow then MxLow else MxNone, self.src.arg(i, 1))?
                 val d = desc_of(self.t, op)
                 var args: Buf[ValueId] = buf()
 
@@ -663,6 +935,35 @@ impl[L: Level] DSel[L]
 
         self.counts[SRC_SHARED] += 1
         Ok(())
+
+    // How a load of `r`, narrower than its register, is best extended: by the sign where every user extends it so,
+    // else by zeros. Legalisation leaves a narrow load to extensions alone (D101).
+    private load_ext(self, r: ValueId) -> MemExt
+        var signed = false
+
+        for j in 0..<self.src.insts.len()
+            val x = InstId(u32(j))
+
+            if self.src.args(x).len > 0 && self.src.arg(x, 0) == r
+                self.src.inst_at(x).op match
+                    OpExt(true, _) -> signed = true
+                    _ -> return MxZero
+
+        if signed then MxSign else MxZero
+
+    // A register whose low bits are the narrow value `v` a store writes: what a truncation narrowed, or `v`.
+    private low_bits(*self, v: ValueId) -> Result[ValueId, string]
+        self.def_of(v) match
+            Some(j) ->
+                self.src.inst_at(j).op match
+                    OpTrunc(_, _) ->
+                        self.absorb(j)
+
+                        return self.reg(self.src.arg(j, 0))
+                    _ -> ()
+            None -> ()
+
+        self.reg(v)
 
     // `addr $s`: the frame-address role's twin on the slot.
     frame_address(*self, i: InstId, s: SlotId) -> Result[(), string]
@@ -825,8 +1126,19 @@ impl[L: Level] DSel[L]
         self.loc = n.loc
 
         n.op match
-            OpExt(signed, _) -> if self.vbits(self.src.arg(i, 0)) == 1 then self.ext_bool(i, signed) else self.by_rule(i)
-            OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpCmp(_) | OpTrunc(_, _) | OpPtrAdd(_) -> self.by_rule(i)
+            OpExt(signed, _) ->
+                val a = self.src.arg(i, 0)
+
+                if self.vbits(a) == 1 then return self.ext_bool(i, signed)
+
+                // A narrow load extended as it was made is extended already.
+                if self.held[a.ix()] == (if signed then MxSign else MxZero) && self.vcls(a)? == self.vcls(n.result(0))?
+                    self.bind(n.result(0), self.reg(a)?)
+                    return Ok(())
+
+                self.by_rule(i)
+            OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpCmp(_) | OpTrunc(_, _) | OpPtrAdd(_) | OpDiv(_, _) | OpCount(_) |
+                OpMinMax(_) | OpMulHigh(_) -> self.by_rule(i)
             OpSelect -> self.select(i)
             OpFreeze | OpPtrAddr | OpPtrExpose | OpPtrFromExposed(_) ->
                 self.bind(n.result(0), self.reg(self.src.arg(i, 0))?)
@@ -970,27 +1282,34 @@ impl[L: Level] DSel[L]
 
         val e = self.src.entry()
         val limb = self.by.table.limb()
+        val n = self.src.block_at(e).nparams
+        // Every register's argument first, since an argument follows nothing but arguments (`desc_check`):
+        // what narrows one or loads another from the stack comes after them all.
+        var arrived: Buf[u32] = buf_filled(usize(n), NO_VAL)
 
-        for k in 0..<self.src.block_at(e).nparams
-            val p = self.src.param(u32(k))
-            val bits = self.vbits(p)
-            val c = self.vcls(p)?
-
+        for k in 0..<n
             if k >= self.own.params.len() then return Err(s"@${self.src.name}: parameter ${k} has no place in its boundary")
 
-            val v = self.own.params[k] match
+            self.own.params[k] match
                 PsReg(r) ->
                     val op = arg_form(self.t, r) match
                         Some(x) -> x
                         None -> return Err(s"@${self.src.name}: parameter ${k} arrives in a register, and the description has no argument role")
-                    val wide = self.emit1(op, [], self.cls(limb)?)
 
-                    self.narrow(wide, limb, bits)?
+                    arrived[k] = u32(self.emit1(op, [], self.cls(limb)?))
+                _ -> ()
+
+        for k in 0..<n
+            val p = self.src.param(u32(k))
+            val bits = self.vbits(p)
+            val c = self.vcls(p)?
+            val v = self.own.params[k] match
+                PsReg(_) -> self.narrow(ValueId(arrived[k]), limb, bits)?
                 PsStack(off, _) ->
                     var got: Option[L::Op] = None
 
                     for mf in self.by.mem
-                        if mf.load && got.is_none() && mf.bits == class_desc_of(self.t, c).bits
+                        if mf.load && got.is_none() && mf.ext is MxNone && mf.bits == class_desc_of(self.t, c).bits
                             mf.addr match
                                 MaIn(o) -> got = with_operand(mf.op, o, OvInt(i128(off))).and_then(x -> if imms_in_range(self.t, x) then Some(x) else None)
                                 _ -> ()
@@ -1009,6 +1328,30 @@ impl[L: Level] DSel[L]
     end prologue
 end DSel[L]
 
+// Whether register operand `name` of `d` may be the register that always reads as zero (D2923).
+reads_zero[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], name: string) -> bool = operand_named(d, name) match
+    Some(o) -> o.kind match
+        OkReg(c) -> class_zero(t, c).0
+        _ -> false
+    None -> false
+
+// Whether every step of `r` reading pattern operand `k` may read it from the register that always reads as zero.
+names_zero[F, C: Eq](t: TargetDesc[F, C], r: Derived[F], k: u32) -> bool
+    var any = false
+
+    for st in r.steps
+        for rd in st.reads
+            rd.src match
+                DsOp(j) ->
+                    if j == k && !rd.imm
+                        if !reads_zero(t, desc_of(t, st.op), rd.name) then return false
+
+                        any = true
+                DsPart(j, _, _) -> if j == k then return false
+                _ -> ()
+
+    any
+
 // Whether every immediate of instance `op` is in its operand's range.
 imms_in_range[F, C](t: TargetDesc[F, C], op: F) -> bool
     for o in desc_of(t, op).operands
@@ -1018,11 +1361,111 @@ imms_in_range[F, C](t: TargetDesc[F, C], op: F) -> bool
 
     true
 
+// The operands of operation `i` its selection reads: all of them, but of a `select` that is one of its values, as the
+// other is poison or its condition a number, that value alone.
+private reads(m: &Module, f: &Function, i: InstId, known: Buf[Option[u64]]) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+    val xs = f.args(i)
+
+    if f.inst_at(i).op == OpSelect
+        val poison = (v: ValueId) -> f.value_at(v).def match
+            DConst(c) -> m.const_at(c) is CPoison(_)
+            _ -> false
+        val condition = f.value_at(xs[0]).def match
+            DConst(c) -> m.const_at(c) match
+                CInt(_, ws) -> Some(ws[0])
+                _ -> None
+            _ -> known[xs[0].ix()]
+
+        if poison(xs[1]) || condition == Some(0)
+            out.push(xs[2])
+            return out
+
+        if poison(xs[2]) || condition.is_some()
+            out.push(xs[1])
+            return out
+
+    for v in xs
+        out.push(v)
+
+    out
+end reads
+
+// What an operation legalisation left over constants or for nobody comes to (D2937): by value, the number an integer
+// operation over constants gives, as the interpreter gives it; and by operation, whether it is dead: such a
+// number's, or a pure operation whose result nothing live reads; and by value, how many times the live read it.
+private settle(m: &Module, f: &Function, order: Buf[BlockId]) -> (Buf[Option[u64]], Buf[bool], Buf[u32])
+    var known: Buf[Option[u64]] = buf_filled(f.values.len(), None)
+    var dead: Buf[bool] = buf_filled(f.insts.len(), false)
+    val width = (v: ValueId) -> m.type_at(f.type_of(v)) match
+        TInt(n) -> n
+        TPtr(_) -> m.ptr_bits
+        _ -> 0
+
+    for b in order
+        for i in f.block_at(b).insts
+            val n = f.inst_at(i)
+
+            if n.nresults != 1 || !int_op(n.op) then continue
+
+            val to = width(n.result(0))
+            var xs: Buf[IVal] = buf()
+
+            for v in f.args(i)
+                val x = f.value_at(v).def match
+                    DConst(c) -> m.const_at(c) match
+                        CInt(_, ws) -> Some(ws[0])
+                        CNull(_) -> Some(0)
+                        _ -> None
+                    _ -> known[v.ix()]
+
+                if x is Some(y) && width(v) - 1 < 64
+                    var ws: Buf[u64] = buf()
+
+                    ws.push(y)
+                    xs.push(int_val(width(v), ws))
+
+            if to == 0 || to > 64 || xs.len() != f.args(i).len then continue
+
+            eval_int(fold_mode(n.op), xs, to) match
+                RVals(vs) ->
+                    if !vs[0].poison
+                        known[n.result(0).ix()] = Some(vs[0].w[0])
+                        dead[i.ix()] = true
+                _ -> ()
+
+    var uses: Buf[u32] = buf_filled(f.values.len(), u32(0))
+
+    for b in order
+        for i in f.block_at(b).insts
+            for v in reads(m, f, i, known)
+                uses[v.ix()] += 1
+
+            for k in 0..<f.inst_at(i).succ_len
+                for v in f.succ_args(f.succ(i, k))
+                    uses[v.ix()] += 1
+
+    for bk in 0..<order.len()
+        val is = f.block_at(order[order.len() - 1 - bk]).insts
+
+        for ik in 0..<is.len()
+            val i = is[is.len() - 1 - ik]
+
+            if !dead[i.ix()] && !(pure_op(m, f, i) && uses[f.inst_at(i).result(0).ix()] == 0) then continue
+
+            dead[i.ix()] = true
+
+            for v in reads(m, f, i, known)
+                uses[v.ix()] -= 1
+
+    (known, dead, uses)
+end settle
+
 // Operation `i` of `f` as the selector folds it into its users, where it may: a comparison whose one use is
 // the condition of a branch or a `select` in its block; a frame object's address, or a register plus a
 // constant, every use of which is the address of a load or a store in its block; a pure operation with one
 // use in its block.
-private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32]) -> bool
+private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32], dead: Buf[bool], known: Buf[Option[u64]]) -> bool
     val n = f.inst_at(i)
 
     if n.nresults != 1 then return false
@@ -1031,6 +1474,8 @@ private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32]) -> bool
     var at: Buf[(InstId, u32)] = buf()
 
     for j in f.block_at(n.block).insts
+        if dead[j.ix()] then continue
+
         val xs = f.args(j)
 
         for k in 0..<xs.len
@@ -1062,7 +1507,18 @@ private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32]) -> bool
             !at.is_empty()
         // A pure operation with one use in its block waits for that use: a rule whose pattern covers it
         // folds it there, and otherwise the use selects it then (`reg`).
-        OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpTrunc(_, _) | OpExt(_, _) -> at.len() == 1
+        OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpCount(_) | OpMinMax(_) | OpMulHigh(_) |
+            OpDiv(_, DmPoison) | OpFreeze -> at.len() == 1
+        // A `select` that is one of its operands is that operand.
+        OpSelect -> at.len() == 1 && reads(m, f, i, known).len() == 1
+        // A truncation only stored is the store's, whose form takes the register's low bits.
+        OpTrunc(_, _) ->
+            var stored = !at.is_empty()
+
+            for (j, k) in at
+                if !(f.inst_at(j).op is OpStore(_, _)) || k != 0 then stored = false
+
+            stored || at.len() == 1
         _ -> false
 end folds
 
@@ -1090,7 +1546,6 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
         Ok(b) -> b
         Err(e) -> return Err(s"@${f.name}: its signature ${e}")
     val order = rpo(f, f.body())
-    var uses: Buf[u32] = buf_filled(f.values.len(), u32(0))
 
     for b in order
         for i in f.block_at(b).insts
@@ -1098,19 +1553,14 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
 
             if n.nregions > 0 then return Err(s"@${f.name}: ${IrLevel.word(n.op)}: selection takes flattened IR, and this operation owns regions")
 
-            for v in f.args(i)
-                uses[v.ix()] += 1
-
-            for k in 0..<n.succ_len
-                for v in f.succ_args(f.succ(i, k))
-                    uses[v.ix()] += 1
-
+    val (known, dead, uses) = settle(m, f, order)
     var c = DSel[L](t, by, m, f, g, buf_filled(f.values.len(), NO_VAL), uses, buf_filled(f.insts.len(), false), buf_filled(f.blocks.len(), NO_VAL),
-        g.entry(), f.entry(), NOWHERE, own, counts)
+        g.entry(), f.entry(), NOWHERE, own, counts, buf_filled(f.values.len(), MxNone),
+        known, buf_filled(f.insts.len(), NO_COST), buf_filled(by.rules.len(), NO_COST), map())
 
     for b in order
         for i in f.block_at(b).insts
-            if folds(m, f, i, uses) then c.covered[i.ix()] = true
+            if !dead[i.ix()] && folds(m, f, i, uses, dead, known) then c.covered[i.ix()] = true
 
     // Every block is made first, so a branch may name one selected after it.
     for b in order
@@ -1135,7 +1585,8 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
         c.at = b
 
         for i in f.block_at(b).insts
-            if !c.covered[i.ix()] then c.select_one(i)?
+            if dead[i.ix()] then g.drop_loc(f.inst_at(i).loc)
+            else if !c.covered[i.ix()] then c.select_one(i)?
 
     // A block the walk never reached is dead, and what it held is deleted (D1479).
     for b in f.region_at(f.body()).blocks

@@ -1,0 +1,49 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{parse_module}
+import org.emitcode.backend.{classify_sig, cc_text}
+
+// The integer convention of the psABI, each placement from its chapter "Integer Calling Convention".
+
+private val LAYOUTS = "emit 1\n" +
+    "layout %s12 = struct { i32 @0, i32 @4, i32 @8 } size 12 align 4\n" +
+    "layout %s16 = struct { i64 @0, i64 @8 } size 16 align 8\n" +
+    "layout %s24 = struct { i64 @0, i64 @8, i64 @16 } size 24 align 8\n"
+
+private bound(width: string, decl: string) -> string
+    rv_use([width]).unwrap()
+
+    val m = parse_module(LAYOUTS + decl + "\n", xlen(rv_desc().features)).unwrap()
+
+    cc_text(classify_sig(rv_desc(), "c", m, m.funcs[0].sig, []))
+
+// Eight registers, then the stack in slots of a register; a value of two registers in the next two, and a struct of
+// up to two in them; a larger struct by the address of a copy.
+private val PLACED: []const (string, string, string) = [
+    ("rv64", "decl @g()", "() -> () stack 0 va 0 ret none back 255"),
+    ("rv64", "decl @g(i8, i16, i32, ptr) -> i32", "(reg 10, reg 11, reg 12, reg 13) -> (10) stack 0 va 0 ret none back 255"),
+    ("rv64", "decl @g(i64, i64, i64, i64, i64, i64, i64, i64, i32, i64) -> i64", "(reg 10, reg 11, reg 12, reg 13, reg 14, reg 15, reg 16, reg 17, stack 0:4, stack 8:8) -> (10) stack 16 va 16 ret none back 255"),
+    ("rv64", "decl @g(i128, i64) -> i128", "(limbs 10 11, reg 12) -> (10 11) stack 0 va 0 ret none back 255"),
+    ("rv64", "decl @g(byval %s12, byval %s16, byval %s24)", "(split 10 11:12, split 12 13:16, ref reg 14) -> () stack 0 va 0 ret none back 255"),
+    ("rv64", "decl @g(i32, ...)", "(reg 10) -> () stack 0 va 0 ret none back 255"),
+    ("rv32", "decl @g()", "() -> () stack 0 va 0 ret none back 255"),
+    ("rv32", "decl @g(i8, i16, i32, ptr) -> i32", "(reg 10, reg 11, reg 12, reg 13) -> (10) stack 0 va 0 ret none back 255"),
+    ("rv32", "decl @g(i64, i64, i64, i64, i64, i64, i64, i64, i32, i64) -> i64", "(limbs 10 11, limbs 12 13, limbs 14 15, limbs 16 17, stack 0:8, stack 8:8, stack 16:8, stack 24:8, stack 32:4, stack 40:8) -> (10 11) stack 48 va 48 ret none back 255"),
+    ("rv32", "decl @g(byval %s12, byval %s16, byval %s24)", "(ref reg 10, ref reg 11, ref reg 12) -> () stack 0 va 0 ret none back 255"),
+    ("rv32", "decl @g(i32, ...)", "(reg 10) -> () stack 0 va 0 ret none back 255")
+]
+
+@test
+rv_c_places_each_argument_and_result()
+    for (w, d, want) in PLACED
+        assert_eq(s"${w} ${d}: ${bound(w, d)}", s"${w} ${d}: ${want}")
+
+// A 32-bit integer is passed and answered sign-extended on RV64, a narrower one zero-extended.
+@test
+rv64_a_word_crosses_a_call_signed()
+    val call = (n: string) -> rv_body(["rv64"], s"emit 1\ndecl @g(${n}) -> ${n}\nfunc @main(%a: i64) -> ${n} {\n    %x = trunc.wrap ${n}, %a\n    %r = call @g(%x)\n    ret %r\n}\n")
+
+    assert_eq(call("i32").split("\n")[0], "%0:x = addiw %0, %a, 0")
+    assert_eq(call("i8").split("\n")[0], "%0:x = andi %0, %a, 255")

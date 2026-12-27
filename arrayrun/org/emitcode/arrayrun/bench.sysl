@@ -1,0 +1,88 @@
+module org.emitcode.arrayrun
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_bytes, read_text}
+import sysl.process.{run, capture, Exited}
+import org.emitcode.ir.*
+import org.emitcode.array.*
+
+// `array-bench`: the kernels made by the plain lowering, by the fast one and by clang, and timed. All are at -O2, and no
+// multiplication and addition are made one by either compiler.
+
+private val KERNELS_C = embed("../../../host/kernels.c")
+
+private val USAGE = """
+    usage: array-bench                       time every kernel
+           array-bench --ir <kernel>         the IR of a kernel's fast lowering, before and after -O2
+           array-bench --ir-of <file>        the same of the array functions in a file
+           array-bench --asm <kernel>        the machine code of a kernel's three makings
+    """
+
+bench_main(args: []const string) -> int
+    if args.len == 0 then return timed("")
+
+    if args.len != 2
+        eprint(USAGE)
+        return 2
+
+    args[0] match
+        "--ir" -> show(kernel_env(kernel_of(args[1]) match
+            Some(k) -> k
+            None -> return unknown(args[1])))
+        "--ir-of" -> show(program(read_text(args[1]).unwrap()))
+        "--asm" -> if kernel_of(args[1]).is_none() then unknown(args[1]) else timed(args[1])
+        _ ->
+            eprint(USAGE)
+            2
+end bench_main
+
+private unknown(name: string) -> int
+    eprint(s"there is no kernel `${name}`\n")
+    2
+
+private kernel_of(name: string) -> Option[Kernel]
+    for k in kernels()
+        if k.name == name then return Some(k)
+
+    None
+
+private show(env: &ArrayEnv) -> int
+    val m = env.m.copy()
+
+    lower_fast(env, m, native_host(m), a64_machine())
+    print(print_module(m))
+    print(optimised(env, fast_lowering()))
+    0
+
+// Makes the program and runs it, or with `asm` prints the code of that kernel.
+private timed(asm: string) -> int
+    val dir = temp_dir("array-bench-").unwrap()
+    var args: Buf[string] = buf()
+
+    for a in ["-O2", "-ffp-contract=off", "-o", s"${dir}/bench", s"${dir}/kernels.c"]
+        args.push(a)
+
+    write_bytes(s"${dir}/kernels.c", KERNELS_C).unwrap()
+
+    for k in kernels()
+        for (way, lower) in [("plain", lower_plain), ("fast", fast_lowering())]
+            val path = s"${dir}/${k.name}_${way}.o"
+
+            write_bytes(path, object_named(kernel_env(k), lower, s"${k.name}_${way}").view()).unwrap()
+            args.push(path)
+
+    val built = run("clang", args.view()).unwrap()
+    var code = 1
+
+    if built is Exited(0)
+        if asm == ""
+            code = if run(s"${dir}/bench", [], timeout = 600000).unwrap() is Exited(0) then 0 else 1
+        else
+            for way in ["fast", "c"]
+                run("objdump", ["-d", "--no-show-raw-insn", s"--disassemble-symbols=_${asm}_${way}", s"${dir}/bench"]).unwrap()
+
+            code = 0
+
+    remove_dir_all(dir).unwrap()
+    code
+end timed

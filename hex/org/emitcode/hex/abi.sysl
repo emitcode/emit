@@ -1,0 +1,45 @@
+module org.emitcode.hex
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{CallConv, call_conv, cc_pool, cc_rule, any_int, any_float, any_struct, on_regs, on_stack, through_hidden, NOREG}
+
+// Hexagon's C convention as data (D2955), as clang compiles for `hexagon`:
+//
+// - Arguments go in r0 to r5, a register a word, and past them on the stack, each in a slot of its bytes
+//   rounded up to 4, an 8-byte one aligned to 8. A struct of up to 8 bytes travels as an integer does, and
+//   a larger one is copied onto the stack.
+// - Variadic arguments always go on the stack.
+// - Results of up to 8 bytes come back in r0, or r0 and r1; a larger one through an address the caller
+//   passes first, in r0, which the callee does not answer.
+//
+// The platform puts an 8-byte argument in an even-numbered pair, skipping a register to reach one, and
+// passes nothing in the register it skipped. The convention's actions take the next registers of a pool
+// whatever their numbers, so that rule is not said here: an 8-byte argument after an odd number of
+// words is placed one register low (`docs/hexagon.md`, the gap table).
+hex_c() -> CallConv[HxCls]
+    val word = on_stack(4, 4, 8)
+    var c = call_conv("c", [cc_pool("a", HGpr, [0, 1, 2, 3, 4, 5]), cc_pool("r", HGpr, [0, 1])],
+        [cc_rule(any_int().up_to(8), on_regs("a", true)),
+            cc_rule(any_float().up_to(8), on_regs("a", true)),
+            cc_rule(any_struct().up_to(8), on_regs("a", true)),
+            cc_rule(any_int(), word),
+            cc_rule(any_float(), word),
+            cc_rule(any_struct(), word)],
+        [cc_rule(any_int(), word), cc_rule(any_float(), word), cc_rule(any_struct(), word)],
+        [cc_rule(any_struct().up_to(8), on_regs("r")),
+            cc_rule(any_struct(), through_hidden(NOREG)),
+            cc_rule(any_int().up_to(8), on_regs("r")),
+            cc_rule(any_float().up_to(8), on_regs("r")),
+            cc_rule(any_int(), through_hidden(NOREG)),
+            cc_rule(any_float(), through_hidden(NOREG))])
+
+    c.va_align = 8
+    c.stack_align = 8
+    c
+
+// Every convention Hexagon calls by.
+hex_conventions() -> Buf[CallConv[HxCls]]
+    var out: Buf[CallConv[HxCls]] = buf()
+
+    out.push(hex_c())
+    out

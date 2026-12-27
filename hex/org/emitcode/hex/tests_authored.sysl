@@ -1,0 +1,52 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{RuleCase, rule_cases, check_cases, key_sources, mem_forms}
+
+// Hexagon's authored rules (D2954), and what covers each key of its legal table.
+
+@test
+hex_the_authored_rules_read_back()
+    val rs = hex_authored_rules()
+
+    assert_eq(rs.len(), 3)
+
+    for k in 0..<rs.len()
+        assert(rs[k].authored)
+        assert(HEX_AUTHORED_RULES[k].starts_with(rs[k].name[9..<rs[k].name.len] + " := "))
+
+@test
+hex_every_authored_rule_passes_the_check()
+    val t = hex_cached()
+    var cases: Buf[RuleCase[HxOp]] = buf()
+
+    for r in hex_authored_rules()
+        cases.extend(rule_cases(t, r).view())
+
+    val rep = check_cases(t, hex_authored_rules(), cases)
+
+    assert_eq(rep.errors.join("\n"), "")
+    assert_eq((rep.exhaustive, rep.boundary, rep.refused), (0, 3, 0))
+
+// Each key of the legal table and what covers it.
+@test
+hex_what_covers_each_key()
+    var out = ""
+
+    for want in ["derived", "level 1", "authored", "shared", "none"]
+        out = out + want + ":"
+
+        for (k, src) in key_sources(hex_table(), hex_rules(), mem_forms(hex_cached()))
+            if src == want then out = out + " " + k
+
+        out = out + "\n"
+
+    assert_eq(out, "derived: add.wrap(%0:32, %1:32) sub.wrap(%0:32, %1:32) and(%0:32, %1:32) or(%0:32, %1:32) xor(%0:32, %1:32) " +
+        "neg.wrap(%0:32) mul.wrap(%0:32, %1:32) shl.mod(%0:32, #1:32) shr.u.mod(%0:32, #1:32) shr.s.mod(%0:32, #1:32) clz(%0:32) " +
+        "ctz(%0:32) cmp.eq(%0:32, %1:32) cmp.ne(%0:32, %1:32) cmp.sle(%0:32, %1:32) cmp.sgt(%0:32, %1:32) cmp.ule(%0:32, %1:32) " +
+        "cmp.ugt(%0:32, %1:32) select(%0:1, %1:32, %2:32)\nlevel 1: not(%0:32) br cmp.eq(%0:32, %1:32) br cmp.ne(%0:32, %1:32) " +
+        "cmp.slt(%0:32, %1:32) br cmp.slt(%0:32, %1:32) br cmp.sle(%0:32, %1:32) br cmp.sgt(%0:32, %1:32) cmp.sge(%0:32, %1:32) " +
+        "br cmp.sge(%0:32, %1:32) cmp.ult(%0:32, %1:32) br cmp.ult(%0:32, %1:32) br cmp.ule(%0:32, %1:32) br cmp.ugt(%0:32, " +
+        "%1:32) cmp.uge(%0:32, %1:32) br cmp.uge(%0:32, %1:32)\nauthored: shl.mod(%0:32, %1:32) shr.u.mod(%0:32, %1:32) " +
+        "shr.s.mod(%0:32, %1:32)\nshared: load i8 store i8 load i16 store i16 load i32 store i32\nnone:\n")

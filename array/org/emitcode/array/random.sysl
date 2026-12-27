@@ -1,0 +1,412 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// Array functions made at random for the tests of placement and of the lowerings: here, where they are interpreted, and in
+// `arrayrun`, where they are machine code. `tests_random.sysl` has another kind, for the passes that fuse.
+//
+// A function has matrices of integers, of floats and of both together, and vectors along each of their axes. Its lines
+// make maps, with failure points, indices and a look at another element; folds along every axis in every order; views
+// that go backwards or spread a vector over a matrix; choices between arrays; and reads and writes of places that may
+// share memory or say that they do not. It ends with writes and a value.
+
+private val MATRIX = "%n, %m"
+
+private struct Weaver
+    r: Rng
+    out: Buf[string] = buf()
+    // The arrays so far: matrices of `i32`, of `f64` and of `{i32, f64}`, and vectors of `i32` of extents `%n` and `%m`.
+    ints: Buf[string] = buf()
+    floats: Buf[string] = buf()
+    pairs: Buf[string] = buf()
+    rows: Buf[string] = buf()
+    columns: Buf[string] = buf()
+    sums: Buf[string] = buf()
+    // The places that hold something: those that are `inout`, and any that was written.
+    readable: Buf[string] = buf()
+    next: u32 = 0
+    codes: u32 = 0
+
+    private name(*self) -> string
+        self.next += 1
+        s"%t${self.next}"
+
+    private code(*self) -> u32
+        self.codes += 1
+        self.codes
+
+    private line(*self, text: string)
+        self.out.push(s"    ${text}")
+
+    private some(*self, xs: Buf[string]) -> string
+        // Lately made ones are more often taken, so that chains come about.
+        val back = usize(self.r.below(if self.r.boolean() then 2 else 5))
+
+        xs[if back < xs.len() then xs.len() - 1 - back else usize(self.r.below(u64(xs.len())))]
+
+    private one_of(*self, xs: []const string) -> string = xs[usize(self.r.below(u64(xs.len)))]
+
+    // -- maps
+
+    // A few steps from `from`, which may fail, and what they end with. `i` and `j` are the indices, or "".
+    private steps(*self, from: string, other: string, i: string, j: string) -> string
+        var last = from
+
+        for _ in 0..<1 + self.r.below(3)
+            val t = self.name()
+            val o = self.name()
+
+            self.r.below(9) match
+                0 ->
+                    self.line(s"    ${t}, ${o} = mul.flag.s ${last}, i32 3")
+                    self.line(s"    fail.if ${o}, ${self.code()} (${last})")
+                1 ->
+                    self.line(s"    ${o} = cmp.eq ${last}, ${other}")
+                    self.line(s"    fail.if ${o}, ${self.code()}")
+                    self.line(s"    ${t} = sub.wrap ${last}, ${other}")
+                2 -> self.line(s"    ${t} = add.poison.s ${last}, ${other}")
+                3 -> self.line(s"    ${t} = mul.wrap ${last}, ${other}")
+                4 ->
+                    self.line(s"    ${o} = cmp.slt ${last}, ${other}")
+                    self.line(s"    ${t} = select ${o}, ${last}, ${other}")
+                5 ->
+                    if i != ""
+                        self.line(s"    ${o} = trunc.wrap i32, ${if self.r.boolean() then i else j}")
+                        self.line(s"    ${t} = add.wrap ${last}, ${o}")
+                    else
+                        self.line(s"    ${t} = add.wrap ${last}, %k")
+                6 ->
+                    if i != ""
+                        val l = self.name()
+
+                        self.line(s"    ${l} = sub.wrap %n, i64 1")
+                        self.line(s"    ${o} = sub.wrap ${l}, ${i}")
+                        self.line(s"    ${t}g = get ${self.some(self.ints)}[${o}, ${j}]")
+                        self.line(s"    ${t} = xor ${last}, ${t}g")
+                    else
+                        self.line(s"    ${t} = xor ${last}, i32 5")
+                7 ->
+                    // A body of more than one block.
+                    self.line(s"    ${o} = cmp.sgt ${last}, i32 2")
+                    self.line(s"    ${t} = if ${o} -> i32 {")
+                    self.line(s"        ${t}a = add.wrap ${last}, ${other}")
+                    self.line(s"        yield ${t}a")
+                    self.line("    } else {")
+
+                    if self.r.below(3) == 0
+                        self.line(s"        ${t}c = cmp.eq ${other}, i32 1")
+                        self.line(s"        fail.if ${t}c, ${self.code()}")
+
+                    self.line(s"        yield ${last}")
+                    self.line("    }")
+                _ -> self.line(s"    ${t} = add.wrap ${last}, ${other}")
+
+            last = t
+        end for
+
+        last
+    end steps
+
+    private kind(*self) -> string = self.r.below(10) match
+        0 -> " par"
+        1 -> " inorder"
+        _ -> ""
+
+    private map_of_ints(*self)
+        val v = self.name()
+        val a = self.name()
+        val b = self.name()
+        val i = self.name()
+        val j = self.name()
+        val indexed = self.r.below(3) == 0
+        val x = self.some(self.ints)
+        val y = self.some(self.ints)
+
+        self.line(s"${v} = map${self.kind()}${if indexed then s" at (${i}, ${j})" else ""} (${a} = ${x}, ${b} = ${y}) -> i32 {")
+
+        val last = self.steps(a, b, if indexed then i else "", j)
+
+        self.line(s"    yield ${last}")
+        self.line("}")
+        self.ints.push(v)
+    end map_of_ints
+
+    // Two arrays, or one of pairs, from one map.
+    private map_of_both(*self)
+        val v = self.name()
+        val w = self.name()
+        val a = self.name()
+        val b = self.name()
+        val t = self.name()
+        val joined = self.r.boolean()
+
+        self.line(s"${if joined then v else s"${v}, ${w}"} = map (${a} = ${self.some(self.ints)}, ${b} = ${self.some(self.floats)}) -> ${if joined then "{i32, f64}" else "(i32, f64)"} {")
+
+        val last = self.steps(a, a, "", "")
+
+        self.line(s"    ${t} = ${self.one_of(["fadd", "fsub", "fmul"])} ${b}, f64 2")
+        self.line(s"    yield ${last}, ${t}")
+        self.line("}")
+
+        if joined
+            self.pairs.push(v)
+        else
+            self.ints.push(v)
+            self.floats.push(w)
+    end map_of_both
+
+    private map_of_pairs(*self)
+        val v = self.name()
+        val a = self.name()
+        val b = self.name()
+        val c = self.name()
+        val t = self.name()
+
+        self.line(s"${v} = map ({${a}, ${b}} = ${self.some(self.pairs)}, ${c} = ${self.some(self.floats)}) -> f64 {")
+        self.line(s"    ${t}i = itof.s f64, ${a}")
+        self.line(s"    ${t}s = fadd ${b}, ${t}i")
+        self.line(s"    ${t} = fsub ${t}s, ${c}")
+        self.line(s"    yield ${t}")
+        self.line("}")
+        self.floats.push(v)
+    end map_of_pairs
+
+    private map_of_vectors(*self)
+        val along = self.r.boolean()
+        val from = if along then self.rows else self.columns
+        val v = self.name()
+        val a = self.name()
+        val b = self.name()
+        val x = self.some(from)
+        val y = self.some(from)
+
+        self.line(s"${v} = map${self.kind()} (${a} = ${x}, ${b} = ${y}) -> i32 {")
+
+        val last = self.steps(a, b, "", "")
+
+        self.line(s"    yield ${last}")
+        self.line("}")
+
+        if along then self.rows.push(v) else self.columns.push(v)
+    end map_of_vectors
+
+    // -- folds
+
+    private fold(*self)
+        val v = self.name()
+        val a = self.name()
+        val i = self.name()
+        val j = self.name()
+        val x = self.name()
+        val y = self.name()
+        val z = self.name()
+        val over = self.one_of(["all", "0", "1"])
+        val order = self.one_of(["seq", "any", "any", s"tree ${1 + self.r.below(3)} i32 0"])
+        val indexed = self.r.below(4) == 0
+
+        self.line(s"${v} = fold${if indexed then s" at (${i}, ${j})" else ""} (${a} = ${self.some(self.ints)}) -> i32 over(${over}) order(${order}) init i32 ${self.r.below(3)} {")
+
+        val last = if self.r.boolean() then a else self.steps(a, a, if indexed then i else "", j)
+
+        self.line(s"    yield ${last}")
+        self.line(s"} with (${x}, ${y}) {")
+        self.line(s"    ${z} = ${self.one_of(["add.wrap", "xor", "max.s"])} ${x}, ${y}")
+        self.line(s"    yield ${z}")
+        self.line("}")
+
+        over match
+            "0" -> self.columns.push(v)
+            "1" -> self.rows.push(v)
+            _ -> self.sums.push(v)
+    end fold
+
+    // A vector folded to an integer, and a matrix of floats along an axis and spread again.
+    private fold_of_vector(*self)
+        val v = self.name()
+        val from = if self.r.boolean() then self.rows else self.columns
+        val order = self.one_of(["seq", "any", s"tree ${1 + self.r.below(9)} i32 0"])
+
+        self.line(s"${v} = fold (${v}e = ${self.some(from)}) -> i32 over(all) order(${order}) init i32 0 {")
+
+        val last = if self.r.boolean() then s"${v}e" else self.steps(s"${v}e", s"${v}e", "", "")
+
+        self.line(s"    yield ${last}")
+        self.line(s"} with (${v}x, ${v}y) {")
+        self.line(s"    ${v}z = add.wrap ${v}x, ${v}y")
+        self.line(s"    yield ${v}z")
+        self.line("}")
+        self.sums.push(v)
+    end fold_of_vector
+
+    private fold_of_floats(*self)
+        val v = self.name()
+        val w = self.name()
+        val rows = self.r.boolean()
+        val order = self.one_of(["seq", "any", "tree 2 f64 0"])
+
+        self.line(s"${v} = fold (${v}e = ${self.some(self.floats)}) -> f64 over(${if rows then "1" else "0"}) order(${order}) init f64 0 {")
+        self.line(s"    yield ${v}e")
+        self.line(s"} with (${v}x, ${v}y) {")
+        self.line(s"    ${v}z = fadd ${v}x, ${v}y")
+        self.line(s"    yield ${v}z")
+        self.line("}")
+        self.line(s"${w} = view ${v} (${v}i: %n, ${v}j: %m) = [${v}${if rows then "i" else "j"}]")
+        self.floats.push(w)
+    end fold_of_floats
+
+    // -- views, choices, places
+
+    private view(*self)
+        val v = self.name()
+        val i = self.name()
+        val j = self.name()
+
+        self.r.below(5) match
+            0 ->
+                self.line(s"${v} = view ${self.some(self.rows)} (${i}: %n, ${j}: %m) = [${i}]")
+                self.ints.push(v)
+            1 ->
+                self.line(s"${v} = view ${self.some(self.columns)} (${i}: %n, ${j}: %m) = [${j}]")
+                self.ints.push(v)
+            2 ->
+                self.line(s"${v}l = sub.wrap %m, i64 1")
+                self.line(s"${v} = view ${self.some(self.ints)} (${i}: %n, ${j}: %m) = [${i}, -1 * ${j} + ${v}l]")
+                self.ints.push(v)
+            3 ->
+                self.line(s"${v}l = sub.wrap %n, i64 1")
+                self.line(s"${v} = view ${self.some(self.floats)} (${i}: %n, ${j}: %m) = [-1 * ${i} + ${v}l, ${j}]")
+                self.floats.push(v)
+            _ ->
+                self.line(s"${v}l = sub.wrap %n, i64 1")
+                self.line(s"${v} = view ${self.some(self.rows)} (${i}: %n) = [-1 * ${i} + ${v}l]")
+                self.rows.push(v)
+    end view
+
+    private choice(*self)
+        val v = self.name()
+        val x = self.some(self.ints)
+        val y = self.some(self.ints)
+
+        if self.r.boolean()
+            self.line(s"${v} = select %c, ${x}, ${y}")
+        else
+            self.line(s"${v} = if %c -> [i32; ${MATRIX}] {")
+            self.line(s"    ${v}a = map (${v}e = ${x}) -> i32 {")
+            self.line(s"        ${v}s = add.wrap ${v}e, i32 1")
+            self.line(s"        yield ${v}s")
+            self.line("    }")
+
+            if self.r.boolean() then self.line(s"    write %p, ${v}a")
+
+            self.line(s"    yield ${v}a")
+            self.line("} else {")
+            self.line(s"    yield ${y}")
+            self.line("}")
+
+        self.ints.push(v)
+    end choice
+
+    private splat(*self)
+        val v = self.name()
+
+        self.line(s"${v} = splat %k, [${MATRIX}]")
+        self.ints.push(v)
+
+    private place(*self)
+        self.r.below(6) match
+            0 -> self.write("%p", self.ints)
+            1 -> self.write("%q", self.ints)
+            2 -> self.write("%o", self.floats)
+            3 -> self.read()
+            4 -> self.read()
+            _ ->
+                val v = self.name()
+
+                // One element, where there is one.
+                self.line(s"${v}n = cmp.sgt %n, i64 0")
+                self.line(s"${v}m = cmp.sgt %m, i64 0")
+                self.line(s"${v} = and ${v}n, ${v}m")
+                self.line(s"if ${v} {")
+                self.line(s"    put %k, ${self.one_of(["%p", "%q"])}[0, 0]")
+                self.line("    yield")
+                self.line("}")
+    end place
+
+    private write(*self, p: string, from: Buf[string])
+        val x = self.some(from)
+
+        self.line(s"write ${p}, ${x}")
+
+        if p != "%o" && p != "%w" then self.readable.push(p)
+
+    private read(*self)
+        if self.readable.is_empty() then return
+
+        val v = self.name()
+
+        self.line(s"${v} = read ${self.some(self.readable)}")
+        self.ints.push(v)
+
+    make(*self) -> string
+        val own = (yes: bool) -> if yes then " noalias" else ""
+        val mode = (out: bool) -> if out then "out" else "inout"
+        val p_out = self.r.below(3) == 0
+        val q_out = self.r.below(3) == 0
+        val p = s"${mode(p_out)} [i32; ${MATRIX}]${own(self.r.boolean())}"
+        val q = s"${mode(q_out)} [i32; ${MATRIX}]${own(self.r.boolean())}"
+        val o = s"${mode(self.r.boolean())} [f64; ${MATRIX}]${own(self.r.boolean())}"
+        val order = if self.r.below(4) == 0 then "last" else "first"
+
+        if !p_out then self.readable.push("%p")
+        if !q_out then self.readable.push("%q")
+
+        self.out.push("emit 1")
+        self.out.push("")
+        self.out.push(s"array func @f(%a: [i32; ${MATRIX}], %b: [i32; ${MATRIX}], %x: [f64; ${MATRIX}], %z: [{i32, f64}; ${MATRIX}], %u: [i32; %n], %v: [i32; %m], %p: ${p}, %q: ${q}, %o: ${o}, %w: out [i32; %n] noalias, %k: i32, %c: i1) -> i32 order ${order} {")
+
+        for _ in 0..<3 + self.r.below(7)
+            self.r.below(20) match
+                0 -> self.view()
+                1 -> self.view()
+                2 -> self.view()
+                3 -> self.choice()
+                4 -> self.place()
+                5 -> self.place()
+                6 -> self.place()
+                7 -> self.fold()
+                8 -> self.fold()
+                9 -> self.fold()
+                10 -> self.fold_of_vector()
+                11 -> self.fold_of_floats()
+                12 -> self.map_of_both()
+                13 -> self.map_of_pairs()
+                14 -> self.map_of_vectors()
+                15 -> self.splat()
+                _ -> self.map_of_ints()
+
+        self.write("%p", self.ints)
+
+        if self.r.boolean() then self.write("%q", self.ints)
+        if self.r.boolean() then self.write("%o", self.floats)
+        if self.r.boolean() then self.write("%w", self.rows)
+
+        val last = if self.sums.is_empty() then "%k" else self.some(self.sums)
+
+        self.line(s"ret ${last}")
+        self.out.push("}")
+        self.out.join("\n") + "\n"
+    end make
+end Weaver
+
+// The program of one function `@f` that `seed` gives.
+random_array_program(seed: u64) -> string
+    var w = Weaver(rng(seed, 78))
+
+    w.ints.push("%a")
+    w.ints.push("%b")
+    w.floats.push("%x")
+    w.pairs.push("%z")
+    w.rows.push("%u")
+    w.columns.push("%v")
+    w.make()

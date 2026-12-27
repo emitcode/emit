@@ -132,7 +132,7 @@ impl Legaliser
     // Values `vs`, of original type `t`, as they cross a call or a return: a promoted value
     // zero-extended to its register, an expanded one with its top limb zero-extended.
     // A value whose signature marks it `sext` is sign-extended instead, as Darwin's convention has the
-    // caller do and lets the receiver rely on.
+    // caller do and lets the receiver rely on, and so is one of the width the table says always is (D2926).
     at_boundary(*self, vs: Buf[ValueId], t: TypeId, signed: bool) -> Buf[ValueId]
         val n = self.bits(t)
 
@@ -140,7 +140,7 @@ impl Legaliser
             HPromote(r) ->
                 var out: Buf[ValueId] = buf()
 
-                out.push(self.ext_low(vs[0], n, r, signed))
+                out.push(self.ext_low(vs[0], n, r, signed || n == self.t.crosses_signed))
                 out
             HExpand(k) ->
                 var out: Buf[ValueId] = buf()

@@ -1,0 +1,113 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{parse_long}
+import sysl.encoding.{hex_decode}
+import org.emitcode.backend.{TargetDesc, Decoded, encode_form, decode_form, has_form}
+
+// Rung 2 (`docs/riscv.md`): every case `rv_cases` makes at each register width, every extension on but C, and
+// with C too every case of a form it gives a short encoding, held to the bytes
+// LLVM's assembler wrote for it (the `tests_table*_data.sysl` files, written by
+// `tools/rv-oracle`): it prints as the text the assembler read, encodes to its bytes, and decodes back to itself.
+// One difference from LLVM is deliberate: where the short word is another form's, as `mv` and `li` are `addi`'s, it
+// writes it for an instance that computes the same, and here the instance stays four bytes (D2934). Which forms do
+// is held too.
+
+private all_on(width: string, short: bool) -> TargetDesc[RvOp, RvCls]
+    var asked: Buf[string] = buf()
+
+    asked.push(width)
+
+    for x in RV_EXTENSIONS
+        if x != "c" || short then asked.push(x)
+
+    rv_target(rv_select(asked.view()).unwrap())
+
+private check(width: string, short: bool, table: string, count: usize, want: string = "")
+    val t = all_on(width, short)
+    val cs = if short then rv_short_cases(t) else rv_cases(t)
+    var seen: Buf[usize] = buf()
+    var k: usize = 0
+    var lent: Buf[string] = buf()
+
+    assert_eq(cs.len(), count)
+
+    for line in table.lines()
+        if line == "" then continue
+
+        val cols = line.split("|")
+        val fd = t.forms[cs[k].form]
+        var vals: Buf[i64] = buf()
+
+        if cols[1] != ""
+            for v in cols[1].split(",")
+                vals.push(parse_long(v).unwrap())
+
+        assert_eq(fd.form.name, cols[0])
+        assert(vals == cs[k].vals)
+        assert_eq(rv_text(fd, vals.view()), cols[2])
+
+        val e = encode_form(t, fd, vals.view()).unwrap()
+        var hex = ""
+
+        for x in e.le_bytes()
+            hex = hex + f"${x}%02x"
+
+        if short && cols[3].len == 4 && e.width == 32
+            // LLVM's bytes, low first.
+            var low_first: [2]u8 = [0, 0]
+
+            hex_decode(cols[3].bytes, low_first[..]).unwrap()
+
+            val other = decode_form(t, u64(low_first[0]) | u64(low_first[1]) << 8, 16).unwrap().form
+
+            assert(other != cs[k].form, cols[2])
+
+            val pair = s"${cols[0]} as ${t.forms[other].form.name}"
+
+            if !lent.contains(pair) then lent.push(pair)
+        else assert_eq(s"${cols[2]}: ${hex}", s"${cols[2]}: ${cols[3]}")
+
+        val back = decode_form(t, e.bits, e.width).unwrap()
+
+        // `add a0, a1, a0` is written with its sources exchanged, which is the instance that reads back.
+        if back != Decoded(cs[k].form, e.index, vals)
+            assert(short && e.width == 16 && back.form == cs[k].form, cols[2])
+            assert_eq(encode_form(t, fd, back.vals.view()).unwrap().bits, e.bits)
+
+        if !seen.contains(cs[k].form) then seen.push(cs[k].form)
+
+        k += 1
+
+    assert_eq(k, count)
+
+    assert_eq(lent.join(", "), want)
+
+    if short then return ()
+
+    // Every form the target has is in the table but the pseudo forms, which no instruction is.
+    var none: Buf[string] = buf()
+
+    for f in 0..<t.forms.len()
+        if has_form(t, t.forms[f].desc) && !seen.contains(f)
+            assert(t.forms[f].desc.encodings.is_empty(), t.forms[f].form.name)
+            none.push(t.forms[f].form.name)
+
+    assert_eq(none.len(), if width == "rv64" then 24 else 19)
+
+@test
+rv64_every_case_is_the_assemblers()
+    check("rv64", false, RV64_TABLE, RV64_TABLE_ROWS)
+
+@test
+rv32_every_case_is_the_assemblers()
+    check("rv32", false, RV32_TABLE, RV32_TABLE_ROWS)
+
+@test
+rv64_every_case_with_c_is_the_assemblers()
+    check("rv64", true, RV64C_TABLE, RV64C_TABLE_ROWS, "RAlu(AAdd) as RAluI(IAddi), RAddiw as RAluI(IAddi)")
+
+@test
+rv32_every_case_with_c_is_the_assemblers()
+    check("rv32", true, RV32C_TABLE, RV32C_TABLE_ROWS, "RAlu(AAdd) as RAluI(IAddi)")

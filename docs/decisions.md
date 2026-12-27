@@ -21410,3 +21410,555 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
 **Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
 **Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
+
+## D2860. A `noalias` place is the function's own from the moment it is called
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2860) · after D2330, D2771*
+
+**Question:** axpy writes `y` in place while it reads the lent `x`. By EMIT's `noalias` a write may not move before a read of another pointer, so if `x` were `y`'s memory, reading `x` and then writing `y` was defined, and in place it is not. May the pass assume that the two are apart?
+**Choice:** yes. Calling a function writes each element of an `inout … noalias` place with what it holds, as it already writes poison to an `out` one. From then on a read of that memory another way is poison and a write undefined. The plain lowering does so, and thus the interpreter reports it.
+**Alternatives:** *Keep EMIT's rule* — then axpy needs a buffer or a test at run time, whatever the client promises. *Compare the addresses at entry* — costs a test and a second loop, and says nothing for arrays with strides.
+
+## D2861. A write to a place whose own elements share memory is undefined
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2861) · replaces a rule of D2771*
+
+**Question:** the last element written, in element order, used to stay. Every write in another order, or straight from the map, then had to know that no two elements meet, and nothing in a type says so.
+**Choice:** a `write` promises it: taking the axes longer than one by the size of their strides, each stride goes past all that the axes before it cover. The plain lowering says it as an `assume`. A `put` is one element and promises nothing.
+**Alternatives:** *Keep the last* — no write could be vectorised, reversed or done in place without a test. *A test at run time* — for a case nobody has. *The exact condition* — two strides of 2 and 3 elements may never meet on short axes, and to tell costs a search.
+
+## D2862. A placement stands beside the function
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2862)*
+
+**Question:** does placement rewrite the function, or say something of it?
+**Choice:** it gives a table: a home for each array, the buffers, and after which operation each ends. The lowering reads the table. The checker reads the table and the function, and shares with the pass only what an operation does and whether two places are apart.
+**Alternatives:** *Operations for buffers in the level* — they are memory, which the level keeps out, and every pass after would have to know them. *Decide it in the lowering* — then there is nothing to check.
+
+## D2863. Which home is tried first
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2863)*
+
+**Question:** an array may live in several homes. Which?
+**Choice:** the place it is read from; the first place it is written to that may be written early; the buffer of an operand it may be written over; a buffer that is done with, of the same extents, element size and alignment; a new one. A new one of constant size up to 4096 bytes is in the frame. An operand's place is thus left alone unless the result is written there.
+**Alternatives:** *Fewest buffers by a colouring* — straight-line code has few, and the first fit is what a reader expects. *Reuse for smaller arrays* — two extents are rarely known to compare.
+
+## D2864. An `out` place nobody wrote may be written before its time, though something may fail
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2864) · after D2769, D2825*
+
+**Question:** D2769 leaves a place alone when the map before its `write` fails. Does that hold for `out`?
+**Choice:** not until the function has written to it. Until then it holds poison, which any elements may stand for, so a map that fails goes straight into an `out … noalias` place. Once the function has written any of it, the caller may look at that after a failure, and the rule holds again.
+**Alternatives:** *Never* — each failing kernel would need a buffer and a copy, about twice the time out of cache. *Always* — a random function showed the elements of an earlier `write` overwritten by a failing map.
+
+## D2865. A map that can fail is not written over its operands
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2865)*
+
+**Question:** may `t = map (x)` go over `x`, if its body can fail?
+**Choice:** no. When it fails it is run again to find the element (D2870), and must read what it read before.
+**Alternatives:** *A loop that only checks, then one that only writes* — reads everything twice when nothing fails. It is worth having for an `inout` place, where the choice today is a buffer and a copy; not built.
+
+## D2866. Elements in any order go the way memory does
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2866)*
+
+**Question:** arrays may be reversed, or lie along the axis that element order has outermost. Which way do the loops go?
+**Choice:** a map, a copy and a fold whose order is free go forwards in memory: where every stride along the innermost axis is minus the size of its element, from the other end, with the index worked back. A matrix whose elements lie side by side along the other axis alone has that axis innermost. Both are chosen as the function runs, where strides are not known before. The loop is the same one from another start, so no third copy is made.
+**Alternatives:** *A loop of step −1* — EMIT's vectoriser takes none, and its reversed lanes would cost more than another start. *Arrays in both directions at once* stay with the general loop.
+
+## D2867. One test before the loops chooses between unit strides and any
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2867)*
+
+**Question:** strides come as the function runs. Where is it asked whether they are 1 element?
+**Choice:** once before the nest, for all arrays together, and never where a constant answers. An `order(seq)` fold of floats has only the general loop, since elements side by side gain it nothing. An array that stays where it is and is only read is loaded once before the innermost loop. Alignment is not asked (compare D2831): loads that say `align 1` take the time clang's take.
+**Alternatives:** *A version for each mix of strides* — code grows as two to the number of arrays. *Copy a strided array into a buffer first* — pays where it is read again and again, so it belongs to the cost model.
+
+## D2868. Failure flags are looked at after the loop
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2868)*
+
+**Question:** `x + y - z` with three points: are the flags looked at by element, by blocks, or after the loop?
+**Choice:** after it. In C, three such checks of 64-bit integers take 0.55 ns an element with the flags looked at after, 0.50 to 0.56 by blocks of 64 to 1024, and 0.67 by element; with checks a vector unit has, in 32 bits, 0.15, 0.15 to 0.18 and 0.49 (clang -O2, M5 Pro, 1024 elements, least of 25, load 20). Blocks gain nothing where nothing fails, and are more code.
+**Alternatives:** *Blocks* — leave early where something does fail, which is once in a program's life.
+**Revisit when:** a client uses failures to end long loops.
+
+## D2869. A flag is frozen by itself, and gathered in an integer as wide as the elements
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2869) · after D2835*
+
+**Question:** what does the loop carry?
+**Choice:** an integer of an element's width, to which each element's flags are joined with `or`. Each is frozen first unless it is known to be no poison, since a poison flag must not hide another element's. The width is that of a lane, as an `i1` is none.
+**Alternatives:** *An `i1`* — the vectoriser has no lanes of it. *One `freeze` of the whole after the loop* — one poison flag would hide every failure.
+
+## D2870. The failing element is found by running the plain loops again
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2870)*
+
+**Question:** some element failed. Which, and at which point?
+**Choice:** a cold branch runs the plain lowering's loops with nothing stored: the first element in element order at the first point in the text that any element fails at, and its operands. One piece of code thus says what a failure is, in both lowerings. If it finds none the function goes on: a poison condition was frozen one way in the loop and the other way here, and both are allowed.
+**Alternatives:** *Keep the first index in the loop* — two more values for each point in every trip.
+
+## D2871. Which folds EMIT may reorder
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2871)*
+
+**Question:** when does a fold's addition get `reassoc`?
+**Choice:** where the order is `any` and the combining region is nothing but an `fadd` for each part. Integer operations need no leave. A region that does more keeps its order: a flag on one of its additions would say more than the program did.
+**Alternatives:** *Every `fadd` in the region* — `(s + t) * 0.5` is no sum.
+
+## D2872. A `tree` fold keeps its partial sums as a binary counter does
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2872)*
+
+**Question:** the plain lowering writes every block's sum to a buffer and pairs them in rounds. What does the fast one do?
+**Choice:** 64 places in the frame, one for each power of two. The sum of a block is joined to those of the blocks before it as a carry goes up a counter, and what is left at the end is joined from the last. The pairs are the same, so the bits are, and nothing is allocated. It is for vectors; a `tree` along an axis is lowered plainly.
+**Alternatives:** *The rounds* — a buffer that grows with the array.
+
+## D2873. A fold along one axis makes its elements side by side, where the kept axis is the close one
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2873)*
+
+**Question:** the sum of each column of a matrix kept by rows: one column after another, or all together?
+**Choice:** together, row after row, where every array has elements side by side along the kept axis. Each sum still takes its elements in order, so this is right for `seq` as well. Otherwise one sum after another. On 2048 × 2048 it is 0.14 ns an element against 3.8.
+**Alternatives:** *Always one after another* — a cache line for each element.
+
+## D2874. The numbers of `a64_machine`, measured
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2874) · after D2841*
+
+**Question:** 16 arrays a loop, a load costing 4, and 100 operations in cold branches were guesses. What are they?
+**Choice:** they stay. On an M5 Pro: a loop that reads 16 arrays from memory takes 0.087 ns for each, as one of 8 does, and one of 20 takes 0.185, when two loops become faster. Reading a 64-bit integer costs as much as 1 simple vector operation in the first cache and as 4 or 5 from memory. Cold branches of up to 1600 operations change nothing, so that 100 is a limit on code size and no more.
+**Alternatives:** *A load of 1* — right in cache, and then the buffer is still to be made and filled.
+**Revisit when:** a server's ARM processor or x86-64 is measured.
+
+## D2875. Machine code is tested in a member of its own
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2875) · after D2834*
+
+**Question:** to run what the lowering makes takes the optimiser, a target, a linker and a process. Where?
+**Choice:** in `arrayrun`, which depends on `array` and not the other way. It links many functions into one program, gives each the samples of `validated` and longer ones, and holds what it does to the plain lowering in the interpreter. Memory around each object and buffer is looked at too. `array-bench` measures.
+**Alternatives:** *Development dependencies of `array`* — every test of a pass would compile the back end.
+
+## D2876. The fast lowering is the plain one with some operations done otherwise
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2876)*
+
+**Question:** is it a second lowering?
+**Choice:** no. It is asked first for each operation, and what it does not take is lowered plainly: calls, `if`, loops, `get`, `put`, `select`, a map in order, a body of several failing blocks. It says none of the promises the interpreter checks, for they are written for a reader and would only stand in the optimiser's way.
+**Alternatives:** *A second whole* — twice the code for operations where nothing is to be gained.
+
+## D2877. A run that hangs on poison is held to the interpreter in the interpreter only
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2877)*
+
+**Question:** a failure flag that is poison is frozen, and may come out either way. How is one lowering compared with another?
+**Choice:** in the interpreter both choose the same, as long as the same is poison; so the fast lowering is there asked to fill `out` places with poison too. A machine has bits where poison was, so a sample whose plain run froze any poison is not given to it.
+**Alternatives:** *Enumerate the choices* — the interpreter can, at the price of many runs, for conditions no program means to have.
+
+## D2880. A branch on a value some paths settle goes straight to its arm on those paths
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2880)*
+
+**Question:** a front end writes `a && b` as an `if` that gives an `i1`, and an `if` or a loop's test that reads it. The second side skipped, the `i1` is made, passed on and tested again. Where is the jump that skips straight to the end made?
+**Choice:** in a skeleton pass, `thread`, on the structured form. An `if` right after a structured operation whose ways out settle its condition is written at those ways. Between the two stand at most six pure operations that nothing else reads. Copies are bounded: sixteen of those operations, and two operations of an arm written more than once; an arm that does anything else is written once. A `switch` that follows is left: its cases are plain blocks, and a region has no jump into another's.
+**Alternatives:** *Thread after flattening, on plain blocks*, as LLVM's JumpThreading does — every pass before it would have worked with the merged `i1`: rotation would refuse the loop, and facts, hoisting and vectorising would not see the second test. It also needs a repair of SSA form, and a check that no loop gains an entry; a `break` outwards can give it none. *In the front end* — each front end again, and it cannot see what inlining puts together. *In block layout* — it orders blocks and moves no values.
+
+## D2881. A second side that is cheap and pure is computed always
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2881)*
+
+**Question:** `a < 5 && b > 7`: a jump, or both comparisons?
+**Choice:** both, where the second side has no effect, cannot trap, and costs no more than the target gives for a `select` (`Costs.choose`, the judgement `choice` makes of every other `if`, D2545): the `if` becomes a `select`, of which selection makes `ccmp` (D2599), as it did. As many conditions join as the target's flags take as one, a new price, `Costs.conds`: 8 on AArch64, read from the limit its selection has, and 1 on a target that says nothing, which is then given the jumps. Conditions are counted, not their cost, so a chain of comparisons against constants, each free to compare, is counted too.
+**Alternatives:** *Always jump* — clang -O2 joins too, and a branch guessed wrong costs more than three operations. *Leave it to `choice`* — it runs on legal IR, after rotation has looked at the loop's test.
+
+## D2882. What is known on a way out
+*2026-12-26 · `opt/…/thread.sysl` `known_at` · Decided (Claude, 2026-12-26, D2882)*
+
+**Question:** when is the condition settled?
+**Choice:** where it follows from constants the way passes, folded through the interpreter, or from the branches the way stands under: a value tested, a comparison made again of the same operands, its opposite or its exchange. A way that is reached took no branch on poison, so a branch's side is a fact there. Nothing else is asked; the session's facts come later.
+**Alternatives:** *Ask the session's facts* — it would be a session for each pass, for conditions no program tried here has.
+
+## D2883. The arm fallen to is written after, the other where it is taken
+*2026-12-26 · `opt/…/thread.sysl` `Threads` · Decided (Claude, 2026-12-26, D2883)*
+
+**Question:** threading has two arms and several ways to each. How is that said with regions?
+**Choice:** one arm is written after the operation, and the ways that take it fall there. The other is written at the way that takes it where there is one or it is small, and else once, after a `block` that those ways leave. A `block` round it all is left where one arm must pass the other. An `if` one of whose arms never falls is written with that arm alone, `if (not c) { break }`, the form rotation takes for a test.
+**Alternatives:** *Plain blocks* — the loop passes read regions (D400).
+
+## D2884. A loop's ways out are threaded after rotation
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2884)*
+
+**Question:** `for (…) if (hit) { found = 1; break; }  if (found) …`: the loop's own ways out settle the `if`. When is that done?
+**Choice:** by the same pass run again after `rotate`, as `exits`. The way out by the test at the bottom always is the one that falls, so it stays the plain `break` counts and recurrences read; where that way does not know, the loop is left. An `if` is never written into a loop but as a jump and at most three operations.
+**Alternatives:** *Before rotation* — the arm's code at the test would make it no test.
+
+## D2885. A rotated test may take eight operations
+*2026-12-26 · `opt/…/rotate.sysl` `ROTATE_PREFIX` · Decided (Claude, 2026-12-26, D2885, over D400's four)*
+
+**Question:** `while (prime && d * d <= n)` with the two joined is a product, two comparisons, a `select` and a `not`: five. D400 took four.
+**Choice:** eight. The copies stay bounded by sixteen over a loop's `continue`s.
+**Alternatives:** *Count by cost* — what a test costs is computed a trip in either form; only the copies matter, and they are counted.
+
+## D2886. A run of decided `if`s is written at once
+*2026-12-26 · `opt/…/thread.sysl` `Chain` · Decided (Claude, 2026-12-26, D2886)*
+
+**Question:** in `a && b || c`, the first pair's arms are the second's ways out. One pair a round?
+**Choice:** the whole run in one copy of the function, settled from the last back. Four rounds at most follow, for what a round makes known.
+**Alternatives:** *One pair a round* — a copy of the function for each `&&`.
+
+## D2887. No rule for `x mod d` against 0
+*2026-12-26 · `opt/…/rules.sysl` · Decided (Claude, 2026-12-26, D2887)*
+
+**Question:** Pascal's `n mod d <> 0` is `r = n rem d; (r < 0 ? r + d : r) <> 0`. The raise is not needed: a remainder is nearer to 0 than its divisor, so `r + d` is 0 only where `r` is. Does a rule say so?
+**Choice:** no. Four rules did, proved to 64 bits, and were taken out: they knew the one expression a front end writes for `mod`, and nothing followed from them for any other. What is missing is general: a fact that relates two values, `|x rem d| < |d|`, beside the facts of one value the graph has (D693), and a comparison of a `select` decided side by side. Then this falls out, and so does a bounds check of `i mod n` against `n`. It is an item of its own. Until then such a test costs an addition, a comparison and a `csel`.
+**Alternatives:** *Keep the rules* — improves one program and teaches the optimiser nothing.
+
+## D2888. A `select` with the constant poison on a side is the other side
+*2026-12-26 · `opt/…/rules.sysl` `CIll` · Decided (Claude, 2026-12-26, D2888)*
+
+**Question:** reading a `_Bool` back is `trunc.poison.u i1`, which legalisation writes as a `select` of the value or poison. The check then stood in the condition: an `and`, a comparison and a `ccmp` more.
+**Choice:** a rule, under a new condition: a variable is the constant poison. Both tiers assert it, so the proof is of what is left.
+**Alternatives:** *Not writing the check in legalisation* — then every place that writes one must know it is useless.
+
+## D2889. The fuzzer makes conditions that skip
+*2026-12-26 · `fuzz/…/gen_conds.sysl` · Decided (Claude, 2026-12-26, D2889)*
+
+**Question:** did any generated program have an `if` that gives an `i1` with a constant side, read by another?
+**Choice:** none by design. The family `skips` makes them: chains of `and` and `or` with loads and stores in the second sides, read by an `if`, by a loop's test, through `xor`, `not`, an extension and back; loops that say how they ended; and results read later.
+**Alternatives:** *Leave it to C programs* — they make one spelling each.
+
+## D2890. `once`: a function entered at most once in a run
+*2026-12-26 · `ir.md` § The once promise · Decided (Claude, 2026-12-26, D2890)*
+
+**Question:** a Pascal program's variables are internal globals of a `@main` that calls `printf`. When may a pass take it that `printf` does not come back into `@main`?
+**Choice:** only when the front end says so: `once` on a `func`, a promise with its item in the list of undefined behaviour and its check in the interpreter. It also says that no call returns twice while it runs, so a store before C's `setjmp` need not be in memory for the second return. cmit does not write it: C lets a program call `main`, from any file.
+**Alternatives:** *Take `main` for the program's start* — a name would mean something, and C programs would break. *LLVM's `norecurse`* — says nothing of a second call after the first returned, so the initialiser is still not known. *An effect "does not call back" on each declaration* (LLVM's `nocallback`) — true of few functions for certain (`printf` runs a `funopen` stream's functions), and needed on every one; it could be added beside this.
+
+## D2891. What a call may reach of a global is read off the module's ways in
+*2026-12-26 · `opt/globals.sysl` `global_reach` · Decided (Claude, 2026-12-26, D2891)*
+
+**Question:** every call was taken to write every global. What may it touch?
+**Choice:** what the callee and its callees name, and, if any of them leaves the module or synchronises, what the module's entries lead to. Threads need no rule of their own: another thread runs this module's code only through an entry. A global that one `once` entry alone reaches is not reached so; any other is, with all that every entry does to it, a `once` one among them: an ordinary function that reads it may be running when the `once` one, which writes it, is entered. A function no entry leads to counts as one.
+**Alternatives:** *Effects alone* — `writes` does not say what.
+One table (`globals_of`) is made for a module and handed to every pass that had the escape table.
+
+## D2892. A global no value of which crosses an activation is a slot of each function
+*2026-12-26 · `opt/globals.sysl` `localise` · Decided (Claude, 2026-12-26, D2892)*
+
+**Question:** which globals can live in registers without knowing how often a function is entered?
+**Choice:** those where each byte loaded was stored earlier in the same activation, with nothing between that may reach the global. The search goes back from each load to the stores, by bytes. "Stored before it is loaded" is not enough alone: a call between may enter the function again, and its store is the one the load then reads. The check compares runs without what these globals hold at the end, which nothing reads.
+**Alternatives:** *Only a global one function names* (LLVM's) — the scratch variables several procedures share stay in memory. *Only through `carry`* — a load and a store round every loop, and nothing outside loops.
+
+## D2893. The initialiser is stored in the slot of a `once` function
+*2026-12-26 · `opt/globals.sysl` `starts_of` · Decided (Claude, 2026-12-26, D2893)*
+
+**Question:** when may a global that is loaded first be a slot?
+**Choice:** when the one function that names it is `once`. The slot is given, for each place and type loaded, the constant the initialiser holds there, so `promote` sees the types the function uses. One read by a `copy`, or in pieces of an address, stays a global.
+**Alternatives:** *A copy of the initialiser from a constant global* — another global, and memory `promote` must see through.
+
+## D2894. It runs last in the module phase, once
+*2026-12-26 · `opt/module.sysl` · Decided (Claude, 2026-12-26, D2894)*
+
+**Question:** where does it stand?
+**Choice:** after inlining and absorption, which bring a global's users into one function, and before the last summaries, which then see fewer writes. The passes over each function promote the slots.
+**Alternatives:** *Before inlining as well* — it would show the inliner cheaper bodies, at the price of the search over every function twice.
+
+## D2895. A `used` global escapes
+*2026-12-26 · `opt/memory.sysl` `escaped_globals` · Decided (Claude, 2026-12-26, D2895)*
+
+**Question:** a load of `static int x __attribute__((used)) = 5` that this file never writes was folded to 5. Is that right?
+**Choice:** no. `used` says something outside the IR reaches it (D671), and that may write it. clang 21 loads it too.
+**Alternatives:** *Fold it, as `used` promises only that the symbol is kept* — the attribute's own reason is that others name it.
+
+## D2896. `carry` asks what a call may reach
+*2026-12-26 · `opt/carry.sysl` `reaches` · Decided (Claude, 2026-12-26, D2896)*
+
+**Question:** a call in a loop kept every global in memory.
+**Choice:** it keeps those it may reach (D2891). A global nobody outside reaches is also free to be loaded before the loop and written after it, whatever the loop does: no other thread is there to race with.
+**Alternatives:** *The same for a global another thread may reach* — the added load or store is a race the program did not have.
+
+## D2897. A location is stored before what ends the loop, not kept from a register by it
+*2026-12-26 · `opt/carry.sysl` `ways_out` · Decided (Claude, 2026-12-26, D2897)*
+
+**Question:** a checked loop calls a function that reports and exits. The call may read any global.
+**Choice:** the call runs at most once, on the way out, so it is a way out: the location is stored before it. That holds of any memory the loop carries, not of globals alone. What makes it a way out is the flow graph alone: no path from it comes round to the loop's head. After it the location is in memory, so the loop may not touch it there, and a place that paths with and without the call both come to may not store it. At most 32 calls after which the program ends, since each is code; they are cold.
+**Alternatives:** *Only a call just before an `unreachable`* — the shape a check has today, and a rule about shapes. *Send the location's accesses after the call to memory again* — more code for what no program was seen to need.
+
+## D2898. The session asks what an operation may reach, for each global
+*2026-12-26 · `opt/memory.sysl` `led_to`, `writes_of` · Decided (Claude, 2026-12-26, D2898)*
+
+**Question:** in the session, a slot whose address stays in the function kept its value across a call, and an internal global in the same state did not.
+**Choice:** one rule for both: memory changes where something that can reach it writes. An operation writes a global's partition only where it may lead to a function that names the global (D2891), and a call that only computes depends only on those it may read. So loads are forwarded, merged and hoisted past calls that have nothing to do with them. What is constant is written by none.
+**Alternatives:** *Partitions in the function summaries* (LLVM's GlobalsModRef has them for functions that touch no other memory) — the same bits, but they do not say what outside code may come back to.
+
+## D2920. A feature is a switch or one of a group, and one may imply another
+*2026-12-26 · `backend/…/features.sysl` · Decided (Claude, 2026-12-26, D2920)*
+
+**Question:** `backends.md` promises a feature set with implications; the code has only groups of alternatives with exactly one on (D1410). RISC-V's extensions are each on or off alone, and some bring others. Which is it?
+**Choice:** both, as one list. A `FeatureDesc` with a group is one of its alternatives, as before; with none it is a switch, off until asked for or implied. Either may name what it implies, and `select_features` closes the set over that. An implication that meets a group's other alternative is refused, naming both. `feature_errors` holds the list itself to its rules. The set is names, not a bitset over an enum: a description is data, and nothing asks a feature on a hot path.
+**Alternatives:** *A switch as a group of two (`zbb`, `no-zbb`)* — every target would name each absence, and an implication would have two ends. *Two mechanisms* — a group's choice can imply a switch, so they would have to know each other.
+
+## D2921. A form says which features it requires, and without them it is not the target's
+*2026-12-26 · `backend/…/desc.sysl` `needing`, `has_form` · Decided (Claude, 2026-12-26, D2921)*
+
+**Question:** where is "this instruction exists only with `zbb`" said, and who reads it?
+**Choice:** on the form, once: `desc.needing(["zbb"])`. The forms of a target are an enum, so an absent one is still described; `has_form` says whether it is the target's. Derivation, the level-1 table, the memory and constant forms, the encoder, the decoder and `verify_target` ask it. So a rule needs no `requires` of its own: it is derived from a form, or composed of forms, and is there when they are. A role filled by an absent form is a defect.
+**Alternatives:** *`requires` on rules too*, as the page said — a second statement of the same fact, which can only disagree with the first. *Leave absent forms out of the list* — a form's place in the list would then depend on the features, and a level-1 table names forms.
+
+## D2922. RISC-V's register width is a parameter of its description
+*2026-12-26 · `rv/…/describe.sysl`, `semantics.sysl` · Decided (Claude, 2026-12-26, D2922)*
+
+**Question:** are RV32 and RV64 one member or two?
+**Choice:** one. The width `x` is a parameter of the shapes, the semantics, the legal table and the convention, read from the feature group `rv64`/`rv32`. The manual itself defines the instructions over XLEN, so its words are the description. What only RV64 has (`…w`, `ld`, `lwu`) requires `rv64` as another instruction requires `zbb`.
+**Alternatives:** *Two members* — the same fifty forms twice.
+
+## D2923. The register that reads as zero is a fact of the bank, and a class of its own
+*2026-12-26 · `backend/…/select_mem.sysl` `class_zero`, `select_desc.sysl` · Decided (Claude, 2026-12-26, D2923)*
+
+**Question:** how does a description say that x0 always reads 0 and discards what is written, in general terms, and what does the engine do with it?
+**Choice:** the bank already says it (`with_zero`, D1054: the 48K's `r0`). The engine now reads three things from that. A form reading registers that may be the zero one is a **constant form** where, with them 0, it writes its immediate: `addi d, x0, k` makes a constant, and nothing says "li". A 0 an instruction reads is **that register**, wherever the operand's class has it. And a value that must be in a register at all may be **named** as the class holding that register alone, by a form that costs nothing. `verify_target` lets such a class have no register to give out. The 48K's description says the same of `r0`, and has this when it selects through the shared selector.
+**Alternatives:** *A constant 0 is always made in a register, and a peephole puts x0 there* — a peephole for each reader. *A pseudo instruction the target selects* — selector code in the target.
+
+## D2924. RISC-V's legal table is computed from its features
+*2026-12-26 · `rv/…/table.sysl` · Decided (Claude, 2026-12-26, D2924)*
+
+**Question:** what is legal on a machine with sixty-four combinations of extensions?
+**Choice:** one register width, XLEN. Every narrower integer is promoted, `i32` on RV64 with them: every register has 64 bits, nothing compares, ands or loads into 32 alone, and a `…w` instruction is a 64-bit one that sign-extends. Multiplication, its high half and division are native with M and compiler-rt's routines without; the counts are native with Zbb and expanded without. What Zba, Zbs and Zicond add changes no row: they are shorter ways to write what is legal already, which is the rules' matter.
+**Alternatives:** *`i32` legal on RV64* — then `and`, `or`, the comparisons and the loads of 32 bits would each need a rule for what bits 32 to 63 hold, which is the promotion written again in the target.
+
+## D2925. The integer convention alone, and what the vocabulary cannot say of it
+*2026-12-26 · `rv/…/abi.sysl` · Decided (Claude, 2026-12-26, D2925)*
+
+**Question:** how much of the RISC-V psABI is described?
+**Choice:** `lp64` and `ilp32`: integers and pointers in a0 to a7, two registers for a value twice as wide, the stack after. Three of its rules have no words in the shared vocabulary and are listed as gaps in `riscv.md`, not approximated.
+**Alternatives:** *Leave the convention out of this item* — rung 3 needs parameters and results.
+
+## D2926. How a promoted integer crosses a call is the target's to say
+*2026-12-26 · `legal/…/table.sysl` `crosses_signed` · Decided (Claude, 2026-12-26, D2926)*
+
+**Question:** a promoted value crosses a call zero-extended unless marked (D251). The RISC-V psABI has a 32-bit integer sign-extended in a 64-bit register whatever its sign.
+**Choice:** the table names one width, `crosses_signed`, that crosses sign-extended unmarked. It is what a machine whose 32-bit instructions sign-extend wants, and MIPS64 and LoongArch say the same. 0, the default, is today's rule.
+**Alternatives:** *The front end marks every `unsigned`* — the IR would say `sext` of an unsigned value, for one target.
+
+## D2927. A guarded division, a minimum and a maximum are read as themselves
+*2026-12-26 · `backend/…/derive.sysl` · Decided (Claude, 2026-12-26, D2927)*
+
+**Question:** RISC-V defines a remainder by zero as the dividend, so `rem`'s semantics is a select of an operand; and `min` is written `a < b ? a : b`. Derivation read neither as the IR's operation.
+**Choice:** the guard of a division may answer an operand as well as a literal: the IR leaves those inputs undefined either way, and the check holds the rule to it. A select between the two values its condition compares is `min.s` and its kin, whichever order the manual writes. Any target with either gains the rule.
+**Alternatives:** *Write the semantics as the IR's operation* — then the check proves the description against itself.
+
+## D2928. A load that extends and a store of the low bits are memory forms
+*2026-12-26 · `backend/…/select_mem.sysl` `MemExt` · Decided (Claude, 2026-12-26, D2928)*
+
+**Question:** a memory form moved a register as wide as the access (D1515), so a machine of one register width had none for a byte.
+**Choice:** a form also says what lies between: zeros or the sign for a load, the low bits for a store. The selector takes a narrow load whose uses are all one extension as that load, and the extension is then nothing.
+**Alternatives:** *A rule whose pattern has a load* — loads do not move, and patterns are pure.
+
+## D2929. A constant no form makes is found by running the rules backwards
+*2026-12-26 · `backend/…/select_const.sysl` · Decided (Claude, 2026-12-26, D2929)*
+
+**Question:** RISC-V makes a 64-bit constant of up to eight instructions, `lui`, `addi` and `slli` in turn. LLVM has a file of code for it.
+**Choice:** none in the target. A rule over one register and one immediate can be run backwards: what `addi` must have been given to answer `x`, what `slli` must have, what `srli` must have. The shortest chain back to something a constant form makes is the plan, tried by length. The forms' own ranges say which immediates there are.
+**Alternatives:** *A `constant` hook* — every target writes the search again, and each new instruction means editing it. *A pool in memory* — wanted past some length, and is a cost question (`riscv.md`).
+
+## D2930. A select is matched with its condition inverted too
+*2026-12-26 · `backend/…/select_desc.sysl` · Decided (Claude, 2026-12-26, D2930)*
+
+**Question:** `czero.eqz` keeps a value where the condition holds. `select(c, 0, a)` is `czero.nez`, or the first with the comparison inverted.
+**Choice:** a select of a comparison is tried as it is and with the comparison inverted and its arms exchanged, as a commutative operation is tried both ways. A property of `select`, not of a form.
+**Alternatives:** *Two rules for each form* — twice the rules, and level 1 would search for both.
+
+## D2931. A rule at a width the target promotes is spelled as legalisation spells it
+*2026-12-26 · `backend/…/spell.sysl` · Decided (Claude, 2026-12-26, D2931)*
+
+**Question:** `addw` adds 32 bits and sign-extends. Its pattern has an `i32` in it, and the legal IR of RV64 has none, so the rule never matched.
+**Choice:** the pattern is made a function, legalised by the pass that legalises programs with the same table, and read back. `addw` becomes `shr.s(shl(add(a, b), 32), 32)`, which is what a promoted `i32` addition looks like where its upper bits are read. No target says how its narrow instructions appear, and a change to legalisation changes the rules with it.
+**Alternatives:** *Write each `…w` rule by hand* — thirty authored rules, wrong the day promotion changes. *Say the upper bits of every value (`places.md`)* — better, and larger; this is what is right without it.
+
+## D2932. The level-1 search also covers what legalisation writes
+*2026-12-26 · `backend/…/compose.sysl` `legal_idioms` · Decided (Claude, 2026-12-26, D2932)*
+
+**Question:** the catalogue is the legal table's operations. A promoting target also needs `and(x, 0xffff)`, whose constant fits no immediate: two instructions through a register, or two shifts.
+**Choice:** the search takes a second list, made from the table: the zero- and sign-extension of each width below a register's, and a comparison with 0. Those are what promotion writes at every use that reads the bits above. The generated table has their lines after the catalogue's. It is made on the base target alone and serves every set of features: where an extension has one instruction for an entry, level 0 has the rule and it is cheaper.
+**Alternatives:** *Every constant* — no end to them. *A table for each set of features* — sixty-four tables.
+
+## D2933. The high half of a product is `mul.high`
+*2026-12-26 · `backend/…/derive.sysl` `high_product` · Decided (Claude, 2026-12-26, D2933)*
+
+**Question:** `mulhu`'s semantics multiplies at twice the register's width, which derivation refused at 128 bits, so `mul.high.u` (D2603) had no rule though the IR has the operation.
+**Choice:** the bits from `w` up of a `2w`-bit product of two values extended alike are `mul.high`, read as one. A64's `umulh` and `smulh` derive too, and coverage holds a table with the row to having them.
+**Alternatives:** *Patterns of 128 bits* — no graph on these targets has such a node.
+
+## D2934. Short encodings are guards, and a guard may range a register
+*2026-12-26 · `rv/…/compressed.sysl`, `backend/…/verify.sysl` · Decided (Claude, 2026-12-26, D2934)*
+
+**Question:** the C extension writes about thirty instructions in sixteen bits: where the destination is a source, where the immediate is small, where the registers are x8 to x15.
+**Choice:** every one is an encoding of a form that exists (D1000), and no form is added: selection, the rules and the semantics do not know. The only thing missing was a guard that a register is in a run, so `within` takes a register operand too, each number of the run in its class. `mv` is `addi`'s alone, the copy, as `li` is: one word is one form's (D1052). LLVM shortens an `add` with x0 too; here it stays four bytes, a difference the table test names.
+**Alternatives:** *Forms of their own, and a pass that shrinks* — LLVM's way: the instructions twice, and a table between them.
+
+## D2935. A match costs its whole tree
+*2026-12-27 · `backend/…/select_desc.sysl` · Decided (Claude, 2026-12-27, D2935)*
+
+**Question:** the selector took the cheapest rule for an operation by the rule's own cost, plus 1 for a constant. `add(shl(a, 2), b)` matched `add` and `sh2add` at one cost each, and the shift the first leaves was in neither, so which instruction a program got hung on the order of the rules.
+**Choice:** a match costs its rule, the constants its steps read, and what each operand still costs: nothing where it is selected already, the forms that make it where it is a constant, and where it is an operation waiting for this use, that operation's own cheapest match, worked out once. This is optimal tiling of the block's trees; `sh2add`, `andn`, `bset`, `sext.b` and the shift pairs of the base all follow, and no rule has a priority.
+**Alternatives:** *Largest pattern first* — LLVM's `AddedComplexity`, a number written by hand on hundreds of patterns to repair what a missing cost says. *Extraction over a graph* — the back session does it for A64; a target with rules alone gets most of it here at linear cost.
+
+## D2936. A truth value is a register holding 0 or 1, to a pattern too
+*2026-12-27 · `backend/…/select_desc.sysl` `fits_truth`, `on_truths` · Decided (Claude, 2026-12-27, D2936)*
+
+**Question:** `czero.eqz`'s pattern tests a register against 0, and the condition of a `select` is an `i1`; and `and` of two `i1`s had no rule at all.
+**Choice:** where a pattern compares a register with 0 for difference, any `i1` matches with its own register, since D1325 holds it as 0 or 1; the opposite comparison is reached by exchanging the values. `and`, `or`, `xor` and `not` (as `xor` with 1) of `i1`s use the cheapest rule for the operation at the register's width, whose answer over 0 and 1 is 0 or 1.
+**Alternatives:** *A rule at `i1` in each target* — the same fact written per target. *`i1` promoted by legalisation* — loses that it is one bit, which a branch and a flag register want.
+
+## D2937. Selection reads what is live, and folds what legalisation left constant
+*2026-12-27 · `backend/…/select_desc.sysl` `settle` · Decided (Claude, 2026-12-27, D2937)*
+
+**Question:** legalisation writes checks nothing reads (a division's MIN by −1, where the answer is poison) and arithmetic on constants (an amount masked by the width). Both were selected.
+**Choice:** before selection an integer operation over constants is the number the interpreter gives, and a pure operation nothing live reads is dead; a `select` with a poison side or a known condition reads one operand. No instruction is made for either, and a location held only by the dead is declared deleted.
+**Alternatives:** *A cleaning pass after legalisation* — a second copy of the function at `-O0`; the walk here is the one selection already makes to count uses. *Every expansion written not to leave any* — each would test for constants on its own.
+
+## D2938. Encodings may share a pattern their guards divide
+*2026-12-27 · `backend/…/verify.sysl` `shared_word` · Decided (Claude, 2026-12-27, D2938)*
+
+**Question:** `c.jr` and `c.mv` are one pattern of fixed bits, told apart by a register that may not be x0; the check for overlaps read fixed bits and classes alone and refused them.
+**Choice:** where one of two encodings of one width has a guard and at most 16 bits are free, every word both match is decoded as each, and the lowest that is an instance of both is the fault reported. So the check is exact for 16-bit instruction sets, and as strict as it was for wider ones.
+**Alternatives:** *An order between encodings* — decoding would hang on it, and a mistake would hide. *Reasoning on guards as sets* — more code, and no more exact.
+
+## D2939. The legal table may say what no instruction does
+*2026-12-27 · `legal/…/table.sysl` `fam_optional`, `rows.sysl` · Decided (Claude, 2026-12-27, D2939)*
+
+**Question:** `min`, the rotates, `bswap`, `bitrev`, `abs` and an addition that answers its overflow had no family in the legal table, so they always reached selection as they were. A64 has rules or code for each; a target without them refused a program using one.
+**Choice:** six families, each optional: a table with no row for one leaves the operation, as before, and a table with a row has it where the row has an instruction and has it written out elsewhere. `min` is a comparison and a `select`, a rotate two shifts and an `or`, a reversal exchanged halves, `abs` the sign spread, an overflow the comparison that shows it. Coverage asks for a rule wherever a row says an instruction is. Bitty8 and the 48K take five of the six; RISC-V takes all.
+**Alternatives:** *Required rows* — every table would answer for operations its selector already handles its own way. *Expansion in the selector when no rule matches* — a second legaliser, and the optimiser could not see what an operation costs.
+
+## D2940. A minimum is read from the `select` that writes it
+*2026-12-27 · `backend/…/select_desc.sysl` `fits_min_max` · Decided (Claude, 2026-12-27, D2940)*
+
+**Question:** a front end writes `a < b ? a : b`; only the optimiser makes it `min`, so without it a target with the instruction did not use it.
+**Choice:** a rule for `min` or `max` matches a `select` between the two values its condition compares, by the same table that reads a form's semantics as a minimum (D2927).
+**Alternatives:** *One canonical form in legalisation* — a target without the instruction would have it written out again.
+
+## D2941. A constant nothing makes costs more than any tree
+
+*2026-12-27 · `backend/…/select_desc.sysl` `UNMADE` · Decided (Claude, 2026-12-27, D2941)*
+
+**Question:** what does a rule cost that reads a constant from a register, where no form or chain makes that constant?
+**Choice:** `UNMADE`, a price above any tree's. It was 0. So the rule is taken only where no other matches, and the refusal then names the constant.
+**Alternatives:** *Refusing the match* — the operation would then be refused for having no rule, which hides that the constant is what is missing.
+**Reason:** at 0 the impossible rule was the cheapest. PowerPC's `and` with `0xff0000` has a form that takes the mask, and was refused because `and` of two registers
+won. RISC-V, where the price was built, makes every constant, so it could not show this.
+
+## D2950. Hexagon is written one instruction a packet, and counted so
+*2026-12-27 · `hex/…/describe.sysl` · Decided (Claude, 2026-12-27, D2950)*
+
+**Question:** Hexagon runs packets of up to four instructions. What does its description describe?
+**Choice:** single instructions, each a packet of its own: the parse bits say "end of packet" in every pattern. A constant extender is no instruction. It is a second encoding of the form it extends, 64 bits long, taken where the constant does not fit the first. Forms that mean something only within a packet (`.new`), and the hardware loops, are left out. Code is compared with clang's by instructions, never by packets or cycles.
+**Alternatives:** *Describe packets* — filling them is a scheduler's work, over selected code, and says nothing about selection. *The extender as an instruction* — it would have to be kept beside its user by every pass.
+
+## D2951. A predicate is a class of one bit
+*2026-12-27 · `hex/…/describe.sysl` · Decided (Claude, 2026-12-27, D2951)*
+
+**Question:** a predicate register holds 8 bits. A comparison writes all ones or all zeros, and a branch or a `mux` reads bit 0. What is the class?
+**Choice:** one bit, bit 0. Every scalar form reads and writes a predicate by it, so an `i1` is a value of the class, and a comparison, a `mux` and the logic on predicates derive as rules with nothing said. `r = p` then answers one known bit and seven unspecified ones, which is true of a predicate that logic may have left other bits in.
+**Alternatives:** *8 bits, as the manual draws it* — a comparison's result is then `ext.s i8`, no rule matches an `i1`, and the class would be the home of every `i8`. The byte-wise vector comparisons need it; they are not described.
+
+## D2952. Hexagon's legal table has 32-bit values alone
+*2026-12-27 · `hex/…/table.sysl` · Decided (Claude, 2026-12-27, D2952)*
+
+**Question:** pairs of registers add, shift, compare and multiply at 64 bits. Is `i64` legal?
+**Choice:** not yet. The table's widest register is the width the shared selector gives every register argument and result, so listing 64 would have an `i32` arrive in a pair. The pairs' forms are described and checked, and derive 20 rules that wait. The gap is recorded in `hexagon.md`.
+**Alternatives:** *List 64 and state the arguments some other way* — a workaround in the target for a limit of the engine.
+
+## D2953. An access's alignment is not said in its semantics
+*2026-12-27 · `hex/…/semantics.sysl` · Decided (Claude, 2026-12-27, D2953)*
+
+**Question:** `memw` of an address that is no multiple of 4 traps. The vocabulary can require it (`SeRequire`), and `mem_form` then reads no memory form from the semantics, so nothing would load. Which?
+**Choice:** leave the requirement out, and say so. A `load i32 … align 1` selects `memw` today, which is wrong on the machine; an ignored test holds the right answer (a refusal, or bytes joined), and the gap table asks for a memory form that carries its alignment.
+**Alternatives:** *State it* — every load and store is refused, and with them every finding about addresses.
+
+## D2954. Three authored rules, the shifts by a register
+*2026-12-27 · `hex/…/authored.sysl` · Decided (Claude, 2026-12-27, D2954)*
+
+**Question:** which keys of the legal table do derivation and the level-1 search leave open?
+**Choice:** `shl`, `shr.u` and `shr.s` by a register. The machine takes a signed amount of seven bits, and the IR's `mod` shift takes it modulo 32, so the rule is `and #31` and the shift, as clang writes it. Derivation refuses the form because its semantics is computed at 128 bits, so the search never sees it.
+**Alternatives:** *Semantics of the low 5 bits* — false of the machine.
+
+## D2955. Hexagon's C convention, as far as the actions can say it
+*2026-12-27 · `hex/…/abi.sysl` · Decided (Claude, 2026-12-27, D2955)*
+
+**Question:** the convention was read off clang's code. Its rule that an 8-byte argument starts at an even register, skipping one and leaving it empty, is no action of `call_conv`. What is stated?
+**Choice:** everything else, and the gap: an `i64` after an odd number of words is placed one register low. An ignored test holds the right places.
+**Alternatives:** *Refuse 8-byte arguments* — a function `(i64, i64)` is right today.
+
+## D2990. PowerPC's condition fields are registers made of bits
+*2026-12-27 · `ppc/…/describe.sysl` `ppc_banks` · Decided (Claude, 2026-12-27, D2990)*
+
+**Question:** the condition register is eight fields of four bits. State, as the flags of the other targets, or registers?
+**Choice:** registers: a bank of 32 bits and eight fields, each field with its four bits as parts. An `i1` is then held in a bit, and a field can be allocated, kept across a call and copied like any register.
+**Alternatives:** *Eight states* — today's engine would select more, with conditions in general registers, but an instruction cannot choose a state by an operand, so no field could be allocated and `crand` would be a form for every triple of bits.
+
+## D2991. An instruction right at two widths has a word view with no encoding
+*2026-12-27 · `ppc/…/ops.sysl` `PWidth` · Decided (Claude, 2026-12-27, D2991)*
+
+**Question:** `add` computes 64 bits, and its low 32 are the sum of the low 32. The engine asks for a form at each width.
+**Choice:** the instruction's own form has the encoding and all 64 bits; a view repeats it over the low halves. Final code would write the first for the second.
+**Alternatives:** *One form of 32 bits and one of 64, both encoded* — `verify_target` refuses two forms of one word, rightly. The repetition is recorded as a gap of the engine.
+
+## D2992. A rotate's mask is also given as the number it is
+*2026-12-27 · `ppc/…/ops.sysl` `PRotMaskW` · Decided (Claude, 2026-12-27, D2992)*
+
+**Question:** `rlwinm` names its mask by the numbers of its first and last bits, and derivation refuses a form that computes on its immediates alone. How does an `and` with a constant find it?
+**Choice:** a view with the mask as one immediate under a predicate, "a run of ones". A test holds it to the instruction at every pair of bounds.
+**Alternatives:** *Leave every mask to the gap* — then most selected code could not be run, and the rest of the engine would go untested. The right answer is an operand that stands for two fields (`docs/ppc.md`), and the view goes when that is built.
+
+## D2993. r0 read as 0 is another form, and its operand's class leaves r0 out
+*2026-12-27 · `ppc/…/describe.sysl` `KGb` · Decided (Claude, 2026-12-27, D2993)*
+
+**Question:** r0 reads as 0 in an address's base, in `addi` and in `isel`'s first operand, and as a register elsewhere.
+**Choice:** those operands take a class without r0, and the reading of 0 is a form with no such operand: `li`, `lis`, `isel d, 0, b, c`. No semantics then depends on which register was given.
+**Alternatives:** *A zero register, as AArch64's* — r0 is an ordinary register in most positions.
+
+## D2994. The carry is a state, the count register a class of one
+*2026-12-27 · `ppc/…/describe.sysl` `ppc_states` · Decided (Claude, 2026-12-27, D2994)*
+
+**Question:** where do CA, SO, LR and CTR belong?
+**Choice:** CA is a state of one bit, since nothing names it. SO and LR are states the function starts with. CTR is a bank and class of one register, outside the integers, so that a loop's counter could be allocated there.
+**Alternatives:** *CTR a state* — `bdnz` would then be a loop form no allocator sees.
+
+## D2995. PowerPC is 64-bit alone
+*2026-12-27 · `ppc/` · Decided (Claude, 2026-12-27, D2995)*
+
+**Question:** is 32-bit PowerPC a parameter?
+**Choice:** no. The class widths, the views, the recording forms' comparison, the convention and the legal table would all change, which is a second description and tests nothing new in the engine.
+**Alternatives:** *A flag through every form* — each semantics would be read twice to be believed.
+
+## D2996. An undefined quotient is described as 0
+*2026-12-27 · `ppc/…/semantics.sysl` `quotient` · Decided (Claude, 2026-12-27, D2996)*
+
+**Question:** the manual leaves a division by 0, and the quotient that does not fit, undefined. What does the semantics say?
+**Choice:** 0, which is one of the values it may be. Derivation reads a division's guard only where it picks a constant, and with an unspecified value there the divisions gave no rule. The rules made are for `poison` division alone, so none relies on the 0.
+**Alternatives:** *Unspecified* — the truth, and what this returns to when derivation reads it.
+
+## D2997. PowerPC's accesses are described in the vocabulary's byte order
+*2026-12-27 · `ppc/…/semantics.sysl` `loaded` · Decided (Claude, 2026-12-27, D2997)*
+
+**Question:** the machine is big-endian, and the vocabulary's `load` and the IR's memory are little-endian, with no field that says otherwise.
+**Choice:** `lwz` is described as `load`, meaning memory in the machine's own order, and `lwbrx` as `load` with its bytes reversed. The checks run both the wrong way round until the byte order is a fact of the layout, which `docs/ppc.md` asks for.
+**Alternatives:** *Describe `lwz` as a reversed little-endian `load`* — true to today's words, and every ordinary access would then select `lwbrx`.
+
+## D2998. PowerPC's legal table: words and doublewords, floating point in software
+*2026-12-27 · `ppc/…/table.sysl` · Decided (Claude, 2026-12-27, D2998)*
+
+**Question:** what is native?
+**Choice:** 32 and 64 bits in registers, and products, quotients, shifts, `clz` and `popcnt` at both. `ctz` is expanded, since its instruction came with Power ISA 3.0. Floating point goes to libgcc's routines while no floating-point register is described.
+**Alternatives:** *Claim floating point native* — selection would refuse all of it.
+
+## D2999. ELFv2 as far as the engine has words for it
+*2026-12-27 · `ppc/…/abi.sysl` · Decided (Claude, 2026-12-27, D2999)*
+
+**Question:** the ABI splits a struct between registers and the stack, gives register arguments stack slots too, and has the caller extend a narrow integer by its type.
+**Choice:** state the registers, results and hidden address exactly, and place the rest as the engine can: a struct whole on the stack, slots counted from 0, zeros above a narrow value. The page lists the three. No object is written, so nothing links with code that would disagree.
+**Alternatives:** *New words in the shared convention* — shared code, which this branch leaves alone.
+
+## D3000. PowerPC's authored rules are eleven, and none is an optimisation
+*2026-12-27 · `ppc/…/authored.sysl` · Decided (Claude, 2026-12-27, D3000)*
+
+**Question:** which keys does a person write?
+**Choice:** six shifts by a register with the count masked (the search tries no mask but 0, 1 and all ones), four remainders (three steps, one past the search), and the truncation the part role already says. What only makes code better is left in the table of gaps.
+**Alternatives:** *Author the fused forms too* — the code would look right, and the page would have nothing to say.
+
+## D3001. Every register argument arrives before any is narrowed
+*2026-12-27 · `backend/…/select_desc.sysl` `prologue` · Decided (Claude, 2026-12-27, D3001)*
+
+**Question:** the MIR verifier says an argument follows nothing but arguments, and the shared selector narrowed each as it came, so a function of two words on a machine of doublewords was refused.
+**Choice:** the verifier is right: a register is safe from later operations only if all are read first. The selector takes them all, then narrows and loads.
+**Alternatives:** *Let the verifier pass a narrowing* — a load of a stack argument would come between them as well, and could take an argument's register.
+
+## D3002. PowerPC is held to `llvm-mc`, and its corpus is code that can be run again
+*2026-12-27 · `tools/ppc-oracle`, `tools/ppc-corpus` · Decided (Claude, 2026-12-27, D3002)*
+
+**Question:** where do the expected bytes and clang's counts come from?
+**Choice:** two tools outside the workspace. One writes the table of words from `llvm-mc`, so the suite needs no LLVM; the other prints EMIT's code beside clang's for each function of the corpus.
+**Alternatives:** *Counts in the page alone* — nobody could check them after the engine changes.

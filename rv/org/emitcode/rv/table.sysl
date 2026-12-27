@@ -1,0 +1,58 @@
+module org.emitcode.rv
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{FeatureSet}
+import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMulHigh, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFlag, native, routine, widths}
+
+// RISC-V's legality table under the features `fs` (`docs/riscv.md`, D2924): one register width, XLEN, a
+// narrower integer promoted into a register and a wider one split into two; `i1` a 0 or 1 in a register;
+// loads and stores of every width up to a register's.
+//
+// On RV64 an `i32` is promoted too: every register is 64 bits, no instruction compares, ands or loads into 32
+// of them alone, and the `…w` instructions are 64-bit ones that sign-extend, which is what their semantics
+// say. A 32-bit integer crosses a call sign-extended whatever its sign (the psABI).
+//
+// A multiplication and a division are instructions with M, and compiler-rt's routines without it; `clz`,
+// `ctz` and `popcnt` are instructions with Zbb, and expanded without it.
+rv_table(fs: FeatureSet) -> LegalTable
+    val x = xlen(fs)
+    val here = [x]
+    var rows: Buf[Row] = buf()
+
+    for f in [FmShift, FmShiftConst]
+        rows.push(native(f, here))
+
+    // libgcc's names: `si` 32 bits, `di` 64, `ti` 128.
+    val muls = if x == 64 then "__muldi3" else "__mulsi3"
+    var mul: Buf[Routine] = buf()
+    var div: Buf[Routine] = buf()
+
+    if !fs.has("m")
+        mul.push(routine(x, [muls], "c"))
+        mul.push(if x == 64 then routine(128, ["__multi3"], "c") else routine(64, ["__muldi3"], "c"))
+        div.push(if x == 64 then routine(64, ["__divdi3", "__udivdi3", "__moddi3", "__umoddi3"], "c")
+            else routine(32, ["__divsi3", "__udivsi3", "__modsi3", "__umodsi3"], "c"))
+
+    div.push(if x == 64 then routine(128, ["__divti3", "__udivti3", "__modti3", "__umodti3"], "c")
+        else routine(64, ["__divdi3", "__udivdi3", "__moddi3", "__umoddi3"], "c"))
+    rows.push(Row(FmMul, if fs.has("m") then widths(here) else buf(), mul, true, buf()))
+    rows.push(Row(FmDiv, if fs.has("m") then widths(here) else buf(), div, true, buf()))
+
+    if fs.has("m") then rows.push(native(FmMulHigh, here))
+
+    for f in [FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap]
+        rows.push(if fs.has("zbb") then native(f, here) else Row(f, buf(), buf(), true, buf()))
+
+    // No extension has these three: they are written out (D2935).
+    for f in [FmBitReverse, FmAbs, FmFlag]
+        rows.push(Row(f, buf(), buf(), true, buf()))
+
+    var t = LegalTable("riscv", widths(here), widths(if x == 64 then [8, 16, 32, 64] else [8, 16, 32]), true, rows, buf(), buf(), x / 8, buf())
+
+    t.signed_constants = true
+    t.slot_align = 16
+
+    if x == 64 then t.crosses_signed = 32
+
+    t
+end rv_table

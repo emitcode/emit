@@ -363,8 +363,20 @@ codec_a_guard_ranges_a_number_inside_its_own_range()
     assert_eq(defects(T_LD, ld(within("off", 8, 4, 4))), "form 'TLd': encoding 2: a guard's range: immediate 'off' has the empty range 8 to 4\n")
     assert_eq(defects(T_LD, ld(within("off", 0, 28, 3))),
         "form 'TLd': encoding 2: a guard's range: immediate 'off' has scale 3, which is not a power of two\n")
-    assert_eq(defects(T_LD, ld(within("d", 0, 1))), "form 'TLd': encoding 2: a guard ranges register 'd', which is not a number\n" +
-        "form 'TLd': encoding 2: field 'o' of 3 bits cannot hold immediate 'off' from -32 to 28\n")
+
+// A guard ranging a register (D2934) names a run of its class's registers, one by one.
+@test
+codec_a_guard_ranges_a_register()
+    val held = (g: Guard) -> shape_of(T_LD).encoded("1100000000ooo0bb", [bind("o", "off"), bind("b", "b")], [g])
+    val narrow = "form 'TLd': encoding 2: operand 'd' has no field\nform 'TLd': encoding 2: field 'o' of 3 bits cannot hold immediate 'off' from -32 to 28\n"
+
+    assert_eq(defects(T_LD, held(within("d", 0, 1))), narrow)
+    assert_eq(defects(T_LD, held(within("d", 3, 3))), narrow)
+    assert_eq(defects(T_LD, held(within("d", 2, 4))), "form 'TLd': encoding 2: a guard ranges register 'd' from 2 to 4, and 4 is not in class 'gpr'\n" + narrow)
+    assert_eq(defects(T_LD, held(within("d", -1, 1))), "form 'TLd': encoding 2: a guard ranges register 'd' from -1 to 1, and -1 is not in class 'gpr'\n" + narrow)
+    assert_eq(defects(T_LD, held(within("d", 2, 1))), "form 'TLd': encoding 2: a guard ranges register 'd' from 2 to 1, which is empty\n" + narrow)
+    assert_eq(defects(T_LD, held(within("d", 0, 2, 2))),
+        "form 'TLd': encoding 2: a guard ranges register 'd' in steps of 2, and registers are numbered one by one\n" + narrow)
 
 @test
 codec_a_guard_ranges_an_operand_once()
@@ -459,6 +471,24 @@ codec_a_short_encoding_that_begins_a_long_one_overlaps()
     assert_eq(lines(verify_target(t)),
         "forms 'TMov' (encoding 2) and 'TAddI' both begin 0x0000\nforms 'TMov' (encoding 2) and 'TLd' both begin 0x0000\n" +
         "forms 'TMov' (encoding 2) and 'TJmp(CEq)' both begin 0x0000\nforms 'TMov' (encoding 2) and 'TJmp(CNe)' both begin 0x0000\n")
+
+// Two encodings of one pattern whose guards never hold together share no word (D2938); where they may, the lowest
+// word that is an instance of both is named.
+@test
+codec_guards_tell_two_encodings_apart()
+    val with = (g: Guard) ->
+        val t = toy_with(T_MOV, mov_and("10000000dd0000ss", [bind("d", "d"), bind("s", "s")], [g]))
+
+        t.forms[T_LD] = FormDesc(t.forms[T_LD].form, filled_desc(shape_of(T_LD).encoded("10000000dd0000bb", [bind("d", "d"), bind("b", "b")], [equals("off", 0)])))
+        lines(verify_target(t))
+
+    // `TLd`'s base is 0 or 1.
+    assert_eq(with(equals("s", 2)), "")
+    assert_eq(with(within("s", 2, 3)), "")
+    assert_eq(with(equals("s", 1)), "forms 'TMov' (encoding 2) and 'TLd' (encoding 2) both match 0x8001\n")
+    assert_eq(with(within("s", 1, 3)), "forms 'TMov' (encoding 2) and 'TLd' (encoding 2) both match 0x8001\n")
+    assert_eq(with(same("d", "s")), "forms 'TMov' (encoding 2) and 'TLd' (encoding 2) both match 0x8000\n")
+    assert_eq(with(differs("s", 0)), "forms 'TMov' (encoding 2) and 'TLd' (encoding 2) both match 0x8001\n")
 
 @test
 codec_a_register_field_whose_class_excludes_the_other_tells_them_apart()

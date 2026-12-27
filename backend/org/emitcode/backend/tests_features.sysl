@@ -59,3 +59,109 @@ a_group_with_no_default_must_be_asked_for()
 no_features_is_an_empty_set()
     assert_eq(select_features("toy", buf(), []).unwrap().text(), "")
     assert_eq(select_features("toy", buf(), ["x"]).unwrap_err(), "toy has no feature `x`")
+
+// -- switches and implications (D2920) ------------------------------------------------------------------------
+
+// A group of widths, and extensions: `d` implies `f`, `v` implies `d` and `wide`.
+private switched() -> Buf[FeatureDesc]
+    var out: Buf[FeatureDesc] = buf()
+
+    out.push(FeatureDesc("narrow", "width", true, true))
+    out.push(FeatureDesc("wide", "width", true, false))
+    out.push(feature_switch("f"))
+    out.push(feature_switch("d", ["f"]))
+    out.push(feature_switch("v", ["d", "wide"]))
+    out.push(feature_switch("z"))
+    out
+
+private set_of(asked: []const string) -> string = select_features("toy", switched(), asked) match
+    Ok(s) -> s.text()
+    Err(e) -> s"refused: ${e}"
+
+@test
+a_switch_is_off_until_it_is_asked_for()
+    assert_eq(set_of([]), "narrow")
+    assert_eq(set_of(["z"]), "narrow,z")
+    assert_eq(set_of(["z", "f"]), "narrow,f,z")
+
+@test
+a_switch_asked_for_twice_is_on_once()
+    assert_eq(set_of(["f", "f"]), "narrow,f")
+
+@test
+a_feature_brings_what_it_implies_at_any_depth()
+    assert_eq(set_of(["d"]), "narrow,f,d")
+    assert_eq(set_of(["v"]), "wide,f,d,v")
+    assert_eq(set_of(["wide", "v"]), "wide,f,d,v")
+    assert_eq(set_of(["f", "d"]), "narrow,f,d")
+
+@test
+an_implied_alternative_against_the_one_asked_for_is_refused()
+    assert_eq(set_of(["narrow", "v"]), "refused: toy: `v` implies `wide`, and `narrow` is the `width` in force")
+
+@test
+a_default_brings_what_it_implies_and_may_clash()
+    var ds = switched()
+
+    ds.push(FeatureDesc("little", "endian", true, true, one_name("z")))
+    assert_eq(select_features("toy", ds, []).unwrap().text(), "narrow,z,little")
+    ds[ds.len() - 1] = FeatureDesc("little", "endian", true, true, one_name("wide"))
+    assert_eq(select_features("toy", ds, []).unwrap_err(), "toy: `little` implies `wide`, and `narrow` is the `width` in force")
+
+private one_name(n: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push(n)
+    out
+
+@test
+an_implied_feature_that_is_not_there_is_refused()
+    var ds: Buf[FeatureDesc] = buf()
+
+    ds.push(feature_switch("a", ["b"]))
+    assert_eq(select_features("toy", ds, ["a"]).unwrap_err(), "toy: `a` implies `b`, which it does not define")
+
+@test
+a_set_says_which_of_several_it_lacks()
+    val s = select_features("toy", switched(), ["d"]).unwrap()
+    var names: Buf[string] = buf()
+
+    assert(s.has_all(names))
+    names.push("f")
+    names.push("d")
+    assert(s.has_all(names))
+    names.push("z")
+    names.push("v")
+    assert(!s.has_all(names))
+    assert_eq(s.missing(names), "z")
+
+@test
+feature_descriptions_are_checked()
+    assert_eq(feature_errors(switched()).join("\n"), "")
+    assert_eq(feature_errors(buf()).join("\n"), "")
+
+    var ds = switched()
+
+    ds.push(FeatureDesc("", "", false, false))
+    ds.push(feature_switch("f", ["nothing"]))
+    ds.push(FeatureDesc("medium", "width", true, true))
+    ds.push(FeatureDesc("always", "", false, true))
+    assert_eq(feature_errors(ds).join("\n"),
+        "a feature has no name\n" +
+        "feature `f` is described more than once\n" +
+        "feature `f` implies `nothing`, which is not described\n" +
+        "features `narrow` and `medium` are both the default of `width`\n" +
+        "feature `always` is a default of no group; a switch is off until asked for")
+
+// A form that requires a feature the target does not describe, and a role filled by one that is off (D2921).
+@test
+a_role_s_form_must_be_the_target_s()
+    val t = toy_with(T_MOV, shape_of(T_MOV).needing(["fast"]))
+
+    t.roles.copies.push(copy_role(None, None, TMov))
+
+    val got = lines(verify_target(t))
+
+    assert(got.contains("form 'TMov': requires feature `fast`, which the target does not describe\n"), got)
+    assert(got.contains("a copy, form 'TMov', needs feature `fast`, which is off\n"), got)
+    assert_eq(lines(verify_target(toy_with(T_MOV, shape_of(T_MOV)))), "")

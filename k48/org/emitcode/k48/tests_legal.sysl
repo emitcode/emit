@@ -39,6 +39,11 @@ k48_table_s_rows()
         div/rem: i32; i64 __divdi3 __udivdi3 __moddi3 __umoddi3 (c); expand
         ctz: expand
         popcnt: expand
+        min/max: expand
+        rotate: expand
+        bswap: expand
+        bitrev: expand
+        abs: expand
         fadd: f32 __addsf3 (c); f64 __adddf3 (c)
         fsub: f32 __subsf3 (c); f64 __subdf3 (c)
         fmul: f32 __mulsf3 (c); f64 __muldf3 (c)

@@ -1,0 +1,308 @@
+module org.emitcode.hex
+
+import sysl.buf.{Buf}
+import org.emitcode.backend.{immediate, operand, PReg}
+import org.emitcode.ir.{SlotId, Sym}
+
+// Hexagon's scalar instructions as an op type (`docs/hexagon.md`): one variant for each kind of
+// instruction, its parameters choosing the form and its immediates the numbers an instance holds. An
+// instruction with a constant extender is no op of its own: it is another encoding of the same form, the
+// one that holds a constant of 32 bits. The operand `d` is the destination, and where the instruction
+// reads it as well (`Rd += …`, `if (Pu) Rd = …`) it is one operand read and written.
+
+// `Rd = op(Ra, Rb)`.
+enum HxAlu derives Hash
+    AAdd
+    ASub
+    AAnd
+    AOr
+    AXor
+    AAndn
+    AOrn
+    AMin
+    AMax
+    AMinu
+    AMaxu
+    AMpyi
+    AMpyh
+    AMpyuh
+
+// `Rd = op(Rs)`.
+enum HxUnary derives Hash
+    USxtb
+    USxth
+    UZxth
+    UAslh
+    UAsrh
+    UAbs
+    UCl0
+    UCt0
+    UBrev
+    USwiz
+
+// `Rd = op(Rs, #s10)`, `add`'s of 16 bits and `sub`'s the constant less the register.
+enum HxAluI derives Hash
+    IAdd
+    IAnd
+    IOr
+    IRsub
+
+// A shift by a constant.
+enum HxShift derives Hash
+    SAsl
+    SLsr
+    SAsr
+    SRol
+
+// A shift by a register: by a signed amount of seven bits, a negative one shifting the other way.
+enum HxShiftR derives Hash
+    RAsl
+    RLsl
+    RLsr
+    RAsr
+
+// What a shift is accumulated by: `Rx op= shift(Rs, #n)`.
+enum HxAcc derives Hash
+    CAdd
+    CSub
+    CAnd
+    COr
+
+// The shifts `Rx ^= shift(Rs, #n)` has.
+enum HxXorShift derives Hash
+    XAsl
+    XLsr
+    XRol
+
+// `Rx op1= op2(Rs, Rt)`.
+enum HxLog derives Hash
+    LAnd
+    LOr
+    LXor
+
+enum HxLogIn derives Hash
+    NAnd
+    NOr
+    NXor
+    NAndn
+
+// `Rx = op(#u8, shift(Rx, #n))`.
+enum HxImmSh derives Hash
+    MAdd
+    MSub
+    MAnd
+    MOr
+
+// A bit set, cleared or flipped.
+enum HxBit derives Hash
+    BSet
+    BClr
+    BToggle
+
+// A comparison into a predicate.
+enum HxCmp derives Hash
+    CEq
+    CGt
+    CGtu
+
+// `Pd = op(Ps, Pt)`.
+enum HxPLog derives Hash
+    PAnd
+    POr
+    PXor
+    PAndn
+    POrn
+
+// The two operations of `Pd = op1(Ps, op2(Pt, Pu))`.
+enum HxAndOr derives Hash
+    JAnd
+    JOr
+
+// `if (Pu) Rd = op(Ra, Rb)`.
+enum HxPAlu derives Hash
+    QAdd
+    QSub
+    QAnd
+    QOr
+    QXor
+
+// `if (Pu) Rd = op(Rs)`.
+enum HxPUnary derives Hash
+    VSxtb
+    VSxth
+    VZxtb
+    VZxth
+    VAslh
+    VAsrh
+
+// `Rdd = op(Rss, Rtt)`.
+enum HxPairAlu derives Hash
+    DAdd
+    DSub
+    DAnd
+    DOr
+    DXor
+
+// A load's width and extension, and a store's width.
+enum HxLoad derives Hash
+    LB
+    LUb
+    LH
+    LUh
+    LW
+    LD
+
+enum HxStore derives Hash
+    SB
+    SH
+    SW
+    SD
+
+// The widths of a store of a constant and of an operation on memory.
+enum HxMem derives Hash
+    MB
+    MH
+    MW
+
+// `mem(…) op= Rt` and `mem(…) op #n`.
+enum HxMemOp derives Hash
+    OAdd
+    OSub
+    OAnd
+    OOr
+
+enum HxMemOpI derives Hash
+    KAdd
+    KSub
+    KClr
+    KSet
+
+// A register against zero, in a jump.
+enum HxZero derives Hash
+    ZNe
+    ZGe
+    ZEq
+    ZLe
+
+// A variant's `neg` says its predicate or its comparison is taken inverted (`!p0`, `!cmp.eq`).
+enum HxOp derives Eq, Hash
+    // `Rd = Rs`, `Rd = #imm`.
+    HTfr
+    HMovI(@immediate imm: i64)
+    HAluR(o: HxAlu)
+    HUn(o: HxUnary)
+    HAluImm(o: HxAluI, @immediate imm: i64)
+    // `Rd = +mpyi(Rs, #u8)` and `Rd = -mpyi(Rs, #u8)`.
+    HMpyI(neg: bool, @immediate imm: i64)
+    HShI(k: HxShift, @immediate n: i64)
+    HShR(k: HxShiftR)
+    // A shift into an accumulator.
+    HShAcc(a: HxAcc, k: HxShift, @immediate n: i64)
+    HShXor(k: HxXorShift, @immediate n: i64)
+    // `Rd = addasl(Rt, Rs, #n)`.
+    HAddAsl(@immediate n: i64)
+    // Sums and products into an accumulator: `Rx += add(Rs, Rt)`, `Rx -= mpyi(Rs, #u8)` and the like.
+    HAccAdd(neg: bool)
+    HAccAddI(neg: bool, @immediate imm: i64)
+    HAccSub
+    HMac(neg: bool)
+    HMacI(neg: bool, @immediate imm: i64)
+    // `Rd = add(Rs, add(Ru, #s6))` and `Rd = add(Rs, sub(#s6, Ru))`.
+    HAddAddI(@immediate imm: i64)
+    HAddSubI(@immediate imm: i64)
+    HLogAcc(a: HxLog, b: HxLogIn)
+    // `Rx |= and(Rs, #s10)`, `Rx |= or(Rs, #s10)` and `Rx = or(Rs, and(Rx, #s10))`.
+    HOrAndI(@immediate imm: i64)
+    HOrOrI(@immediate imm: i64)
+    HOrAndX(@immediate imm: i64)
+    // `right` is `lsr`, else `asl`.
+    HImmSh(o: HxImmSh, right: bool, @immediate imm: i64, @immediate n: i64)
+    // Products added to a register or a constant.
+    HMpyAddIR(@immediate imm: i64)
+    HMpyAddII(@immediate imm: i64, @immediate m: i64)
+    HMpyAddRI(@immediate m: i64)
+    HMpyAddRI4(@immediate m: i64)
+    HMpyAddRR
+    // `extract`, `extractu` and `insert`, of `w` bits at bit `o`.
+    HExt(signed: bool, @immediate w: i64, @immediate o: i64)
+    HIns(@immediate w: i64, @immediate o: i64)
+    HBit(k: HxBit, @immediate n: i64)
+    // Comparisons into a predicate.
+    HCmp(neg: bool, c: HxCmp)
+    HCmpI(neg: bool, c: HxCmp, @immediate imm: i64)
+    HTstBit(neg: bool, @immediate n: i64)
+    HBitsClr(neg: bool)
+    HBitsClrI(neg: bool, @immediate imm: i64)
+    HBitsSet(neg: bool)
+    // `cmpb.eq`, `cmpb.gtu` and `cmph.eq` with a constant.
+    HCmpbEqI(@immediate imm: i64)
+    HCmpbGtuI(@immediate imm: i64)
+    HCmphEqI(@immediate imm: i64)
+    // `Rd = cmp.eq(Rs, Rt)`, 0 or 1 in a register.
+    HRCmp(neg: bool)
+    HRCmpI(neg: bool, @immediate imm: i64)
+    // Predicate logic, and the moves between a predicate and a register.
+    HPLog(o: HxPLog)
+    HPNot
+    HPLog3(a: HxAndOr, b: HxAndOr, neg: bool)
+    HPToR
+    HRToP
+    HMux
+    HMuxRI(@immediate imm: i64)
+    HMuxIR(@immediate imm: i64)
+    HMuxII(@immediate imm: i64, @immediate jmm: i64)
+    // Instructions under a predicate: the destination keeps its value where it does not hold.
+    HPAlu(neg: bool, o: HxPAlu)
+    HPAddI(neg: bool, @immediate imm: i64)
+    HPMovI(neg: bool, @immediate imm: i64)
+    HPUn(neg: bool, o: HxPUnary)
+    // Register pairs.
+    HCombine
+    HPairR(o: HxPairAlu)
+    HNegP
+    HNotP
+    HShPI(k: HxShift, @immediate n: i64)
+    HCmpP(c: HxCmp)
+    HSxtw
+    HPopcount
+    HMpyW(signed: bool)
+    HMacW(signed: bool)
+    HCarry(sub: bool)
+    // Loads and stores: at a register plus an offset, at a register plus a scaled index, at a scaled index
+    // plus an address, at an address, and at a register then moved by `inc`.
+    HLoad(w: HxLoad, @immediate off: i64)
+    HLoadX(w: HxLoad, @immediate n: i64)
+    HLoadU(w: HxLoad, @immediate n: i64, @immediate addr: i64)
+    HLoadA(w: HxLoad, @immediate addr: i64)
+    HLoadI(w: HxLoad, @immediate inc: i64)
+    HStore(w: HxStore, @immediate off: i64)
+    HStoreX(w: HxStore, @immediate n: i64)
+    HStoreA(w: HxStore, @immediate addr: i64)
+    HStoreI(w: HxStore, @immediate inc: i64)
+    HStoreK(w: HxMem, @immediate off: i64, @immediate imm: i64)
+    HMemOp(w: HxMem, o: HxMemOp, @immediate off: i64)
+    HMemOpI(w: HxMem, o: HxMemOpI, @immediate off: i64, @immediate n: i64)
+    // `if (Pt) Rd = memw(Rs + #off)` and `if (Pv) memw(Rs + #off) = Rt`.
+    HPLoad(neg: bool, @immediate off: i64)
+    HPStore(neg: bool, @immediate off: i64)
+    // Jumps and calls.
+    HJump
+    HJumpP(neg: bool)
+    HJumpZ(c: HxZero)
+    HJumpReg
+    HCall
+    HCallReg
+    // The forms below are no instructions of their own. The frame's: a load and a store `off` bytes into slot
+    // `slot`, and the address there; and a load of an argument that arrives on the stack.
+    HLoadF(w: HxLoad, @operand slot: SlotId, @immediate off: i64)
+    HStoreF(w: HxStore, @operand slot: SlotId, @immediate off: i64)
+    HAddrF(@operand slot: SlotId, @immediate imm: i64)
+    HLoadIn(@immediate off: i64)
+    // The shared selector's: an argument in its register, a return and a call placing values in registers,
+    // a symbol's address, and a half of a pair, which moves no bits.
+    HArg(@operand r: PReg)
+    HRetV(@operand regs: Buf[PReg])
+    HCallV(@operand f: Sym, @operand args: Buf[PReg], @operand results: Buf[PReg], @operand stack: u32)
+    HAddrS(@operand s: Sym, @immediate off: i64)
+    HHalf(high: bool)
+end HxOp

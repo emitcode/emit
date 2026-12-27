@@ -1,0 +1,330 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Op, ArAdd, OvWrap, CcEq, CcSlt, CcUlt, CcSge, CcUge, CcNe, DvRemU, DvDivU}
+import org.emitcode.opt.{mpat_text}
+import org.emitcode.legal.{LegalTable, Row, FmShift, FmShiftConst, native, widths}
+
+// What the shared selector reads from the description of a load-store target (D2921–D2933), on a toy no other
+// code knows: sixteen-bit registers, of which register 0 always reads as zero; immediates of eight bits, signed;
+// loads that extend and stores that take a register's low byte; an addition of bytes that sign-extends its sum;
+// and forms that need the feature `mul`.
+
+enum LsCls derives Hash
+    // Every register, those but the zero one, and the zero one alone.
+    LsAny
+    LsReal
+    LsZero
+
+enum LsOp derives Eq, Hash
+    LsAddI(@immediate k: i64)
+    LsOrI(@immediate k: i64)
+    LsLui(@immediate k: i64)
+    LsNil
+    LsAdd
+    LsShl(@immediate k: i64)
+    LsShr(@immediate k: i64)
+    LsSar(@immediate k: i64)
+    LsAddB
+    LsAddBI(@immediate k: i64)
+    LsLb(@immediate o: i64)
+    LsLbu(@immediate o: i64)
+    LsLh(@immediate o: i64)
+    LsSb(@immediate o: i64)
+    LsSh(@immediate o: i64)
+    LsMulHu
+    LsMulHs
+    LsMulHsu
+    LsRem
+    LsDiv
+    // The smaller of two in each spelling a manual gives.
+    LsMin
+    LsMaxU
+    LsMinGe
+    LsNoMin
+
+private ls_sem(op: LsOp) -> Sem
+    val s = new_sem()
+    val a = () -> s.r("a", 16)
+    val b = () -> s.r("b", 16)
+    val k = () -> s.r("k", 16)
+    val at = () -> s.add(s.r("a", 16), s.r("o", 16))
+    val high = (x: bool, y: bool) -> s.extract(s.mul((if x then s.sext(a(), 32) else s.zext(a(), 32)), (if y then s.sext(b(), 32) else s.zext(b(), 32))), 16, 16)
+
+    op match
+        LsAddI(_) -> s.set("d", s.add(a(), k()))
+        LsOrI(_) -> s.set("d", s.bor(a(), k()))
+        LsLui(_) -> s.set("d", k())
+        LsNil -> s.set("d", s.k(0, 16))
+        LsAdd -> s.set("d", s.add(a(), b()))
+        LsShl(_) -> s.set("d", s.shl(a(), k()))
+        LsShr(_) -> s.set("d", s.lshr(a(), k()))
+        LsSar(_) -> s.set("d", s.ashr(a(), k()))
+        LsAddB -> s.set("d", s.sext(s.add(s.trunc(a(), 8), s.trunc(b(), 8)), 16))
+        LsAddBI(_) -> s.set("d", s.sext(s.add(s.trunc(a(), 8), s.r("k", 8)), 16))
+        LsLb(_) -> s.set("d", s.sext(s.load(at(), 8), 16))
+        LsLbu(_) -> s.set("d", s.zext(s.load(at(), 8), 16))
+        LsLh(_) -> s.set("d", s.load(at(), 16))
+        LsSb(_) -> s.store(at(), s.trunc(s.r("v", 16), 8))
+        LsSh(_) -> s.store(at(), s.r("v", 16))
+        LsMulHu -> s.set("d", high(false, false))
+        LsMulHs -> s.set("d", high(true, true))
+        LsMulHsu -> s.set("d", high(true, false))
+        LsRem -> s.set("d", s.select(s.cmp(CcEq, b(), s.k(0, 16)), a(), s.div(DvRemU, a(), b())))
+        LsDiv -> s.set("d", s.select(s.cmp(CcEq, b(), s.k(0, 16)), s.k(65535, 16), s.div(DvDivU, a(), b())))
+        LsMin -> s.set("d", s.select(s.cmp(CcSlt, a(), b()), a(), b()))
+        LsMaxU -> s.set("d", s.select(s.cmp(CcUlt, a(), b()), b(), a()))
+        LsMinGe -> s.set("d", s.select(s.cmp(CcUge, a(), b()), b(), a()))
+        LsNoMin -> s.set("d", s.select(s.cmp(CcNe, a(), b()), a(), b()))
+
+    s
+end ls_sem
+
+private ls_shape(op: LsOp) -> Desc[LsCls]
+    val small = (n: string) -> imm[LsCls](n, -128, 127)
+    val two = (w: string) -> syntax_desc([def("d", LsAny), use("a", LsAny), use("b", LsAny)], w)
+    val load = (w: string) -> syntax_desc([def("d", LsReal), use("a", LsAny), small("o")], w)
+    val store = (w: string) -> syntax_desc([use("v", LsAny), use("a", LsAny), small("o")], w)
+    val shift = (w: string) -> syntax_desc([def("d", LsAny), use("a", LsReal), imm[LsCls]("k", 0, 15)], w)
+
+    op match
+        LsAddI(_) -> syntax_desc([def("d", LsAny), use("a", LsAny), small("k")], "addi")
+        // Its source cannot be the zero register, so it makes no constant.
+        LsOrI(_) -> syntax_desc([def("d", LsAny), use("a", LsReal), small("k")], "ori")
+        LsLui(_) -> syntax_desc([def("d", LsAny), imm[LsCls]("k", -32768, 32512, 256)], "lui")
+        LsNil -> syntax_desc([def("d", LsZero)], "").costing(0)
+        LsAdd -> two("add")
+        LsShl(_) -> shift("shl")
+        LsShr(_) -> shift("shr")
+        LsSar(_) -> shift("sar")
+        LsAddB -> two("addb")
+        LsAddBI(_) -> syntax_desc([def("d", LsAny), use("a", LsAny), small("k")], "addbi")
+        LsLb(_) -> load("lb")
+        LsLbu(_) -> load("lbu")
+        LsLh(_) -> load("lh")
+        LsSb(_) -> store("sb")
+        LsSh(_) -> store("sh")
+        LsMulHu -> two("mulhu").needing(["mul"])
+        LsMulHs -> two("mulh").needing(["mul"])
+        LsMulHsu -> two("mulhsu").needing(["mul"])
+        LsRem -> two("rem").needing(["mul"])
+        LsDiv -> two("div").needing(["mul"])
+        LsMin -> two("min")
+        LsMaxU -> two("maxu")
+        LsMinGe -> two("minge")
+        LsNoMin -> two("nomin")
+end ls_shape
+
+private ls_target(asked: []const string) -> TargetDesc[LsOp, LsCls]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[LsCls]] = buf()
+    var fds: Buf[FeatureDesc] = buf()
+
+    banks.push(bank_desc("r", [1, 2, 3], [0], [1, 2, 3]).with_zero(0))
+    classes.push(class_desc(LsAny, "r", 0, [0, 1, 2, 3], 16))
+    classes.push(class_desc(LsReal, "r1", 0, [1, 2, 3], 16))
+    classes.push(class_desc(LsZero, "r0", 0, [0], 16))
+    fds.push(feature_switch("mul"))
+
+    var t = TargetDesc("loadstore-toy", banks, classes, describe_forms(op -> ls_shape(op).with_sem(ls_sem(op))), buf(), 16)
+
+    t.int_classes.push(LsAny)
+    t.feature_descs = fds
+    t.features = select_features("loadstore-toy", fds, asked).unwrap()
+    t
+
+// A register of 16 bits holds every integer to it; a byte is promoted.
+private ls_table() -> LegalTable
+    var rows: Buf[Row] = buf()
+
+    rows.push(native(FmShift, [16]))
+    rows.push(native(FmShiftConst, [16]))
+    LegalTable("loadstore-toy", widths([16]), widths([8, 16]), true, rows, buf(), buf(), 2, buf())
+
+// The level-0 rule of the form named `name`: its pattern, or "-" where it has none.
+private pattern_of_form(d: Derivation[LsOp], name: string) -> string
+    for r in d.rules
+        if r.name == name then return mpat_text(r.pat)
+
+    "-"
+
+@test
+ls_the_zero_registers_class_is_sound_and_a_class_of_reserved_ones_is_not()
+    val said = (t: TargetDesc[LsOp, LsCls]) ->
+        var out: Buf[string] = buf()
+
+        for e in verify_target(t)
+            if e.starts_with("class ") then out.push(e)
+
+        out.join("\n")
+
+    var t = ls_target([])
+
+    assert_eq(said(t), "")
+    // The same class in a bank none of whose registers reads as zero.
+    t.banks[0] = bank_desc("r", [1, 2, 3], [0], [1, 2, 3])
+    assert_eq(said(t), "class 'r0' has no allocatable register")
+
+    // Two reserved registers, one of them the zero one: neither can be given out, and the class names no constant.
+    t = ls_target([])
+    t.banks[0] = bank_desc("r", [2, 3], [0, 1], [2, 3]).with_zero(0)
+    t.classes[2] = class_desc(LsZero, "r0", 0, [0, 1], 16)
+    assert_eq(said(t), "class 'r0' has no allocatable register")
+
+@test
+ls_what_a_class_holds_of_the_zero_register()
+    val t = ls_target([])
+
+    assert_eq(class_zero(t, LsAny), (true, false))
+    assert_eq(class_zero(t, LsReal), (false, false))
+    assert_eq(class_zero(t, LsZero), (true, true))
+
+// `addi` of the zero register makes a small constant, `lui` one of the high byte, and the zero register is a 0
+// already. `ori` cannot read the zero register; `add` of it twice makes nothing.
+@test
+ls_the_constant_forms()
+    var out: Buf[string] = buf()
+
+    for c in const_forms(ls_target([]))
+        out.push(s"${form_name(c.op)} ${c.bits} '${c.imm}' ${c.lit} [${c.zeros.join(" ")}]${if c.named then " named" else ""}")
+
+    assert_eq(out.join("\n"), "LsAddI 16 'k' 0 [a]\nLsLui 16 'k' 0 []\nLsNil 16 '' 0 [] named")
+
+@test
+ls_the_memory_forms()
+    var out: Buf[string] = buf()
+
+    for m in mem_forms(ls_target([]))
+        val e = m.ext match
+            MxNone -> "none"
+            MxZero -> "zero"
+            MxSign -> "sign"
+            MxLow -> "low"
+
+        out.push(s"${form_name(m.op)} ${if m.load then "load" else "store"} ${m.bits}/${m.wide} ${e} ${m.value} ${mem_addr_text(m.addr)}")
+
+    assert_eq(out.join("\n"), "LsLb load 8/16 sign d [a+o]\nLsLbu load 8/16 zero d [a+o]\nLsLh load 16/16 none d [a+o]\nLsSb store 8/16 low v [a+o]\nLsSh store 16/16 none v [a+o]")
+
+// The plan for `x`: its forms in order, with their immediates.
+private plan_text(x: u64, named: bool) -> string
+    val t = ls_target([])
+    val rules = derive_rules(t).rules
+    val p = const_plan(t, rules, const_forms(t), x, 16, named) match
+        Some(p) -> p
+        None -> return "none"
+    var out = form_name(p.op)
+
+    for s in p.steps
+        out = out + s" ; ${form_name(rules[s.rule].steps[0].op)} ${s.imm}"
+
+    s"${out}${if p.named then " named" else ""}"
+
+// A constant in one form, in two, and the ones at each edge between.
+@test
+ls_a_constant_is_made_by_rules_run_backwards()
+    assert_eq(plan_text(0, true), "LsNil named")
+    assert_eq(plan_text(0, false), "LsAddI")
+    assert_eq(plan_text(127, false), "LsAddI")
+    assert_eq(plan_text(65408, false), "LsAddI")
+    // One past `addi`'s last: 256 less 128.
+    assert_eq(plan_text(128, false), "LsLui ; LsAddI -128")
+    assert_eq(plan_text(256, false), "LsLui")
+    assert_eq(plan_text(32768, false), "LsLui")
+    assert_eq(plan_text(257, false), "LsLui ; LsAddI 1")
+    // The addition's immediate is signed, so the part above it is one more.
+    assert_eq(plan_text(255, false), "LsLui ; LsAddI -1")
+    assert_eq(plan_text(32767, false), "LsLui ; LsAddI -1")
+    // No constant form, or no rule to run backwards, and what one form cannot make is not made.
+    val t = ls_target([])
+
+    assert(const_plan(t, derive_rules(t).rules, buf(), 5, 16, false).is_none())
+    assert(const_plan(t, buf(), const_forms(t), 255, 16, false).is_none())
+    assert(const_plan(t, buf(), const_forms(t), 5, 16, false).is_some())
+    // A width no form writes.
+    assert(const_plan(t, derive_rules(t).rules, const_forms(t), 5, 8, false).is_none())
+
+// Every 16-bit constant is made, and what its plan computes is the constant.
+@test
+ls_every_constant_is_what_its_plan_computes()
+    val t = ls_target([])
+    val rules = derive_rules(t).rules
+    val forms = const_forms(t)
+    var most: usize = 0
+
+    for x in 0u64..<65536
+        val p = const_plan(t, rules, forms, x, 16, false).unwrap()
+        var v = p.op match
+            LsAddI(k) -> u64.wrap(k)
+            LsLui(k) -> u64.wrap(k)
+            _ -> panic("neither addi nor lui")
+
+        for s in p.steps
+            v = rules[s.rule].steps[0].op match
+                LsAddI(_) -> v +% u64.wrap(s.imm)
+                LsShl(_) -> v << u64(s.imm)
+                LsShr(_) -> (v & 65535) >> u64(s.imm)
+                _ -> panic("a rule not run backwards")
+
+        assert_eq(v & 65535, x)
+
+        if p.steps.len() > most then most = p.steps.len()
+
+    // `lui` and `addi` make every one of them.
+    assert_eq(most, 1)
+
+// A form that exists only with a feature gives no rule without it.
+@test
+ls_a_form_whose_feature_is_off_gives_no_rule()
+    val off = derive_rules(ls_target([]))
+    val on = derive_rules(ls_target(["mul"]))
+
+    assert_eq(pattern_of_form(off, "LsMulHu"), "-")
+    assert_eq(pattern_of_form(on, "LsMulHu"), "mul.high.u(%0:16, %1:16)")
+    assert_eq(pattern_of_form(on, "LsMulHs"), "mul.high.s(%0:16, %1:16)")
+    // The operands extended differently are no operation of the IR's.
+    assert(pattern_of_form(on, "LsMulHsu").starts_with("trunc.wrap"))
+    assert_eq(on.rules.len(), off.rules.len() + 5)
+
+// A remainder by zero is the dividend, and a quotient by zero is all ones: the guard is the division's.
+@test
+ls_a_guarded_division_is_the_division()
+    val d = derive_rules(ls_target(["mul"]))
+
+    assert_eq(pattern_of_form(d, "LsRem"), "rem.u.poison(%0:16, %1:16)")
+    assert_eq(pattern_of_form(d, "LsDiv"), "div.u.poison(%0:16, %1:16)")
+
+@test
+ls_a_select_of_what_it_compares_is_a_minimum_or_a_maximum()
+    val d = derive_rules(ls_target([]))
+
+    assert_eq(pattern_of_form(d, "LsMin"), "min.s(%0:16, %1:16)")
+    // The value picked where the first is less is the second, and the lower operand is written first.
+    assert_eq(pattern_of_form(d, "LsMaxU"), "max.u(%0:16, %1:16)")
+    // `a >= b` picking `b` is a minimum too.
+    assert_eq(pattern_of_form(d, "LsMinGe"), "min.u(%0:16, %1:16)")
+    // Unequal, or not, says nothing of which is less.
+    assert_eq(pattern_of_form(d, "LsNoMin"), "select(cmp.ne(%0:16, %1:16), %0:16, %1:16)")
+
+// Every rule read above holds against its form's semantics.
+@test
+ls_every_rule_passes_the_check()
+    val t = ls_target(["mul"])
+    val r = check_derived(t, derive_rules(t))
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq(r.refused, 0)
+
+// An addition of bytes that sign-extends is spelled as the table's promotion writes one.
+@test
+ls_a_rule_at_a_width_the_table_promotes_is_spelled_as_legal_ir()
+    val t = ls_target([])
+    var out: Buf[string] = buf()
+
+    for r in legal_rules(t, ls_table(), derive_rules(t).rules)
+        if r.name.starts_with("LsAddB") || r.name == "LsAdd" then out.push(s"${r.name}: ${mpat_text(r.pat)}")
+
+    assert_eq(out.join("\n"), "LsAdd: add.wrap(%0:16, %1:16)\nLsAddB: shr.s.mod(shl.mod(add.wrap(%0:16, %1:16), 0x8:16), 0x8:16)\n" +
+        "LsAddBI: shr.s.mod(shl.mod(add.wrap(%0:16, #1:16), 0x8:16), 0x8:16)\n" +
+        // Adding 0 leaves the extension alone, which is a rule of its own.
+        "LsAddBI k=0: shr.s.mod(shl.mod(%0:16, 0x8:16), 0x8:16)")

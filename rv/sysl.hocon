@@ -1,0 +1,28 @@
+// rv, EMIT's description of RISC-V (`docs/riscv.md`), RV64 and RV32. Module `org.emitcode.rv`: the base
+// integer instructions and the extensions M, Zba, Zbb, Zbs and Zicond, each a switch, as description data —
+// operands, assembler syntax, encodings, semantics in the shared vocabulary, the register file by its ABI
+// names, the legal table and the calling convention of the psABI, each a function of the features in
+// force. It holds no selector: selection is the shared one's, over rules derived from the description. Its
+// tests hold every form, at every operand boundary, to the bytes LLVM's assembler writes.
+
+package {
+  name    = "rv"
+  version = "0.1.0"
+  sysl    = "0.20.0"
+}
+
+dependencies {
+  // The integer kinds the semantics computes with, and the level.
+  ir { workspace = true }
+  // The description, its checks, derivation, the shared selector and the encoder.
+  backend { workspace = true }
+  // The legality table.
+  legal { workspace = true }
+  // The picks of the pipeline's back session.
+  opt { workspace = true }
+}
+
+// **`heap`** for the description's lists and the text the printer builds.
+requires {
+  heap = true
+}

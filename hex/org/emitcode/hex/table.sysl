@@ -1,0 +1,25 @@
+module org.emitcode.hex
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, native, routine, widths}
+
+// Hexagon's legal table (D2952). One register width, 32: an `i64` is two limbs, though the machine has
+// register pairs and 64-bit arithmetic on them. The table's widest register is the width the shared
+// selector gives every register argument and result, so listing 64 would have each `i32` argument arrive
+// in a pair; the pairs' forms are described and wait for that (`docs/hexagon.md`).
+//
+// `mpyi`, the shifts, `cl0` and `ct0` are instructions at 32 bits. There is no division: compiler-rt's
+// Hexagon routines do it, `__hexagon_divsi3` and its kin. A population count exists on a pair alone, so
+// one of 32 bits is expanded. `i1` lives in a predicate; loads and stores move 8, 16 and 32 bits.
+hex_table() -> LegalTable
+    var rows: Buf[Row] = buf()
+    var div: Buf[Routine] = buf()
+
+    for f in [FmMul, FmShift, FmShiftConst, FmClz, FmCtz]
+        rows.push(native(f, [32]))
+
+    div.push(routine(32, ["__hexagon_divsi3", "__hexagon_udivsi3", "__hexagon_modsi3", "__hexagon_umodsi3"], "c"))
+    div.push(routine(64, ["__hexagon_divdi3", "__hexagon_udivdi3", "__hexagon_moddi3", "__hexagon_umoddi3"], "c"))
+    rows.push(Row(FmDiv, buf(), div, true, buf()))
+    rows.push(Row(FmPopcnt, buf(), buf(), true, buf()))
+    LegalTable("hexagon", widths([32]), widths([8, 16, 32]), true, rows, buf(), buf(), 4, buf())

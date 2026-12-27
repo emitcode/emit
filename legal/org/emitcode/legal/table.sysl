@@ -65,6 +65,19 @@ enum Fam
     // `mul.high.s` and `mul.high.u` (D2603). A target without the instruction has no row: a wide product is
     // written from products of halves, and a division by a constant stays a division.
     FmMulHigh
+    // The next six are optional (`fam_optional`, D2939): a table that says nothing of one leaves its operations as they
+    // are, for selection to answer for; one with a row has them where the row says, and has them written out at
+    // the other widths. A machine with no instruction for one gives it a row of no widths.
+    //
+    // `min` and `max`, signed and unsigned.
+    FmMinMax
+    // `rotl` and `rotr`.
+    FmRotate
+    FmByteSwap
+    FmBitReverse
+    FmAbs
+    // An addition, a subtraction, a negation or a product whose overflow is an answer or a trap.
+    FmFlag
     FmFAdd
     FmFSub
     FmFMul
@@ -92,7 +105,7 @@ enum Fam
 all_fams() -> Buf[Fam]
     var out: Buf[Fam] = buf()
 
-    for f in [FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmCarry, FmMulHigh, FmFAdd, FmFSub, FmFMul, FmFDiv, FmFRem,
+    for f in [FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmCarry, FmMulHigh, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFlag, FmFAdd, FmFSub, FmFMul, FmFDiv, FmFRem,
             FmFMin, FmFMax, FmFMinNum, FmFMaxNum, FmFNeg, FmFAbs, FmFSqrt, FmFma, FmFCmp, FmFExt, FmFTrunc, FmFToI, FmIToF]
         out.push(f)
 
@@ -109,6 +122,12 @@ fam_name(f: Fam) -> string = f match
     FmPopcnt -> "popcnt"
     FmCarry -> "add with a carry"
     FmMulHigh -> "mul.high"
+    FmMinMax -> "min/max"
+    FmRotate -> "rotate"
+    FmByteSwap -> "bswap"
+    FmBitReverse -> "bitrev"
+    FmAbs -> "abs"
+    FmFlag -> "overflow flag"
     FmFAdd -> "fadd"
     FmFSub -> "fsub"
     FmFMul -> "fmul"
@@ -139,7 +158,17 @@ fam_float(f: Fam) -> bool = f match
     FmPopcnt -> false
     FmCarry -> false
     FmMulHigh -> false
-    _ -> true
+    _ -> !fam_optional(f)
+
+// Whether a table may leave family `f` out, its operations then selection's as they are (D2939).
+fam_optional(f: Fam) -> bool = f match
+    FmMinMax -> true
+    FmRotate -> true
+    FmByteSwap -> true
+    FmBitReverse -> true
+    FmAbs -> true
+    FmFlag -> true
+    _ -> false
 
 // How many routines a row of family `f` names at each width: one per operation of the family, in the
 // order `div.s`, `div.u`, `rem.s`, `rem.u` for division and `shl`, `shr.s`, `shr.u` for a shift.
@@ -156,7 +185,7 @@ fam_expands_in_register(f: Fam) -> bool = f match
     FmPopcnt -> true
     FmCarry -> true
     FmMulHigh -> true
-    _ -> false
+    _ -> fam_optional(f)
 
 // Whether a routine of family `f` has a contract the pass can call: its operands and result are the
 // operation's own. A float comparison's and a conversion to or from an integer's are not stated.
@@ -319,6 +348,9 @@ struct LegalTable
     // the bits above its width are unspecified either way (D96), and a machine with a `movn`, a `sub`
     // for adding a negative and a shifted `neg` computes with `−4` more cheaply than with `65532`.
     signed_constants: bool = false
+    // The width of a promoted integer that crosses a call or a return sign-extended whatever its sign, or 0
+    // (D2926): the RISC-V, MIPS and LoongArch 64-bit conventions keep every 32-bit integer so.
+    crosses_signed: u32 = 0
     // The float formats the target computes in software, held as integers of their width, and the
     // routines that compare and convert them (D1400): softened before the type step (`soft.sysl`).
     soft: SoftFloat = SoftFloat()
@@ -445,6 +477,9 @@ struct LegalTable
 
     // Whether an instruction of family `f` covers exactly `bits`.
     covers(self, f: Fam, bits: u32) -> bool = self.choose(f, bits) == WInsn(bits)
+
+    // Whether operations of the optional family `f` stay as they are at `bits`: the table says nothing of it, or has it.
+    leaves(self, f: Fam, bits: u32) -> bool = self.row(f).is_none() || self.covers(f, bits)
 
     // Routine `at` of family `f`'s row.
     routine_at(self, f: Fam, at: u32) -> Routine = self.row(f).unwrap().routines[usize(at)]

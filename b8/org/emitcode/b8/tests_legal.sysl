@@ -61,6 +61,11 @@ bitty8_table_s_rows()
         clz: expand
         ctz: expand
         popcnt: expand
+        min/max: expand
+        rotate: expand
+        bswap: expand
+        bitrev: expand
+        abs: expand
         fadd: f32 __addsf3 (b8rtf); f64 __adddf3 (b8rt64)
         fsub: f32 __subsf3 (b8rtf); f64 __subdf3 (b8rt64)
         fmul: f32 __mulsf3 (b8rtf); f64 __muldf3 (b8rt64)

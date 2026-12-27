@@ -397,3 +397,116 @@ an_amount_wider_than_a_limb_is_refused()
         "@main: rotl: an amount of i300 below its width does not fit the i8 limb it is held in")
     assert_eq(legalise(parse_module(bin("shl.mod", "i256"), 16).unwrap(), bytes()), "")
     assert_eq(legalise(parse_module(bin("rotl", "i256"), 16).unwrap(), bytes()), "")
+
+// -- the optional families --------------------------------------------------------------------------
+
+private val OPTIONAL: []const Fam = [FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFlag]
+
+// `wide64_table` with a row for each optional family, an instruction at each of `at`.
+private with_optional(at: []const u32) -> Bench
+    var t = wide64_table()
+
+    for f in OPTIONAL
+        t.rows.push(Row(f, widths(at), buf(), true, buf()))
+
+    Bench(t, "", 64)
+
+private val RW: []const u32 = [1, 8, 13, 32, 64, 100]
+
+// A family no row speaks of stays for selection, one with a row of no widths is written out, and each means
+// what the operation does (D2939).
+@test
+an_optional_family_is_written_out_where_its_row_says()
+    val two = ["min.s", "min.u", "max.s", "max.u", "rotl", "rotr", "add.trap.s", "add.trap.u", "sub.trap.s", "sub.trap.su", "mul.trap.s", "mul.trap.u",
+        "add.trap.su", "sub.trap.u", "mul.trap.su"]
+    val one = ["abs.wrap", "abs.trap.s", "abs.poison.s", "neg.trap.s", "neg.trap.u", "bitrev"]
+    val flags = ["add.flag.s", "add.flag.u", "add.flag.su", "sub.flag.s", "sub.flag.u", "sub.flag.su", "mul.flag.s", "mul.flag.u", "mul.flag.su"]
+    val b = with_optional([])
+    val swaps: []const u32 = [16, 32, 64]
+
+    assert_eq(lines_on(b, two, bin, 2, RW), lines(two, bin, 2, RW))
+    assert_eq(lines_on(b, one, un, 1, RW), lines(one, un, 1, RW))
+    assert_eq(lines_on(b, flags, binf, 2, RW), lines(flags, binf, 2, RW))
+    assert_eq(lines_on(b, ["neg.flag.s", "neg.flag.u", "abs.flag.s"], unf, 1, RW), lines(["neg.flag.s", "neg.flag.u", "abs.flag.s"], unf, 1, RW))
+    assert_eq(lines_on(b, ["bswap"], un, 1, swaps), lines(["bswap"], un, 1, swaps))
+
+// The step's own text for each, at a register's width.
+@test
+an_optional_family_s_expansions()
+    val b = with_optional([])
+    val body = (t: string) ->
+        var out: Buf[string] = buf()
+
+        for l in legalised_on(b, t).lines()
+            if l.contains(" = ") then out.push(l.trim())
+
+        out.join("\n")
+
+    assert_eq(body(bin("min.s", "i64")), "%0 = cmp.slt %a, %b  #2:5\n%r = select %0, %a, %b  #2:5")
+    assert_eq(body(bin("min.u", "i64")), "%0 = cmp.ult %a, %b  #2:5\n%r = select %0, %a, %b  #2:5")
+    assert_eq(body(bin("max.s", "i32")), "%0 = cmp.sgt %a, %b  #2:5\n%r = select %0, %a, %b  #2:5")
+    assert_eq(body(bin("max.u", "i32")), "%0 = cmp.ugt %a, %b  #2:5\n%r = select %0, %a, %b  #2:5")
+    assert_eq(body(un("abs.wrap", "i64")), "%0 = shr.s.mod %a, i64 63  #2:5\n%1 = xor %a, %0  #2:5\n%r = sub.wrap %1, %0  #2:5")
+    assert_eq(body("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = rotl %a, i64 8  #2:5\n    ret %r\n}\n"),
+        "%0 = shl.mod %a, i64 8  #2:5\n%1 = shr.u.mod %a, i64 56  #2:5\n%r = or %0, %1  #2:5")
+    assert_eq(body("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = rotr %a, i64 63  #2:5\n    ret %r\n}\n"),
+        "%0 = shr.u.mod %a, i64 63  #2:5\n%1 = shl.mod %a, i64 1  #2:5\n%r = or %0, %1  #2:5")
+    // An amount of 0, or of the width, leaves the value.
+    assert_eq(body("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = rotl %a, i64 0  #2:5\n    ret %r\n}\n"), "")
+    assert_eq(body("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = rotr %a, i64 64  #2:5\n    ret %r\n}\n"), "")
+    assert_eq(body(binf("add.flag.u", "i64")), "%r = add.wrap %a, %b  #2:5\n%f = cmp.ult %r, %a  #2:5")
+    assert_eq(body(binf("sub.flag.u", "i64")), "%r = sub.wrap %a, %b  #2:5\n%f = cmp.ult %a, %b  #2:5")
+
+// Where the row has an instruction, and where there is no row, the operation stays.
+@test
+an_optional_family_with_an_instruction_stays()
+    for t in [bin("min.s", "i64"), bin("max.u", "i32"), bin("rotl", "i32"), un("bswap", "i64"), un("bitrev", "i32"), un("abs.wrap", "i64"), binf("add.flag.s", "i64"),
+            binf("mul.flag.u", "i32"), bin("sub.trap.u", "i64")]
+        val left = legalised(t)
+
+        assert_eq(legalised_on(with_optional([32, 64]), t), left)
+        assert(legalised_on(with_optional([]), t) != left, t)
+
+    // An instruction at one width leaves the other to be written out.
+    assert_eq(legalised_on(with_optional([64]), bin("min.s", "i64")), legalised(bin("min.s", "i64")))
+    assert(legalised_on(with_optional([64]), bin("min.s", "i32")).contains("select"))
+
+@test
+the_optional_families_by_name()
+    var out: Buf[string] = buf()
+
+    for f in all_fams()
+        if fam_optional(f) then out.push(s"${fam_name(f)} ${fam_expands_in_register(f)} ${wide64_table().leaves(f, 64)} ${with_optional([]).t.leaves(f, 64)}")
+
+    assert_eq(out.join("\n"), raw"""
+        min/max true true false
+        rotate true true false
+        bswap true true false
+        bitrev true true false
+        abs true true false
+        overflow flag true true false""")
+
+// The one width a table says always crosses sign-extended does so unmarked, as a result and as an argument, and the
+// others as they did (D2926).
+@test
+a_width_that_crosses_signed()
+    var rows: Buf[Row] = buf()
+
+    for f in [FmMul, FmShift, FmShiftConst, FmDiv, FmClz, FmCtz, FmPopcnt]
+        rows.push(native(f, [64]))
+
+    var t = table_of("one", [64], rows, [])
+
+    t.crosses_signed = 32
+
+    val b = Bench(t, "", 64)
+    val back = (n: string) -> legalised_on(b, s"emit 1\nfunc @main(%a: i64) -> ${n} {\n    %r = trunc.wrap ${n}, %a  #2:5\n    ret %r\n}\n")
+
+    assert(back("i32").contains("shl.mod %a, i64 32") && back("i32").contains("shr.s.mod"), back("i32"))
+    assert(!back("i16").contains("shr.s.mod"), back("i16"))
+    assert(!back("i8").contains("shr.s.mod"), back("i8"))
+    t.crosses_signed = 0
+
+    val plain = legalised_on(Bench(t, "", 64), "emit 1\nfunc @main(%a: i64) -> i32 {\n    %r = trunc.wrap i32, %a  #2:5\n    ret %r\n}\n")
+
+    assert(!plain.contains("shr.s.mod"), plain)

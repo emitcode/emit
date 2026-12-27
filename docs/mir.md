@@ -269,7 +269,9 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   result, and the flag is whether that is its own low bits extended (D2858). A raise
   — a `trap` operation whose results are unused — stays at its width, and selection owes its
   test-and-trap form (D1204). A shift's amount below its width must fit the one limb it is held in
-  (D1214). `legal_errors` checks that every such operation left is an instruction's, or a raise.
+  (D1214). Six more families are optional (D2939): `min`/`max`, the rotates, `bswap`, `bitrev`, `abs`, and an
+  addition, subtraction or product whose overflow is asked for. A table with no row for one leaves its operations
+  to selection; a table with a row has them written out at each width with no instruction. `legal_errors` checks that every such operation left is an instruction's, or a raise.
 - **Promotion** leaves the bits above the width unspecified; an operation that reads them extends
   first, and a narrow overflow is checked with the operands at the top of the register. **Decided
   (Claude, 2026-12-10, D96).** Expansion uses limbs of the widest register (64 bits on AArch64, 16 on
@@ -277,7 +279,9 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
-  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a promoted
+  (Claude, 2026-12-10, D98).** A table may name one width that crosses sign-extended instead, unmarked
+  (`crosses_signed`): the RISC-V psABI's 32-bit integers on RV64. **Decided (Claude, 2026-12-26,
+  D2926).** Signatures keep their attributes: `byval`/`sret` stay, a promoted
   `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended. **Decided
   (Claude, 2026-12-10, D125).** A limb says which limb of which integer it is (`i64 limb 0 of
   i100`), and an expanded value's `sext`/`zext` is not kept. **Decided (Claude, 2026-12-18,

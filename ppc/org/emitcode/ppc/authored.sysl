@@ -1,0 +1,26 @@
+module org.emitcode.ppc
+
+// PowerPC's authored rules (D1331, D1511), in the level-1 table's form: none that states an optimisation.
+// The level-1 search finds what one or two forms compute; what stays here is only what it cannot spell or
+// reach.
+//
+// - A shift by a register reads one more bit of its count than the width takes, so a count taken modulo the
+//   width is masked first: `rlwinm c, b, 0, 27, 31` keeps five bits, `rldicl c, b, 0, 58` six. The search
+//   tries no mask but 0, 1 and all ones.
+// - A remainder is the dividend less the quotient times the divisor: three forms, where the search goes to
+//   two.
+// - A doubleword's low word is its register read as a word, which the part role says and no rule does, so
+//   it is a copy.
+val PPC_AUTHORED_RULES: []const string = [
+    "rem.s.poison(%0:32, %1:32) := PDiv(true, WW) [%0 %1] ; PMullwW [@0.0 %1] ; PAluR(ASubf, VW) [@1.0 %0] => @2.0",
+    "rem.u.poison(%0:32, %1:32) := PDiv(false, WW) [%0 %1] ; PMullwW [@0.0 %1] ; PAluR(ASubf, VW) [@1.0 %0] => @2.0",
+    "rem.s.poison(%0:64, %1:64) := PDiv(true, WD) [%0 %1] ; PMulld [@0.0 %1] ; PAluR(ASubf, VD) [@1.0 %0] => @2.0",
+    "rem.u.poison(%0:64, %1:64) := PDiv(false, WD) [%0 %1] ; PMulld [@0.0 %1] ; PAluR(ASubf, VD) [@1.0 %0] => @2.0",
+    "trunc.wrap:32(%0:64) := PMr(WW) [%0.0:32] => @0.0",
+    "shl.mod(%0:32, %1:32) := PRotMaskW(WW) [%1 =0 =31] ; PShiftR(SShl, WW) [%0 @0.0] => @1.0",
+    "shr.u.mod(%0:32, %1:32) := PRotMaskW(WW) [%1 =0 =31] ; PShiftR(SShrU, WW) [%0 @0.0] => @1.0",
+    "shr.s.mod(%0:32, %1:32) := PRotMaskW(WW) [%1 =0 =31] ; PShiftR(SShrS, WW) [%0 @0.0] => @1.0",
+    "shl.mod(%0:64, %1:64) := PRotMaskD(RLow) [%1 =0 =63] ; PShiftR(SShl, WD) [%0 @0.0] => @1.0",
+    "shr.u.mod(%0:64, %1:64) := PRotMaskD(RLow) [%1 =0 =63] ; PShiftR(SShrU, WD) [%0 @0.0] => @1.0",
+    "shr.s.mod(%0:64, %1:64) := PRotMaskD(RLow) [%1 =0 =63] ; PShiftR(SShrS, WD) [%0 @0.0] => @1.0"
+]

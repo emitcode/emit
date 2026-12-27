@@ -1,0 +1,267 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import org.emitcode.ir.*
+import org.emitcode.interp.{run_func, default_options}
+
+// Internal globals held in registers round loops with calls in them (`carry.sysl`, D2896, D2897): past an operation
+// that cannot reach one, stored before one that ends the loop for good, and each way neither is so. `count` runs
+// every function before and after on samples.
+
+private val DECLS = "emit 1\n\ndecl @ext()\n\ndecl @peek() -> i32 effects(reads)\n\ndecl @quit() effects(control)\n\ndecl @exit(i32) export\n\ndecl @take(ptr)\n\n" +
+    "global @g : i32 = i32 5, align 4\n\nglobal @w : i32 = i32 1, align 4, export\n\n" +
+    "func @still() {\nret\n}\n\nfunc @out() {\ncall @ext()\nret\n}\n\n"
+
+// Beside them, what names the global itself, one of them for anyone to call.
+private val HEAD = DECLS + "func @entry() -> i32 export {\nstore i32 1, @g, align 4\nret i32 0\n}\n\n" +
+    "func @reads() -> i32 {\n%v = load i32, @g, align 4\nret %v\n}\n\nfunc @writes() {\nstore i32 1, @g, align 4\nret\n}\n\n"
+
+private val SUM = "%x = load i32, @g, align 4\n%y = add.wrap %x, %i\nstore %y, @g, align 4\n"
+
+// A function that goes round `body` four times, with `%i` the trip.
+private round(body: string, before: string = "", name: string = "@main", more: string = "export") -> string =
+    s"func ${name}() -> i32 ${more} {\n${before}loop 'l (%i = i32 0) {\n${body}%j = add.wrap %i, i32 1\n%c = cmp.eq %j, i32 4\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\nret i32 0\n}\n"
+
+private when(body: string, n: i64 = 2) -> string = s"%d = cmp.eq %i, i32 ${n}\nif %d {\n${body}}\n"
+
+// How many locations the pass carries in all of `text`.
+private count(text: string) -> u32
+    val m = parsed(text)
+
+    assert_eq(verify_text(m), "")
+
+    val pm = manager(m)
+
+    pm.validation = validation_on()
+    assert_eq(run_pass(pm, "carry"), "")
+    assert_eq(verify_text(m), "")
+    pm.carried
+
+private loop_count(body: string, before: string = "") -> u32 = count(HEAD + round(body, before))
+
+// The last function of `text` with its locations carried and their slots values, printed.
+private held(text: string) -> string
+    val m = parsed(text)
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "carry"), "")
+    print_function(m, FuncId(u32(m.funcs.len() - 1)))
+
+private ends(text: string) -> string
+    val m = parsed(text)
+    val c = parsed(text)
+    val before = run_func(m, "main", buf(), default_options()).text()
+
+    assert_eq(run_pass(manager(c), "carry"), "")
+
+    val after = run_func(c, "main", buf(), default_options()).text()
+
+    if before == after then before else s"${before} ≠ ${after}"
+
+// -- past an operation that cannot reach it -------------------------------------------------------------
+
+@test
+carry_a_global_past_a_call_that_does_not_name_it()
+    assert_eq(loop_count(SUM + "call @still()\n"), 1)
+    assert_eq(loop_count(SUM + "%z = call @reads()\n"), 0)
+    assert_eq(loop_count(SUM + "call @writes()\n"), 0)
+
+// Outside code may call `@entry`, which stores it.
+@test
+carry_no_global_past_a_way_out_of_the_module()
+    for x in ["call @ext()\n", "call @out()\n", "%z = call @peek()\n", "call @quit()\n", "fence seq_cst\n", "%z = load.volatile i32, @w, align 4\n", "store.volatile i32 1, @w, align 4\n", "%z = load.atomic seq_cst i32, @w, align 4\n",
+            "%h = load ptr, @p, align 8\ncall.indirect (), %h()\n"]
+        val with_p = (head: string, more: string) -> replace_all(head, "global @w", "global @p : ptr = @still, align 8, export\n\nglobal @w") + round(SUM + x, more = more)
+
+        assert_eq(count(with_p(HEAD, "export")), 0)
+        assert_eq(count(with_p(HEAD, "export once")), 0)
+        assert_eq(count(with_p(DECLS, "export")), 0)
+
+        // One that only a `once` function names is in reach of none of them.
+        assert_eq(count(with_p(DECLS, "export once")), 1)
+
+// Where the loop only loads it, what no more than reads it is in nobody's way.
+@test
+carry_a_global_the_loop_only_loads()
+    val reads = "%x = load i32, @g, align 4\n%y = load i32, @g, align 4\nstore %y, @w, align 4\n"
+
+    assert_eq(loop_count(reads + "%z = call @reads()\n"), 1)
+    assert_eq(loop_count(reads + "%z = call @peek()\n"), 1)
+    assert_eq(loop_count(reads + "call @writes()\n"), 0)
+    assert_eq(loop_count(reads + "call @ext()\n"), 0)
+
+@test
+carry_no_global_whose_address_escapes_past_a_call()
+    val gone = func_text("@leak", "call @take(@g)\nret\n")
+
+    assert_eq(count(HEAD + gone + round(SUM + "call @still()\n")), 0)
+    assert_eq(count(HEAD + gone + round(SUM)), 1)
+    assert_eq(count(replace_all(HEAD, "@g : i32 = i32 5, align 4", "@g : i32 = i32 5, align 4, used") + round(SUM + "call @still()\n")), 0)
+
+private func_text(name: string, body: string) -> string = s"func ${name}() {\n${body}}\n\n"
+
+// -- the load before and the store after, of a global nobody else touches -----------------------------------
+
+private once_loop(body: string, before: string = "") -> string = DECLS + round(body, before, more = "export once")
+
+// Its bytes are there and no other thread is at them, so it may be loaded where the loop may not, and stored
+// where the loop did not without a flag.
+@test
+carry_a_global_nobody_else_touches_needs_no_proof_and_no_flag()
+    val body = when(SUM + "yield\n") + "call @ext()\n"
+
+    assert_eq(count(once_loop(body)), 1)
+
+    val got = held(once_loop(body))
+
+    assert(got.starts_with("func @main() -> i32 export once {\n    %0 = load i32, @g, align 4\n"))
+    assert(!got.contains("i1 1"))
+    assert(got.contains("store"))
+
+    // Another thread may be at it where outside code can come to it.
+    assert_eq(count(HEAD + round(when(SUM + "yield\n"))), 0)
+
+@test
+carry_a_global_past_its_end_is_not_loaded()
+    val past = replace_all(when(SUM + "yield\n", 9), "@g", "ptr.add(@g, i64 4)")
+
+    assert_eq(count(once_loop(past)), 0)
+    assert_eq(count(once_loop(replace_all(past, "ptr.add(@g, i64 4)", "@g"))), 1)
+
+// -- on the way out ------------------------------------------------------------------------------------------
+
+// What a check that fails calls finds the global as the program had it.
+@test
+carry_a_global_is_stored_before_what_ends_the_program()
+    val stop = "func @stop() {\n%v = load i32, @g, align 4\ncall @exit(%v)\nunreachable\n}\n\n"
+    val body = SUM + when("call @stop()\nunreachable\n")
+    val text = HEAD + stop + round(body)
+
+    assert_eq(count(text), 1)
+    assert_eq(ends(text), "exit 8")
+
+    val got = held(text)
+
+    assert(got.contains("            store %y, @g, align 4\n            call @stop()\n            unreachable\n"))
+
+    // No memory is touched on the way round.
+    assert(!got.contains("%x = load"))
+
+@test
+carry_a_location_reached_through_a_pointer_on_the_way_out()
+    val text = HEAD + replace_all(replace_all(round(SUM + when("call @ext()\nunreachable\n")), "@g", "%p"), "@main()", "@main(%p: ptr)")
+
+    assert_eq(count(text), 1)
+
+@test
+carry_a_global_is_stored_before_a_call_and_then_a_return()
+    for out in ["ret i32 9\n", "break 'l\n"]
+        val text = HEAD + round(SUM + when("%z = call @reads()\nstore %z, @w, align 4\n" + out))
+        val got = held(text)
+
+        assert_eq(count(text), 1)
+        assert(got.contains("            store %y, @g, align 4\n            %z = call @reads()\n"))
+        assert_eq(ends(text), if out == "break 'l\n" then "ret i32 0" else "ret i32 9")
+
+// What a tail call goes to finds it stored, where it reads it.
+@test
+carry_a_global_is_stored_before_a_tail_call_that_reads_it()
+    val text = HEAD + round(SUM + when("tail call @reads()\n"))
+
+    assert_eq(count(text), 1)
+    assert(held(text).contains("            store %y, @g, align 4\n            tail call @reads()\n"))
+    assert_eq(ends(text), "ret i32 8")
+
+// Only the first of several needs it.
+@test
+carry_a_global_is_stored_once_before_several_calls()
+    val got = held(HEAD + round(SUM + when("call @still()\ncall @ext()\ncall @ext()\ncall @exit(i32 1)\nunreachable\n")))
+
+    assert(got.contains("            call @still()\n            store %y, @g, align 4\n            call @ext()\n            call @ext()\n            call @exit(i32 1)\n            unreachable\n"))
+
+// An access after the call would be of what the call left.
+@test
+carry_no_global_used_again_after_the_call_on_the_way_out()
+    assert_eq(loop_count(SUM + when("call @writes()\n%v = load i32, @g, align 4\nstore %v, @w, align 4\nbreak 'l\n")), 0)
+    assert_eq(loop_count(SUM + when("%v = load i32, @g, align 4\nstore %v, @w, align 4\ncall @writes()\nbreak 'l\n")), 1)
+    assert_eq(loop_count(SUM + when("call @writes()\nstore i32 3, @g, align 4\nbreak 'l\n")), 0)
+    // One that cannot reach it does not matter, and the store is after both.
+    assert_eq(loop_count(SUM + when("call @still()\nstore i32 3, @g, align 4\nbreak 'l\n")), 1)
+
+// What makes a call a way out is that no path from it comes round, however many nodes lie after it.
+@test
+carry_a_global_past_a_call_several_nodes_before_the_end()
+    val fork = (a: string, b: string) -> "call @ext()\n%z = call @peek()\n%e = cmp.eq %z, i32 0\nif %e {\n" + a + "} else {\n" + b + "}\nunreachable\n"
+
+    assert_eq(loop_count(SUM + when(fork("unreachable\n", "call @ext()\nyield\n"))), 1)
+    assert_eq(loop_count(SUM + when(fork("break 'l\n", "call @ext()\nyield\n"))), 1)
+    assert_eq(loop_count(SUM + when(fork("ret i32 1\n", "break 'l\n"))), 1)
+    assert_eq(loop_count(SUM + when(fork("%u = load i32, @g, align 4\nstore %u, @w, align 4\nbreak 'l\n", "unreachable\n"))), 0)
+    assert_eq(loop_count(SUM + when(fork("continue 'l %i\n", "unreachable\n"))), 0)
+
+    // The one store is before the first call, and none is where the loop is left.
+    val got = held(HEAD + round(SUM + when(fork("break 'l\n", "call @ext()\nyield\n"))))
+
+    assert(got.contains("            store %y, @g, align 4\n            call @ext()\n            %z = call @peek()\n"))
+    assert(got.contains("            if %e {\n                break 'l\n"))
+
+// Where paths with the call and without it leave together, neither storing nor not storing there is right.
+@test
+carry_no_global_where_the_ways_out_meet()
+    val meet = (body: string) -> SUM + when("%e = cmp.eq %y, i32 9\nif %e {\n" + body + "yield\n}\nbreak 'l\n")
+
+    assert_eq(loop_count(meet("call @ext()\n")), 0)
+    assert_eq(loop_count(meet("call @still()\n")), 1)
+
+// A call that a loop on the way out repeats leaves what the next time must find.
+@test
+carry_no_global_past_a_call_repeated_on_the_way_out()
+    assert_eq(loop_count(SUM + when("loop 'k (%k = i32 0) {\ncall @writes()\n%m = add.wrap %k, i32 1\n%e = cmp.eq %m, i32 3\nif %e {\nbreak 'k\n}\ncontinue 'k %m\n}\nbreak 'l\n")), 0)
+
+// A call on the way round, or one that may come back to the loop, is no way out.
+@test
+carry_no_global_past_a_call_that_comes_back()
+    assert_eq(loop_count(SUM + when("call @ext()\nyield\n")), 0)
+    assert_eq(loop_count(SUM + when("call @ext()\nunreachable\n") + "call @ext()\n"), 0)
+
+@test
+carry_a_loop_that_stored_nothing_stores_nothing_before_a_call()
+    val text = HEAD + round(when("call @ext()\nunreachable\n") + "store %i, @g, align 4\n")
+    val got = held(text)
+
+    // The first trip has not stored it, so a flag says.
+    assert_eq(count(text), 1)
+    assert(got.contains("if %"))
+
+    // Stored just before the loop by this thread: writing it again is no new write.
+    val after = held(HEAD + round(when("call @ext()\nunreachable\n") + SUM, "store i32 2, @g, align 4\n"))
+
+    assert(after.contains(", @g, align 4\n            call @ext()\n"))
+    assert(!after.contains("i1 0"))
+
+// As many ways out nothing comes back from as `CARRY_LASTS`, and no more.
+@test
+carry_as_many_last_calls_as_are_stored_before()
+    val many = (n: u32) ->
+        var body = SUM
+
+        for k in 0..<n
+            body = body + s"%d${k} = cmp.eq %i, i32 ${k + 100}\nif %d${k} {\ncall @ext()\nunreachable\n}\n"
+
+        body
+
+    assert_eq(loop_count(many(CARRY_LASTS)), 1)
+    assert_eq(loop_count(many(CARRY_LASTS + 1)), 0)
+
+// A call nothing comes back from takes no register from the loop.
+@test
+carry_a_last_call_leaves_the_loop_its_registers()
+    val m = parsed(HEAD + round(SUM + when("call @ext()\nunreachable\n")))
+    val pm = manager(m)
+
+    // A call keeps none of them.
+    pm.costs = costs_with(99, 0, 99, 0)
+    assert_eq(run_pass(pm, "carry"), "")
+    assert_eq(pm.carried, 1)

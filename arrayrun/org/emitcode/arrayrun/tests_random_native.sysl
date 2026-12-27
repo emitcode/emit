@@ -1,0 +1,54 @@
+module org.emitcode.arrayrun
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.text.parse_int
+import org.emitcode.ir.*
+import org.emitcode.array.*
+
+// Array functions made at random, through the passes, the fast lowering, the optimiser at -O2 and the machine: each does
+// what its plain lowering may in the interpreter.
+
+// How many functions are linked into one program.
+private val TOGETHER: u64 = 50
+
+// The first few, or `ARRAY_COUNT` of them from `ARRAY_FROM` on.
+@test
+native_random_functions()
+    val from = setting("ARRAY_FROM", 0)
+    val count = setting("ARRAY_COUNT", 50)
+    var at = from
+    var told: usize = 0
+
+    while at < from + count
+        val b = batch()
+
+        for seed in at..<sysl.math.min(at + TOGETHER, from + count)
+            val env = program(random_array_program(seed))
+            val made = tidy(fuse(tidy(env), a64_machine()))
+            // The samples are of the function before the passes, and so is what they do.
+            val why = b.add_made(env, made, fast_lowering(), s"seed ${seed}")
+
+            if why != "" then panic(why)
+
+        val why = b.run()
+
+        for c in b.cases
+            told += c.samples.len()
+
+        b.close()
+
+        if why != "" then panic(why)
+
+        at += TOGETHER
+    end while
+
+    println(s"seeds ${from} to ${from + count}: ${told} runs")
+    assert(told > usize(count) * 4)
+end native_random_functions
+
+private setting(name: string, otherwise: u64) -> u64 = env.get(name) match
+    Some(x) -> u64(parse_int(x).unwrap())
+    None -> otherwise

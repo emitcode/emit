@@ -3,6 +3,7 @@ module org.emitcode.array
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
 import org.emitcode.ir.*
 import org.emitcode.interp.*
 
@@ -205,14 +206,47 @@ run_element_order_of_a_map()
     assert_eq(run("first"), "ret | 6 | 1 3 5 2 4 6")
     assert_eq(run("last"), "ret | 6 | 1 2 3 4 5 6")
 
-// A place whose own elements share memory keeps the last written, in element order.
+// A `write` to a place whose own elements share memory is undefined (D2861): taking the axes longer than 1 by their
+// strides, each must go past what those before it cover.
 @test
-run_a_place_that_holds_an_element_twice_keeps_the_last()
-    val text = (order: string) -> s"(%o: inout [i64; 2, 2]) order ${order} {\n    %r = map at (%i: 2, %j: 2) -> i64 {\n        %t = mul.wrap %i, i64 10\n        %s = add.wrap %t, %j\n        yield %s\n    }\n    write %o, %r\n    ret\n}"
+run_a_write_to_a_place_that_holds_an_element_twice_is_undefined()
+    val two = (order: string, x: i64, y: i64, by: string) ->
+        longs(s"(%o: inout [i64; ${by}]) order ${order} {\n    %r = map at (%i: 2, %j: 2) -> i64 {\n        %t = mul.wrap %i, i64 10\n        %s = add.wrap %t, %j\n        yield %s\n    }\n    %v = view %r (%i: ${replace_all(by, ", ", ", %j: ")}) = [%i, %j]\n    write %o, %v\n    ret\n}",
+            [i64s([7, 7, 7, 7, 7]), long(x), long(y)])
 
     // `[1, 0]` and `[0, 1]` are both the second word.
-    assert_eq(longs(text("first"), [i64s([7, 7, 7]), long(8), long(8)]), "ret | 0 1 11")
-    assert_eq(longs(text("last"), [i64s([7, 7, 7]), long(8), long(8)]), "ret | 0 10 11")
+    for order in ["first", "last"]
+        assert_eq(two(order, 8, 8, "2, 2"), s"${BROKEN} | 7 7 7 7 7")
+        assert_eq(two(order, 8, 16, "2, 2"), "ret | 0 10 1 11 7")
+        assert_eq(two(order, 16, 8, "2, 2"), "ret | 0 1 10 11 7")
+        // Seven bytes between them is one too few.
+        assert_eq(two(order, 7, 16, "2, 2"), s"${BROKEN} | 7 7 7 7 7")
+        assert_eq(two(order, 16, 7, "2, 2"), s"${BROKEN} | 7 7 7 7 7")
+        // The second goes past the first, but not past what it covers.
+        assert_eq(two(order, 16, 23, "2, 2"), s"${BROKEN} | 7 7 7 7 7")
+        assert_eq(two(order, 23, 16, "2, 2"), s"${BROKEN} | 7 7 7 7 7")
+        // An axis of one element may have any stride, and so may all of a place with none.
+        assert_eq(two(order, 0, 8, "1, 2"), "ret | 0 1 7 7 7")
+        assert_eq(two(order, 8, 0, "2, 1"), "ret | 0 10 7 7 7")
+        assert_eq(two(order, 0, 0, "1, 1"), "ret | 0 7 7 7 7")
+        assert_eq(two(order, 0, 0, "0, 2"), "ret | 7 7 7 7 7")
+
+    // One axis: a stride of nothing, less than an element, an element, and backwards.
+    val one = (from: i64, x: i64) -> longs("(%q: ptr, %s: i64, %a: i64) order first {\n    %f = ptr.add %q, %a\n    %o = place %f, [i64; 3], strides [%s]\n    %r = map at (%i: 3) -> i64 {\n        yield %i\n    }\n    write %o, %r\n    ret\n}",
+        [i64s([7, 7, 7, 7]), long(x), long(from)])
+
+    assert_eq(one(0, 0), s"${BROKEN} | 7 7 7 7")
+    assert_eq(one(0, 7), s"${BROKEN} | 7 7 7 7")
+    assert_eq(one(16, -7), s"${BROKEN} | 7 7 7 7")
+    assert_eq(one(0, 8), "ret | 0 1 2 7")
+    assert_eq(one(16, -8), "ret | 2 1 0 7")
+
+    // Three: the third goes past each of the others, and not past both together.
+    val three = (z: i64) -> longs("(%o: inout [i8; 2, 2, 2]) order first {\n    %r = splat i8 1, [2, 2, 2]\n    write %o, %r\n    ret\n}", [i64s([0, 0, 0]), long(1), long(2), long(z)])
+
+    assert_eq(three(3), s"${BROKEN} | 0 0 0")
+    assert_eq(three(4), "ret | 72340172838076673 0 0")
+end run_a_write_to_a_place_that_holds_an_element_twice_is_undefined
 
 // -- making ---------------------------------------------------------------------------------------
 
@@ -366,11 +400,24 @@ run_a_broken_noalias_is_reported()
     val put = (mode: string, promise: string, more: string) -> longs(s"(%a: ${mode} [i64; 2]${promise}, %b: inout [i64; 2]) -> i64 order first {\n    put i64 1, %b[0]\n${more}  %x = get %a[0]\n    ret %x\n}",
         [i64s([5, 6]), long(8), RaAlias(0, 0), long(8)])
 
-    // A read of what was written another way is poison, and a second write there is undefined.
+    // A place that is `noalias` is the function's from the start: a write there another way is undefined, though nothing
+    // was written the one way yet (D2860).
     assert_eq(put("inout", "", ""), "ret i64 1 | 1 6")
-    assert_eq(put("inout", " noalias", ""), "ret poison i64 | 1 6")
+    assert(put("inout", " noalias", "").starts_with("UB 7 (a broken promise) at nowhere in @f: store: "))
     assert_eq(put("inout", "", "    put i64 2, %a[0]\n"), "ret i64 2 | 2 6")
-    assert(put("inout", " noalias", "    put i64 2, %a[0]\n").starts_with("UB 7 (a broken promise) at nowhere in @f: store: "))
+
+    // And a read is poison, before the write as after.
+    val read = (promise: string, when: bool) -> longs(s"(%a: inout [i64; 2]${promise}, %b: [i64; 2]) -> i64 order first {\n${if when then "    put i64 1, %a[0]\n" else ""}    %x = get %b[0]\n    ret %x\n}",
+        [i64s([5, 6]), long(8), RaAlias(0, 0), long(8)])
+
+    assert_eq(read("", false), "ret i64 5 | 5 6")
+    assert_eq(read(" noalias", false), "ret poison i64 | 5 6")
+    assert_eq(read("", true), "ret poison i64 | 1 6")
+    assert_eq(read(" noalias", true), "ret poison i64 | 1 6")
+    // Two that are `noalias` cannot meet.
+    assert(longs("(%a: inout [i64; 2] noalias, %b: inout [i64; 2] noalias) order first {\n    ret\n}", [i64s([5, 6]), long(8), RaAlias(0, 0), long(8)]).starts_with("UB 7 (a broken promise)"))
+    // Beside each other, element about element, they do not.
+    assert_eq(longs("(%a: inout [i64; 2] noalias, %b: inout [i64; 2] noalias) order first {\n    %v = read %a\n    write %b, %v\n    ret\n}", [i64s([5, 6, 7, 8]), long(16), RaAlias(0, 8), long(16)]), "ret | 5 5 7 7")
     // A value lent for the call is so promised whether it says so or not.
     assert_eq(put("read", "", ""), "ret poison i64 | 1 6")
 

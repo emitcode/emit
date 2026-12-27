@@ -1,0 +1,88 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Derived, RuleCase, Derivation, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_keys, key_sources,
+    mem_forms, authored_rules, rule_cases, check_cases}
+
+// PowerPC's derived rules, its level-1 table and its authored rules: the table is what the search finds, every
+// rule refines what it stands for, and what covers each key of the legal table.
+
+private ppc_all() -> Derivation[POp] = derive_all(ppc_cached(), ppc_table(), PPC_LEVEL1)
+
+// The checked-in table is what the search finds now; `tools/derive-search` writes it again. The limit only
+// guards against a hung search.
+@test(timeout: 1800)
+ppc_the_level1_table_is_what_the_search_finds()
+    val t = ppc_cached()
+
+    assert_eq(search_level1(t, ppc_table(), derive_rules(t)).lines.join("\n"), PPC_LEVEL1.join("\n"))
+
+@test
+ppc_the_level1_table_reads_back_as_rules()
+    val rules = level1_rules(ppc_cached(), ppc_table(), PPC_LEVEL1).unwrap()
+
+    assert_eq(rules.len(), PPC_LEVEL1.len)
+
+    for k in 0..<rules.len()
+        assert(PPC_LEVEL1[k].starts_with(rules[k].name[7..<rules[k].name.len] + " := "))
+        assert_eq(rules[k].level, 1)
+
+// Every rule, level 0 and level 1, refines its template at every assignment of the check's tiers.
+@test
+ppc_every_derived_rule_passes_the_check()
+    val r = check_derived(ppc_cached(), ppc_all())
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq(r.refused, 0)
+
+@test
+ppc_every_authored_rule_passes_the_check()
+    val t = ppc_cached()
+    val rs = ppc_authored_rules()
+    var cases: Buf[RuleCase[POp]] = buf()
+
+    for r in rs
+        assert(r.authored)
+
+        for c in rule_cases(t, r)
+            cases.push(c)
+
+    val rep = check_cases(t, rs, cases)
+
+    assert_eq(rep.errors.join("\n"), "")
+    assert_eq((rs.len(), rep.exhaustive, rep.boundary, rep.refused), (11, 0, 11, 0))
+
+// An authored shift that does not mask its count is refused by the check: the machine reads one more bit.
+@test
+ppc_an_unmasked_shift_is_no_rule_for_a_count_modulo_the_width()
+    val t = ppc_cached()
+    val rs = authored_rules(t, ppc_table(), ["shl.mod(%0:32, %1:32) := PShiftR(SShl, WW) [%0 %1] => @0.0"]).unwrap()
+    val rep = check_cases(t, rs, rule_cases(t, rs[0]))
+
+    assert(!rep.errors.is_empty())
+
+// What covers each key of the legal table: a derived rule, the level-1 table, an authored rule or the shared
+// selector's own; and what nothing covers.
+@test
+ppc_what_covers_each_key()
+    var all = ppc_all().rules
+
+    all.extend(ppc_authored_rules().view())
+
+    var counts: [5]u32 = [0, 0, 0, 0, 0]
+    val words = ["derived", "level 1", "authored", "shared", "none"]
+    var none: Buf[string] = buf()
+
+    for (k, src) in key_sources(ppc_table(), all, mem_forms(ppc_cached()))
+        for w in 0..<5
+            if words[w] == src then counts[w] += 1
+
+        if src == "none" then none.push(k)
+
+    // A word's shift by a constant is a rotate whose mask follows from the count, which no step's immediate
+    // can.
+    assert_eq(none.join(", "), "shl.mod(%0:32, #1:32), shr.u.mod(%0:32, #1:32)")
+    // Level 0 has eleven at each width (`add`, `and`, `or`, `xor`, `neg`, `mul`, both divisions, the
+    // arithmetic shift by a constant, `clz` and `popcnt`) and `extsw`.
+    assert_eq((counts[0], counts[1], counts[2], counts[3], counts[4]), (23, 49, 11, 8, 2))
