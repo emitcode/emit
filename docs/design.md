@@ -257,6 +257,7 @@ The specification is in `docs/`:
 | [`aarch64.md`](aarch64.md) | the first target: Darwin AAPCS64, selection, frame, Mach-O |
 | [`places.md`](places.md) | the plan for moving selection out of the targets: what a value's place is, what three targets lack, the steps |
 | [`riscv.md`](riscv.md) | RISC-V, a target that is data alone: what the description gives and what the engine lacks |
+| [`hexagon.md`](hexagon.md), [`ppc.md`](ppc.md) | Hexagon and 64-bit PowerPC, data alone too: what each measures beside clang, and its gaps |
 | [`cmit.md`](cmit.md) | lowering C to the IR |
 | [`c17.md`](c17.md) | cmit's C17 plan: every C11/C17 change, its design on EMIT, and the parts |
 | [`interpreter.md`](interpreter.md) | the reference interpreter, and what a comparison checks |
