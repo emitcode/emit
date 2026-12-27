@@ -39,11 +39,11 @@ Lines of code without tests.
 | target | all | exceptions | rules a person wrote | handled for another reason |
 |---|---|---|---|---|
 | `a64` | 8369 | 3317 | 0 | 1143 |
-| `k48` | 1172 | 0 | 0 | 0 |
+| `k48` | 1174 | 0 | 0 | 0 |
 | `b8` | 1402 | 0 | 21 | 60 |
 | `ppc` | 1254 | 0 | 13 | 50 |
-| `hex` | 1270 | 0 | 5 | 30 |
-| `rv` | 1030 | 0 | 6 | 18 |
+| `hex` | 1286 | 0 | 5 | 30 |
+| `rv` | 1035 | 0 | 6 | 18 |
 
 ## The exceptions
 
