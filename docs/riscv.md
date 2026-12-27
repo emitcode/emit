@@ -45,7 +45,7 @@ Of RV64 with M, Zba, Zbb, Zbs and Zicond:
 | **legalisation** | without M a call for `mul` and `div`; without Zbb the counts, rotates, reversals, minima (D2939) |
 | **authored** | one line: a `select` of two values with Zicond |
 
-`tests_select.sysl` holds the claim: for thirty operations, exact text with the extension on, exact text with it off, and a
+`tests_select.sysl` holds the claim: for thirty-four operations, exact text with the extension on, exact text with it off, and a
 check that neither the base nor all the *other* extensions together ever print that instruction. Nothing outside the
 description names one of them.
 
