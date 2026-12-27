@@ -168,7 +168,7 @@ Compiling costs at most 3 % more instructions per step. A step that misses keeps
 ## The targets it is built against
 
 An engine built against one processor takes its shape, whatever the intention. So two more come in, chosen for what they
-test and not for who would use them.
+test and not for who would use them: one real and one invented.
 
 **RISC-V, now, beside step 1.** It is as current as AArch64 and opposite in style: no flags, so a comparison is a register or the branch itself;
 few fused instructions; constants in two halves. Its extensions are features of the description, each optional: a base that is
@@ -177,16 +177,32 @@ compiled with and without `zba` shows whether rules really follow the descriptio
 description may change for it. Its description needs nothing from this page, so it starts first, and what it cannot get
 from the shared selector as it is today is recorded before any step changes it.
 
-**32-bit ARM (A32), next.** The closest to AArch64 in how much one instruction does, and in places it does more. Nearly every
-operation takes a shifted operand and may set the flags or leave them, and nearly every instruction can run under a
-condition. An access can move its base register, and one instruction loads many registers. If places are the right notion, `addlt` is a
-production, `Reg ← select(State, add(Reg, Reg), Reg)`, and nobody writes a rule for it. It has clang, an assembler and QEMU to check it by.
+**An invented instruction set, next (user, 2026-12-26).** A real processor tests what its designers happened to choose. One made up
+for the purpose tests what we choose, and each choice is a switch:
 
-**POWER, if a harder test is wanted.** It has eight sets of flags where this page assumes one, instructions that combine
-conditions with each other, and `rlwinm`, a rotate and a mask at once. It comes from another family, so it would find what
-AArch64 and A32 share by descent.
+| switch | settings | what it tests |
+|---|---|---|
+| sets of flags | none, one, eight | that nothing assumes flags, or one set of them |
+| who writes them | every operation, those that ask, comparisons only | the ledger, and its bets |
+| conditional execution | none, moves, every operation | `Reg ← select(State, add(Reg, Reg), Reg)` with no rule written |
+| second operand | plain, shifted, extended, from memory | fused operands, and when to fold a value several readers want |
+| results | a third register, or over the first operand | tied operands |
+| constants | how many bits, and how a long one is built | the search for constants |
+| addresses | base; with an offset; with a scaled index; moving the base | the memory forms |
+| two at once | none, load and store pairs | the pass over neighbouring accesses |
 
-**The result to publish** for each: the size of the description, the number of authored rules and hooks, and its code beside clang's
+It is data in the back end's tests, with no assembler or object format. The simulator comes from its own semantics, so any setting can run at once: IR
+goes through the interpreter and through the selected code, and the answers must agree. That allows a second use, which no real
+processor gives: **settings drawn at random**, so that the engine is tested over machines nobody has thought of, as the fuzzer tests it over
+programs.
+
+Its limits: there is no other compiler to compare its code with, so quality is judged against the shortest sequence that an exhaustive search finds for
+small functions. And a machine we invent can be one we find convenient, which is why RISC-V stands beside it.
+
+**Real ones later, if wanted.** 32-bit ARM is the closest to AArch64 in how much one instruction does: shifted operands and conditions on nearly everything. POWER has
+eight sets of flags, and `rlwinm`, a rotate and a mask at once. The switches above cover the same ground sooner.
+
+**The result to publish** for RISC-V: the size of the description, the number of authored rules and hooks, and its code beside clang's
 on the first day.
 
 ## What would show this to be wrong
@@ -214,8 +230,8 @@ Places are what tree-pattern selectors call *nonterminals*: Aho and Johnson's dy
 nonterminal is a known technique. Koes and Goldstein's NOLTIS (2008) covers graphs instead of trees nearly as well as an exact solver. Dias and Ramsey (2010)
 derive a selector from a machine description, and Buchwald and others (2018) synthesize selection rules from instructions' semantics.
 
-What is put together here: the nonterminals themselves come from the semantics, where those systems have them written by a person. The cover
-runs over an e-graph's alternatives, and each rule is checked against the semantics it came from. I know of no production compiler that does all
+What is put together here: the nonterminals themselves come from the semantics, where those systems have them written by a
+person. The cover runs over an e-graph's alternatives, and each rule is checked against the semantics it came from. I know of no production compiler that does all
 three, but I have not searched the literature for this page.
 
 ## Open
