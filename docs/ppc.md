@@ -52,19 +52,22 @@ included. EMIT's count includes copies an allocator might remove. *Best* is the 
 | insert-a-field | refused | 3 | 2 | 6, then 5 |
 | rotate | 9 | 2 | 2 | 5, 9 |
 | shift-by-a-register | 3 | 2 | 2 | 10 |
-| a-wide-constant | refused | 3 | 3 | 6 |
-| add-a-wide-constant | refused | 4 | 3 | 6 |
-| and-not | 3 | 2 | 2 | 11 |
+| a-wide-constant | 4 | 3 | 3 | 6 |
+| add-a-wide-constant | 4 | 4 | 3 | 6 |
+| and-not | 2 | 2 | 2 | 11 |
 | subtract-from-a-constant | 2 | 2 | 2 | — |
 | add-two-doublewords | refused | 4 | 4 | 12 |
 | load-a-byte | refused | 2 | 2 | 13 |
 | load-and-extend | 3 | 2 | 2 | 13 |
 | load-an-element | 4 | 3 | 3 | 14 |
-| store-a-byte | refused | 2 | 2 | 13 |
+| store-a-byte | 3 | 2 | 2 | 13 |
 | sum-an-array | 18 | 11 | 11 | 2, 7, 14, 15 |
 
-EMIT selects 18 of the 27, in 104 instructions where clang writes 60. Clearing low bits and subtracting from a constant are
-as good as clang's, with nobody having written a rule for either.
+EMIT selects 21 of the 27, in 114 instructions where clang writes 69. Clearing low bits, subtracting from a constant, `and-not` and `add-a-wide-constant` are
+as good as clang's, with nobody having written a rule for any of them.
+
+The first measurement selected 18, in 104 instructions to 60. Three more select and `and-not` is shorter because of what RISC-V needed from the shared engine: a match priced
+by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and constants found by running the rules backwards (D2929). Nothing in `ppc/` changed but its tests.
 
 ## The gaps
 
@@ -78,25 +81,22 @@ is written on branch `places-design`.
 | 3 | `br.if (and %p, %q)` | refused | `crand; bt` | a branch on a condition already held in a register | **Yes**: a branch is a production from a condition, wherever it is kept |
 | 4 | `ext.u i64, (cmp.slt …)` | refused | `mfocrf; rlwinm`, or `isel` of 1 and 0 | putting a condition in a general register | **In part.** It has `cset`, one instruction. Here the joining production is a **composition**, with constants of its own |
 | 5 | `shl %a, 5`; `(%a >> 7) & 255`; `(%a << 7) \| (%a >> 25)`; an insertion | `li; rlwinm; slw`, and up to 9 for a rotate | one `rlwinm` or `rlwimi` | bit placement (§ Finding a rotate and a mask); an immediate computed from others | **No.** `Immediate(range)` is one constant in one operand. Nothing there relates two operands to one mask |
-| 6 | `i64 65536`; `i64 -1` | refused | `lis`; `li -1` | constants by search; an immediate extended by its sign | **Yes** for the search. The sign is a defect of today's constant forms, which read every constant as unsigned |
+| 6 | `i64 65536`; `i64 -1` | `li 1; rldic 16`; `li -1`, since D2929 | `lis`; `li -1` | `lis` as a constant form: its immediate is shifted, and only a form whose immediate is the constant is asked. So a wide constant can take one instruction too many | **Yes** for the search. The sign is a defect of today's constant forms, which read every constant as unsigned |
 | 7 | `cmp.slt %a, 100` | `li; cmpd` | `cmpdi` | a comparison's rule tried with an immediate operand | **Not said.** It follows if setters are searched over each operand's `Immediate` as well as `Reg` |
 | 8 | `%s = add …; cmp.eq %s, 0` | `add; li; subf.` | `add.` | one form giving a value and a condition on it, **in a fixed field** | **In part** ("Two results"). Not that the field is fixed, which ties two choices of allocation together |
 | 9 | an `i32` result returned | `rlwinm r, r, 0, 0, 31` | nothing | what is known of the upper bits | **Yes**, `Reg(class, upper)`. It must also say that a word view's result has the *instruction's* upper bits, which here only the encoded form states |
 | 10 | `shl.poison %a, %n` | the count masked | `sld` | a rule that may assume the count is in range | **No.** It is not about places: derivation has no key for the `poison` shift |
-| 11 | `and %a, (not %b)` | `nand; and` | `andc` | a rule's price counting the operands it leaves to be made. `andc` has a derived rule of price 1, `and` another, and `best_rule` keeps the first of two equals | **Yes**: "the form's price and the costs of its operands" is this |
+| 11 | `and %a, (not %b)` | `andc`, since D2935 | `andc` | nothing now. A rule's price left out the operands it leaves to be made, so `and` tied with `andc` and the first won | **Yes**: "the form's price and the costs of its operands" is this |
 | 12 | `add.flag.u`, then `add.carry` | refused | `addc; adde` | a carry between two operations | **Yes**, `State(units, p)` and "Two results" |
-| 13 | `load i8`, then `ext.u i64`; `store i8` | refused, and **wrong if reached** (below) | `lbz`; `stb` | memory forms chosen by the bits moved, not the register's width | **No.** An extending load is `Reg(class, zero) ← load`; the page's memory productions say nothing of width |
+| 13 | `load i8`, then `ext.u i64`; `store i8` | the extending load refused; `store i8` is `rlwinm; stb`, since D2928 | `lbz`; `stb` | an extending load; and that a store of eight bits reads no more, so the mask before it is not needed | **No.** An extending load is `Reg(class, zero) ← load`; the page's memory productions say nothing of width |
 | 14 | `load (ptr.add %p, %i)` | `add; ld` | `ldx`; `ldu` | an index in an address; a base that moves on | **Yes** for the index. The moved base is a second *result* of a load, and is not mentioned |
 | 15 | a counted loop | `addi; cmpd; bne` | `bdnz` | a counter kept in a register that holds no other integer | **No.** It is a choice over a loop, in a place no arithmetic reads |
-| 16 | `clz`, `popcnt`, `div`, `rem` | refused | one instruction (a remainder, three) | nothing: a derived rule exists, and the selector's own list of operations leaves them out | not a matter of places |
-| 17 | `and (not %p), %q` of two conditions | refused | `crandc` | the price of row 11 (`crandc` has a rule, `crand` is taken, and the `not` left alone has none); and a `not` at one bit | **Yes** for the price; conditions as truth tables give the `not` |
+| 16 | `clz`, `popcnt`, `div`, `rem` | selected, since RISC-V asked for them | one instruction (a remainder, three) | nothing now: the derived rules existed, and the selector's own list left them out | not a matter of places |
+| 17 | `and (not %p), %q` of two conditions | `crset; crxor; crand` | `crandc` | a `not` of a condition that folds into its reader | **Yes** for the price; conditions as truth tables give the `not` |
 | 18 | any function | one form a width; 71 of the 232 forms are views or pseudo forms | one | a form is right at every width its low bits are | **Not said.** "The low n bits of `add` are `add` of the low n bits" is a fact of the vocabulary, provable once for each of its operations |
 
-**Row 13 hides wrong code.** `memory()` in `select_desc.sysl` asks for a form as wide as the value's *register*. Given a byte's copy that
-the legal table takes as it stands, the shared selector writes `lwz; stw`: four bytes read and written where the program moves one.
-Legalisation puts an extension or a truncation beside every byte, and those are refused first, so I know of no whole compilation that
-gets there. The refusals are all that prevents it, and the first rule added for a narrow `ext` or `trunc` removes them. The right behaviour is an ignored
-test here. The least fix is to ask for the value's own bits.
+**Row 13 hid wrong code.** The shared selector took a form as wide as the value's *register*, so a byte's copy became `lwz; stw`: four bytes read and written where the
+program moves one. It now asks for the value's own bits (D2928), and `ppc_a_byte_is_copied_as_one_byte` holds it.
 
 ## One comparison, several conditions
 
