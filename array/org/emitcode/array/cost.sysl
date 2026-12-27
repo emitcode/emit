@@ -1,0 +1,133 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.max
+import org.emitcode.ir.*
+
+// What decides whether two loops are better as one (`docs/array.md § 4`, D2843): how many arrays a loop follows at once,
+// how many registers its body needs, and what an operation costs against a load. It is a count, not a schedule.
+
+// What a pass is told of the processor.
+struct Machine
+    // The arrays one loop may read and write.
+    arrays: u32
+    // The registers a loop's body may hold values in: for integers and pointers, and for floats and vectors.
+    ints: u32
+    floats: u32
+    // What a load costs, in the units of `op_cost`: about the cycles until its value may be used.
+    load: u32
+    // How many operations fusing two maps may add to the branches where a check fails.
+    cold: u32
+
+// A64: 32 registers for floats, and 31 for integers, of which a loop's body has what the frame, the platform and the
+// moving of values leave. That 16 arrays are followed at once, and that a load costs 4, are not measured.
+a64_machine() -> Machine = Machine(16, 26, 32, 4, 100)
+
+// About how many cycles `op` takes, 1 for the simplest; far more than any load for one that may take long.
+op_cost(m: &Module, op: Op) -> u32 = op match
+    OpArith(k, _) -> if k == ArMul then 3 else 1
+    OpMulHigh(_) -> 3
+    OpDiv(_, _) -> 10
+    OpFBin(k, _) -> if k == FbDiv || k == FbRem then 10 else 3
+    OpFUn(k, _) -> if k == FuSqrt then 10 else 3
+    OpFma(_) -> 4
+    OpIToF(_, _, _) -> 3
+    OpFToI(_, _, _, _) -> 3
+    OpFExt(_, _) -> 3
+    OpFTrunc(_, _) -> 3
+    OpYield -> 0
+    _ -> if desc(op).effects == 0 then 1 else 100
+
+// Whether working out an element of map `i` again costs less than reading it from memory: it reads no memory itself, runs
+// straight through, and its operations together cost less than a load.
+is_cheap(env: &ArrayEnv, f: &ArrayFunc, i: InstId, on: Machine) -> bool
+    var ops: Buf[InstId] = buf()
+    var cost: u32 = 0
+
+    if !given(f, i).arrays.is_empty() then return false
+
+    ops_within(f, i, ops)
+
+    for j in ops
+        f.inst_at(j).op match
+            AoIr(op) -> cost += op_cost(env.m, op)
+            _ -> return false
+
+    cost < on.load
+end is_cheap
+
+// What one run of a body needs.
+struct Needs
+    arrays: u32
+    ints: u32
+    floats: u32
+
+    fits(self, on: Machine) -> bool = self.arrays <= on.arrays && self.ints <= on.ints && self.floats <= on.floats
+
+// What the first region of `i`, a map or a fold, needs: the arrays it reads and those it writes, and the most values
+// alive at once, each from its first use or its definition to its last use in the order of the text. Its own pointers
+// and counter are among them. A value from outside, and a float constant, is alive throughout.
+needs_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Needs
+    val r = f.inst_at(i).region(0)
+    var ops: Buf[InstId] = buf()
+    var arrays: Buf[ValueId] = buf()
+    var held: Buf[ValueId] = buf()
+    var from: Buf[usize] = buf()
+    var to: Buf[usize] = buf()
+
+    ops_in(f, r, ops)
+    arrays.extend(given(f, i).arrays.view())
+
+    for at in 0..<ops.len()
+        val n = f.inst_at(ops[at])
+
+        if n.op is AoGet(_) && !arrays.contains(f.arg(ops[at], 0)) then arrays.push(f.arg(ops[at], 0))
+
+        var here = used_by(f, ops[at])
+
+        for k in 0..<n.nresults
+            here.push(n.result(k))
+
+        for v in here
+            if !(f.type_of(v) is AtIr(_)) || is_immediate(env, f, v) then continue
+
+            held.index_of(v) match
+                Some(k) -> to[k] = at
+                None ->
+                    held.push(v)
+                    from.push(if defined_within(f, v, r) then at else 0)
+                    to.push(at)
+    end for
+
+    for k in 0..<held.len()
+        if !defined_within(f, held[k], r) then to[k] = ops.len()
+
+    val written = if f.inst_at(i).op is AoMap(_, _, _, _, _) then f.inst_at(i).nresults else 0
+    val follows = u32(arrays.len()) + written
+    var ints: u32 = 0
+    var floats: u32 = 0
+
+    for at in 0..<ops.len()
+        var x: u32 = 0
+        var y: u32 = 0
+
+        for k in 0..<held.len()
+            if from[k] <= at && at < max(to[k], from[k] + 1)
+                if in_float_register(env, f, held[k]) then y += 1 else x += 1
+
+        ints = max(ints, x)
+        floats = max(floats, y)
+
+    // A pointer for each array, and the counter and its end.
+    Needs(follows, ints + follows + 2, floats)
+end needs_of
+
+// Whether an operation holds `v` in itself.
+private is_immediate(env: &ArrayEnv, f: &ArrayFunc, v: ValueId) -> bool = f.constant_at(v) is Some(_) && !in_float_register(env, f, v)
+
+private in_float_register(env: &ArrayEnv, f: &ArrayFunc, v: ValueId) -> bool = f.type_of(v) match
+    AtIr(t) -> env.m.type_at(t) match
+        TFloat(_) -> true
+        TVec(_, _) -> true
+        _ -> false
+    _ -> false

@@ -1,0 +1,109 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// Views as values a pass computes with: a view of a view is one view, and one that changes nothing is its source
+// (`docs/array.md § 4`).
+
+// Array or place `source`, seen with extents `by` through `subs`, one for each of its axes.
+struct Seen
+    source: ValueId
+    by: Buf[ValueId]
+    subs: Buf[Subscript]
+
+// What view `i` sees.
+seen_by(f: &ArrayFunc, i: InstId) -> Seen
+    val a = f.args(i)
+    val rank = extents_of(f.type_of(f.inst_at(i).result(0))).len()
+    var by: Buf[ValueId] = buf()
+
+    by.extend(a[1..<1 + rank])
+    Seen(a[0], by, subscripts(f, i))
+
+// `source` as it is, but with extents `by`, as many as its own.
+seen_whole(env: &ArrayEnv, f: &ArrayFunc, source: ValueId, by: Buf[ValueId]) -> Seen
+    var subs: Buf[Subscript] = buf()
+
+    for k in 0..<by.len()
+        subs.push(Subscript(Some(u32(k)), Some(number_in(env, f, 1)), number_in(env, f, 0)))
+
+    Seen(source, by, subs)
+
+// Whether subscript `s` is the index of new axis `axis` and nothing more.
+is_plain(env: &ArrayEnv, f: &ArrayFunc, s: Subscript, axis: u32) -> bool =
+    s.axis == Some(axis) && extent(env.m, f, s.step.unwrap()) == ExNumber(1) && extent(env.m, f, s.offset) == ExNumber(0)
+
+// Whether `s` is its source as it is: every subscript its axis's own index, and the extents the source's own.
+changes_nothing(env: &ArrayEnv, f: &ArrayFunc, s: Seen) -> bool
+    val had = extents_of(f.type_of(s.source))
+
+    if had.len() != s.by.len() then return false
+
+    for k in 0..<had.len()
+        if !is_plain(env, f, s.subs[k], u32(k)) || extent(env.m, f, s.by[k]) != had[k] then return false
+
+    true
+
+// `outer`, whose source is what `inner` sees, as one view of `inner`'s source.
+//
+// Along an axis of that source `inner` asks for `p * j + q` and `outer` for `j = r * i + s`, which is `(p * r) * i + (p * s + q)`.
+// The arithmetic wraps, and is right: `outer` has an element or its subscripts do not matter, the subscripts of its
+// first and last elements are inside the source, so what is worked out for those is a number an `i64` holds, and so is
+// the step, their difference, wherever there are two.
+through(pen: *Pen, outer: Seen, inner: Seen) -> Seen
+    var subs: Buf[Subscript] = buf()
+
+    for s in inner.subs
+        s.axis match
+            None -> subs.push(s)
+            Some(axis) ->
+                val o = outer.subs[usize(axis)]
+                val p = s.step.unwrap()
+                val base = pen.times(p, o.offset)
+                val offset = pen.plus(base, s.offset)
+
+                o.axis match
+                    Some(k) -> subs.push(Subscript(Some(k), Some(pen.times(p, o.step.unwrap())), offset))
+                    None -> subs.push(Subscript(None, None, offset))
+
+    Seen(inner.source, outer.by, subs)
+end through
+
+// The value that is `s`, written by `pen` where it has to be: the source itself where the view would change nothing, a
+// view of what the source is itself a view of, and never the same view twice in a block.
+see(pen: *Pen, s: Seen) -> ValueId
+    var now = s
+
+    loop
+        view_making(pen.f, now.source) match
+            Some(i) -> now = through(pen, now, seen_by(pen.f, i))
+            None -> break
+
+    if changes_nothing(pen.env, pen.f, now) then return now.source
+
+    var args: Buf[ValueId] = buf()
+    var axes: Buf[Option[u32]] = buf()
+
+    args.push(now.source)
+    args.extend(now.by.view())
+
+    for x in now.subs
+        axes.push(x.axis)
+
+        if x.axis is Some(_) then args.push(x.step.unwrap())
+
+        args.push(x.offset)
+
+    pen.value(AoView(u32(now.by.len()), axes), args.view())
+end see
+
+// The view `v` is the result of, if it is one's.
+view_making(f: &ArrayFunc, v: ValueId) -> Option[InstId] = f.value_at(v).def match
+    DResult(i, _) -> if f.inst_at(i).op is AoView(_, _) then Some(i) else None
+    _ -> None
+
+// The map or fold `v` is a result of, and which.
+run_making(f: &ArrayFunc, v: ValueId) -> Option[(InstId, u32)] = f.value_at(v).def match
+    DResult(i, k) -> if has_body(f.inst_at(i).op) then Some((i, k)) else None
+    _ -> None

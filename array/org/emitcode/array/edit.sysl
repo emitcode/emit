@@ -1,0 +1,561 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+
+// Changing an array function. A pass takes a copy with the same numbers (`copied`), changes that by unlinking
+// operations and writing others among those that stay, and then writes what is left as a new function
+// (`rewritten`), in the order of the text. So the function it was given stays as it was, and nothing a pass has
+// unlinked is in the one it answers.
+//
+// Everything here goes from the function's body down through what its blocks list. An operation in no list is gone.
+
+// `f` with arenas of its own, every number the same.
+copied(f: &ArrayFunc) -> &ArrayFunc
+    var blocks: Buf[Block] = buf()
+    var regions: Buf[Region] = buf()
+    var consts: Map[ConstId, ValueId] = map()
+
+    for b in f.blocks
+        var x = b
+
+        x.insts = b.insts.copy()
+        blocks.push(x)
+
+    for r in f.regions
+        var x = r
+
+        x.blocks = r.blocks.copy()
+        regions.push(x)
+
+    for k in 0..<f.values.len()
+        f.values[k].def match
+            DConst(c) -> consts.put(c, ValueId(u32(k)))
+            _ -> ()
+
+    val g: &ArrayFunc = Func(f.name, f.sig, f.linkage, f.effects, f.file, f.values.copy(), blocks, f.insts.copy(), regions, f.slots.copy(),
+        f.operands.copy(), f.succs.copy(), f.locs.copy(), consts)
+
+    g.used = f.used
+    g.inline = f.inline
+    g.alias = f.alias
+    g.scopes = f.scopes.copy()
+    g.fused = f.fused.copy()
+    g.noalias = f.noalias.copy()
+    g.weights = f.weights.copy()
+    g
+end copied
+
+// What a pass made of `f`, a copy it changed: a function of what its blocks still list, in the order of the text.
+rewritten(f: &ArrayFunc) -> &ArrayFunc
+    val entry = f.block_at(f.entry())
+    var ts: Buf[ArrayTy] = buf()
+
+    for k in 0..<entry.nparams
+        ts.push(f.type_of(entry.param(k)))
+
+    val g = new_func[ArrayLevel](f.name, f.sig, f.linkage, ts.view())
+    var c = cloner(f, g)
+
+    for k in 0..<entry.nparams
+        c.bind(entry.param(k), g.param(k))
+        g.name_value(g.param(k), f.value_at(entry.param(k)).name)
+
+    g.slots.extend(f.slots.view())
+    c.blocks.put(f.entry(), g.entry())
+    c.fresh.push(g.entry())
+
+    if f.is_defined()
+        c.region(f.body(), g.body(), Some(g.entry()), LvKeep)
+        c.finish()
+
+    g.inherit(f)
+    g.dropped.extend(f.dropped.view())
+    g
+end rewritten
+
+// `env` with each function that has a body made over by `pass`, which leaves the one it is given as it is. The module
+// beside is shared: a pass adds constants to it and changes nothing.
+each_function(env: &ArrayEnv, pass: &Fn(&ArrayEnv, &ArrayFunc) -> &ArrayFunc) -> &ArrayEnv
+    val out: &ArrayEnv = ArrayEnv(env.m, buf(), env.heads.copy())
+
+    for f in env.fs
+        out.fs.push(if f.is_defined() then pass(env, f) else f)
+
+    out
+
+// -- where things stand ---------------------------------------------------------------------------
+
+// The operations of block `b`, and of the regions each holds, in the order of the text.
+ops_in_block(f: &ArrayFunc, b: BlockId, out: Buf[InstId])
+    for i in f.block_at(b).insts
+        out.push(i)
+        ops_within(f, i, out)
+
+// The operations of the regions `i` holds.
+ops_within(f: &ArrayFunc, i: InstId, out: Buf[InstId])
+    val n = f.inst_at(i)
+
+    for k in 0..<n.nregions
+        ops_in(f, n.region(k), out)
+
+ops_in(f: &ArrayFunc, r: RegionId, out: Buf[InstId])
+    for b in f.region_at(r).blocks
+        ops_in_block(f, b, out)
+
+all_ops(f: &ArrayFunc) -> Buf[InstId]
+    var out: Buf[InstId] = buf()
+
+    ops_in(f, f.body(), out)
+    out
+
+// The blocks of region `r` and of all within, but none of a map's or a fold's body.
+plain_blocks(f: &ArrayFunc, r: RegionId, out: Buf[BlockId])
+    for b in f.region_at(r).blocks
+        out.push(b)
+
+        for i in f.block_at(b).insts
+            val n = f.inst_at(i)
+
+            if !has_body(n.op)
+                for k in 0..<n.nregions
+                    plain_blocks(f, n.region(k), out)
+
+// Which operation of its block `i` is.
+index_in_block(f: &ArrayFunc, i: InstId) -> usize = f.block_at(f.inst_at(i).block).insts.index_of(i).unwrap()
+
+// The operation that holds the region of block `b`, or none for the function's body.
+holder_of(f: &ArrayFunc, b: BlockId) -> Option[InstId] = f.region_at(f.block_at(b).region).parent
+
+// Whether `b` is inside region `r`, at any depth.
+block_within(f: &ArrayFunc, b: BlockId, r: RegionId) -> bool
+    var at = b
+
+    loop
+        if f.block_at(at).region == r then return true
+
+        holder_of(f, at) match
+            Some(p) -> at = f.inst_at(p).block
+            None -> return false
+
+// Whether value `v` is defined inside region `r`. A constant is defined nowhere.
+defined_within(f: &ArrayFunc, v: ValueId, r: RegionId) -> bool = f.value_at(v).def match
+    DParam(b, _) -> block_within(f, b, r)
+    DResult(i, _) -> block_within(f, f.inst_at(i).block, r)
+    DConst(_) -> false
+
+// Whether every path to block `b` goes through `a`, two blocks of one region: whether, without `a`, none leads there.
+block_dominates(f: &ArrayFunc, a: BlockId, b: BlockId) -> bool
+    val entry = f.region_at(f.block_at(b).region).entry()
+
+    if a == b || a == entry then return true
+
+    var seen: Buf[BlockId] = buf()
+    var k: usize = 0
+
+    seen.push(entry)
+
+    while k < seen.len()
+        if seen[k] == b then return false
+
+        f.last(seen[k]) match
+            Some(i) ->
+                for s in 0..<f.inst_at(i).succ_len
+                    val t = f.succ(i, s).block
+
+                    if t != a && !seen.contains(t) then seen.push(t)
+            None -> ()
+
+        k += 1
+
+    true
+end block_dominates
+
+// Whether `i` has run, once at least, whenever `j` does, so that what `i` gives may be used in `j`.
+precedes(f: &ArrayFunc, i: InstId, j: InstId) -> bool
+    val home = f.inst_at(i).block
+    var at = j
+
+    loop
+        val b = f.inst_at(at).block
+
+        if b == home then return index_in_block(f, i) < index_in_block(f, at)
+
+        if f.block_at(b).region == f.block_at(home).region then return block_dominates(f, home, b)
+
+        holder_of(f, b) match
+            Some(p) -> at = p
+            None -> return false
+
+// -- changing -------------------------------------------------------------------------------------
+
+// Takes `i`, and all it holds, out of its block.
+unlink(f: &ArrayFunc, i: InstId)
+    var is = f.block_at(f.inst_at(i).block).insts
+
+    is.remove(is.index_of(i).unwrap())
+
+// The same for an operation that is deleted and not replaced, whose place in the source goes with it (D1474).
+delete(f: &ArrayFunc, i: InstId)
+    drop_inst_locs(f, f, i)
+    unlink(f, i)
+
+// Moves `i` to be operation `at` of its block, counted without it.
+move_in_block(f: &ArrayFunc, i: InstId, at: usize)
+    var is = f.block_at(f.inst_at(i).block).insts
+
+    is.remove(is.index_of(i).unwrap())
+    is.insert(at, i)
+
+// Replaces `v` by `w` where `i` uses it: among its operands and what it passes to other blocks.
+swap_in(f: &ArrayFunc, i: InstId, v: ValueId, w: ValueId) -> bool
+    val n = f.inst_at(i)
+    var some = swap_range(f, n.args_at, n.args_len, v, w)
+
+    for k in 0..<n.succ_len
+        val s = f.succ(i, k)
+
+        if swap_range(f, s.args_at, s.args_len, v, w) then some = true
+
+    some
+
+private swap_range(f: &ArrayFunc, at: u32, len: u32, v: ValueId, w: ValueId) -> bool
+    var some = false
+
+    for k in at..<at + len
+        if f.operands[usize(k)] == v
+            f.operands[usize(k)] = w
+            some = true
+
+    some
+
+// The same in every operation of `ops`.
+swap_all(f: &ArrayFunc, ops: Buf[InstId], v: ValueId, w: ValueId) -> bool
+    var some = false
+
+    for i in ops
+        if swap_in(f, i, v, w) then some = true
+
+    some
+
+// Every value `i` uses, what it passes to other blocks included.
+used_by(f: &ArrayFunc, i: InstId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    out.extend(f.args(i))
+
+    for k in 0..<f.inst_at(i).succ_len
+        out.extend(f.succ_args(f.succ(i, k)))
+
+    out
+
+// The operations that use `v`, each once, in the order of the text.
+users_of(f: &ArrayFunc, v: ValueId) -> Buf[InstId]
+    var out: Buf[InstId] = buf()
+
+    for i in all_ops(f)
+        if used_by(f, i).contains(v) then out.push(i)
+
+    out
+
+// -- writing among what is there ------------------------------------------------------------------
+
+// A place among the operations of a block, where new ones are written, one after another.
+struct Pen
+    env: &ArrayEnv
+    f: &ArrayFunc
+    block: BlockId
+    at: usize
+    loc: LocId
+
+    make(*self, op: ArrayOp, args: []const ValueId) -> InstId
+        var own: Buf[ValueId] = buf()
+
+        // The operands may be a view of the pool the new operation's go to.
+        own.extend(args)
+
+        var b = LayerBuilder(self.env, self.f, self.block, self.loc)
+
+        self.settle(b.make(op, own.view()))
+
+    // One that holds regions, each with its entry block.
+    open(*self, op: ArrayOp, args: []const ValueId, nregions: u32) -> InstId
+        var own: Buf[ValueId] = buf()
+
+        own.extend(args)
+
+        var b = LayerBuilder(self.env, self.f, self.block, self.loc)
+
+        self.settle(b.open(op, own.view(), nregions, ""))
+
+    // Moves `i`, just written at the end of the block, to where the pen is.
+    settle(*self, i: InstId) -> InstId
+        move_in_block(self.f, i, self.at)
+        self.at += 1
+        i
+
+    // The result of `op` over `args`, an operation without effects: that of the same one earlier in the block if there
+    // is one.
+    value(*self, op: ArrayOp, args: []const ValueId) -> ValueId
+        for i in self.f.block_at(self.block).insts.view()[0..<self.at]
+            if self.f.inst_at(i).op == op && same_values(self.f.args(i), args) then return self.f.inst_at(i).result(0)
+
+        self.f.inst_at(self.make(op, args)).result(0)
+
+    number(*self, n: i64) -> ValueId = number_in(self.env, self.f, n)
+
+    // `x * y` and `x + y`, wrapping, done now where both are numbers and left out where one changes nothing.
+    times(*self, x: ValueId, y: ValueId) -> ValueId = (extent(self.env.m, self.f, x), extent(self.env.m, self.f, y)) match
+        (ExNumber(a), ExNumber(b)) -> self.number(a *% b)
+        (ExNumber(1), _) -> y
+        (_, ExNumber(1)) -> x
+        (ExNumber(0), _) -> x
+        (_, ExNumber(0)) -> y
+        _ -> self.value(AoIr(OpArith(ArMul, OvWrap)), [x, y])
+
+    plus(*self, x: ValueId, y: ValueId) -> ValueId = (extent(self.env.m, self.f, x), extent(self.env.m, self.f, y)) match
+        (ExNumber(a), ExNumber(b)) -> self.number(a +% b)
+        (ExNumber(0), _) -> y
+        (_, ExNumber(0)) -> x
+        _ -> self.value(AoIr(OpArith(ArAdd, OvWrap)), [x, y])
+
+    minus(*self, x: ValueId, y: ValueId) -> ValueId = (extent(self.env.m, self.f, x), extent(self.env.m, self.f, y)) match
+        (ExNumber(a), ExNumber(b)) -> self.number(a -% b)
+        (_, ExNumber(0)) -> x
+        _ -> self.value(AoIr(OpArith(ArSub, OvWrap)), [x, y])
+end Pen
+
+// A pen before operation `i`, whose location what it writes gets.
+pen_before(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Pen = Pen(env, f, f.inst_at(i).block, index_in_block(f, i), f.inst_at(i).loc)
+
+same_values(a: []const ValueId, b: []const ValueId) -> bool
+    if a.len != b.len then return false
+
+    for k in 0..<a.len
+        if a[k] != b[k] then return false
+
+    true
+
+// The number `n`, as an extent or a subscript is written.
+number_in(env: &ArrayEnv, f: &ArrayFunc, n: i64) -> ValueId
+    val t = env.m.int(64)
+
+    f.constant(env.m.const_int(t, n), AtIr(t))
+
+// `x` as a value.
+extent_value(env: &ArrayEnv, f: &ArrayFunc, x: Extent) -> ValueId = x match
+    ExValue(v) -> v
+    ExNumber(n) -> number_in(env, f, n)
+    ExPoison -> f.constant(env.m.poison(env.m.int(64)), AtIr(env.m.int(64)))
+
+extent_values(env: &ArrayEnv, f: &ArrayFunc, by: Buf[Extent]) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    for x in by
+        out.push(extent_value(env, f, x))
+
+    out
+
+// -- copying regions ------------------------------------------------------------------------------
+
+// What becomes of a `yield` of the region copied.
+enum Leaving
+    // It stays one.
+    LvKeep
+    // It stays one, and gives these values too.
+    LvMore(vs: Buf[ValueId])
+    // It goes to this block, with the values it gave.
+    LvTo(b: BlockId)
+    // It is left out, and `yielded` holds what it gave: for a region of one block.
+    LvOut
+
+// Copies regions of `src` to `dst`, which may be the same function. Operations are written with the operands they had,
+// and `finish` puts in what stands for each, so a use may be copied before its definition.
+struct Cloner
+    src: &ArrayFunc
+    dst: &ArrayFunc
+    vals: Map[ValueId, ValueId]
+    blocks: Map[BlockId, BlockId]
+    regions: Map[RegionId, RegionId]
+    made: Buf[InstId]
+    fresh: Buf[BlockId]
+    // Operations left out: what stands for their results is bound already.
+    skip: Buf[InstId]
+    yielded: Buf[ValueId]
+
+    // `w` of `dst` stands for `v` of `src`.
+    bind(*self, v: ValueId, w: ValueId)
+        self.vals.put(v, w)
+
+    // Copies the blocks of `r` to region `to`. The operations of the first go to the end of `entry`, where one is given
+    // and its parameters are bound.
+    region(*self, r: RegionId, to: RegionId, entry: Option[BlockId], leaving: Leaving)
+        val blocks = self.src.region_at(r).blocks
+
+        self.regions.put(r, to)
+
+        for k in 0..<blocks.len()
+            val b = self.src.block_at(blocks[k])
+
+            if k == 0 && entry is Some(e)
+                self.blocks.put(blocks[k], e)
+                continue
+
+            var ts: Buf[ArrayTy] = buf()
+
+            for q in 0..<b.nparams
+                ts.push(self.src.type_of(b.param(q)))
+
+            val made = self.dst.block(to, ts.view(), b.name)
+
+            self.blocks.put(blocks[k], made)
+            self.fresh.push(made)
+
+            for q in 0..<b.nparams
+                val p = self.dst.block_at(made).param(q)
+
+                self.bind(b.param(q), p)
+                self.dst.name_value(p, self.src.value_at(b.param(q)).name)
+
+        for b in blocks
+            val at = self.blocks.get(b).unwrap()
+
+            // A copy of the list: `b` may be the block that grows.
+            for i in self.src.block_at(b).insts.copy()
+                if self.src.inst_at(i).op == AoIr(OpYield) then self.leave(i, at, leaving)
+                elif !self.skip.contains(i) then self.inst(i, at)
+    end region
+
+    private leave(*self, i: InstId, at: BlockId, leaving: Leaving)
+        var vs: Buf[ValueId] = buf()
+        val loc = self.src.inst_at(i).loc
+
+        vs.extend(self.src.args(i))
+
+        leaving match
+            LvKeep -> self.inst(i, at)
+            LvMore(more) ->
+                vs.extend(more.view())
+                self.made.push(self.dst.inst(at, AoIr(OpYield), vs.view(), [], [], 0, "", loc))
+            LvTo(b) -> self.made.push(self.dst.inst(at, AoIr(OpBr), [], [], [(b, vs.view())], 0, "", loc))
+            LvOut ->
+                self.yielded = vs
+                // It holds no computation, and what follows goes on in its place.
+                self.dst.drop_loc(loc)
+    end leave
+
+    // Copies operation `i`, with all it holds, to the end of block `at`.
+    inst(*self, i: InstId, at: BlockId) -> InstId
+        val n = self.src.inst_at(i)
+        var args: Buf[ValueId] = buf()
+        var ts: Buf[ArrayTy] = buf()
+        var passed: Buf[Buf[ValueId]] = buf()
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+
+        args.extend(self.src.args(i))
+
+        for k in 0..<n.nresults
+            ts.push(self.src.type_of(n.result(k)))
+
+        for k in 0..<n.succ_len
+            var vs: Buf[ValueId] = buf()
+
+            vs.extend(self.src.succ_args(self.src.succ(i, k)))
+            passed.push(vs)
+
+        for k in 0..<n.succ_len
+            succs.push((self.src.succ(i, k).block, passed[usize(k)].view()))
+
+        val label = if n.nregions > 0 then self.src.region_at(n.region(0)).label else ""
+        val j = self.dst.inst(at, n.op, args.view(), ts.view(), succs.view(), n.nregions, label, n.loc)
+
+        self.dst.keep_weights(j, self.src, i)
+        self.made.push(j)
+
+        for k in 0..<n.nresults
+            self.bind(n.result(k), self.dst.inst_at(j).result(k))
+            self.dst.name_value(self.dst.inst_at(j).result(k), self.src.value_at(n.result(k)).name)
+
+        for k in 0..<n.nregions
+            self.region(n.region(k), self.dst.inst_at(j).region(k), None, LvKeep)
+
+        j
+    end inst
+
+    // What stands for `v`: itself where it is defined outside what was copied.
+    value(*self, v: ValueId) -> ValueId = self.vals.get(v) match
+        Some(w) -> w
+        None -> self.src.value_at(v).def match
+            DConst(c) -> self.dst.constant(c, self.src.type_of(v))
+            _ -> v
+
+    // Puts what stands for each value, block and region in the operations and types copied, and in `yielded`.
+    finish(*self)
+        for j in self.made
+            var n = self.dst.inst_at(j)
+
+            self.range(n.args_at, n.args_len)
+
+            for k in 0..<n.succ_len
+                var s = self.dst.succ(j, k)
+
+                self.range(s.args_at, s.args_len)
+
+                // A branch `leave` wrote goes to a block of `dst` already.
+                self.blocks.get(s.block) match
+                    Some(b) ->
+                        s.block = b
+                        self.dst.succs[usize(n.succ_at + k)] = s
+                    None -> ()
+
+            n.op match
+                AoIr(OpBreak(r)) -> n.op = AoIr(OpBreak(self.regions.get(r).unwrap_or(r)))
+                AoIr(OpContinue(r)) -> n.op = AoIr(OpContinue(self.regions.get(r).unwrap_or(r)))
+                _ -> ()
+
+            self.dst.insts[j.ix()] = n
+
+            for k in 0..<n.nresults
+                self.retype(n.result(k))
+
+        for b in self.fresh
+            val x = self.dst.block_at(b)
+
+            for k in 0..<x.nparams
+                self.retype(x.param(k))
+
+        for k in 0..<self.yielded.len()
+            self.yielded[k] = self.value(self.yielded[k])
+
+        self.made.clear()
+        self.fresh.clear()
+    end finish
+
+    private range(*self, at: u32, len: u32)
+        for k in at..<at + len
+            self.dst.operands[usize(k)] = self.value(self.dst.operands[usize(k)])
+
+    private retype(*self, v: ValueId)
+        var x = self.dst.value_at(v)
+        var by: Buf[Extent] = buf()
+
+        if x.ty is AtIr(_) then return
+
+        for e in extents_of(x.ty)
+            by.push(e match
+                ExValue(w) -> ExValue(self.value(w))
+                n -> n)
+
+        x.ty = with_extents(x.ty, by)
+        self.dst.values[v.ix()] = x
+    end retype
+end Cloner
+
+cloner(src: &ArrayFunc, dst: &ArrayFunc) -> Cloner = Cloner(src, dst, map(), map(), map(), buf(), buf(), buf(), buf())
+
+// The type `t` with extents `by`.
+with_extents(t: ArrayTy, by: Buf[Extent]) -> ArrayTy = t match
+    AtArray(e, _) -> AtArray(e, by)
+    AtPlace(e, _) -> AtPlace(e, by)
+    x -> x

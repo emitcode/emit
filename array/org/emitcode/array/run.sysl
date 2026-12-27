@@ -47,10 +47,39 @@ failure_text(why: Failure) -> string = why match
     FaNoMemory -> "fail no memory"
 
 // Runs array function `name` of `env` with `args`, one for each parameter `passing` gives. `env` is left as it is.
-interpret(env: &ArrayEnv, name: string, args: Buf[RunArg], opts: Options) -> ArrayRun
-    val errors = verify_array(env)
+interpret(env: &ArrayEnv, name: string, args: Buf[RunArg], opts: Options) -> ArrayRun = made_ready(env, None).run(name, args, opts)
 
-    if !errors.is_empty() then return refused_run(errors)
+// A program lowered for the interpreter, to be run any number of times.
+struct Ready
+    // Why it cannot be, or "".
+    refused: string
+    m: &Module
+    host: RunHost
+    // How many globals of the program's own a run gives the image of.
+    mine: usize
+    // The function that calls the one asked for with its memory laid out as its arguments say (`add_entry`), or "".
+    entry: string
+
+    // Runs function `name` with `args`, as `interpret` does.
+    run(self, name: string, args: Buf[RunArg], opts: Options) -> ArrayRun
+        if self.refused != "" then return refused_with(self.refused)
+
+        val r = run_func_with(self.m, name, args, opts)
+
+        if r.images.is_empty() then return ArrayRun("", None, r.outcome, r.images, r.left)
+
+        var images: Buf[MemImage] = buf()
+
+        for k in 0..<r.images.len()
+            if k < self.mine || k >= self.mine + 1 + self.host.kept() then images.push(r.images[k])
+
+        ArrayRun("", self.host.failed(r, self.mine), r.outcome, images, r.left)
+    end run
+end Ready
+
+// `env` lowered, and for `of`, one of its functions, a way in beside (`add_entry`). `env` is left as it is.
+made_ready(env: &ArrayEnv, of: Option[&ArrayFunc]) -> Ready
+    val errors = verify_array(env)
 
     val m = env.m.copy()
     val mine = defined_globals(m)
@@ -62,41 +91,102 @@ interpret(env: &ArrayEnv, name: string, args: Buf[RunArg], opts: Options) -> Arr
     val get = host_function(m, "malloc", m.sig([m.int(64)], [m.ptr()], false, CvC), taken)
     val free = host_function(m, "free", m.sig([m.ptr()], [], false, CvC), taken)
 
-    if get.is_none() || free.is_none() then return refused_with("the program has a `malloc` or a `free` that is not the host's")
-
     val site = m.global(scalar_global(fresh(taken, "array.failure"), m.int(64), Some(m.const_int(m.int(64), 0)), 8, false, LkInternal))
-    val host = RunHost(m, get.unwrap(), free.unwrap(), site, taken, buf())
+    val host = RunHost(m, get.unwrap_or(FuncId(0)), free.unwrap_or(FuncId(0)), site, taken, buf())
+    val refused = (why: string) -> Ready(why, m, host, mine, "")
+
+    if !errors.is_empty() then return refused(errors_text(errors))
+
+    if get.is_none() || free.is_none() then return refused("the program has a `malloc` or a `free` that is not the host's")
+
     val lowered = lower_plain(env, m, host)
 
-    if !lowered.is_empty() then return refused_run(lowered)
+    if !lowered.is_empty() then return refused(errors_text(lowered))
+
+    val entry = of match
+        Some(f) -> add_entry(env, m, f, fresh(taken, s"${f.name}.entry"))
+        None -> ""
 
     // The lowering of a program that is well formed is well formed.
     val wrong = verify_module(m)
 
-    if !wrong.is_empty() then return refused_run(wrong)
+    if !wrong.is_empty() then return refused(errors_text(wrong))
 
-    val r = run_func_with(m, name, args, opts)
+    Ready("", m, host, mine, entry)
+end made_ready
 
-    if r.images.is_empty() then return ArrayRun("", None, r.outcome, r.images, r.left)
+// Adds a function `name` to `m` that calls the lowered `f` with memory laid out as the caller says, and gives what it
+// gives. Its parameters are `f`'s, but that after the address of each array or place it takes how many bytes from there
+// element 0 is, and how many from there it is to make one part of an element poison, -1 for none. Only a program can
+// write poison, so nothing outside can hand over an array that holds some.
+private add_entry(env: &ArrayEnv, m: &Module, f: &ArrayFunc, name: string) -> string
+    val at = m.funcs.len()
+    var callee = FuncId(0)
 
-    var images: Buf[MemImage] = buf()
-    val failed = host.failed(r, mine)
+    for k in 0..<at
+        if m.funcs[k].name == f.name then callee = FuncId(u32(k))
 
-    for k in 0..<r.images.len()
-        if k < mine || k >= mine + 1 + host.kept() then images.push(r.images[k])
+    val s = m.sig_at(m.func_at(callee).sig)
+    val how = passing(env, f)
+    var ts: Buf[TypeId] = buf()
 
-    ArrayRun("", failed, r.outcome, images, r.left)
-end interpret
+    for k in 0..<how.len()
+        ts.push(s.params[k])
+
+        if how[k] is PsBase(_)
+            ts.push(m.int(64))
+            ts.push(m.int(64))
+
+    val id = m.func(name, m.sig(ts.view(), s.results.view(), false, CvC), LkInternal)
+    var b = builder(m, id)
+    var args: Buf[ValueId] = buf()
+    var q: u32 = 0
+
+    for p in how
+        val v = b.f.param(q)
+
+        q += 1
+
+        p match
+            PsBase(k) ->
+                val spoilt = b.f.param(q + 1)
+                val some = b.cmp(CcSge, spoilt, b.int(64, 0))
+                val i = b.if_op(some, [], false)
+                val back = b.cur
+                val part = elem_of(f.type_of(f.param(k)))[0]
+
+                b.at(b.entry_of(i, 0))
+
+                val to = b.ptr_add(false, v, spoilt)
+                val bad = b.poison(part)
+
+                b.store(bad, to, 1, false)
+                b.yields([])
+                b.at(back)
+                args.push(b.ptr_add(false, v, b.f.param(q)))
+                q += 2
+            _ -> args.push(v)
+    end for
+
+    val c = b.call(callee, args.view())
+    var rs: Buf[ValueId] = buf()
+
+    for k in 0..<s.results.len()
+        rs.push(b.result(c, u32(k)))
+
+    b.ret(rs.view())
+    name
+end add_entry
 
 private refused_with(message: string) -> ArrayRun = ArrayRun(message, None, Outcome(buf(), EError(message), buf()), buf(), 0)
 
-private refused_run(errors: Buf[VerifyError]) -> ArrayRun
+private errors_text(errors: Buf[VerifyError]) -> string
     var lines: Buf[string] = buf()
 
     for e in errors
         lines.push(error_text(e))
 
-    refused_with(lines.join("\n"))
+    lines.join("\n")
 
 // How many globals a run gives the image of.
 private defined_globals(m: &Module) -> usize
@@ -142,7 +232,7 @@ private host_function(m: &Module, name: string, sig: SigId, taken: Buf[string]) 
 end host_function
 
 // One place the lowered program fails: what it writes the operands to.
-private struct Site
+struct Site
     why: Failure
     func: string
     at: string
@@ -150,7 +240,7 @@ private struct Site
 
 // The host of a run: memory from the interpreter's own `malloc`, and a failure that leaves its number and its
 // operands in globals, and traps.
-private struct RunHost
+struct RunHost
     m: &Module
     get: FuncId
     free: FuncId

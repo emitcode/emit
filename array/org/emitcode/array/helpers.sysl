@@ -133,5 +133,35 @@ reals(func: string, xs: []const RunArg) -> string = ran(s"emit 1\narray func @f$
 longs(func: string, xs: []const RunArg) -> string = ran(s"emit 1\narray func @f${func}\n", xs, 8, false)
 ints(func: string, xs: []const RunArg) -> string = ran(s"emit 1\narray func @f${func}\n", xs, 4, false)
 
+// -- passes ----------------------------------------------------------------------------------------
+
+// What `pass` makes of the program of one array function `@f`, given from its parameters on, written the same way, once it
+// has been held to what the program did (`validated`); or what is wrong.
+passed(func: string, name: string, pass: &Fn(&ArrayEnv) -> &ArrayEnv) -> string
+    val head = "emit 1\n\narray func @f"
+
+    read_array(s"emit 1\n\narray func @f${func}\n") match
+        Err(e) -> s"error: ${e}"
+        Ok(env) ->
+            val errors = verify_array_text(env)
+
+            if errors != "" then return s"verify: ${errors}"
+
+            val text = print_layer[ArrayLevel](env)
+
+            validated(env, name, pass) match
+                Err(e) -> e
+                Ok(after) ->
+                    val out = print_layer[ArrayLevel](after)
+
+                    // The pass changed its own copy, and what it made can be read back.
+                    assert_eq(print_layer[ArrayLevel](env), text)
+                    assert_eq(reprint(out), out)
+                    out[head.len..]
+end passed
+
+tidy_text(func: string) -> string = passed(func, "tidy", tidy)
+fuse_text(func: string) -> string = passed(func, "fuse", env -> fuse(env, a64_machine()))
+
 body_refusal(lines: string) -> string = refusal(in_body(lines))
 body_errors(lines: string) -> string = errors_of(in_body(lines))

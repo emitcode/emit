@@ -1,0 +1,24 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+@test
+tidy_joins_a_view_of_a_view()
+    assert_eq(tidy_text(raw"""
+        (%a: [f64; %n], %p: inout [f64; %m], %m: i64) order first {
+            %l = view %a (%i: %n) = [%i]
+            %w = view %l (%i: %m) = [2 * %i + 3]
+            %z = view %w (%i: %m) = [%i]
+            write %p, %z
+            ret
+        }
+        """), raw"""
+        (%a: [f64; %n], %p: inout [f64; %m], %m: i64) order first {
+            %z = view %a (%i: %m) = [2 * %i + 3]
+            write %p, %z
+            ret
+        }
+        """)

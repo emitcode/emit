@@ -1,0 +1,843 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// `fuse` (`docs/array.md § 4`): a map whose array another map or a fold reads is computed inside that one, an element at
+// a time, and needs no array. The first of the two is the **producer** and the second the **consumer**. Two maps of one
+// shape that read the same array are joined too, though neither reads the other.
+//
+// The fused operation stands where the consumer stood, so it is the producer that moves, down past what is between
+// them. Its points come first in the text of the fused body, and that keeps the order of failures (D2768). What makes
+// it right is in `Fusion.allowed`, each condition by itself.
+//
+// It finds what `tidy` has made plain: a producer seen through one view, not a view of a view.
+
+// Every function of `env` with its maps and folds fused as `on` can use. `env` stays as it is, but for constants the
+// module beside gains.
+fuse(env: &ArrayEnv, on: Machine) -> &ArrayEnv = each_function(env, (e, f) -> fused(e, f, on))
+
+fused(env: &ArrayEnv, given: &ArrayFunc, on: Machine) -> &ArrayFunc
+    val f = copied(given)
+    var blocks: Buf[BlockId] = buf()
+
+    plain_blocks(f, f.body(), blocks)
+
+    for b in blocks
+        var k: usize = 0
+
+        while k < f.block_at(b).insts.len()
+            var i = f.block_at(b).insts[k]
+
+            if has_body(f.inst_at(i).op)
+                loop
+                    fuse_into(env, f, on, i) match
+                        Some(j) -> i = j
+                        None -> break
+
+                k = index_in_block(f, i)
+
+            k += 1
+
+    while sweep(env, f)
+        ()
+
+    rewritten(f)
+end fused
+
+// Fuses one map before `i` into it, the nearest that may be: first of those it reads, then of those that read an array
+// it reads. Answers the operation now in the place of `i`.
+//
+// The nearest first, because a map that can fail may not move past another that can. Once that one is part of `i`, the
+// way is clear.
+private fuse_into(env: &ArrayEnv, f: &ArrayFunc, on: Machine, given_: InstId) -> Option[InstId]
+    val i = gets_to_operands(env, f, given_)
+    val is = f.block_at(f.inst_at(i).block).insts.copy()
+    val at = index_in_block(f, i)
+
+    for sibling in [false, true]
+        for q in 0..<at
+            val p = is[at - 1 - q]
+
+            if !(f.inst_at(p).op is AoMap(_, _, _, _, _)) then continue
+
+            var ways = ways_read(f, p, i)
+
+            if sibling
+                if !ways.is_empty() || !share_an_array(f, p, i) then continue
+
+                ways.push(WySibling)
+
+            for w in ways
+                var both = Fusion(env, f, on, p, i, w)
+
+                both.attempt() match
+                    Some(j) -> return Some(j)
+                    None -> ()
+    end for
+
+    if i != given_ then Some(i) else None
+end fuse_into
+
+private share_an_array(f: &ArrayFunc, p: InstId, i: InstId) -> bool
+    for v in given(f, p).arrays
+        if given(f, i).arrays.contains(v) then return true
+
+    false
+
+// How a consumer comes to a producer's elements.
+enum Way derives Eq
+    // It reads the array itself: element for element.
+    WyWhole
+    // Through this view.
+    WyView(v: InstId)
+    // It does not read it. The two run over one shape.
+    WySibling
+
+// Each way `i` reads an array of `p`'s, once.
+private ways_read(f: &ArrayFunc, p: InstId, i: InstId) -> Buf[Way]
+    var out: Buf[Way] = buf()
+
+    for v in given(f, i).arrays
+        val w = way_of(f, p, v)
+
+        w match
+            Some((_, w)) -> if !out.contains(w) then out.push(w)
+            None -> ()
+
+    out
+
+// Which result of `p` array `v` is or is a view of, and which way.
+private way_of(f: &ArrayFunc, p: InstId, v: ValueId) -> Option[(u32, Way)]
+    run_making(f, v) match
+        Some((q, k)) -> return if q == p then Some((k, WyWhole)) else None
+        None -> ()
+
+    view_making(f, v) match
+        Some(s) -> run_making(f, f.arg(s, 0)) match
+            Some((q, k)) -> if q == p then Some((k, WyView(s))) else None
+            None -> None
+        None -> None
+end way_of
+
+// How much of the producer the consumer reads, and in which order.
+private struct Reading
+    // No element more than once.
+    once: bool
+    // Every element.
+    all: bool
+    // In the producer's own order. With `all`, the two have one shape.
+    ordered: bool
+
+// Where a producer that can fail has to run on a path of its own: before a check, for when it fails.
+private enum Guard
+    // Before this `fail.if`, under its condition.
+    GdBefore(i: InstId)
+    // First in the arm of this `if`, which a fusion before this one put before a check.
+    GdInside(i: InstId)
+
+// One producer `p`, one consumer `c` after it in the same block, and the way `c` comes to `p`'s elements.
+private struct Fusion
+    env: &ArrayEnv
+    f: &ArrayFunc
+    on: Machine
+    p: InstId
+    c: InstId
+    way: Way
+    // Which of `p`'s arrays something else reads too, and the views between the two that do so for operations after `c`.
+    wanted: Buf[u32] = buf()
+    sunk: Buf[InstId] = buf()
+    guards: Buf[Guard] = buf()
+    // `p` stays where it is, and its elements are worked out again.
+    copies: bool = false
+
+    // Fuses the two if that is right and worth it, and answers the fused operation.
+    attempt(*self) -> Option[InstId]
+        if !self.allowed() then return None
+
+        val mark = self.f.insts.len()
+        val dropped = self.f.dropped.len()
+        val j = self.join()
+
+        // What the joined body no longer uses is not counted against it.
+        while sweep_body(self.env, self.f, j)
+            ()
+
+        if !needs_of(self.env, self.f, j).fits(self.on)
+            for i in self.f.block_at(self.f.inst_at(self.c).block).insts.copy()
+                if i.ix() >= mark then unlink(self.f, i)
+
+            self.f.dropped.truncate(dropped)
+            return None
+
+        Some(self.settle(j))
+    end attempt
+
+    // -- whether it is right -----------------------------------------------------------------------
+
+    // Whether fusing keeps what the function does. Each test is one condition of `docs/array.md § 4`.
+    private allowed(*self) -> bool
+        val at_c = known_at(self.env, self.f, self.c)
+        val does = acts_of(self.env, self.f, self.p)
+        val body = acts_in(self.env, self.f, self.f.inst_at(self.c).region(0))
+        val reading = self.reading(at_c)
+
+        if !self.kinds_agree(does, body) then return false
+
+        // A sibling's elements must be worked out for the same indices.
+        if self.way == WySibling && !(reading.all && reading.ordered) then return false
+
+        // An element that is read many times would be worked out many times.
+        if !reading.once && !is_cheap(self.env, self.f, self.p, self.on) then return false
+
+        if does.fails || !does.ends
+            // A failure in an element nobody reads would be lost.
+            if !reading.all then return false
+
+            // In another order another element would be the first to fail.
+            if !reading.ordered && !self.points_alike() then return false
+
+        if does.fails
+            // The consumer could run for ever, and the producer's failure would not be told.
+            if !body.ends then return false
+
+            // The consumer runs for the elements before the producer has failed for one after them, and for them what is
+            // undefined would be so though the program had failed.
+            if !at_c.body_harmless(self.f.inst_at(self.c).region(0)) then return false
+
+        self.may_leave(does, reading) && self.may_pass(does)
+    end allowed
+
+    // Elements in order keep what came before them in order too. Only a producer that nothing could tell from one that ran
+    // before joins them, and none of those that does something is moved. Threads are allowed for both or for neither.
+    private kinds_agree(self, does: Acts, body: Acts) -> bool
+        val kind = self.f.inst_at(self.p).op match
+            AoMap(_, kind, _, _, _) -> kind
+            _ -> return false
+
+        if kind == MkInOrder then return false
+
+        self.f.inst_at(self.c).op match
+            AoMap(_, MkInOrder, _, _, _) -> kind == MkAny && !does.fails && does.ends && !(does.sees && body.changes)
+            AoMap(_, other, _, _, _) -> kind == other
+            AoFold(_, _, _, par, _, _, _) -> par == (kind == MkPar)
+            _ -> false
+    end kinds_agree
+
+    // How the consumer reads the producer. `known` is what holds where the consumer runs.
+    private reading(self, known: Known) -> Reading
+        val had = extents_run(self.env, self.f, self.p)
+
+        self.way match
+            WyWhole -> Reading(true, true, true)
+            WySibling ->
+                val same = known.alike(had, extents_run(self.env, self.f, self.c))
+
+                Reading(true, same, same)
+            WyView(v) ->
+                val s = seen_by(self.f, v)
+                val by = extents(self.env.m, self.f, s.by.view())
+                var follows: Buf[u32] = buf()
+                var all = true
+                var ordered = had.len() == by.len()
+
+                for k in 0..<had.len()
+                    if ordered && !is_plain(self.env, self.f, s.subs[k], u32(k)) then ordered = false
+
+                    s.subs[k].axis match
+                        Some(axis) ->
+                            // All are named where each axis has an index of its own that goes over the whole of it.
+                            if follows.contains(axis) || !known.equal(by[usize(axis)], had[k]) || !known.is_whole(s.subs[k], had[k]) then all = false
+
+                            // By a step that is a number other than 0, no index gives another's element.
+                            if known.number(s.subs[k].step.unwrap()).unwrap_or(0) != 0 then follows.push(axis)
+                        None -> all = false
+
+                var once = true
+
+                for axis in 0..<by.len()
+                    if !follows.contains(u32(axis)) && by[axis] != ExNumber(1) then once = false
+
+                Reading(once, once && all && had.len() == by.len(), ordered)
+    end reading
+
+    // Whether every point of the producer reports the same whatever the element that fails there.
+    private points_alike(self) -> bool
+        var ops: Buf[InstId] = buf()
+
+        ops_within(self.f, self.p, ops)
+
+        for i in ops
+            if self.f.inst_at(i).op is AoFail(_)
+                for v in self.f.args(i)[1..<self.f.args(i).len]
+                    if defined_within(self.f, v, self.f.inst_at(self.p).region(0)) then return false
+
+        true
+
+    // Whether what else reads the producer still can. The fused map gives those arrays too, so their readers must come
+    // after it, and it must work out every element, each at its own index; or else the producer stays, and its elements
+    // are cheap enough to work out again.
+    private may_leave(*self, does: Acts, reading: Reading) -> bool
+        var after = self.f.inst_at(self.c).op is AoMap(_, _, _, _, _) && reading.all && reading.ordered
+
+        for k in 0..<self.f.inst_at(self.p).nresults
+            val v = self.f.inst_at(self.p).result(k)
+
+            for u in users_of(self.f, v)
+                if !self.reader_is_after(v, u, k) then after = false
+
+        if self.wanted.is_empty() || after then return true
+
+        self.wanted.clear()
+        self.sunk.clear()
+        self.copies = true
+        self.way != WySibling && !does.fails && does.ends && is_cheap(self.env, self.f, self.p, self.on)
+    end may_leave
+
+    // Whether `u`, which uses `v`, result `k` of the producer or a view of it, can do so once the fused map gives it.
+    // Notes that something wants it, unless it is only the consumer that does, and the way that is fused.
+    private reader_is_after(*self, v: ValueId, u: InstId, k: u32) -> bool
+        if u == self.c && way_of(self.f, self.p, v) == Some((k, self.way)) then return true
+
+        if self.f.inst_at(u).op is AoView(_, _) && self.f.inst_at(u).block == self.f.inst_at(self.c).block && !precedes(self.f, self.c, u)
+            // It moves to where its source now is, if whoever reads it is after that. One the consumer alone reads, this
+            // way, is read no more.
+            var ok = true
+            val w = self.f.inst_at(u).result(0)
+
+            for x in users_of(self.f, w)
+                if !self.reader_is_after(w, x, k) then ok = false
+
+            if users_of(self.f, w).len() > (if self.way == WyView(u) then 1 else 0) && !self.sunk.contains(u) then self.sunk.push(u)
+
+            return ok
+
+        // The consumer another way, its body, and what is before it are not after it.
+        if !self.wanted.contains(k) then self.wanted.push(k)
+
+        precedes(self.f, self.c, u)
+    end reader_is_after
+
+    // Whether the producer may move down past everything between the two.
+    private may_pass(*self, does: Acts) -> bool
+        val is = self.f.block_at(self.f.inst_at(self.c).block).insts
+        val to = index_in_block(self.f, self.c)
+        // Conditions under which the producer has run, on a path that ends in a failure.
+        var settled: Buf[ValueId] = buf()
+
+        for q in index_in_block(self.f, self.p) + 1..<to
+            val x = is[q]
+
+            if self.sunk.contains(x) then continue
+
+            // Memory it reads would have been written.
+            if does.sees && acts_of(self.env, self.f, x).changes then return false
+
+            // One that cannot fail and ends is missed by nobody.
+            if !does.fails && does.ends then continue
+
+            val known = known_at(self.env, self.f, x)
+
+            if known.is_quiet(x) then continue
+
+            // Its failures come before what is there. Where that is a check, they are looked for when the check fails.
+            val c = if self.f.inst_at(x).args_len > 0 then self.f.arg(x, 0) else return false
+
+            self.f.inst_at(x).op match
+                AoFail(_) ->
+                    if !settled.contains(c)
+                        if !known.is_defined(c) then return false
+
+                        self.guards.push(GdBefore(x))
+                        settled.push(c)
+                AoIr(OpIf) ->
+                    if !self.is_guard(x, to) || !known.is_defined(c) then return false
+
+                    self.guards.push(GdInside(x))
+                    settled.push(c)
+                _ -> return false
+        end for
+
+        var ops: Buf[InstId] = buf()
+
+        ops_within(self.f, self.p, ops)
+        self.guards.len() * ops.len() <= usize(self.on.cold)
+    end may_pass
+
+    // Whether `x`, an `if`, only looks for failures before a check of its condition does, before operation `to`.
+    private is_guard(self, x: InstId, to: usize) -> bool
+        val n = self.f.inst_at(x)
+
+        if n.nresults > 0 || n.nregions > 1 || acts_of(self.env, self.f, x).changes then return false
+
+        val is = self.f.block_at(n.block).insts
+
+        for q in index_in_block(self.f, x) + 1..<to
+            if self.f.inst_at(is[q]).op is AoFail(_) && self.f.arg(is[q], 0) == self.f.arg(x, 0) then return true
+
+        false
+
+    // -- the fused operation -----------------------------------------------------------------------
+
+    // Writes the fused operation before the consumer, and changes nothing that was there.
+    private join(*self) -> InstId
+        val f = self.f
+        val cn = f.inst_at(self.c)
+        val pn = f.inst_at(self.p)
+        val by = extents_run(self.env, f, self.c)
+        val had_p = given(f, self.p)
+        val had_c = given(f, self.c)
+        var pen = pen_before(self.env, f, self.c)
+        var arrays: Buf[ValueId] = buf()
+        var parts: Buf[u32] = buf()
+        // Which operand each array of the two became.
+        var of_p: Buf[usize] = buf()
+        var of_c: Buf[Option[usize]] = buf()
+
+        self.way match
+            WyView(v) -> pen.loc = f.inst_at(v).loc
+            _ -> ()
+
+        for k in 0..<had_p.arrays.len()
+            of_p.push(operand(arrays, parts, self.seen(&pen, had_p.arrays[k], by), had_p.parts[k]))
+
+        for k in 0..<had_c.arrays.len()
+            of_c.push(way_of(f, self.p, had_c.arrays[k]) match
+                Some((_, w)) if w == self.way -> None
+                _ -> Some(operand(arrays, parts, had_c.arrays[k], had_c.parts[k])))
+
+        val indexed = arrays.is_empty() || names_index(f, self.p) || names_index(f, self.c)
+        val rank = u32(by.len())
+        val own = if arrays.is_empty() then rank else 0
+        val to = f.inst_at(self.p).op match
+            AoMap(to, _, _, _, _) -> to
+            _ -> buf()
+        var args: Buf[ValueId] = buf()
+
+        args.extend(if own > 0 then extent_values(self.env, f, by).view() else arrays.view())
+        args.extend(had_c.tail.view())
+        pen.loc = f.fuse(pn.loc, cn.loc)
+
+        val j = pen.open(self.giving(run_like(cn.op, if indexed then rank else 0, parts, own), to), args.view(), cn.nregions)
+        val got = given(f, j)
+        val made = body_entry(f, j)
+        var c = cloner(f, f)
+
+        self.bind_indices(&c, made, indexed)
+
+        val pe = body_entry(f, self.p)
+        val ce = body_entry(f, self.c)
+
+        for k in 0..<of_p.len()
+            bind_parts(f, &c, pe, had_p.at[k], made, got.at[of_p[k]], had_p.parts[k])
+
+        // The producer's body, whose points so come first, and then the consumer's where it leaves.
+        val yields = self.copy_producer(&c, j)
+        val into = yields.at
+
+        if indexed && names_index(f, self.c)
+            for k in 0..<rank
+                c.bind(ce.param(k), made.param(k))
+                f.name_value(made.param(k), f.value_at(ce.param(k)).name)
+
+        for k in 0..<of_c.len()
+            of_c[k] match
+                Some(q) -> bind_parts(f, &c, ce, had_c.at[k], made, got.at[q], had_c.parts[k])
+                None ->
+                    val (r, _) = way_of(f, self.p, had_c.arrays[k]).unwrap()
+
+                    for q in 0..<had_c.parts[k]
+                        c.bind(ce.param(had_c.at[k] + q), yields.vals[usize(first_part(to, r) + q)])
+
+        var more: Buf[ValueId] = buf()
+
+        for r in self.wanted
+            for q in 0..<u32(to[usize(r)].len())
+                more.push(yields.vals[usize(first_part(to, r) + q)])
+
+        c.region(cn.region(0), f.inst_at(j).region(0), Some(into), LvMore(more))
+
+        if cn.nregions > 1 then copy_combining(f, &c, self.c, j)
+
+        c.finish()
+        j
+    end join
+
+    // `v`, an operand of the producer, as the consumer sees the producer.
+    private seen(self, pen: *Pen, v: ValueId, by: Buf[Extent]) -> ValueId = self.way match
+        WyView(w) ->
+            val s = seen_by(self.f, w)
+
+            see(pen, Seen(v, s.by, s.subs))
+        _ -> see(pen, seen_whole(self.env, self.f, v, extent_values(self.env, self.f, by)))
+
+    // `op`, the consumer's, giving the arrays wanted of the producer's as well.
+    private giving(self, op: ArrayOp, to: Buf[Elem]) -> ArrayOp = op match
+        AoMap(own, kind, axes, parts, n) ->
+            val all = own.copy()
+
+            for r in self.wanted
+                all.push(to[usize(r)])
+
+            AoMap(all, kind, axes, parts, n)
+        x -> x
+
+    // Binds the producer's indices to what the consumer's make of them.
+    private bind_indices(self, c: *Cloner, made: Block, indexed: bool)
+        val f = self.f
+        val pe = body_entry(f, self.p)
+
+        if !indexed || !names_index(f, self.p) then return
+
+        val entry = f.region_at(made.region).entry()
+
+        for k in 0..<axes_named(f.inst_at(self.p).op)
+            self.way match
+                WyView(v) ->
+                    var pen = Pen(self.env, f, entry, f.block_at(entry).insts.len(), f.inst_at(v).loc)
+                    val s = subscripts(f, v)[usize(k)]
+
+                    c.bind(pe.param(k), s.axis match
+                        Some(axis) ->
+                            val scaled = pen.times(s.step.unwrap(), made.param(axis))
+
+                            pen.plus(scaled, s.offset)
+                        None -> s.offset)
+                _ ->
+                    c.bind(pe.param(k), made.param(k))
+                    f.name_value(made.param(k), f.value_at(pe.param(k)).name)
+    end bind_indices
+
+    // Copies the producer's body to the start of `j`'s. One block goes into the first, and what it yields is what the
+    // consumer is given. Of several, each `yield` goes to a new block after them, whose parameters those are.
+    private copy_producer(self, c: *Cloner, j: InstId) -> Yields
+        val f = self.f
+        val r = f.inst_at(self.p).region(0)
+        val to = f.inst_at(j).region(0)
+        val entry = f.region_at(to).entry()
+
+        if f.region_at(r).blocks.len() == 1
+            c.region(r, to, Some(entry), LvOut)
+            c.finish()
+
+            val vals = c.yielded
+
+            c.yielded = buf()
+            return Yields(entry, vals)
+
+        var ts: Buf[ArrayTy] = buf()
+        var vals: Buf[ValueId] = buf()
+
+        f.inst_at(self.p).op match
+            AoMap(elems, _, _, _, _) ->
+                for e in elems
+                    for t in e
+                        ts.push(AtIr(t))
+            _ -> ()
+
+        val on = f.block(to, ts.view(), "")
+
+        for k in 0..<u32(ts.len())
+            vals.push(f.block_at(on).param(k))
+
+        c.region(r, to, Some(entry), LvTo(on))
+        c.finish()
+
+        // It is written before the blocks that lead to it, and stands after them.
+        var blocks = f.region_at(to).blocks
+
+        blocks.remove(blocks.index_of(on).unwrap())
+        blocks.push(on)
+        Yields(on, vals)
+    end copy_producer
+
+    // -- putting it in place -----------------------------------------------------------------------
+
+    // Puts `j` for the consumer, and for the producer where nothing else needs that.
+    private settle(*self, j: InstId) -> InstId
+        val f = self.f
+        val cn = f.inst_at(self.c)
+        val pn = f.inst_at(self.p)
+
+        for g in self.guards
+            self.guard(g)
+
+        var pen = Pen(self.env, f, cn.block, index_in_block(f, self.c) + 1, f.inst_at(j).loc)
+
+        // The arrays others read. Theirs have the producer's extents, which are the consumer's by another name at most.
+        for k in 0..<self.wanted.len()
+            val old = pn.result(self.wanted[k])
+            val new = f.inst_at(j).result(cn.nresults + u32(k))
+            val by = extents_of(f.type_of(old))
+
+            f.name_value(new, f.value_at(old).name)
+
+            val v = see(&pen, seen_whole(self.env, f, new, extent_values(self.env, f, by)))
+
+            for u in users_of(f, old)
+                if u != self.c then swap_in(f, u, old, v)
+
+        // In the order they stood in, a view of a view among them.
+        for v in f.block_at(cn.block).insts.copy()
+            if self.sunk.contains(v) then unlink_and_settle(&pen, v)
+
+        replace(f, self.c, j)
+
+        if !self.copies then unlink(f, self.p)
+
+        while sweep(self.env, f)
+            ()
+
+        j
+    end settle
+
+    // Writes the producer once more, on the path where a check fails.
+    private guard(self, g: Guard)
+        val f = self.f
+
+        g match
+            GdBefore(i) ->
+                val home = f.inst_at(i).block
+                var b = LayerBuilder(self.env, f, home, f.inst_at(i).loc)
+                val held = b.if_op(f.arg(i, 0), [], false)
+
+                f.weigh(held, [1, 2000])
+                b.at(b.entry_of(held, 0))
+                self.producer_again(b.cur)
+                b.yields([])
+                move_in_block(f, held, index_in_block(f, i))
+            GdInside(i) ->
+                val into = f.region_at(f.inst_at(i).region(0)).entry()
+                val again = self.producer_again(into)
+
+                move_in_block(f, again, 0)
+    end guard
+
+    private producer_again(self, at: BlockId) -> InstId
+        var c = cloner(self.f, self.f)
+        val i = c.inst(self.p, at)
+
+        c.finish()
+        i
+end Fusion
+
+// Where the consumer's body goes on after the producer's, and what stands for the elements that gave.
+private struct Yields
+    at: BlockId
+    vals: Buf[ValueId]
+
+// Takes view `i` out of where it is and puts it where the pen is, in the same block.
+private unlink_and_settle(pen: *Pen, i: InstId)
+    val before = index_in_block(pen.f, i) < pen.at
+
+    if before then pen.at -= 1
+
+    move_in_block(pen.f, i, pen.at)
+    pen.at += 1
+
+// Which operand array `v` is, with elements of `n` parts: a new one unless it is there.
+private operand(arrays: Buf[ValueId], parts: Buf[u32], v: ValueId, n: u32) -> usize
+    arrays.index_of(v) match
+        Some(k) -> k
+        None ->
+            arrays.push(v)
+            parts.push(n)
+            arrays.len() - 1
+
+// Binds `n` parameters of `from`, the first `at`, to those of `made` from `to` on, which get their names if they have none.
+private bind_parts(f: &ArrayFunc, c: *Cloner, from: Block, at: u32, made: Block, to: u32, n: u32)
+    for q in 0..<n
+        c.bind(from.param(at + q), made.param(to + q))
+
+        if f.value_at(made.param(to + q)).name == "" then f.name_value(made.param(to + q), f.value_at(from.param(at + q)).name)
+
+// The first part of array `r` among the parts of all of `to`.
+private first_part(to: Buf[Elem], r: u32) -> u32
+    var n: u32 = 0
+
+    for k in 0..<usize(r)
+        n += u32(to[k].len())
+
+    n
+
+// Whether the body of `i` is given its indices.
+private names_index(f: &ArrayFunc, i: InstId) -> bool = axes_named(f.inst_at(i).op) > 0
+
+// Deletes what nobody uses in the body of `i`, and answers whether there was any.
+private sweep_body(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> bool
+    var ops: Buf[InstId] = buf()
+    var used: Buf[ValueId] = buf()
+    var some = false
+
+    ops_within(f, i, ops)
+
+    for j in ops
+        used.extend(used_by(f, j).view())
+
+    for j in ops
+        val n = f.inst_at(j)
+
+        if n.nresults == 0 || n.nregions > 0 then continue
+
+        var idle = !acts_of(env, f, j).changes && !acts_of(env, f, j).fails
+
+        for k in 0..<n.nresults
+            if used.contains(n.result(k)) then idle = false
+
+        if idle
+            delete(f, j)
+            some = true
+
+    some
+end sweep_body
+
+// -- `get` as an operand --------------------------------------------------------------------------
+
+// Where the body of `i` gets an element of a map's array that a view could name, reads that view instead: every
+// element of `i` must come to that `get`, and none may have failed before, so that the view asks for nothing the `get`s
+// did not. Answers the operation now in the place of `i`.
+private gets_to_operands(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> InstId
+    val n = f.inst_at(i)
+
+    if n.op is AoMap(_, MkInOrder, _, _, _) then return i
+
+    val b = f.region_at(n.region(0)).entry()
+    var gets: Buf[InstId] = buf()
+    var views: Buf[ValueId] = buf()
+    var pen = pen_before(env, f, i)
+    val by = extent_values(env, f, extents_run(env, f, i))
+
+    for j in f.block_at(b).insts
+        val x = f.inst_at(j)
+
+        if x.nregions > 0 || x.op is AoFail(_) then break
+
+        if !(x.op is AoGet(_)) then continue
+
+        val a = f.args(j)
+
+        if !is_array(f.type_of(a[0])) || !from_a_map(f, a[0], n.block) then continue
+
+        pen.loc = x.loc
+
+        var subs: Buf[Subscript] = buf()
+
+        for v in a[1..<a.len]
+            as_subscript(&pen, n.region(0), v) match
+                Some(s) -> subs.push(s)
+                None -> break
+
+        if subs.len() < a.len - 1 then continue
+
+        gets.push(j)
+        views.push(see(&pen, Seen(f.arg(j, 0), by, subs)))
+    end for
+
+    if gets.is_empty() then return i
+
+    val had = given(f, i)
+    var arrays: Buf[ValueId] = buf()
+    var parts: Buf[u32] = buf()
+    var args: Buf[ValueId] = buf()
+
+    for k in 0..<had.arrays.len()
+        arrays.push(had.arrays[k])
+        parts.push(had.parts[k])
+
+    for v in views
+        operand(arrays, parts, v, u32(elem_of(f.type_of(v)).len()))
+
+    args.extend(arrays.view())
+    args.extend(had.tail.view())
+    pen.loc = n.loc
+
+    val axes = axes_named(n.op)
+    val j = pen.open(run_like(n.op, axes, parts, 0), args.view(), n.nregions)
+    val got = given(f, j)
+    val entry = body_entry(f, i)
+    val made = body_entry(f, j)
+    var c = cloner(f, f)
+
+    for k in 0..<axes
+        c.bind(entry.param(k), made.param(k))
+        f.name_value(made.param(k), f.value_at(entry.param(k)).name)
+
+    for k in 0..<had.arrays.len()
+        bind_parts(f, &c, entry, had.at[k], made, got.at[k], had.parts[k])
+
+    for k in 0..<gets.len()
+        val x = f.inst_at(gets[k])
+        val part = x.op match
+            AoGet(p) -> p.unwrap_or(0)
+            _ -> 0
+        val p = made.param(got.at[arrays.index_of(views[k]).unwrap()] + part)
+
+        c.skip.push(gets[k])
+        c.bind(x.result(0), p)
+        f.drop_loc(x.loc)
+
+        if f.value_at(p).name == "" then f.name_value(p, f.value_at(x.result(0)).name)
+
+    copy_bodies(f, &c, i, j)
+    replace(f, i, j)
+    j
+end gets_to_operands
+
+// Whether array `v` is a map's of block `b`, or a view of one.
+private from_a_map(f: &ArrayFunc, v: ValueId, b: BlockId) -> bool = run_making(f, source_of(f, v)) match
+    Some((p, _)) -> f.inst_at(p).block == b && f.inst_at(p).op is AoMap(_, _, _, _, _)
+    None -> false
+
+// `v`, a value of the body `r`, as a subscript of a view: a step times an index, and an offset, both from outside.
+// `pen` is outside, and writes what they are made of.
+//
+// The two would differ where the arithmetic wraps and a view's does not. An index `i` is not negative, so `i + x` wraps
+// only to a negative number, which is as far outside an array as the sum is; and `x - i` only where there are more than
+// 2^62 indices or elements. So those two may wrap. A product, or a sum with one, must be of a mode that gives poison
+// instead, which no `get` may be asked for.
+private as_subscript(pen: *Pen, r: RegionId, v: ValueId) -> Option[Subscript]
+    val f = pen.f
+
+    if !defined_within(f, v, r) then return Some(Subscript(None, None, v))
+
+    index_of_body(f, v) match
+        Some((_, axis)) -> return Some(Subscript(Some(axis), Some(pen.number(1)), pen.number(0)))
+        None -> ()
+
+    val i = f.value_at(v).def match
+        DResult(i, _) -> i
+        _ -> return None
+    val (k, mode) = f.inst_at(i).op match
+        AoIr(OpArith(k, mode)) -> (k, mode)
+        _ -> return None
+    val exact = mode is OvPoison(SgS)
+
+    if mode != OvWrap && !exact then return None
+
+    val x = as_subscript(pen, r, f.arg(i, 0)) match
+        Some(s) -> s
+        None -> return None
+    val y = as_subscript(pen, r, f.arg(i, 1)) match
+        Some(s) -> s
+        None -> return None
+
+    // One of the two is from outside.
+    if (x.axis is Some(_)) == (y.axis is Some(_)) then return None
+
+    val s = if x.axis is Some(_) then x else y
+    val w = if x.axis is Some(_) then y.offset else x.offset
+    val step = s.step.unwrap()
+    val unit = extent(pen.env.m, f, step) == ExNumber(1) || extent(pen.env.m, f, step) == ExNumber(-1)
+    val start = extent(pen.env.m, f, s.offset) == ExNumber(0)
+
+    // A second sum could wrap where the first did not.
+    if !exact && !(unit && start) then return None
+
+    k match
+        ArAdd -> Some(Subscript(s.axis, Some(step), pen.plus(s.offset, w)))
+        ArSub ->
+            // `x - w`, or `w - x`.
+            if x.axis is Some(_) then Some(Subscript(s.axis, Some(step), pen.minus(s.offset, w)))
+            else Some(Subscript(s.axis, Some(pen.minus(pen.number(0), step)), pen.minus(w, s.offset)))
+        ArMul -> if exact && start then Some(Subscript(s.axis, Some(pen.times(step, w)), s.offset)) else None
+end as_subscript

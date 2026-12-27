@@ -1,0 +1,316 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.max
+import sysl.rand.{Rng, rng}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// How a pass is checked (`docs/array.md § 4`, How the passes are checked): each function before and after it is run by the
+// interpreter on arguments made up for its parameters, and what it does after must be something it was allowed to do
+// before.
+
+// How many times a function is run, the operations one run may take, and how many more it may take after a pass.
+val ARRAY_SAMPLES: u32 = 12
+private val RUN_STEPS: u64 = 400000
+private val MORE_STEPS: u64 = 4
+
+// `env` made over by `pass`, or what is wrong with what that gave: it is not well formed, it lost a place in the source, or
+// it does something `env` may not.
+validated(env: &ArrayEnv, name: string, pass: &Fn(&ArrayEnv) -> &ArrayEnv) -> Result[&ArrayEnv, string]
+    val after = pass(env)
+    val why = refines(env, after, name)
+
+    if why == "" then Ok(after) else Err(why)
+
+// Why `after`, what pass `name` made of `before`, may not stand for it, or "" where no sample tells.
+refines(before: &ArrayEnv, after: &ArrayEnv, name: string) -> string
+    val errors = verify_array_text(after)
+
+    if errors != "" then return s"after `${name}`: ${errors}"
+
+    for k in 0..<before.fs.len()
+        val f = before.fs[k]
+
+        if !f.is_defined() then continue
+
+        val lost = survival_text(before.m, held_places(f), after.fs[k], name)
+
+        if lost != "" then return lost
+
+        val b = made_ready(before, Some(f))
+        val a = made_ready(after, Some(after.fs[k]))
+
+        for s in 0..<ARRAY_SAMPLES
+            val xs = sample(before, f, s) match
+                Some(xs) -> xs
+                None -> break
+            val rb = b.run(b.entry, xs.args, Options(b.entry, false, 0, RUN_STEPS, 100, 4194304))
+            val ra = a.run(a.entry, xs.args, Options(a.entry, false, 0, RUN_STEPS * MORE_STEPS, 100, 4194304))
+            val why = run_differs(rb, ra)
+
+            if why != "" then return s"after `${name}`, @${f.name} on sample ${s} (${xs.said}): ${why}"
+    end for
+
+    ""
+end refines
+
+// -- arguments ------------------------------------------------------------------------------------
+
+// The arguments of a run, for `Ready.entry`, and what they are, for a reader.
+private struct Sample
+    args: Buf[RunArg]
+    said: string
+
+// How long the axes are in each sample: `size`, or where they differ `size` and more for each extent after the first.
+private val SIZES: []const (i64, bool) = [(3, true), (2, true), (0, true), (1, true), (4, true), (5, true), (2, false), (3, true), (0, false), (5, true), (4, true), (3, false)]
+
+// Arguments for `f`, those of sample `s`: `None` where a parameter has a type no sample gives.
+private sample(env: &ArrayEnv, f: &ArrayFunc, s: u32) -> Option[Sample]
+    val h = env.head(f)
+    val (size, equal) = SIZES[usize(s) % SIZES.len]
+    var r = rng(20261226, u64(s))
+    var named: Buf[Extent] = buf()
+    var out: Buf[RunArg] = buf()
+    var said: Buf[string] = buf()
+    // The places something may share the memory of: the argument, the type, and how many bytes from it element 0 is.
+    var shared: Buf[(u32, ArrayTy, i64)] = buf()
+    val whole = folds_in_any_order(f)
+
+    for k in 0..<h.listed
+        for x in extents_of(f.type_of(f.param(k)))
+            if x is ExValue(_) && !named.contains(x) then named.push(x)
+
+    val length = (x: Extent) -> x match
+        ExNumber(n) -> n
+        x -> if equal then size else size + i64(named.index_of(x).unwrap_or(0))
+
+    for p in passing(env, f)
+        p match
+            PsScalar(k) ->
+                val v = f.param(k)
+                val t = f.type_of(v) match
+                    AtIr(t) -> t
+                    _ -> return None
+
+                if named.contains(ExValue(v))
+                    out.push(RaValue(int_val(64, int_words(64, length(ExValue(v))))))
+                elif env.m.type_at(t) is TPtr(_)
+                    out.push(RaObject(buf_filled(64, 0u8), 16))
+                else
+                    val x = scalar_sample(env.m, t, size, whole, (s + k) % 8 == 7, &r) match
+                        Some(x) -> x
+                        None -> return None
+
+                    said.push(s"${value_name(f, v)} = ${val_text(x, [])}")
+                    out.push(RaValue(x))
+            PsBase(k) ->
+                val t = f.type_of(f.param(k))
+                val layout = elem_layout(env.m, elem_of(t))
+                val by = lengths_of(extents_of(t), length)
+                val strides = strides_of(h.first, by, i64(layout.size), s)
+                val (from, bytes) = span(by, strides, i64(layout.size))
+                val mode = h.modes[usize(k)]
+                var at = from
+
+                // Two places of one shape in one memory, the second an element further in some samples.
+                val free = mode != PmRead && !f.is_noalias(k)
+                var with: Option[(u32, i64)] = None
+
+                if free && s % 4 == 1
+                    for (a, u, had) in shared
+                        if u == t then with = Some((a, had))
+
+                with match
+                    Some((a, had)) ->
+                        at = had + (if s % 8 == 5 then i64(layout.size) else 0)
+                        out.push(RaAlias(a, 0))
+                        said.push(s"${value_name(f, f.param(k))} in the memory of another")
+                    None ->
+                        if free then shared.push((u32(out.len()), t, from))
+
+                        out.push(RaObject(filled(env.m, elem_of(t), layout, usize(bytes) + 2 * usize(layout.size), whole, s % 2 == 1, &r), 16))
+
+                out.push(RaValue(int_val(64, int_words(64, at))))
+
+                // One element is poison in some.
+                val spoilt = if s % 3 == 1 && bytes > 0 then i64(r.below(u64(bytes) / layout.size) * layout.size) else -1
+
+                if spoilt >= 0 then said.push(s"poison in ${value_name(f, f.param(k))} at byte ${spoilt}")
+
+                out.push(RaValue(int_val(64, int_words(64, spoilt))))
+            PsExtent(k) ->
+                val n = length(ExValue(f.param(k)))
+
+                said.push(s"${value_name(f, f.param(k))} = ${n}")
+                out.push(RaValue(int_val(64, int_words(64, n))))
+            PsStride(k, axis) ->
+                val t = f.type_of(f.param(k))
+                val by = lengths_of(extents_of(t), length)
+
+                out.push(RaValue(int_val(64, int_words(64, strides_of(h.first, by, i64(elem_layout(env.m, elem_of(t)).size), s)[usize(axis)]))))
+    end for
+
+    Some(Sample(out, said.join(", ")))
+end sample
+
+// Whether `f` holds a fold that may combine in any order. Its floats are then small whole numbers, whose sums are the same
+// in all.
+private folds_in_any_order(f: &ArrayFunc) -> bool
+    for x in f.insts
+        if x.op is AoFold(_, _, FoAny, _, _, _, _) then return true
+
+    false
+
+private lengths_of(by: Buf[Extent], length: &Fn(Extent) -> i64) -> Buf[i64]
+    var out: Buf[i64] = buf()
+
+    for x in by
+        out.push(length(x))
+
+    out
+
+// Strides for an array of extents `by`: one element after another in some samples, with a gap in others, and in others
+// again backwards along the first axis.
+private strides_of(first: bool, by: Buf[i64], size: i64, s: u32) -> Buf[i64]
+    var out: Buf[i64] = buf_filled(by.len(), 0)
+    var step = if s % 5 == 3 then size * 2 else size
+
+    for q in 0..<by.len()
+        val k = if first then q else by.len() - 1 - q
+
+        out[k] = step
+        step *= max(by[k], 1)
+
+    if s % 3 == 2 then out[0] = -out[0]
+
+    out
+
+// How far element 0 is from the lowest byte, and how many bytes there are from that to the highest.
+private span(by: Buf[i64], strides: Buf[i64], size: i64) -> (i64, i64)
+    var below = 0i64
+    var above = size
+
+    for k in 0..<by.len()
+        if by[k] <= 0 then return (0, 0)
+
+        val far = strides[k] * (by[k] - 1)
+
+        if far < 0 then below -= far else above += far
+
+    (below, below + above)
+
+// `n` bytes of elements of parts `e`.
+private filled(m: &Module, e: Elem, layout: ElemLayout, n: usize, whole: bool, edges: bool, r: *Rng) -> Buf[u8]
+    var out = buf_filled(n, 0u8)
+    var at: usize = 0
+
+    while at + usize(layout.size) <= n
+        for k in 0..<e.len()
+            val w = part_bits(m, e[k], whole, edges, r)
+
+            for j in 0..<usize(m.store_size(e[k]))
+                if j < 8 then out[at + usize(layout.offsets[k]) + j] = u8.wrap(w >> u64(j * 8))
+
+        at += usize(layout.size)
+
+    out
+end filled
+
+private val WHOLE: []const f64 = [1.0, 2.0, 3.0, 0.0, -1.0, 4.0, -2.0, 7.0]
+private val OTHER: []const f64 = [0.5, 1.0e300, -0.0, 0.1, -3.25, 1.0e-300, 1.0e16, 1.0]
+
+// The bits of one part of an element: small numbers, and with `edges` some at the end of what the type holds. A type
+// other than an integer or a float is 0.
+private part_bits(m: &Module, t: TypeId, whole: bool, edges: bool, r: *Rng) -> u64
+    m.type_at(t) match
+        TInt(n) ->
+            val top = if n > 64 then 64 else n
+            val all = if top == 64 then ~u64(0) else (u64(1) << u64(top)) - 1
+            val small = u64.wrap(r.range(-2, 9)) & all
+
+            if !edges then small
+            else r.below(8) match
+                0 -> all >> 1
+                1 -> all ^ (all >> 1)
+                2 -> (all >> 1) - 1
+                3 -> all
+                _ -> small
+        TFloat(f) ->
+            val x = if whole || r.boolean() then WHOLE[usize(r.below(8))] else OTHER[usize(r.below(8))]
+            val y = if !whole && edges && r.below(8) == 0 then 1.0 / 0.0 else x
+
+            f match
+                F64 -> y.bits()
+                F32 -> u64(f32(y).bits())
+                _ -> 0
+        _ -> 0
+end part_bits
+
+// A scalar argument: for an `i64`, which may count something, more often a small number or `size`.
+private scalar_sample(m: &Module, t: TypeId, size: i64, whole: bool, poison: bool, r: *Rng) -> Option[IVal] = m.type_at(t) match
+    TInt(n) ->
+        if poison then Some(poison_val(n))
+        elif n == 64 && r.below(4) != 0 then Some(int_val(64, int_words(64, if r.boolean() then size else r.range(0, 4))))
+        elif n <= 64 then Some(int_val(n, of_u64(n, part_bits(m, t, whole, true, r))))
+        else Some(int_val(n, int_words(n, r.range(-2, 9))))
+    TFloat(f) -> f match
+        F64 -> Some(if poison then poison_float(64) else float_val(64, of_u64(64, part_bits(m, t, whole, true, r))))
+        F32 -> Some(if poison then poison_float(32) else float_val(32, of_u64(32, part_bits(m, t, whole, true, r))))
+        _ -> None
+    _ -> None
+
+// -- comparing ------------------------------------------------------------------------------------
+
+// Why run `a` is none the function that gave `b` may do, or "". Undefined behaviour allows anything, and so does poison
+// where it stands. A run that came to no end shows nothing. That memory ran out is no part of what a program does.
+run_differs(b: ArrayRun, a: ArrayRun) -> string
+    if b.refused != "" then return s"it cannot be run: ${b.refused}"
+
+    b.outcome.end match
+        EUndefined(_, _, _) -> return ""
+        EInconclusive(_) -> return ""
+        EError(_) -> return s"it cannot be run: ${b.text()}"
+        _ -> ()
+
+    b.failed match
+        Some(f) -> if !(f.why is FaCode(_)) then return ""
+        None -> ()
+
+    val both = s"before `${b.text()}`, after `${a.text()}`"
+    val ends = (b.failed, a.failed) match
+        (Some(f), Some(g)) -> f.why == g.why && f.at == g.at && f.func == g.func && values_refine(f.operands, g.operands)
+        (None, None) -> (b.outcome.end, a.outcome.end) match
+            (EReturned(xs), EReturned(ys)) -> values_refine(xs, ys)
+            (EExited(x), EExited(y)) -> x == y
+            (ETrapped(x, _), ETrapped(y, _)) -> x == y
+            _ -> false
+        _ -> false
+
+    if !ends then return both
+
+    if b.outcome.output_text() != a.outcome.output_text() then return s"${both}: wrote other output"
+
+    if b.left != a.left then return s"${both}: left ${a.left} buffers, not ${b.left}"
+
+    for k in 0..<b.images.len()
+        val x = b.images[k]
+        val y = a.images[k]
+
+        for j in 0..<x.data.len()
+            if !x.poisoned[j] && (y.poisoned[j] || x.data[j] != y.data[j])
+                return s"${both}: byte ${j} of object ${k} is ${if y.poisoned[j] then "poison" else s"${y.data[j]}"}, not ${x.data[j]}"
+
+    ""
+end run_differs
+
+private values_refine(b: Buf[IVal], a: Buf[IVal]) -> bool
+    if b.len() != a.len() then return false
+
+    for k in 0..<b.len()
+        if b[k].lanes.is_some()
+            if !values_refine(lanes_of(b[k]), lanes_of(a[k])) then return false
+        elif !b[k].poison && (a[k].poison || !org.emitcode.interp.same(b[k].w, a[k].w))
+            return false
+
+    true

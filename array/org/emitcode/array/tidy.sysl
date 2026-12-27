@@ -1,0 +1,821 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+import org.emitcode.interp.{IVal, RVals, eval_int, int_val}
+
+// `tidy` (`docs/array.md § 4`): the array function said more plainly, so that what is one thing is one value. Below a
+// check that two extents are equal there is one of them; a view of a view is one view; what is computed twice is
+// computed once; and what nobody reads, and could not fail, is gone.
+//
+// The arithmetic inside a body is EMIT's to simplify, not this pass's. It only drops what nobody uses there.
+
+// Every function of `env` tidied. `env` stays as it is, but for constants the module beside gains.
+tidy(env: &ArrayEnv) -> &ArrayEnv = each_function(env, (e, f) -> tidied(e, f))
+
+tidied(env: &ArrayEnv, given: &ArrayFunc) -> &ArrayFunc
+    val f = copied(given)
+
+    // Each step only removes operations, or uses of a value a check made another's, or uses of a view by a view.
+    loop
+        var some = use_checks(env, f)
+
+        if number_values(env, f) then some = true
+
+        if join_views(env, f) then some = true
+
+        if trim_bodies(env, f) then some = true
+
+        if sweep(env, f) then some = true
+
+        if !some then break
+
+    rewritten(f)
+end tidied
+
+// -- what checks prove ----------------------------------------------------------------------------
+
+// The operations that run only after `i` has, and the blocks that begin only then.
+private struct Below
+    ops: Buf[InstId]
+    blocks: Buf[BlockId]
+
+private below(f: &ArrayFunc, i: InstId) -> Below
+    val out = Below(buf(), buf())
+    val b = f.inst_at(i).block
+    val is = f.block_at(b).insts
+
+    for k in index_in_block(f, i) + 1..<is.len()
+        out.ops.push(is[k])
+        ops_within(f, is[k], out.ops)
+        blocks_within(f, is[k], out.blocks)
+
+    for c in f.region_at(f.block_at(b).region).blocks
+        if c != b && block_dominates(f, b, c)
+            ops_in_block(f, c, out.ops)
+            out.blocks.push(c)
+
+            for j in f.block_at(c).insts
+                blocks_within(f, j, out.blocks)
+
+    out
+end below
+
+private blocks_within(f: &ArrayFunc, i: InstId, out: Buf[BlockId])
+    val n = f.inst_at(i)
+
+    for k in 0..<n.nregions
+        for b in f.region_at(n.region(k)).blocks
+            out.push(b)
+
+            for j in f.block_at(b).insts
+                blocks_within(f, j, out)
+
+// Below each `fail.if`, puts what it proves: its condition is 0, and of two integers it found equal there is one.
+private use_checks(env: &ArrayEnv, f: &ArrayFunc) -> bool
+    var some = false
+    var blocks: Buf[BlockId] = buf()
+
+    plain_blocks(f, f.body(), blocks)
+
+    for b in blocks
+        for i in f.block_at(b).insts.copy()
+            if !(f.inst_at(i).op is AoFail(_)) then continue
+
+            var facts: Buf[Fact] = buf()
+
+            learn(env, f, f.arg(i, 0), false, facts)
+
+            for x in facts
+                x match
+                    FcTruth(v, holds) ->
+                        if f.constant_at(v) is None && swap_all(f, below(f, i).ops, v, truth(env, f, holds)) then some = true
+                    FcEqual(a, b) -> if unite(env, f, i, a, b) then some = true
+
+    some
+end use_checks
+
+private truth(env: &ArrayEnv, f: &ArrayFunc, holds: bool) -> ValueId
+    val t = env.m.bool_type()
+
+    f.constant(env.m.const_int(t, if holds then 1 else 0), AtIr(t))
+
+// Puts one of the equal integers `a` and `b` for the other below `i`: a constant where one is, else the one defined
+// first, in operands and in types. Answers whether anything changed.
+private unite(env: &ArrayEnv, f: &ArrayFunc, i: InstId, a: ValueId, b: ValueId) -> bool
+    if a == b || (f.constant_at(a) is Some(_) && f.constant_at(b) is Some(_)) then return false
+
+    val (keep, gone) = if f.constant_at(a) is Some(_) || (f.constant_at(b) is None && defined_first(f, a, b)) then (a, b) else (b, a)
+    val under = below(f, i)
+    val old = ExValue(gone)
+    var found = false
+
+    for j in under.ops
+        if used_by(f, j).contains(gone) || results_name(f, j, old) then found = true
+
+    for c in under.blocks
+        if params_name(f, c, old) then found = true
+
+    if !found then return false
+
+    // The type of what leaves would have to stay.
+    if leaves_below(f, under, old) then return false
+
+    // An array made above keeps its type, so what needs the type below is given a view of it.
+    var bridged: Map[ValueId, ValueId] = map()
+    var pen = Pen(env, f, f.inst_at(i).block, index_in_block(f, i) + 1, f.inst_at(i).loc)
+    val new = extent(env.m, f, keep)
+
+    for j in under.ops
+        if reads_any_shape(f.inst_at(j).op) then continue
+
+        for v in used_by(f, j)
+            if !extents_of(f.type_of(v)).contains(old) || defined_below(f, under, v) then continue
+
+            val w = bridged.get(v) match
+                Some(w) -> w
+                None ->
+                    val w = see(&pen, seen_whole(env, f, v, extent_values(env, f, renamed_extents(extents_of(f.type_of(v)), old, new))))
+
+                    bridged.put(v, w)
+                    w
+
+            swap_in(f, j, v, w)
+
+    swap_all(f, under.ops, gone, keep)
+
+    for j in under.ops
+        for k in 0..<f.inst_at(j).nresults
+            rename_type(f, f.inst_at(j).result(k), old, new)
+
+    for c in under.blocks
+        for k in 0..<f.block_at(c).nparams
+            rename_type(f, f.block_at(c).param(k), old, new)
+
+    true
+end unite
+
+// Whether `a` is defined before `b`, where both are defined wherever some operation is: a parameter of the function in
+// the order of its head, and before all else.
+private defined_first(f: &ArrayFunc, a: ValueId, b: ValueId) -> bool = (f.value_at(a).def, f.value_at(b).def) match
+    (DParam(p, j), DParam(q, k)) -> if p == q then j < k else !param_after(f, p, q)
+    (DResult(i, j), DResult(p, k)) -> if i == p then j < k else precedes(f, i, p)
+    (DParam(p, _), DResult(i, _)) -> !precedes_block(f, i, p)
+    (DResult(i, _), DParam(p, _)) -> precedes_block(f, i, p)
+    _ -> true
+
+// Whether `i` has run whenever block `b` begins.
+private precedes_block(f: &ArrayFunc, i: InstId, b: BlockId) -> bool
+    val home = f.inst_at(i).block
+
+    if f.block_at(home).region == f.block_at(b).region then return home != b && block_dominates(f, home, b)
+
+    holder_of(f, b) match
+        Some(p) -> precedes(f, i, p)
+        None -> false
+
+// Whether block `p`, which has begun wherever `q` has or the other way round, begins after `q`.
+private param_after(f: &ArrayFunc, p: BlockId, q: BlockId) -> bool =
+    if f.block_at(p).region == f.block_at(q).region then block_dominates(f, q, p) else block_within(f, p, f.block_at(q).region)
+
+private results_name(f: &ArrayFunc, i: InstId, x: Extent) -> bool
+    for k in 0..<f.inst_at(i).nresults
+        if extents_of(f.type_of(f.inst_at(i).result(k))).contains(x) then return true
+
+    false
+
+private params_name(f: &ArrayFunc, b: BlockId, x: Extent) -> bool
+    for k in 0..<f.block_at(b).nparams
+        if extents_of(f.type_of(f.block_at(b).param(k))).contains(x) then return true
+
+    false
+
+private defined_below(f: &ArrayFunc, under: Below, v: ValueId) -> bool = f.value_at(v).def match
+    DParam(b, _) -> under.blocks.contains(b)
+    DResult(i, _) -> under.ops.contains(i)
+    DConst(_) -> true
+
+// Whether an array whose type names `x` goes from below to where what is known there is not: to a block that may be
+// reached another way, or out of an operation that began above.
+private leaves_below(f: &ArrayFunc, under: Below, x: Extent) -> bool
+    for j in under.ops
+        val n = f.inst_at(j)
+
+        for k in 0..<n.succ_len
+            val s = f.succ(j, k)
+
+            if !under.blocks.contains(s.block) && any_names(f, f.succ_args(s), x) then return true
+
+        val to = n.op match
+            AoIr(OpYield) -> Some(f.block_at(n.block).region)
+            AoIr(OpBreak(r)) -> Some(r)
+            AoIr(OpContinue(r)) -> Some(r)
+            _ -> None
+
+        to match
+            Some(r) ->
+                f.region_at(r).parent match
+                    Some(p) -> if !under.ops.contains(p) && any_names(f, f.args(j), x) then return true
+                    None -> ()
+            None -> ()
+
+    false
+end leaves_below
+
+private any_names(f: &ArrayFunc, vs: []const ValueId, x: Extent) -> bool
+    for v in vs
+        if extents_of(f.type_of(v)).contains(x) then return true
+
+    false
+
+// Whether `op` takes an array or place whatever its extents, and gives nothing whose type has them.
+private reads_any_shape(op: ArrayOp) -> bool = op match
+    AoView(_, _) -> true
+    AoGet(_) -> true
+    AoPut(_) -> true
+    AoPointer -> true
+    _ -> false
+
+private renamed_extents(by: Buf[Extent], old: Extent, new: Extent) -> Buf[Extent]
+    var out: Buf[Extent] = buf()
+
+    for x in by
+        out.push(if x == old then new else x)
+
+    out
+
+private rename_type(f: &ArrayFunc, v: ValueId, old: Extent, new: Extent)
+    var x = f.value_at(v)
+
+    if x.ty is AtIr(_) then return
+
+    x.ty = with_extents(x.ty, renamed_extents(extents_of(x.ty), old, new))
+    f.values[v.ix()] = x
+
+// -- value numbering ------------------------------------------------------------------------------
+
+// Replaces each operation outside the bodies that computes what an earlier one has, and each whose result is a
+// constant.
+//
+// It is right for maps and folds too, and for ones that fail (D2838). An array operation is a function of its operands
+// and the memory it reads: where the first ran to its end, no element of the second fails, and each gives what the
+// first's gave. Where the first did not, the second never ran.
+private number_values(env: &ArrayEnv, f: &ArrayFunc) -> bool
+    var some = false
+    var had: Map[string, Buf[InstId]] = map()
+    var blocks: Buf[BlockId] = buf()
+    // What memory holds has the number of the last operation that may have changed it, or of the block's beginning.
+    var memory: u32 = 0
+
+    plain_blocks(f, f.body(), blocks)
+
+    for b in blocks
+        memory += 1
+
+        for i in f.block_at(b).insts.copy()
+            val n = f.inst_at(i)
+            val does = acts_of(env, f, i)
+
+            if n.op is AoFail(_) && is_number(env, f, f.arg(i, 0), 0)
+                delete(f, i)
+                some = true
+                continue
+
+            constant_of(env, f, i) match
+                Some(v) ->
+                    swap_all(f, all_ops(f), n.result(0), v)
+                    rename_all(env, f, n.result(0), v)
+                    delete(f, i)
+                    some = true
+                    continue
+                None -> ()
+
+            if !is_numbered(n) || does.changes
+                if does.changes then memory += 1
+
+                continue
+
+            val key = key_of(f, i, if does.sees then memory else 0)
+            val same = had.get(key) match
+                Some(xs) -> xs
+                None ->
+                    val xs: Buf[InstId] = buf()
+
+                    had.put(key, xs)
+                    xs
+            var first: Option[InstId] = None
+
+            for j in same
+                if first.is_none() && precedes(f, j, i) && computes_same(f, j, i) then first = Some(j)
+
+            first match
+                Some(j) ->
+                    merge(f, j, i)
+                    unlink(f, i)
+                    some = true
+                None -> same.push(i)
+        end for
+
+    some
+end number_values
+
+// What two operations must share to be the same.
+private key_of(f: &ArrayFunc, i: InstId, memory: u32) -> string
+    var parts: Buf[string] = buf()
+
+    parts.push(ArrayLevel.word(f.inst_at(i).op))
+    parts.push(s"${memory}")
+
+    for v in f.args(i)
+        parts.push(s"${u32(v)}")
+
+    parts.join(" ")
+
+// Whether an operation gives values and does nothing else that a second one would do again.
+private is_numbered(n: Inst[ArrayLevel]) -> bool
+    if n.nresults == 0 then return false
+
+    n.op match
+        AoIr(op) -> desc(op).effects == 0
+        AoCall(_) -> false
+        _ -> true
+
+// Whether `i` and `j`, with the same operands, compute the same: the same operation, over regions that are the same but
+// for the names of what they define.
+private computes_same(f: &ArrayFunc, i: InstId, j: InstId) -> bool
+    val a = f.inst_at(i)
+    val b = f.inst_at(j)
+
+    if a.op != b.op || !same_values(f.args(i), f.args(j)) then return false
+
+    var pairs = Pairs(f, map(), map(), map())
+
+    for k in 0..<a.nregions
+        if !pairs.regions_same(a.region(k), b.region(k)) then return false
+
+    true
+
+// Two regions walked side by side: what in the second stands for what in the first.
+private struct Pairs
+    f: &ArrayFunc
+    vals: Map[ValueId, ValueId]
+    blocks: Map[BlockId, BlockId]
+    regions: Map[RegionId, RegionId]
+
+    regions_same(*self, r: RegionId, s: RegionId) -> bool
+        val xs = self.f.region_at(r).blocks
+        val ys = self.f.region_at(s).blocks
+
+        if xs.len() != ys.len() then return false
+
+        self.regions.put(r, s)
+
+        for k in 0..<xs.len()
+            val x = self.f.block_at(xs[k])
+            val y = self.f.block_at(ys[k])
+
+            if x.nparams != y.nparams || x.insts.len() != y.insts.len() then return false
+
+            self.blocks.put(xs[k], ys[k])
+
+            for q in 0..<x.nparams
+                if self.f.type_of(x.param(q)) != self.f.type_of(y.param(q)) then return false
+
+                self.vals.put(x.param(q), y.param(q))
+
+            // What is used before the text defines it is paired first.
+            for q in 0..<x.insts.len()
+                val i = self.f.inst_at(x.insts[q])
+                val j = self.f.inst_at(y.insts[q])
+
+                if i.nresults != j.nresults then return false
+
+                for z in 0..<i.nresults
+                    self.vals.put(i.result(z), j.result(z))
+
+        for k in 0..<xs.len()
+            for q in 0..<self.f.block_at(xs[k]).insts.len()
+                if !self.ops_same(self.f.block_at(xs[k]).insts[q], self.f.block_at(ys[k]).insts[q]) then return false
+
+        true
+    end regions_same
+
+    private ops_same(*self, i: InstId, j: InstId) -> bool
+        val a = self.f.inst_at(i)
+        val b = self.f.inst_at(j)
+
+        if a.nregions != b.nregions || a.succ_len != b.succ_len then return false
+
+        val op = a.op match
+            AoIr(OpBreak(r)) -> AoIr(OpBreak(self.regions.get(r).unwrap_or(r)))
+            AoIr(OpContinue(r)) -> AoIr(OpContinue(self.regions.get(r).unwrap_or(r)))
+            x -> x
+
+        if op != b.op || !self.values_same(self.f.args(i), self.f.args(j)) then return false
+
+        for k in 0..<a.nresults
+            if self.f.type_of(a.result(k)) != self.f.type_of(b.result(k)) then return false
+
+        for k in 0..<a.succ_len
+            val s = self.f.succ(i, k)
+            val t = self.f.succ(j, k)
+
+            if self.blocks.get(s.block) != Some(t.block) || !self.values_same(self.f.succ_args(s), self.f.succ_args(t)) then return false
+
+        for k in 0..<a.nregions
+            if !self.regions_same(a.region(k), b.region(k)) then return false
+
+        true
+    end ops_same
+
+    private values_same(self, xs: []const ValueId, ys: []const ValueId) -> bool
+        if xs.len != ys.len then return false
+
+        for k in 0..<xs.len
+            if self.vals.get(xs[k]).unwrap_or(xs[k]) != ys[k] then return false
+
+        true
+end Pairs
+
+// Puts the results of `i` for those of `j`, which computes the same after it, and gives each operation of `i` the
+// place of its twin in the source as well. A `fail.if` keeps its own alone: that is where a failure is said to be, and
+// the twin's never fails.
+private merge(f: &ArrayFunc, i: InstId, j: InstId)
+    val a = f.inst_at(i)
+    val b = f.inst_at(j)
+
+    for k in 0..<a.nresults
+        swap_all(f, all_ops(f), b.result(k), a.result(k))
+        rename_extent(f, ExValue(b.result(k)), ExValue(a.result(k)))
+
+    var xs: Buf[InstId] = buf()
+    var ys: Buf[InstId] = buf()
+
+    xs.push(i)
+    ys.push(j)
+    ops_within(f, i, xs)
+    ops_within(f, j, ys)
+
+    for k in 0..<xs.len()
+        var x = f.inst_at(xs[k])
+
+        if x.op is AoFail(_)
+            f.drop_loc(f.inst_at(ys[k]).loc)
+        else
+            x.loc = f.fuse(x.loc, f.inst_at(ys[k]).loc)
+            f.insts[xs[k].ix()] = x
+end merge
+
+// In every type of the function, extent `new` for `old`.
+rename_extent(f: &ArrayFunc, old: Extent, new: Extent)
+    for k in 0..<f.values.len()
+        if extents_of(f.values[k].ty).contains(old) then rename_type(f, ValueId(u32(k)), old, new)
+
+private rename_all(env: &ArrayEnv, f: &ArrayFunc, v: ValueId, w: ValueId)
+    rename_extent(f, ExValue(v), extent(env.m, f, w))
+
+private is_number(env: &ArrayEnv, f: &ArrayFunc, v: ValueId, n: u64) -> bool = integer(env, f, v) match
+    Some(x) -> x.w[0] == n && x.w.len() == 1
+    None -> false
+
+// `v` as the interpreter has it, if it is an integer constant and not poison.
+private integer(env: &ArrayEnv, f: &ArrayFunc, v: ValueId) -> Option[IVal] = f.constant_at(v) match
+    Some(c) -> env.m.const_at(c) match
+        CInt(t, ws) -> Some(int_val(env.m.int_bits(t), ws))
+        _ -> None
+    None -> None
+
+// The constant `i` gives, or the operand it gives back, where that is seen from its operands alone.
+private constant_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Option[ValueId]
+    val op = f.inst_at(i).op match
+        AoIr(op) -> op
+        _ -> return None
+    val a = f.args(i)
+
+    if f.inst_at(i).nresults != 1 || desc(op).effects != 0 || a.len == 0 then return None
+
+    val t = f.type_of(f.inst_at(i).result(0)) match
+        AtIr(t) -> t
+        _ -> return None
+
+    // One value compared with itself; where it is poison, any answer will do.
+    if a.len == 2 && a[0] == a[1] && f.type_of(a[0]) is AtIr(s) && env.m.type_at(s) is TInt(_)
+        op match
+            OpCmp(cc) -> return Some(truth(env, f, holds_of_equals(cc)))
+            OpBit(k) -> if k != BwXor then return Some(a[0])
+            _ -> ()
+
+    // `x or 0`, `x and 1`: what is left of a condition when a check has settled a part of it.
+    if t == env.m.bool_type()
+        op match
+            OpBit(k) ->
+                for q in 0..<2
+                    if is_number(env, f, a[q], if k == BwAnd then 1 else 0) then return Some(a[1 - q])
+            _ -> ()
+
+    if !(env.m.type_at(t) is TInt(_)) || env.m.int_bits(t) > 64 then return None
+
+    if !is_integer_op(op) then return None
+
+    var vs: Buf[IVal] = buf()
+
+    for v in a
+        integer(env, f, v) match
+            Some(x) -> vs.push(x)
+            None -> return None
+
+    eval_int(op, vs, env.m.int_bits(t)) match
+        RVals(rs) ->
+            val r = rs[0]
+
+            Some(f.constant(if r.poison then env.m.poison(t) else env.m.const_int(t, i64.wrap(r.w[0])), AtIr(t)))
+        _ -> None
+end constant_of
+
+private is_integer_op(op: Op) -> bool = op match
+    OpArith(_, _) -> true
+    OpNeg(_) -> true
+    OpAbs(_) -> true
+    OpDiv(_, _) -> true
+    OpBit(_) -> true
+    OpNot -> true
+    OpShift(_, _) -> true
+    OpMinMax(_) -> true
+    OpCmp(_) -> true
+    OpExt(_, _) -> true
+    OpTrunc(_, _) -> true
+    _ -> false
+
+private holds_of_equals(cc: Cc) -> bool = cc match
+    CcEq -> true
+    CcSle -> true
+    CcSge -> true
+    CcUle -> true
+    CcUge -> true
+    _ -> false
+
+// -- views ----------------------------------------------------------------------------------------
+
+// Makes a view of a view one view of the source, and puts the source for a view that changes nothing.
+private join_views(env: &ArrayEnv, f: &ArrayFunc) -> bool
+    var some = false
+
+    for i in all_ops(f)
+        val n = f.inst_at(i)
+
+        if !(n.op is AoView(_, _)) then continue
+
+        val s = seen_by(f, i)
+        val inner = view_making(f, s.source)
+
+        if inner.is_none() && !changes_nothing(env, f, s) then continue
+
+        var pen = pen_before(env, f, i)
+
+        inner match
+            Some(j) -> pen.loc = f.fuse(f.inst_at(j).loc, n.loc)
+            None -> ()
+
+        val v = see(&pen, s)
+
+        swap_all(f, all_ops(f), n.result(0), v)
+        delete(f, i)
+        some = true
+    end for
+
+    some
+end join_views
+
+// -- bodies ---------------------------------------------------------------------------------------
+
+// Gives each map and fold only the arrays its body uses, each once, and the indices only where it names one. An array
+// that is one scalar everywhere (`splat`) is that scalar.
+trim_bodies(env: &ArrayEnv, f: &ArrayFunc) -> bool
+    var some = false
+
+    for i in all_ops(f)
+        if has_body(f.inst_at(i).op) && trim(env, f, i) is Some(_) then some = true
+
+    some
+
+// What a map or a fold is given, by the parameters of its body.
+struct Given
+    // The arrays, how many parts an element of each has, and the first parameter of each.
+    arrays: Buf[ValueId]
+    parts: Buf[u32]
+    at: Buf[u32]
+    // The operands after them, or after the extents where there is no array: a fold's.
+    tail: Buf[ValueId]
+
+given(f: &ArrayFunc, i: InstId) -> Given
+    val op = f.inst_at(i).op
+    val (parts, own) = op match
+        AoMap(_, _, _, parts, own) -> (parts, own)
+        AoFold(_, _, _, _, _, parts, own) -> (parts, own)
+        _ -> (buf(), 0)
+    val a = f.args(i)
+    val out = Given(buf(), parts, buf(), buf())
+    var at = axes_named(op)
+
+    for k in 0..<parts.len()
+        out.arrays.push(a[k])
+        out.at.push(at)
+        at += parts[k]
+
+    out.tail.extend(a[parts.len() + usize(own)..<a.len])
+    out
+end given
+
+// The operation `op`, a map or a fold, over other arrays: `parts` of each, `axes` indices named and `own` extents.
+run_like(op: ArrayOp, axes: u32, parts: Buf[u32], own: u32) -> ArrayOp = op match
+    AoMap(to, kind, _, _, _) -> AoMap(to, kind, axes, parts, own)
+    AoFold(to, over, order, par, _, _, _) -> AoFold(to, over, order, par, axes, parts, own)
+    x -> x
+
+// The body of map or fold `i`: its first region's first block.
+body_entry(f: &ArrayFunc, i: InstId) -> Block = f.block_at(f.region_at(f.inst_at(i).region(0)).entry())
+
+// Trims `i`, and answers the operation now in its place, if anything had to change.
+private trim(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Option[InstId]
+    val n = f.inst_at(i)
+    val entry = body_entry(f, i)
+    val had = given(f, i)
+    var used: Buf[ValueId] = buf()
+    var ops: Buf[InstId] = buf()
+    // For each array, the one kept that is the same, itself among them; none where it is not needed.
+    var stands: Buf[Option[usize]] = buf()
+    var same = true
+
+    ops_within(f, i, ops)
+
+    for j in ops
+        used.extend(used_by(f, j).view())
+
+    for k in 0..<had.arrays.len()
+        var need = false
+
+        for q in 0..<had.parts[k]
+            if used.contains(entry.param(had.at[k] + q)) then need = true
+
+        val first = had.arrays.index_of(had.arrays[k]).unwrap()
+
+        stands.push(if !need || splat_of(f, had.arrays[k]) is Some(_) then None else Some(first))
+
+        if stands[k] != Some(k) then same = false
+
+    val axes = axes_named(n.op)
+    var named = false
+
+    for k in 0..<axes
+        if used.contains(entry.param(k)) then named = true
+
+    if same && (named || axes == 0 || had.arrays.is_empty()) then return None
+
+    // An array kept for another's sake is kept.
+    for k in 0..<stands.len()
+        stands[k] match
+            Some(j) -> stands[j] = Some(j)
+            None -> ()
+
+    val by = extents_run(env, f, i)
+    var arrays: Buf[ValueId] = buf()
+    var parts: Buf[u32] = buf()
+    var place: Buf[usize] = buf_filled(stands.len(), 0)
+
+    for k in 0..<stands.len()
+        if stands[k] == Some(k)
+            place[k] = arrays.len()
+            arrays.push(had.arrays[k])
+            parts.push(had.parts[k])
+
+    val own = if arrays.is_empty() then u32(by.len()) else 0
+    val now = if own > 0 || named then u32(by.len()) else 0
+    var args: Buf[ValueId] = buf()
+
+    args.extend(if own > 0 then extent_values(env, f, by).view() else arrays.view())
+    args.extend(had.tail.view())
+
+    var pen = pen_before(env, f, i)
+    val j = pen.open(run_like(n.op, now, parts, own), args.view(), n.nregions)
+    var c = cloner(f, f)
+    val made = body_entry(f, j)
+    val got = given(f, j)
+
+    if axes > 0 && now > 0
+        for k in 0..<axes
+            c.bind(entry.param(k), made.param(k))
+            f.name_value(made.param(k), f.value_at(entry.param(k)).name)
+
+    for k in 0..<stands.len()
+        for q in 0..<had.parts[k]
+            val old = entry.param(had.at[k] + q)
+
+            stands[k] match
+                Some(j) ->
+                    val new = made.param(got.at[place[j]] + q)
+
+                    c.bind(old, new)
+
+                    if j == k then f.name_value(new, f.value_at(old).name)
+                None -> splat_of(f, had.arrays[k]) match
+                    Some(s) -> c.bind(old, f.arg(s, q))
+                    None -> ()
+
+    copy_bodies(f, &c, i, j)
+    replace(f, i, j)
+    Some(j)
+end trim
+
+// The `splat` that makes `v`, if one does.
+private splat_of(f: &ArrayFunc, v: ValueId) -> Option[InstId] = f.value_at(v).def match
+    DResult(i, _) -> if f.inst_at(i).op is AoSplat(_) then Some(i) else None
+    _ -> None
+
+// Copies the regions of `i` to those of `j`, whose entry blocks are made and empty. The parameters of the first are
+// bound; a fold's second takes the same as it did.
+copy_bodies(f: &ArrayFunc, c: *Cloner, i: InstId, j: InstId)
+    val n = f.inst_at(i)
+
+    for k in 0..<n.nregions
+        if k > 0 then copy_combining(f, c, i, j)
+        else c.region(n.region(0), f.inst_at(j).region(0), Some(f.region_at(f.inst_at(j).region(0)).entry()), LvKeep)
+
+    c.finish()
+
+// Copies the second region of fold `i` to that of `j`.
+copy_combining(f: &ArrayFunc, c: *Cloner, i: InstId, j: InstId)
+    val from = f.inst_at(i).region(1)
+    val to = f.inst_at(j).region(1)
+    val x = f.block_at(f.region_at(from).entry())
+    val made = f.region_at(to).entry()
+
+    for q in 0..<x.nparams
+        c.bind(x.param(q), f.block_at(made).param(q))
+        f.name_value(f.block_at(made).param(q), f.value_at(x.param(q)).name)
+
+    c.region(from, to, Some(made), LvKeep)
+
+// Puts the results of `j` for those of `i`, one for one, and takes `i` out. What `i` held is in `j`.
+replace(f: &ArrayFunc, i: InstId, j: InstId)
+    for k in 0..<f.inst_at(i).nresults
+        swap_all(f, all_ops(f), f.inst_at(i).result(k), f.inst_at(j).result(k))
+        rename_extent(f, ExValue(f.inst_at(i).result(k)), ExValue(f.inst_at(j).result(k)))
+        f.name_value(f.inst_at(j).result(k), f.value_at(f.inst_at(i).result(k)).name)
+
+    unlink(f, i)
+
+// -- what nobody uses -----------------------------------------------------------------------------
+
+// Deletes every operation whose results nobody uses and that does nothing else: it cannot fail, it ends, and it
+// changes nothing. That it might be undefined is no reason to keep it. Answers whether there was one.
+sweep(env: &ArrayEnv, f: &ArrayFunc) -> bool
+    var uses: Buf[u32] = buf_filled(f.values.len(), 0)
+    val ops = all_ops(f)
+    var some = false
+
+    for i in ops
+        for v in used_by(f, i)
+            uses[v.ix()] += 1
+
+        for k in 0..<f.inst_at(i).nresults
+            count_named(f, f.inst_at(i).result(k), uses)
+
+    for b in f.blocks
+        for k in 0..<b.nparams
+            count_named(f, b.param(k), uses)
+
+    // Users come after what they use, mostly; what is left the next sweep finds.
+    for q in 0..<ops.len()
+        val i = ops[ops.len() - 1 - q]
+        val n = f.inst_at(i)
+        var idle = n.nresults > 0 && may_go(env, f, i)
+
+        for k in 0..<n.nresults
+            if uses[n.result(k).ix()] > 0 then idle = false
+
+        if !idle then continue
+
+        for v in used_by(f, i)
+            uses[v.ix()] -= 1
+
+        delete(f, i)
+        some = true
+
+    some
+end sweep
+
+private count_named(f: &ArrayFunc, v: ValueId, uses: Buf[u32])
+    for x in extents_of(f.type_of(v))
+        x match
+            ExValue(w) -> uses[w.ix()] += 1
+            _ -> ()
+
+private may_go(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> bool = f.inst_at(i).op match
+    AoIr(op) -> desc(op).effects == 0
+    AoCall(_) -> false
+    AoPut(_) -> false
+    _ ->
+        val does = acts_of(env, f, i)
+
+        !does.fails && does.ends && !does.changes

@@ -641,10 +641,12 @@ private struct Plain
         self.b.at(back)
 
     // `fail.if` where a failing element does not end the map: it is kept if no point before it has failed, and the
-    // element ends.
+    // element ends. A poison condition may fail or not (D2835): the other elements run whatever this one does, and one that
+    // is undefined would be so though a point before this has failed.
     private point(*self, i: InstId, c: ValueId, operands: Buf[ValueId], ps: Points)
         val back = self.b.cur
-        val failed = self.b.if_op(c, [], false)
+        val sure = self.b.freeze(c)
+        val failed = self.b.if_op(sure, [], false)
 
         self.b.at(self.b.entry_of(failed, 0))
 
