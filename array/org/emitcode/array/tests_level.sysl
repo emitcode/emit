@@ -16,6 +16,30 @@ private op_of(lines: string, word: string) -> ArrayOp
     panic(s"no `${word}`")
 end op_of
 
+// The text names every axis of a map's own or none; a pass that edits one may get it wrong.
+@test
+level_a_map_names_all_its_own_axes()
+    val env = read_array("emit 1\n\narray func @f() order first {\n    %m = map at (%i: 2, %j: 3) -> i64 {\n        yield %i\n    }\n    ret\n}\n").unwrap()
+
+    assert_eq(verify_array_text(env), "")
+
+    for k in 0..<env.fs[0].insts.len()
+        env.fs[0].insts[k].op match
+            AoMap(to, kind, _, parts, own) -> env.fs[0].insts[k].op = AoMap(to, kind, 1, parts, own)
+            _ -> ()
+
+    assert_eq(verify_array_text(env), "@f: map: has 2 axes, and names 1 of them")
+end level_a_map_names_all_its_own_axes
+
+// A declaration has no body to make a promise with, in the module as in its text.
+@test
+level_a_declaration_promises_nothing()
+    val env = read_array("emit 1\n\narray decl @f(%x: [i64; %n], %y: inout [i64; %n] noalias, %q: ptr noalias) order first\n").unwrap()
+
+    assert_eq(lower_plain(env, env.m, BareHost()).len(), 0)
+    assert_eq(env.m.funcs[0].name, "f")
+    assert_eq(env.m.funcs[0].noalias.len(), usize(0))
+
 // What passes may do with an operation hangs on what it is said to do.
 @test
 level_the_effects_of_each_operation()

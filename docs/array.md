@@ -634,7 +634,7 @@ a runtime function, or inline code. The layer names no symbol of its own.
 
 `allocate`, `release` and `fail` are built, and the rest are not.
 
-- **Allocation** sizes are computed in `i64` with overflow checks, and are 0 where any extent is, whatever the others are. Too large is a failure of its own. (**Decided (Claude, 2026-12-26, D2829)**): the host is never asked for
+- **Allocation** sizes are computed in `i64` with overflow checks, and are 0 where any extent is, whatever the others are. Too large is a failure of its own. **Decided (Claude, 2026-12-26, D2829):** the host is never asked for
   0 bytes; it answers null for no memory, so that the layer releases what the function holds before the failure; and `release` gets the size `allocate` got.
 - **Threads.** The client's runtime decides how ranges are handed out. nex's scheme, in which threads claim runs from a counter, fits behind `run` unchanged.
 - **BLAS.** `product` learns extents, element type, strides, and whether each operand is transposed or conjugated, seen through its views. `c = alpha * (a @ b) + beta * c` is

@@ -316,6 +316,16 @@ buffers_of_a_fold_are_given_back()
     assert_eq(cut_off("all", "tree 2 i64 0"), "0 left")
     assert_eq(cut_off("1", "tree 2 i64 0"), "1 left")
 
+// The contributions fail as a map does: at the point written first, though the second fails for an element before it.
+@test
+fail_the_contributions_of_a_fold_are_a_map()
+    for order in ["seq", "any", "tree 2 i64 0"]
+        val text = s"emit 1\narray func @f(%a: [i64; %n]) -> i64 order first {\n    %r = fold at (%i) (%x = %a) -> i64 over(all) order(${order}) init i64 0 {\n${point("p", 7, 1)}${point("q", 8, 2)}        yield %x\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}\n"
+
+        assert_eq(ran(text, [i64s([8, 1, 7, 7]), long(4), long(8)], 8, false), "fail 1 (i64 2) at nowhere in @f | 8 1 7 7")
+        assert_eq(ran(text, [i64s([1, 8, 8]), long(3), long(8)], 8, false), "fail 2 (i64 1) at nowhere in @f | 1 8 8")
+        assert_eq(ran(text, [i64s([1, 2, 3]), long(3), long(8)], 8, false), "ret i64 6 | 1 2 3")
+
 // Each trip gives back what the one before made: an operation's own, and a copy for each array a block receives.
 @test
 buffers_in_a_loop()
@@ -361,6 +371,8 @@ buffers_too_large()
     assert_eq(made("i8", "8589934592, 2147483648"), large)
     assert_eq(made("i8", "4611686018427387904, 2"), large)
     assert_eq(made("i8", "4611686018427387904, 2, 2"), large)
+    // Too large by an extent before the last, and then 0 bytes by the wrapped product.
+    assert_eq(made("i8", "4611686018427387904, 4, 2"), large)
     // Of nothing, however long the other axes are.
     assert_eq(made("i64", "9223372036854775807, 9223372036854775807, 0"), "ret | 0 made | 0 left")
     assert_eq(made("i64", "0, 9223372036854775807, 9223372036854775807"), "ret | 0 made | 0 left")

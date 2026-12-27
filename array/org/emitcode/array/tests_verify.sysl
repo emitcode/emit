@@ -287,6 +287,8 @@ verify_an_out_place_is_written_before_it_is_read()
     assert_eq(out_errors("    br ^b\n^b:\n    put %x, %o[0]\n    br ^c\n^c:\n    %r = read %o\n"), "")
     assert_eq(out_errors("    br ^b\n^b:\n    %r = read %o\n    br ^c\n^c:\n    put %x, %o[0]\n"), s"@f: read: ${nothing}")
     assert_eq(out_errors("    br ^b\n^c:\n    %r = read %o\n    br ^d\n^b:\n    put %x, %o[0]\n    br ^c\n^d:\n"), "")
+    // Through more than one block written before the block it comes from.
+    assert_eq(out_errors("    br ^d\n^b:\n    %r = read %o\n    br ^e\n^c:\n    br ^b\n^d:\n    put %x, %o[0]\n    br ^c\n^e:\n"), "")
     // Inside a body, what another element wrote.
     assert_eq(out_errors("    %m = map inorder at (%k: %n) -> f64 {\n        %r = get %o[%k]\n        yield %r\n    }\n"), s"@f: get: ${nothing}")
     assert_eq(out_errors("    %m = map inorder at (%k: %n) -> f64 {\n        %r = get %o[%k]\n        put %x, %o[0]\n        yield %r\n    }\n"), "")

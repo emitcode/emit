@@ -15,9 +15,7 @@ struct ArrayParam
     mode: Mode = PmRead
     noalias: bool = false
 
-// `v` as an extent of a type; a number is `ExNumber`.
-by_value(v: ValueId) -> Extent = ExValue(v)
-
+// The type of an array of `e` with extents `by`.
 array_ty(e: Elem, by: []const Extent) -> ArrayTy
     var xs: Buf[Extent] = buf()
 
