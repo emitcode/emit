@@ -21480,3 +21480,130 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** did any generated program have an `if` that gives an `i1` with a constant side, read by another?
 **Choice:** none by design. The family `skips` makes them: chains of `and` and `or` with loads and stores in the second sides, read by an `if`, by a loop's test, through `xor`, `not`, an extension and back; loops that say how they ended; and results read later.
 **Alternatives:** *Leave it to C programs* — they make one spelling each.
+## D2860. A `noalias` place is the function's own from the moment it is called
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2860) · after D2330, D2771*
+
+**Question:** axpy writes `y` in place while it reads the lent `x`. By EMIT's `noalias` a write may not move before a read of another pointer, so if `x` were `y`'s memory, reading `x` and then writing `y` was defined, and in place it is not. May the pass assume that the two are apart?
+**Choice:** yes. Calling a function writes each element of an `inout … noalias` place with what it holds, as it already writes poison to an `out` one. From then on a read of that memory another way is poison and a write undefined. The plain lowering does so, and thus the interpreter reports it.
+**Alternatives:** *Keep EMIT's rule* — then axpy needs a buffer or a test at run time, whatever the client promises. *Compare the addresses at entry* — costs a test and a second loop, and says nothing for arrays with strides.
+
+## D2861. A write to a place whose own elements share memory is undefined
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2861) · replaces a rule of D2771*
+
+**Question:** the last element written, in element order, used to stay. Every write in another order, or straight from the map, then had to know that no two elements meet, and nothing in a type says so.
+**Choice:** a `write` promises it: taking the axes longer than one by the size of their strides, each stride goes past all that the axes before it cover. The plain lowering says it as an `assume`. A `put` is one element and promises nothing.
+**Alternatives:** *Keep the last* — no write could be vectorised, reversed or done in place without a test. *A test at run time* — for a case nobody has. *The exact condition* — two strides of 2 and 3 elements may never meet on short axes, and to tell costs a search.
+
+## D2862. A placement stands beside the function
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2862)*
+
+**Question:** does placement rewrite the function, or say something of it?
+**Choice:** it gives a table: a home for each array, the buffers, and after which operation each ends. The lowering reads the table. The checker reads the table and the function, and shares with the pass only what an operation does and whether two places are apart.
+**Alternatives:** *Operations for buffers in the level* — they are memory, which the level keeps out, and every pass after would have to know them. *Decide it in the lowering* — then there is nothing to check.
+
+## D2863. Which home is tried first
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2863)*
+
+**Question:** an array may live in several homes. Which?
+**Choice:** the place it is read from; the first place it is written to that may be written early; the buffer of an operand it may be written over; a buffer that is done with, of the same extents, element size and alignment; a new one. A new one of constant size up to 4096 bytes is in the frame. An operand's place is thus left alone unless the result is written there.
+**Alternatives:** *Fewest buffers by a colouring* — straight-line code has few, and the first fit is what a reader expects. *Reuse for smaller arrays* — two extents are rarely known to compare.
+
+## D2864. An `out` place nobody wrote may be written before its time, though something may fail
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2864) · after D2769, D2825*
+
+**Question:** D2769 leaves a place alone when the map before its `write` fails. Does that hold for `out`?
+**Choice:** not until the function has written to it. Until then it holds poison, which any elements may stand for, so a map that fails goes straight into an `out … noalias` place. Once the function has written any of it, the caller may look at that after a failure, and the rule holds again.
+**Alternatives:** *Never* — each failing kernel would need a buffer and a copy, about twice the time out of cache. *Always* — a random function showed the elements of an earlier `write` overwritten by a failing map.
+
+## D2865. A map that can fail is not written over its operands
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2865)*
+
+**Question:** may `t = map (x)` go over `x`, if its body can fail?
+**Choice:** no. When it fails it is run again to find the element (D2870), and must read what it read before.
+**Alternatives:** *A loop that only checks, then one that only writes* — reads everything twice when nothing fails. It is worth having for an `inout` place, where the choice today is a buffer and a copy; not built.
+
+## D2866. Elements in any order go the way memory does
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2866)*
+
+**Question:** arrays may be reversed, or lie along the axis that element order has outermost. Which way do the loops go?
+**Choice:** a map, a copy and a fold whose order is free go forwards in memory: where every stride along the innermost axis is minus the size of its element, from the other end, with the index worked back. A matrix whose elements lie side by side along the other axis alone has that axis innermost. Both are chosen as the function runs, where strides are not known before. The loop is the same one from another start, so no third copy is made.
+**Alternatives:** *A loop of step −1* — EMIT's vectoriser takes none, and its reversed lanes would cost more than another start. *Arrays in both directions at once* stay with the general loop.
+
+## D2867. One test before the loops chooses between unit strides and any
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2867)*
+
+**Question:** strides come as the function runs. Where is it asked whether they are 1 element?
+**Choice:** once before the nest, for all arrays together, and never where a constant answers. An `order(seq)` fold of floats has only the general loop, since elements side by side gain it nothing. An array that stays where it is and is only read is loaded once before the innermost loop. Alignment is not asked (compare D2831): loads that say `align 1` take the time clang's take.
+**Alternatives:** *A version for each mix of strides* — code grows as two to the number of arrays. *Copy a strided array into a buffer first* — pays where it is read again and again, so it belongs to the cost model.
+
+## D2868. Failure flags are looked at after the loop
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2868)*
+
+**Question:** `x + y - z` with three points: are the flags looked at by element, by blocks, or after the loop?
+**Choice:** after it. In C, three such checks of 64-bit integers take 0.55 ns an element with the flags looked at after, 0.50 to 0.56 by blocks of 64 to 1024, and 0.67 by element; with checks a vector unit has, in 32 bits, 0.15, 0.15 to 0.18 and 0.49 (clang -O2, M5 Pro, 1024 elements, least of 25, load 20). Blocks gain nothing where nothing fails, and are more code.
+**Alternatives:** *Blocks* — leave early where something does fail, which is once in a program's life.
+**Revisit when:** a client uses failures to end long loops.
+
+## D2869. A flag is frozen by itself, and gathered in an integer as wide as the elements
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2869) · after D2835*
+
+**Question:** what does the loop carry?
+**Choice:** an integer of an element's width, to which each element's flags are joined with `or`. Each is frozen first unless it is known to be no poison, since a poison flag must not hide another element's. The width is that of a lane, as an `i1` is none.
+**Alternatives:** *An `i1`* — the vectoriser has no lanes of it. *One `freeze` of the whole after the loop* — one poison flag would hide every failure.
+
+## D2870. The failing element is found by running the plain loops again
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2870)*
+
+**Question:** some element failed. Which, and at which point?
+**Choice:** a cold branch runs the plain lowering's loops with nothing stored: the first element in element order at the first point in the text that any element fails at, and its operands. One piece of code thus says what a failure is, in both lowerings. If it finds none the function goes on: a poison condition was frozen one way in the loop and the other way here, and both are allowed.
+**Alternatives:** *Keep the first index in the loop* — two more values for each point in every trip.
+
+## D2871. Which folds EMIT may reorder
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2871)*
+
+**Question:** when does a fold's addition get `reassoc`?
+**Choice:** where the order is `any` and the combining region is nothing but an `fadd` for each part. Integer operations need no leave. A region that does more keeps its order: a flag on one of its additions would say more than the program did.
+**Alternatives:** *Every `fadd` in the region* — `(s + t) * 0.5` is no sum.
+
+## D2872. A `tree` fold keeps its partial sums as a binary counter does
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2872)*
+
+**Question:** the plain lowering writes every block's sum to a buffer and pairs them in rounds. What does the fast one do?
+**Choice:** 64 places in the frame, one for each power of two. The sum of a block is joined to those of the blocks before it as a carry goes up a counter, and what is left at the end is joined from the last. The pairs are the same, so the bits are, and nothing is allocated. It is for vectors; a `tree` along an axis is lowered plainly.
+**Alternatives:** *The rounds* — a buffer that grows with the array.
+
+## D2873. A fold along one axis makes its elements side by side, where the kept axis is the close one
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2873)*
+
+**Question:** the sum of each column of a matrix kept by rows: one column after another, or all together?
+**Choice:** together, row after row, where every array has elements side by side along the kept axis. Each sum still takes its elements in order, so this is right for `seq` as well. Otherwise one sum after another. On 2048 × 2048 it is 0.14 ns an element against 3.8.
+**Alternatives:** *Always one after another* — a cache line for each element.
+
+## D2874. The numbers of `a64_machine`, measured
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2874) · after D2841*
+
+**Question:** 16 arrays a loop, a load costing 4, and 100 operations in cold branches were guesses. What are they?
+**Choice:** they stay. On an M5 Pro: a loop that reads 16 arrays from memory takes 0.087 ns for each, as one of 8 does, and one of 20 takes 0.185, when two loops become faster. Reading a 64-bit integer costs as much as 1 simple vector operation in the first cache and as 4 or 5 from memory. Cold branches of up to 1600 operations change nothing, so that 100 is a limit on code size and no more.
+**Alternatives:** *A load of 1* — right in cache, and then the buffer is still to be made and filled.
+**Revisit when:** a server's ARM processor or x86-64 is measured.
+
+## D2875. Machine code is tested in a member of its own
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2875) · after D2834*
+
+**Question:** to run what the lowering makes takes the optimiser, a target, a linker and a process. Where?
+**Choice:** in `arrayrun`, which depends on `array` and not the other way. It links many functions into one program, gives each the samples of `validated` and longer ones, and holds what it does to the plain lowering in the interpreter. Memory around each object and buffer is looked at too. `array-bench` measures.
+**Alternatives:** *Development dependencies of `array`* — every test of a pass would compile the back end.
+
+## D2876. The fast lowering is the plain one with some operations done otherwise
+*2026-12-26 · `array.md` § 5 · Decided (Claude, 2026-12-26, D2876)*
+
+**Question:** is it a second lowering?
+**Choice:** no. It is asked first for each operation, and what it does not take is lowered plainly: calls, `if`, loops, `get`, `put`, `select`, a map in order, a body of several failing blocks. It says none of the promises the interpreter checks, for they are written for a reader and would only stand in the optimiser's way.
+**Alternatives:** *A second whole* — twice the code for operations where nothing is to be gained.
+
+## D2877. A run that hangs on poison is held to the interpreter in the interpreter only
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2877)*
+
+**Question:** a failure flag that is poison is frozen, and may come out either way. How is one lowering compared with another?
+**Choice:** in the interpreter both choose the same, as long as the same is poison; so the fast lowering is there asked to fill `out` places with poison too. A machine has bits where poison was, so a sample whose plain run froze any poison is not given to it.
+**Alternatives:** *Enumerate the choices* — the interpreter can, at the price of many runs, for conditions no program means to have.
