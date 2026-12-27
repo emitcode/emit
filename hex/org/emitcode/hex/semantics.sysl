@@ -9,8 +9,7 @@ import org.emitcode.ir.{Cc, CcEq, CcNe, CcSgt, CcSle, CcSge, CcSlt, CcUgt, CcUle
 // - A predicate is its bit 0 (D2951). A comparison writes all eight bits alike and a branch, a `mux` and a
 //   predicated instruction read bit 0, so among themselves the one bit says everything; `Rd = Pu` sees the
 //   other seven, which are left unspecified.
-// - A load and a store need their address aligned to their size, which the semantics does not say: a
-//   memory form with a requirement is one the shared selector does not take (`docs/hexagon.md`).
+// - Every access needs its address aligned to its size and traps where it is not, and each says so (D3011).
 // - An instruction under a predicate that loads or stores makes no access where the predicate does not
 //   hold, and the vocabulary has no access that may not happen, so those are handed to the model.
 
@@ -93,6 +92,11 @@ private and_or(s: Sem, o: HxAndOr, a: SV, b: SV) -> SV = if o == JAnd then s.ban
 private under(s: Sem, neg: bool, v: SV) = s.set("d", if neg then s.select(p(s, "p"), r(s, "d"), v) else s.select(p(s, "p"), v, r(s, "d")))
 
 private load_into(s: Sem, w: HxLoad, addr: SV)
+    s.aligned(addr, w match
+        LB | LUb -> 1
+        LH | LUh -> 2
+        LW -> 4
+        LD -> 8)
     s.set("d", w match
         LB -> s.sext(s.load(addr, 8), 32)
         LUb -> s.zext(s.load(addr, 8), 32)
@@ -101,11 +105,15 @@ private load_into(s: Sem, w: HxLoad, addr: SV)
         LW -> s.load(addr, 32)
         LD -> s.load(addr, 64))
 
-private store_from(s: Sem, w: HxStore, addr: SV) = w match
-    SB -> s.store(addr, low(s, r(s, "v"), 8))
-    SH -> s.store(addr, low(s, r(s, "v"), 16))
-    SW -> s.store(addr, r(s, "v"))
-    SD -> s.store(addr, rr(s, "v"))
+private store_from(s: Sem, w: HxStore, addr: SV)
+    val v = w match
+        SB -> low(s, r(s, "v"), 8)
+        SH -> low(s, r(s, "v"), 16)
+        SW -> r(s, "v")
+        SD -> rr(s, "v")
+
+    s.aligned(addr, v.w / 8)
+    s.store(addr, v)
 
 private at(s: Sem, off: string) -> SV = s.add(r(s, "base"), r(s, off))
 private scaled(s: Sem) -> SV = s.shl(r(s, "x"), r(s, "n"))
@@ -326,8 +334,10 @@ private semantics3(s: Sem, op: HxOp) = op match
         s.set("base", at(s, "inc"))
     HStoreK(w, _, _) ->
         val v = r(s, "imm")
+        val addr = at(s, "off")
 
-        s.store(at(s, "off"), if w == MW then v else low(s, v, u32(mem_size(w)) * 8))
+        s.aligned(addr, u32(mem_size(w)))
+        s.store(addr, if w == MW then v else low(s, v, u32(mem_size(w)) * 8))
     HMemOp(w, o, _) ->
         val (addr, bits, old) = memory(s, w)
         val v = if bits == 32 then r(s, "t") else low(s, r(s, "t"), bits)
@@ -363,7 +373,7 @@ private semantics3(s: Sem, op: HxOp) = op match
     HLoadF(w, _, _) -> load_into(s, w, s.frame(BaSlot("slot"), r(s, "off")))
     HStoreF(w, _, _) -> store_from(s, w, s.frame(BaSlot("slot"), r(s, "off")))
     HAddrF(_, _) -> s.set("d", s.frame(BaSlot("slot"), r(s, "imm")))
-    HLoadIn(_) -> s.set("d", s.load(s.frame(BaIn, r(s, "off")), 32))
+    HLoadIn(_) -> load_into(s, LW, s.frame(BaIn, r(s, "off")))
     HArg(_) -> s.model("an argument arrives where its convention places it, which the model knows")
     HRetV(_) -> s.model("a return goes to the address in r31, which the model knows")
     HCallV(_, _, _, _) -> s.model("a call's results arrive where its convention places them, which the model knows")
@@ -377,4 +387,5 @@ private memory(s: Sem, w: HxMem) -> (SV, u32, SV)
     val bits = u32(mem_size(w)) * 8
     val addr = at(s, "off")
 
+    s.aligned(addr, bits / 8)
     (addr, bits, s.load(addr, bits))

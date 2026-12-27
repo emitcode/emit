@@ -3,7 +3,7 @@ module org.emitcode.rv
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text}
 import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, value_names_of, derive_all, authored_rules, legal_rules, mem_forms, const_forms, select_desc, address_costs_of}
+    op_word, value_names_of, derive_all, authored_rules, legal_rules, mem_forms, access_needs, const_forms, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
@@ -34,7 +34,9 @@ rv_use(asked: []const string) -> Result[(), string]
 
     if RV_MACHINE is Some(m) && m.fs.text() == fs.text() then return Ok(())
 
-    RV_MACHINE = Some(Machine(fs, rv_target(fs), rv_table(fs), None))
+    val t = rv_target(fs)
+
+    RV_MACHINE = Some(Machine(fs, t, rv_table_of(fs, access_needs(t)), None))
     Ok(())
 
 rv_desc() -> TargetDesc[RvOp, RvCls] = machine().desc

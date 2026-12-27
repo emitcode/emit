@@ -218,10 +218,9 @@ The production says so (`Reg = c ← select(P, add(Reg, Reg), Reg c)`), and its 
 operands as the instruction has, where a node now holds three.
 
 **Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design. Mended already: an access chosen by its register's width
-(wrong code behind a refusal, D2928), arguments narrowed before all had arrived (D3001), and operations with a derived rule that the selector never asked for. Left:
+(wrong code behind a refusal, D2928), arguments narrowed before all had arrived (D3001), operations with a derived rule that the selector never asked for, a legal table without a byte access, which made compiling run past 20 GB (D3010), and a word at an odd
+address read by a form that traps there (Hexagon 13, D3011). Left:
 
-- a legal table without a byte access makes compiling run past 20 GB. A table that cannot be served should be refused;
-- a word at an odd address is read by a form that traps there (Hexagon 13), since no form says what alignment it needs;
 - the IR says its memory is little-endian, and nothing else says anything. The byte order becomes one fact of the layout, read by the interpreter, the
   vocabulary, legalisation and the encoder;
 - a constant form is one whose immediate *is* the constant, so `lis`, which shifts it, is not one (PowerPC 6);

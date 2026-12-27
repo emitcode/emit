@@ -1,6 +1,6 @@
 module org.emitcode.k48
 
-import org.emitcode.backend.{Sem, SV, new_sem, BaSlot}
+import org.emitcode.backend.{Sem, SV, new_sem, BaSlot, MISALIGNED}
 import org.emitcode.ir.{DvDivS, DvDivU, DvRemS, DvRemU, CtClz, CcEq, CcNe, CcSlt, CcUlt, CcUle}
 
 // What each 48K form does, in the shared vocabulary (`docs/backends.md § Semantics`, D930–D937), from
@@ -138,7 +138,7 @@ private unary(s: Sem, op: KUnary, a: SV) -> SV = op match
 
 // A load of `w` at `addr` into `d`: checked for alignment, extended, and N and Z from the value.
 private load_into(s: Sem, w: KLoadW, addr: SV) -> SV
-    aligned(s, addr, load_size(w))
+    s.aligned(addr, load_size(w))
 
     val v = s.load(addr, 8 * load_size(w))
     val x = w match
@@ -149,12 +149,8 @@ private load_into(s: Sem, w: KLoadW, addr: SV) -> SV
     set_nz(s, x)
     x
 
-// A halfword address must be even and a word address a multiple of 4.
-private aligned(s: Sem, addr: SV, size: u32)
-    if size > 1 then s.need(s.cmp(CcEq, s.band(addr, s.k(u128(size - 1), 32)), s.k(0, 32)), "misaligned")
-
 private store_from(s: Sem, w: KStoreW, addr: SV, v: SV)
-    aligned(s, addr, store_size(w))
+    s.aligned(addr, store_size(w))
     s.store(addr, if store_size(w) == 4 then v else s.trunc(v, 8 * store_size(w)))
 
 // `base + off`, or `pc + off`.
@@ -198,7 +194,7 @@ end cond
 private jalr(s: Sem, pc: bool)
     val target = address(s, pc, "off")
 
-    s.need(s.cmp(CcEq, s.band(target, s.k(1, 32)), s.k(0, 32)), "misaligned")
+    s.need(s.cmp(CcEq, s.band(target, s.k(1, 32)), s.k(0, 32)), MISALIGNED)
     s.set("d", s.next(32))
     s.jump(target)
 
@@ -309,7 +305,7 @@ k48_semantics(op: KOp) -> Sem
         KSwap | KSwapPc ->
             val addr = if op == KSwapPc then s.pc(32) else s.r("base", 32)
 
-            aligned(s, addr, 4)
+            s.aligned(addr, 4)
 
             val old = s.load(addr, 32, true)
 
@@ -318,7 +314,7 @@ k48_semantics(op: KOp) -> Sem
         KCas | KCasPc ->
             val addr = if op == KCasPc then s.pc(32) else s.r("base", 32)
 
-            aligned(s, addr, 4)
+            s.aligned(addr, 4)
 
             val old = s.load(addr, 32, true)
             val eq = s.cmp(CcEq, old, s.r("d", 32))

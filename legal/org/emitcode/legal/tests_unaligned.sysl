@@ -1,0 +1,408 @@
+module org.emitcode.legal
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// Accesses a machine cannot make: a table that cannot be served is refused by name when it is checked (D3010), and
+// a load or store at an address not known to be aligned as its width needs is made of ones that are (D3011–D3013).
+// Text is asserted for each shape, and what it computes by running both modules at every byte of a slot.
+
+private needing(ns: []const (u32, u32)) -> Buf[AccessNeed]
+    var out: Buf[AccessNeed] = buf()
+
+    for (b, a) in ns
+        out.push(AccessNeed(b, a))
+
+    out
+
+// The 64-bit table, each access at a multiple of its size.
+private strict() -> LegalTable
+    var t = wide64_table()
+
+    t.needs = needing([(16, 2), (32, 4), (64, 8)])
+    t
+
+// A machine of one 32-bit register width with `f16` and `f64` in registers of their own, as RISC-V's `rv32d` has
+// them: no integer register holds the bits of either exactly.
+private strict32() -> LegalTable
+    val regs = widths([32])
+    var t = LegalTable("strict32", regs, widths([8, 16, 32]), true, plain_rows(regs, 0, buf(), widths([16, 64])), buf(), widths([16, 64]), 4, buf())
+
+    t.slot_align = 16
+    t.needs = needing([(16, 2), (32, 4), (64, 8)])
+    t
+
+private on(t: LegalTable, ptr: u32, text: string) -> string = legalised_on(Bench(t, "", ptr), text)
+
+// `@main` of `sig` and `lines` legalised for `t`: its lines, without the module's head and tail.
+private body(t: LegalTable, ptr: u32, sig: string, lines: string) -> string
+    var src = s"emit 1\nglobal @g : i64 = i64 0, align 8\nfunc @main${sig} {\n"
+
+    for l in lines.split("\n")
+        src = src + "    " + l + "\n"
+
+    val got = on(t, ptr, src + "}\n")
+    var out: Buf[string] = buf()
+    var inside = false
+
+    for l in got.split("\n")
+        if l.starts_with("func @main") then inside = true
+        else if l == "}" then inside = false
+        else if inside && l != "" then out.push(l.trim())
+
+    if out.is_empty() then got else out.join("\n")
+
+// -- the table's check ----------------------------------------------------------------------------
+
+private with_widths(regs: []const u32, mem: []const u32, needs: []const (u32, u32), stack: u32) -> string
+    var t = LegalTable("bad", widths(regs), widths(mem), true, buf(), buf(), buf(), 4, buf())
+
+    t.slot_align = stack
+    t.needs = needing(needs)
+    table_errors(t)
+
+@test
+a_table_whose_widths_cannot_be_served_is_refused_by_name()
+    assert_eq(with_widths([32], [8, 16, 32], [], 0), "")
+    assert_eq(with_widths([8], [8], [], 0), "")
+    assert_eq(with_widths([32], [16, 32], [], 0), "bad: no access of i8, so nothing moves the last byte of a value")
+    assert_eq(with_widths([32], [], [], 0), "bad: no access of i8, so nothing moves the last byte of a value")
+    assert_eq(with_widths([], [8], [], 0), "bad: no register width")
+    assert_eq(with_widths([32], [8, 64], [], 0), "bad: an access of i64, wider than the i32 register it is made from")
+    assert_eq(with_widths([32], [8, 24], [], 0), "bad: an access of i24, which is no power of two bytes")
+    assert_eq(with_widths([32], [4, 8], [], 0), "bad: an access of i4, which is no power of two bytes")
+    assert_eq(with_widths([32], [0, 8], [], 0),
+        "bad: an access of i0, which is no power of two bytes\nbad: the access of i0 does not come after the one of i0")
+    assert_eq(with_widths([32], [16, 8], [], 0), "bad: the access of i8 does not come after the one of i16")
+    assert_eq(with_widths([32], [8, 8], [], 0), "bad: the access of i8 does not come after the one of i8")
+    assert_eq(with_widths([32, 16], [8], [], 0), "bad: the register width i16 does not come after i32")
+    assert_eq(with_widths([20], [8], [], 0), "bad: a register of i20, which is no whole number of bytes")
+    assert_eq(with_widths([0], [], [(8, 1)], 0), "bad: a register of i0, which is no whole number of bytes\n" +
+        "bad: the register width i0 does not come after i0\nbad: no access of i8, so nothing moves the last byte of a value")
+
+@test
+a_table_whose_alignments_cannot_be_served_is_refused_by_name()
+    assert_eq(with_widths([32], [8, 16, 32], [(16, 2), (32, 4)], 0), "")
+    assert_eq(with_widths([32], [8, 16, 32], [(8, 1), (32, 2)], 2), "")
+    assert_eq(with_widths([32], [8, 32], [(8, 2)], 0), "bad: an access of i8 needs alignment 2, above its own size")
+    assert_eq(with_widths([32], [8, 32], [(32, 8)], 0), "bad: an access of i32 needs alignment 8, above its own size")
+    assert_eq(with_widths([32], [8, 32], [(32, 3)], 0), "bad: an access of i32 needs alignment 3, which is no power of two")
+    assert_eq(with_widths([32], [8, 32], [(32, 0)], 0), "bad: an access of i32 needs alignment 0, which is no power of two")
+    assert_eq(with_widths([32], [8, 32], [(32, 4), (32, 2)], 0), "bad: two alignments for an access of i32")
+    assert_eq(with_widths([32], [8, 32], [(32, 4)], 2), "bad: an access of i32 needs alignment 4, above the 2 its stack keeps")
+
+// A table with a breach of its widths is not asked about its rows, which are judged by the widest register; and
+// `legalise` says so before it touches a module.
+@test
+legalise_refuses_the_table_before_a_function_is_read()
+    var t = wide64_table()
+
+    t.mem = widths([16, 32, 64])
+
+    val m = parse_module("emit 1\nfunc @main(%p: ptr) -> i8 {\n    %x = load i8, %p, align 1\n    ret %x\n}\n", 64).unwrap()
+    val before = print_module(m)
+
+    assert_eq(legalise(m, t), "the table: wide64: no access of i8, so nothing moves the last byte of a value")
+    assert_eq(print_module(m), before)
+
+    var none = LegalTable("bare", buf(), widths([8]), true, buf(), buf(), buf(), 4, buf())
+
+    none.rows.push(native(FmMul, [32]))
+    assert_eq(table_errors(none), "bare: no register width")
+
+@test
+an_alignment_not_listed_is_one()
+    val t = strict()
+
+    assert_eq((t.need(8), t.need(16), t.need(32), t.need(64), t.need(128)), (1, 2, 4, 8, 1))
+    assert_eq(wide64_table().need(64), 1)
+
+// -- integers -------------------------------------------------------------------------------------
+
+// The accesses a load of `ty` at `align` becomes on `t`, each `type@offset/alignment`.
+private loads(t: LegalTable, ty: string, align: u32) -> string
+    val got = body(t, 64, s"(%p: ptr) -> ${ty}", s"%r = load ${ty}, %p, align ${align}\nret %r")
+    var out: Buf[string] = buf()
+    var at = "0"
+
+    for l in got.split("\n")
+        if l.contains("ptr.add")
+            val parts = l.split(" ")
+
+            at = parts[parts.len - 1]
+        else if l.contains("= load ")
+            val parts = l.split(" ")
+
+            out.push(s"${parts[3].split(",")[0]}@${at}/${parts[parts.len - 1]}")
+
+    out.join(" ")
+
+@test
+a_load_is_cut_into_accesses_its_address_allows()
+    val t = strict()
+
+    assert_eq(loads(t, "i32", 4), "i32@0/4")
+    assert_eq(loads(t, "i32", 8), "i32@0/8")
+    assert_eq(loads(t, "i32", 2), "i16@0/2 i16@2/2")
+    assert_eq(loads(t, "i32", 1), "i8@0/1 i8@1/1 i8@2/1 i8@3/1")
+    assert_eq(loads(t, "i64", 8), "i64@0/8")
+    assert_eq(loads(t, "i64", 4), "i32@0/4 i32@4/4")
+    assert_eq(loads(t, "i64", 2), "i16@0/2 i16@2/2 i16@4/2 i16@6/2")
+    assert_eq(loads(t, "i8", 1), "i8@0/1")
+    assert_eq(loads(t, "i16", 2), "i16@0/2")
+    assert_eq(loads(t, "i16", 1), "i8@0/1 i8@1/1")
+    assert_eq(loads(t, "i1", 1), "i8@0/1")
+    assert_eq(loads(t, "i13", 1), "i8@0/1 i8@1/1")
+    assert_eq(loads(t, "i24", 2), "i16@0/2 i8@2/2")
+    // Wider than a register, and with an end narrower than one.
+    assert_eq(loads(t, "i128", 4), "i32@0/4 i32@4/4 i32@8/4 i32@12/4")
+    assert_eq(loads(t, "i72", 8), "i64@0/8 i8@8/8")
+    // Where nothing needs an alignment, nothing is cut that was not.
+    assert_eq(loads(wide64_table(), "i64", 1), "i64@0/1")
+    assert_eq(loads(wide64_table(), "i24", 1), "i16@0/1 i8@2/1")
+
+@test
+the_pieces_of_a_word_are_joined_and_taken_apart_in_place()
+    assert_eq(body(strict(), 64, "(%p: ptr) -> i32", "%r = load i32, %p, align 2\nret %r"), raw"""
+        %0 = load i16, %p, align 2
+        %1 = ext.u i32, %0
+        %2 = ptr.add %p, i64 2
+        %3 = load i16, %2, align 2
+        %4 = ext.u i32, %3
+        %5 = shl.mod %4, i32 16
+        %r = or %1, %5
+        ret %r""")
+    assert_eq(body(strict(), 64, "(%p: ptr, %v: i32)", "store %v, %p, align 2\nret"), raw"""
+        %0 = trunc.wrap i16, %v
+        store %0, %p, align 2
+        %1 = shr.u.mod %v, i32 16
+        %2 = trunc.wrap i16, %1
+        %3 = ptr.add %p, i64 2
+        store %2, %3, align 2
+        ret""")
+
+// Each value of `ty` stored at byte `at` of a slot and read back, both at alignment `align`, with the bytes either
+// side of it read too.
+private round_trip(ty: string, at: u32, align: u32, bytes: u32) -> string =
+    s"emit 1\nfunc @main(%v: ${ty}) -> (${ty}, i8, i8) {\n    slot $$s : 32 align 16\n    %s = addr $$s\n    fill %s, i8 -91, i64 32, align 16\n" +
+        s"    %p = ptr.add %s, i64 ${at}\n    store %v, %p, align ${align}\n    %r = load ${ty}, %p, align ${align}\n" +
+        s"    %a = ptr.add %s, i64 ${at - 1}\n    %x = load i8, %a, align 1\n    %b = ptr.add %s, i64 ${at + bytes}\n" +
+        "    %y = load i8, %b, align 1\n    ret %r, %x, %y\n}\n"
+
+@test
+a_value_stored_anywhere_is_the_value_read_back()
+    val b = Bench(strict(), "", 64)
+
+    for (ty, bits) in [("i8", u32(8)), ("i13", 13), ("i16", 16), ("i24", 24), ("i32", 32), ("i50", 50), ("i64", 64), ("i100", 100), ("i128", 128)]
+        val vals = edges(bits)
+
+        for (at, align) in [(u32(1), u32(1)), (2, 2), (4, 4), (8, 8), (3, 1), (6, 2), (12, 4)]
+            val got = sweep_on(b, round_trip(ty, at, align, (bits + 7) / 8), vals, 1)
+
+            assert(!got.contains("≠") && !got.contains("\n") && got.ends_with("/0/0"), s"${ty} at ${at}: ${got}")
+
+// The same through a pointer nothing is known of, so nothing but the stated alignment decides.
+@test
+a_value_behind_an_unknown_pointer_is_the_value_read_back()
+    val b = Bench(strict(), "", 64)
+
+    for (at, align) in [("1", "1"), ("2", "2"), ("4", "4"), ("5", "1")]
+        val text = s"emit 1\nfunc @main(%o: i64) -> i64 {\n    slot $$s : 32 align 16\n    %s = addr $$s\n    %p = ptr.add %s, %o\n" +
+            s"    store i64 0x8182838485868788, %p, align ${align}\n    %r = load i64, %p, align ${align}\n    ret %r\n}\n"
+
+        assert(!legalised_on(b, text).contains("load i64"))
+        assert_eq(diff_on(b, text, [at]), s"${at}: ret i64 -9114578090645354616")
+
+// -- pointers and floats --------------------------------------------------------------------------
+
+@test
+a_pointer_is_moved_as_its_address_and_can_be_accessed_through()
+    val load = body(strict(), 64, "(%p: ptr) -> ptr", "%r = load ptr, %p, align 4\nret %r")
+    val store = body(strict(), 64, "(%p: ptr, %q: ptr)", "store %q, %p, align 4\nret")
+
+    assert_eq(load, raw"""
+        %0 = load i32, %p, align 4
+        %1 = ext.u i64, %0
+        %2 = ptr.add %p, i64 4
+        %3 = load i32, %2, align 4
+        %4 = ext.u i64, %3
+        %5 = shl.mod %4, i64 32
+        %6 = or %1, %5
+        %r = ptr.from_exposed ptr, %6
+        ret %r""")
+    assert(store.starts_with("%0 = ptr.expose %q\n"))
+    assert_eq(body(strict(), 64, "(%p: ptr) -> ptr", "%r = load ptr, %p, align 8\nret %r"), "%r = load ptr, %p, align 8\nret %r")
+
+    // Stored and read back in pieces, and stored whole and read in pieces.
+    for whole in ["align 1", "align 8"]
+        val text = s"emit 1\nfunc @main(%o: i64) -> i32 {\n    slot $$x : 4 align 4\n    slot $$s : 32 align 16\n    %x = addr $$x\n    %s = addr $$s\n" +
+            s"    store i32 77, %x, align 4\n    %p = ptr.add %s, %o\n    store %x, %p, ${whole}\n    %q = load ptr, %p, align 1\n" +
+            "    %r = load i32, %q, align 4\n    ret %r\n}\n"
+
+        assert_eq(diff_on(Bench(strict(), "", 64), text, ["8"]), "8: ret i32 77")
+
+@test
+a_float_is_moved_as_its_bits()
+    assert_eq(body(strict(), 64, "(%p: ptr) -> f32", "%r = load f32, %p, align 2\nret %r"), raw"""
+        %0 = load i16, %p, align 2
+        %1 = ext.u i32, %0
+        %2 = ptr.add %p, i64 2
+        %3 = load i16, %2, align 2
+        %4 = ext.u i32, %3
+        %5 = shl.mod %4, i32 16
+        %6 = or %1, %5
+        %r = bitcast f32, %6
+        ret %r""")
+    assert(body(strict(), 64, "(%p: ptr, %x: f64)", "store %x, %p, align 4\nret").starts_with("%0 = bitcast i64, %x\n"))
+    assert_eq(body(strict(), 64, "(%p: ptr) -> f64", "%r = load f64, %p, align 8\nret %r"), "%r = load f64, %p, align 8\nret %r")
+
+// Where no integer register holds the float's bits, they go through a slot aligned as the float's own access needs.
+@test
+a_float_no_register_holds_the_bits_of_goes_through_a_slot()
+    assert_eq(body(strict32(), 32, "(%p: ptr) -> f64", "%r = load f64, %p, align 4\nret %r"), raw"""
+        slot $float : 8 align 8
+        %0 = load i32, %p, align 4
+        %1 = ptr.add %p, i32 4
+        %2 = load i32, %1, align 4
+        %3 = addr $float
+        store %0, %3, align 8
+        %4 = ptr.add %3, i32 4
+        store %2, %4, align 4
+        %r = load f64, %3, align 8
+        ret %r""")
+
+    for (ty, x) in [("f16", "0x3e00"), ("f64", "-0.1")]
+        for (at, align) in [("1", "1"), ("2", "1"), ("4", "2"), ("8", "8")]
+            val text = s"emit 1\nfunc @main(%o: i32, %x: ${ty}) -> ${ty} {\n    slot $$s : 32 align 16\n    %s = addr $$s\n    %p = ptr.add %s, %o\n" +
+                s"    store %x, %p, align ${align}\n    %r = load ${ty}, %p, align ${align}\n    ret %r\n}\n"
+            val got = diff_on(Bench(strict32(), "", 32), text, [s"${at}, ${x}"])
+
+            assert(!got.contains("≠") && got.contains(s"ret ${ty}"), got)
+
+// -- what is known of an address ------------------------------------------------------------------
+
+// The loads `lines` become, `%r` being a load of `i32` at alignment 1.
+private known(lines: string) -> string
+    val got = body(strict(), 64, "(%o: i64) -> i32", s"slot $$s : 32 align 16\n${lines}\n%r = load i32, %p, align 1\nret %r")
+    var out: Buf[string] = buf()
+
+    for l in got.split("\n")
+        if l.contains("= load ") then out.push(l[l.index_of("load").unwrap()..<l.len].split(", ")[0] + " " + l.split(", ")[2])
+
+    out.join("; ")
+
+@test
+an_address_in_a_slot_a_global_or_an_alloca_is_as_aligned_as_it_is()
+    val bytes = "load i8 align 1; load i8 align 1; load i8 align 1; load i8 align 1"
+
+    assert_eq(known("%p = addr $s"), "load i32 align 16")
+    assert_eq(known("%s = addr $s\n%p = ptr.add %s, i64 4"), "load i32 align 4")
+    assert_eq(known("%s = addr $s\n%p = ptr.add %s, i64 8"), "load i32 align 8")
+    // Two bytes past, halves; an odd distance, bytes.
+    assert_eq(known("%s = addr $s\n%p = ptr.add %s, i64 6"), "load i16 align 2; load i16 align 2")
+    assert_eq(known("%s = addr $s\n%p = ptr.add %s, i64 3"), bytes)
+    // A chain, back and forth, in offsets of other widths.
+    assert_eq(known("%s = addr $s\n%a = ptr.add %s, i64 7\n%p = ptr.add %a, i8 -3"), "load i32 align 4")
+    assert_eq(known("%s = addr $s\n%a = ptr.add.inbounds %s, i64 7\n%p = ptr.add %a, i64 -2"), bytes)
+    // A distance not known, or an address from anywhere else.
+    assert_eq(known("%s = addr $s\n%p = ptr.add %s, %o"), bytes)
+    assert_eq(known("%p = ptr.from_exposed ptr, %o"), bytes)
+    assert_eq(known("%p = alloca i64 8, align 4"), "load i32 align 4")
+    assert_eq(known("%p = alloca i64 8, align 1"), bytes)
+    assert_eq(body(strict(), 64, "() -> i32", "%r = load i32, @g, align 1\nret %r"), "%r = load i32, @g, align 8\nret %r")
+    assert_eq(body(strict(), 64, "(%v: i32)", "store %v, ptr.add(@g, i64 4), align 1\nret"), "store %v, ptr.add(@g, i64 4), align 4\nret")
+    assert_eq(body(strict(), 64, "() -> i64", "slot $s : 8 align 8\n%p = addr $s\n%r = load i64, %p, align 2\nret %r"),
+        "slot $s : 8 align 8\n%p = addr $s\n%r = load i64, %p, align 8\nret %r")
+
+// A block parameter is known by nothing, and an alignment already enough is left as it is written.
+@test
+what_is_not_known_is_what_is_stated()
+    val got = body(strict(), 64, "() -> i32", "slot $s : 8 align 8\n%s = addr $s\nbr ^a(%s)\n^a(%p: ptr):\n%r = load i32, %p, align 2\nret %r")
+
+    assert(got.contains("load i16, %p, align 2"))
+    assert_eq(known("%p = addr $s").split(" ")[1], "i32")
+    assert_eq(body(strict(), 64, "() -> i32", "slot $s : 8 align 8\n%p = addr $s\n%r = load i32, %p, align 4\nret %r"),
+        "slot $s : 8 align 8\n%p = addr $s\n%r = load i32, %p, align 4\nret %r")
+
+// -- one access, and no legal IR with a short one --------------------------------------------------
+
+@test
+a_volatile_access_is_whole_or_refused()
+    val t = strict()
+
+    assert_eq(body(t, 64, "(%p: ptr) -> i32", "%r = load.volatile i32, %p, align 1\nret %r"),
+        "refused: @main: load: a volatile i32 aligned to 1 takes 4 accesses on wide64, and a volatile access must be one access")
+    assert_eq(body(t, 64, "(%p: ptr, %v: i64)", "store.volatile %v, %p, align 4\nret"),
+        "refused: @main: store: a volatile i64 aligned to 4 takes 2 accesses on wide64, and a volatile access must be one access")
+    assert_eq(body(t, 64, "(%p: ptr) -> ptr", "%r = load.volatile ptr, %p, align 2\nret %r"),
+        "refused: @main: load: a volatile ptr aligned to 2 takes 4 accesses on wide64, and a volatile access must be one access")
+    // Aligned as it needs, or known to be.
+    assert_eq(body(t, 64, "(%p: ptr) -> i32", "%r = load.volatile i32, %p, align 4\nret %r"), "%r = load.volatile i32, %p, align 4\nret %r")
+    assert_eq(body(t, 64, "() -> i32", "%r = load.volatile i32, @g, align 1\nret %r"), "%r = load.volatile i32, @g, align 8\nret %r")
+    // Two limbs aligned to both are one access still.
+    assert(body(t, 64, "(%p: ptr) -> i128", "%r = load.volatile i128, %p, align 16\nret %r").contains("load.atomic.pair"))
+
+@test
+an_indeterminate_load_stays_one_in_each_piece()
+    val got = body(strict(), 64, "(%p: ptr) -> i32", "%r = load.indet i32, %p, align 2\nret %r")
+
+    assert_eq(got.split("load.indet i16").len, 3)
+    assert_eq(body(strict(), 64, "() -> i32", "slot $s : 4 align 4\n%p = addr $s\n%r = load.indet i32, %p, align 1\nret %r"),
+        "slot $s : 4 align 4\n%p = addr $s\n%r = load.indet i32, %p, align 4\nret %r")
+
+// An atomic access states at least its size, so none is short, and none is cut.
+@test
+an_atomic_access_is_never_cut()
+    assert_eq(body(strict(), 64, "(%p: ptr) -> i32", "%r = load.atomic relaxed i32, %p, align 4\nret %r"),
+        "%r = load.atomic relaxed i32, %p, align 4\nret %r")
+
+@test
+legal_errors_answers_an_access_its_address_does_not_allow()
+    val load = parse_module("emit 1\nfunc @main(%p: ptr) -> i32 {\n    %x = load i32, %p, align 2\n    ret %x\n}\n", 64).unwrap()
+    val store = parse_module("emit 1\nfunc @main(%p: ptr, %x: f64) {\n    store %x, %p, align 1\n    ret\n}\n", 64).unwrap()
+
+    assert_eq(legal_errors(load, strict()), "@main: load of i32 is aligned to 2, and wide64 needs 4")
+    assert_eq(legal_errors(store, strict()), "@main: store of f64 is aligned to 1, and wide64 needs 8")
+    assert_eq(legal_errors(load, wide64_table()), "")
+
+    // The same asked of one operation, as the back session asks it.
+    val asks = (m: &Module, t: LegalTable) ->
+        val f = m.funcs[0]
+        var types: Buf[TypeId] = buf()
+
+        for v in f.args(InstId(0))
+            types.push(f.type_of(v))
+
+        op_legal(m, t, f.insts[0].op, types, None)
+
+    assert(!asks(load, strict()))
+    assert(!asks(store, strict()))
+    assert(asks(load, wide64_table()))
+    assert(asks(store, wide64_table()))
+
+// -- vectors --------------------------------------------------------------------------------------
+
+// A register of lanes whose address is not aligned for the whole is moved in the widest parts it is aligned for.
+@test
+a_vector_is_moved_in_parts_its_address_allows()
+    var t = strict()
+
+    t.vec_bits = 128
+    t.needs.push(AccessNeed(128, 16))
+
+    val load = (align: u32) -> body(t, 64, "(%p: ptr) -> <4 x i32>", s"%r = load <4 x i32>, %p, align ${align}\nret %r")
+
+    assert_eq(load(16), "%r = load <4 x i32>, %p, align 16\nret %r")
+    assert(load(8).contains("load <2 x i32>, %p, align 8"))
+    assert_eq(load(4).split("load i32").len, 5)
+    assert_eq(load(2).split("load i16").len, 9)
+
+    for (at, align) in [("16", "16"), ("8", "8"), ("4", "4"), ("2", "2"), ("1", "1")]
+        for ty in ["<4 x i32>", "<16 x i8>", "<2 x i64>", "<3 x i32>"]
+            val e = ty[ty.index_of("x ").unwrap() + 2..<ty.len - 1]
+            val text = s"emit 1\nfunc @main(%o: i64, %x: ${e}) -> (${e}, ${e}) {\n    slot $$s : 64 align 16\n    %s = addr $$s\n    %p = ptr.add %s, %o\n" +
+                s"    %v = vec.splat ${ty}, %x\n    %w = vec.insert %v, ${e} 5, i32 1\n    store %w, %p, align ${align}\n    %r = load ${ty}, %p, align ${align}\n" +
+                s"    %a = vec.extract %r, i32 0\n    %b = vec.extract %r, i32 1\n    ret %a, %b\n}\n"
+
+            assert_eq(diff_on(Bench(t, "", 64), text, [s"${at}, -7"]), s"${at}, -7: ret ${e} -7, ${e} 5")

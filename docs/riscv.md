@@ -58,7 +58,7 @@ Each of these is in shared code, and says nothing of RISC-V.
 | switches with implications, and forms that require them | D2920, D2921 | every target |
 | a zero register read as a constant, and named by its reader | D2923 | the 48K, whose `r0` is one |
 | guarded divisions, minima and high products read as themselves | D2927, D2933 | A64: `smulh` and `umulh` derive |
-| loads that extend and stores of low bits as memory forms | D2928 | the 48K once its loads carry no alignment `need` |
+| loads that extend and stores of low bits as memory forms | D2928 | the 48K, now that a form may need an alignment (D3011) |
 | constants found by running the rules backwards | D2929 | any load-store target |
 | rules at a promoted width spelled as legalisation spells them | D2931 | any target with one register width |
 | a match priced by its whole tree | D2935 | Bitty8, the 48K |

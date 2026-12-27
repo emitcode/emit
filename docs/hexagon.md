@@ -12,7 +12,7 @@ floating point (not begun), and the HVX vectors.
   forms and hardware loops are left out. (D2950)
 - **A predicate is a class of one bit**, bit 0, which every scalar form reads. (D2951)
 - **32-bit values alone in the legal table.** The pairs' forms are described and wait. (D2952)
-- **An access's alignment is not stated**, because a memory form cannot carry it. (D2953)
+- **An access states the alignment it needs**, its own size, and one that is not so aligned is cut before selection. (D3011)
 - **Three authored rules**, the shifts by a register, and a level-1 table of 15 that the search makes. (D2954)
 - **The C convention** is read off clang's code. The even pair of an 8-byte argument cannot be said. (D2955)
 - A template leaves the destination out, `add ({a},{b})`, because it must start with a word and Hexagon's text starts with the destination.
@@ -92,7 +92,7 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 | 10 | `x = load p; q = ptr.add p, 4` | `memw; add` | `x = memw(p++#4)` | A form with a second result tied to its base, for two operations not joined in the graph. | no: named in its table, given no mechanism |
 | 11 | `br.if k, ^s, ^n; ^s: store v, p; br ^n` | a branch, two jumps | `if (p) memw(p) = v` | An effect under a condition, in the semantics' vocabulary first, then a small region folded into its branch. | no |
 | 12 | `r = add i64 a, b` | refused: `selection has no rule for it on i32` | `add(r1:0,r3:2)` | A register pair as the place of a 64-bit value. The legal table has one widest width, which every argument then takes, and the legaliser splits before selection can choose. 20 rules wait. | no: it speaks of pairs for the allocator only |
-| 13 | `load i32, p, align 1` | `memw`, which traps | four `memub`, joined | A memory form that states its alignment (`mem_form` refuses a form with a requirement), and a legaliser that asks. | no |
+| 13 | `load i32, p, align 1` | four `memub`, joined, since D3011 | four `memub`, joined | Nothing now. No form could state the alignment it needs, and `memw` was selected, which traps. | not a matter of places |
 | 14 | `r = clz x` | `cl0(x)`, since RISC-V asked for the counts | `cl0(x)` | Nothing now for `clz` and `ctz`, whose rules were derived all along. `bitrev` and `bswap` are not tried here. | not a matter of places |
 | 15 | `ret i32 −7`; `xor k, i1 1` | `r0 = #-7`, since D2929; the second refused: `no form makes the constant 1 of 1 bits` | `r0 = #-7`; `not(p)` | An `i1`'s constant folded into the logic. (The first was a constant read as an unsigned number.) | `Constants` covers the first |
 | 16 | `b = load i8, p; r = ext.u b` | `memub(p); and #255` at `-O0`, `memub(p)` at `-O1`, since D2928 | `memub(p)` | That the load has cleared the upper bits already, where no optimiser ran to say so. | yes: `Reg(class, upper)` |
@@ -104,8 +104,8 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 | 22 | any form | the template starts with a word | `d = add(a,b)` | A syntax whose destination comes first. | not a matter of places |
 | 23 | a counted loop; `cmp` and `jump` | — | `loop0`; `if (cmp.eq(r.new,#0)) jump`; packets | A trip count; and a scheduler. Out of scope here. | no |
 
-Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ends and takes over 20 GB. Which
-function does it was not looked into. A table the legaliser cannot serve should be refused.
+Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ended and took over 20 GB. The function
+was `byte`: a byte was cut into accesses that fit it, and there were none. Such a table is now refused by name (D3010).
 
 The size of it: 1,798 lines without tests, of which 1,350 are the forms, their encodings and their semantics; three authored rules; no hooks.
 

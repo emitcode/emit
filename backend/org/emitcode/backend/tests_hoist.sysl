@@ -156,7 +156,7 @@ impl Stages for HT
         var widths: Buf[u32] = buf()
 
         widths.push(32)
-        LegalTable("h", widths, widths.copy(), false, plain_rows(widths, 64, buf(), buf()), buf(), buf(), 8, buf())
+        LegalTable("h", widths, org.emitcode.legal.widths([8, 32]), false, plain_rows(widths, 64, buf(), buf()), buf(), buf(), 8, buf())
 
     address_costs() -> Costs = Costs(None, None, None)
 

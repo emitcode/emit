@@ -545,8 +545,9 @@ struct Legaliser
             OpVecExtract -> Key(FaLane, class_of(self.hold(self.m.lanes(self.arg_ty(i, 0)).1)))
             OpVecInsert -> Key(FaPutLane, self.class_at(i, 1))
             OpVecSplat(_) -> Key(FaPutLane, self.class_at(i, 0))
-            OpLoad(t, _, _, _) ->Key(FaLoad, class_of(self.hold(t)))
-            OpStore(_, _) -> a0(FaStore)
+            // One of a type held as it is, where its address may not be aligned enough, goes the way of the others.
+            OpLoad(t, _, _, _) -> Key(FaLoad, if self.cut_short(i) then KExpand else class_of(self.hold(t)))
+            OpStore(_, _) -> if self.cut_short(i) then Key(FaStore, KExpand) else a0(FaStore)
             OpPtrAdd(_) -> Key(FaAddress, self.class_at(i, 1))
             OpPtrWithAddr -> Key(FaAddress, self.class_at(i, 1))
             OpPtrFromExposed(_) -> a0(FaAddress)

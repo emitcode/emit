@@ -3,7 +3,7 @@ module org.emitcode.hex
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Module, Func, parse_module}
-import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleReport}
+import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleReport, MemForm, MxNone, SelectBy, select_desc, desc_func_text, imm_text, need_errors}
 
 // Selected Hexagon run by its forms' semantics against the IR interpreter running the function it came
 // from, at the boundary tier of inputs (and every value of an `i1`): each operation the selector takes, as a value and
@@ -194,7 +194,71 @@ hex_bytes_and_halfwords()
 
     all_hold(texts)
 
-// TODO: un-ignore when a memory form states the alignment it needs
-@test(ignore: "a memory form cannot state its alignment, so `memw` is selected where it traps")
+// Everything a function selects runs by its forms' semantics, where an access at an address it cannot be made at
+// faults, so a wrong cut is a wrong answer here.
+@test
+hex_accesses_at_any_address()
+    var texts: Buf[string] = buf()
+
+    for (ty, bytes) in [("i8", 1), ("i16", 2), ("i32", 4)]
+        for at in 1..8
+            for align in [1, 2, 4]
+                if at % align != 0 then continue
+
+                val v = if ty == "i32" then "" else s"%v = trunc.wrap ${ty}, %a\n"
+                val back = if ty == "i32" then "ret %r" else "%w = ext.u i32, %r\nret %w"
+
+                texts.push(hex_func("%a: i32", "i32", s"slot $$s : 16 align 8\n%s = addr $$s\n%o = and %a, i32 0\n%q = ptr.add %s, %o\n%p = ptr.add %q, i32 ${at}\n${v}" +
+                    s"store ${if ty == "i32" then "%a" else "%v"}, %p, align ${align}\n%r = load ${ty}, %p, align ${align}\n${back}"))
+
+    all_hold(texts)
+
+@test
 hex_gap_a_word_at_an_odd_address()
     assert(!hex_selected(hex_func("%p: ptr", "i32", "%r = load i32, %p, align 1\nret %r")).contains("memw"))
+
+// What is known of an address costs nothing: a word of a slot or a global is one access, whatever is stated.
+@test
+hex_a_word_known_to_be_aligned_is_one_access()
+    val slot = hex_selected(hex_func("%a: i32", "i32", "slot $s : 8 align 4\n%s = addr $s\n%p = ptr.add %s, i32 4\nstore %a, %p, align 1\n%r = load i32, %p, align 1\nret %r"))
+    val global = hex_selected("emit 1\nglobal @g : i32 = i32 5, align 4\nfunc @main() -> i32 {\n    %r = load i32, @g, align 1\n    ret %r\n}\n")
+
+    assert(slot.contains("memw") && !slot.contains("memb") && !slot.contains("memub"))
+    assert(global.contains("memw") && !global.contains("memub"))
+
+// A machine with a second load that may be anywhere: the cheaper is taken where the address allows it, the other where
+// it does not, and none is refused by name.
+@test
+hex_the_selector_takes_a_form_the_address_allows()
+    val by = hex_select_by()
+    var easy: Buf[MemForm[HxOp]] = buf()
+
+    // `memub` stands for the second word load, so which was taken shows.
+    for mf in by.mem
+        easy.push(mf)
+
+        if mf.op is HLoad(LW, _) then easy.push(MemForm(HLoad(LUb, 0), true, 32, 32, MxNone, mf.addr, mf.value, mf.cost + 5, 2))
+
+    val taken = (mem: Buf[MemForm[HxOp]], align: u32) ->
+        val m = parse_module(hex_func("%p: ptr", "i32", s"%r = load i32, %p, align ${align}\nret %r"), 32).unwrap()
+
+        select_desc[HexL](hex_cached(), SelectBy(by.rules, mem, by.consts, by.table), m) match
+            Ok(s) ->
+                val text = desc_func_text(hex_cached(), m, s.funcs[0], (v: i128, f: string) -> imm_text(v, f))
+
+                if text.contains("memw") then "memw" elif text.contains("memub") then "other" else "none"
+            Err(e) -> e
+
+    assert_eq(taken(easy, 4), "memw")
+    assert_eq(taken(easy, 8), "memw")
+    assert_eq(taken(easy, 2), "other")
+    assert_eq(taken(easy, 1), "@main: load: no memory form loads 32 bits there, at an address aligned to 1")
+    assert_eq(taken(by.mem, 2), "@main: load: no memory form loads 32 bits there, at an address aligned to 2")
+
+// The table says of each width what the forms do.
+@test
+hex_the_tables_alignments_are_its_forms()
+    val t = hex_table()
+
+    assert_eq((t.need(8), t.need(16), t.need(32), t.need(64)), (1, 2, 4, 8))
+    assert_eq(need_errors(hex_cached(), t), "")

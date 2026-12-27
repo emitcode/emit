@@ -251,7 +251,8 @@ has no selector code of its own. Bitty8's `impl Stages` is five one-line members
 - **the rules**: those derived at level 0, the target's level-1 table, then its **authored rules**;
 - **the memory and constant forms**, found in the semantics (D1515). A memory form is one load or store
   through a register, a register plus an offset, an absolute address, a frame object or the incoming
-  area; it may extend what it loads or store a register's low bits (D2928). A constant form writes one
+  area; it may extend what it loads or store a register's low bits (D2928), and may need its address aligned, which it
+  states by `aligned` in its semantics and the legal table takes from it (D3011). A constant form writes one
   register from an immediate and reads nothing but a register that always reads as zero (D2923);
 - **the selection roles** (D1512): `arg`, `ret`, `call`, `address`, `parts` and `join`, the forms for
   what no instruction says. `verify_target` checks each one's shape;
@@ -317,7 +318,7 @@ them comes a small set of machine primitives (D152):
 | `trap(kind)` | `brk`, `udf`, or an x86 `#DE` on division |
 | `call(target)`, `ret` | handed to the shared machine model, which applies the CC (D124, D128) |
 | `unspec(w)` | a result the architecture leaves unspecified: any value, chosen nondeterministically |
-| `require(c, kind)` | a condition the machine faults without, such as `sp`'s alignment; the host says what failing it means (D941) |
+| `require(c, kind)` | a condition the machine faults without, such as `sp`'s alignment; the host says what failing it means (D941). `aligned(addr, n)` is the one a memory form may have: `addr` is a multiple of `n` (D3011) |
 | `float(op, …)`, `raised(step)` | a floating-point operation by the IR's name, rounding in a mode given as an operand where it rounds; the flags it raised (D938) |
 | `frame(base, off)`, `sym(name, off)` | a frame object's or a symbol's address, which the machine model places |
 | `model(reason)` | the instruction is the machine model's (D931) |

@@ -4,7 +4,7 @@ module org.emitcode.ppc
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Module, Func, parse_module}
 import org.emitcode.opt.{OptLevel, O0, O2}
-import org.emitcode.backend.{check_selected, RuleReport}
+import org.emitcode.backend.{need_errors, check_selected, RuleReport}
 
 // Selected PowerPC code run by the forms' semantics against the IR interpreter running the same text, at the
 // boundary tier: every operation of the legal table the engine selects today, at both widths.
@@ -154,3 +154,13 @@ ppc_run_the_corpus()
     assert_eq(r.refused, 0)
     assert_eq(refused.join(" "), "both-conditions condition-as-a-number is-zero insert-a-field add-two-doublewords load-a-byte")
     assert_eq(texts.len(), 14)
+
+// PowerPC makes an access at any address, which clang relies on too, so none is cut (D3014).
+@test
+ppc_an_access_may_be_anywhere()
+    assert_eq(need_errors(ppc_cached(), ppc_table()), "")
+    assert_eq(ppc_table().needs.len(), 0)
+
+    val text = ppc_written(ppc_compiled(ppc_func("%p: ptr", "i64", "%r = load i64, %p, align 1\nret %r"), O0).unwrap())
+
+    assert(text.contains("ld ") && !text.contains("lbz"), text)

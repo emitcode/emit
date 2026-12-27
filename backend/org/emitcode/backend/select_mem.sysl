@@ -1,7 +1,9 @@
 module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{ArAdd, BwOr, BwXor}
+import sysl.slices.{sort_stable_by}
+import org.emitcode.ir.{ArAdd, BwAnd, BwOr, BwXor, CcEq}
+import org.emitcode.legal.{AccessNeed, LegalTable}
 
 // A target's loads, stores and constants as the shared selector reads them from their semantics
 // (`docs/backends.md § The description-driven selector`, D1515): a form moving one register's `bits` bits
@@ -31,7 +33,7 @@ enum MemExt
     MxLow
 
 // A load (`load`) or a store of `bits` bits: its form, how its register's `wide` bits come of them, the address,
-// and the register operand it writes or reads.
+// the register operand it writes or reads, and the alignment in bytes its address needs, 1 where it may be any.
 struct MemForm[F]
     op: F
     load: bool
@@ -41,6 +43,24 @@ struct MemForm[F]
     addr: MemAddr
     value: string
     cost: u64
+    need: u32 = 1
+
+// The alignment in bytes that step `ix` of `s` holds address step `addr` to: `(addr & (2^k − 1)) == 0`, as
+// `Sem.aligned` writes it; or none where it says anything else.
+private alignment_of(s: Sem, ix: u32, addr: u32) -> Option[u32]
+    val lit = (x: u32) -> s.steps[usize(x)].op match
+        SoConst(v) -> Some(v)
+        _ -> None
+
+    s.steps[usize(ix)].op match
+        SoCmp(CcEq, a, z) if lit(z) == Some(0) ->
+            s.steps[usize(a)].op match
+                SoBitwise(BwAnd, x, k) if x == addr ->
+                    lit(k) match
+                        Some(v) if v < 0x8000_0000 && (v & (v + 1)) == 0 -> Some(u32.wrap(v) + 1)
+                        _ -> None
+                _ -> None
+        _ -> None
 
 // The operand named by step `ix` of `s` if it is a plain read of one, else "".
 private read_name(s: Sem, ix: u32) -> string = s.steps[usize(ix)].op match
@@ -76,13 +96,15 @@ private addr_shape[C](d: Desc[C], s: Sem, ix: u32) -> Option[MemAddr]
         _ -> None
 
 // Form `op` described by `d` as a memory form, or `None` where it is no plain load or store: its semantics
-// reads no state, makes one memory access and no other, branches nowhere, and moves the access's bits
+// reads no state, makes one memory access and no other, requires nothing but an alignment of its address (D3011),
+// branches nowhere, and moves the access's bits
 // between it and one register operand: as wide as they are, or wider, a load then extending them and a store
 // taking the register's low ones (D2928).
 mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
     val d = desc_of(t, op)
     val s = d.sem?
     var access: Option[u32] = None
+    var wants: Buf[u32] = buf()
 
     for k in 0..<s.steps.len()
         s.steps[k].op match
@@ -94,10 +116,22 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
                 if atomic || access.is_some() then return None
 
                 access = Some(u32(k))
-            SoState(_) | SoBranch(_) | SoBranchIf(_, _) | SoJump(_) | SoTrap(_) | SoModel(_) | SoSym(_, _) | SoRequire(_, _) -> return None
+            SoState(_) | SoBranch(_) | SoBranchIf(_, _) | SoJump(_) | SoTrap(_) | SoModel(_) | SoSym(_, _) -> return None
+            SoRequire(c, _) -> wants.push(c)
             _ -> ()
 
     val at = access?
+    val place = s.steps[usize(at)].op match
+        SoLoad(a, _) -> a
+        SoStore(a, _, _) -> a
+        _ -> return None
+    var need: u32 = 1
+
+    for c in wants
+        val a = alignment_of(s, c, place)?
+
+        if a > need then need = a
+
     val defs = value_names_of(d, true)
     val uses = value_names_of(d, false)
 
@@ -125,7 +159,7 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             val a = addr_shape(d, s, addr)?
 
-            Some(MemForm(op, true, bits, wide, e, a, defs[0], d.cost))
+            Some(MemForm(op, true, bits, wide, e, a, defs[0], d.cost, need))
         SoStore(addr, v, _) ->
             // The register stored, whole or its low bits.
             val (name, low) = s.steps[usize(v)].op match
@@ -149,7 +183,7 @@ mem_form[F, C: Eq](t: TargetDesc[F, C], op: F) -> Option[MemForm[F]]
 
             if base == name then return None
 
-            Some(MemForm(op, false, bits, wide, if low then MxLow else MxNone, a, name, d.cost))
+            Some(MemForm(op, false, bits, wide, if low then MxLow else MxNone, a, name, d.cost, need))
         _ -> None
 end mem_form
 
@@ -181,6 +215,67 @@ mem_forms[F, C: Eq](t: TargetDesc[F, C]) -> Buf[MemForm[F]]
             None -> ()
 
     out
+
+// The alignment each width of access needs on `t` (D3011), ascending, for the widths that need one: the least that
+// some load through a register needs, or some store, whichever is more. So a machine that has an access for
+// any address beside the ordinary one needs nothing, and the selector takes whichever the address allows.
+access_needs[F, C: Eq](t: TargetDesc[F, C]) -> Buf[AccessNeed]
+    var loads: Buf[AccessNeed] = buf()
+    var stores: Buf[AccessNeed] = buf()
+
+    for mf in mem_forms(t)
+        if !(mf.addr is MaReg(_) || mf.addr is MaRegOff(_, _)) then continue
+
+        val into = if mf.load then loads else stores
+        var found = false
+
+        for k in 0..<into.len()
+            if into[k].bits == mf.bits
+                found = true
+
+                if mf.need < into[k].align then into[k] = AccessNeed(mf.bits, mf.need)
+
+        if !found then into.push(AccessNeed(mf.bits, mf.need))
+
+    var out: Buf[AccessNeed] = buf()
+
+    for a in loads
+        out.push(a)
+
+    for b in stores
+        var found = false
+
+        for k in 0..<out.len()
+            if out[k].bits == b.bits
+                found = true
+
+                if b.align > out[k].align then out[k] = b
+
+        if !found then out.push(b)
+
+    var needed: Buf[AccessNeed] = buf()
+
+    for n in out
+        if n.align > 1 then needed.push(n)
+
+    needed.sort_stable_by((a, b) -> a.bits < b.bits)
+    needed
+end access_needs
+
+// Where table `lt` says otherwise than the forms of `t` what alignment an access needs, a line each, or "": what
+// holds a table that states its needs, or none, to its description.
+need_errors[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable) -> string
+    var out: Buf[string] = buf()
+    val said = access_needs(t)
+    val differ = (bits: u32, a: u32, b: u32) -> s"${lt.name}: an access of i${bits} needs alignment ${a} by the table and ${b} by its forms"
+
+    for n in said
+        if lt.need(n.bits) != n.align then out.push(differ(n.bits, lt.need(n.bits), n.align))
+
+    for n in lt.needs
+        if n.align > 1 && !said.iter().any(x -> x.bits == n.bits) then out.push(differ(n.bits, n.align, 1))
+
+    out.join("\n")
 
 // A form making a constant (D1515): it writes one register of `bits` bits, the immediate operand `imm`
 // as it is, or the literal `lit` where `imm` is "", and nothing else but flags. `zeros` are the registers it

@@ -9,10 +9,15 @@ import org.emitcode.ir.*
 // product for an overflow, a raise left for selection, counts through each other — every rewrite
 // checked against the interpreter.
 
-// A table named `name` with registers (and accesses) of `regs`, rows `rows`, conventions `ccs` and no
-// float.
-private table_of(name: string, regs: []const u32, rows: Buf[Row], ccs: []const string) -> LegalTable =
-    LegalTable(name, widths(regs), widths(regs), true, rows, names(ccs), buf(), 4, buf())
+// A table named `name` with registers of `regs`, accesses of a byte and of each register, rows `rows`, conventions
+// `ccs` and no float.
+private table_of(name: string, regs: []const u32, rows: Buf[Row], ccs: []const string) -> LegalTable
+    var mem = widths([8])
+
+    for r in regs
+        if r != 8 then mem.push(r)
+
+    LegalTable(name, widths(regs), mem, true, rows, names(ccs), buf(), 4, buf())
 
 private routines_of(rs: []const Routine) -> Buf[Routine]
     var out: Buf[Routine] = buf()

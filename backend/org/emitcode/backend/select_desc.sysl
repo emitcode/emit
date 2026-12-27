@@ -847,15 +847,15 @@ impl[L: Level] DSel[L]
             _ -> (None, p, 0)
 
     // The cheapest memory form moving `bits` bits (`load` or not), its register holding them as `ext` says,
-    // at address `p`: the form with its address's immediates and frame object set, its value operand, and the MIR
+    // at address `p`, a multiple of `align`, which is at least what the form needs (D3011): the form with its address's immediates and frame object set, its value operand, and the MIR
     // value its address register reads, if it reads one.
-    mem_at(*self, i: InstId, load: bool, bits: u32, ext: MemExt, p: ValueId) -> Result[(L::Op, string, Option[ValueId]), string]
+    mem_at(*self, i: InstId, load: bool, bits: u32, ext: MemExt, p: ValueId, align: u32) -> Result[(L::Op, string, Option[ValueId]), string]
         val (slot, base, off) = self.addr_parts(p)
         var best: Option[(L::Op, MemForm[L::Op])] = None
         var cost = ~u64(0)
 
         for mf in self.by.mem
-            if mf.load != load || mf.bits != bits || mf.ext != ext || mf.cost >= cost then continue
+            if mf.load != load || mf.bits != bits || mf.ext != ext || mf.need > align || mf.cost >= cost then continue
 
             val got = mf.addr match
                 MaSlot(s, o) -> slot match
@@ -890,21 +890,28 @@ impl[L: Level] DSel[L]
                     self.covered[j.ix()] = false
                     self.select_one(j)?
 
-                    return self.mem_at(i, load, bits, ext, p)
+                    return self.mem_at(i, load, bits, ext, p, align)
 
-                Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits there"))
+                Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits there${self.unaligned(load, bits, ext, align)}"))
     end mem_at
+
+    // What a refusal adds where a form moves `bits` bits so but needs more than `align`, else "".
+    private unaligned(self, load: bool, bits: u32, ext: MemExt, align: u32) -> string
+        for mf in self.by.mem
+            if mf.load == load && mf.bits == bits && mf.ext == ext && mf.need > align then return s", at an address aligned to ${align}"
+
+        ""
 
     // `load` and `store` through the memory forms.
     memory(*self, i: InstId) -> Result[(), string]
         val n = self.src.inst_at(i)
 
         n.op match
-            OpLoad(_, _, _, _) ->
+            OpLoad(_, align, _, _) ->
                 val r = n.result(0)
                 val wide = class_desc_of(self.t, self.vcls(r)?).bits
                 val ext = if self.vbits(r) < wide && self.vbits(r) > 1 then self.load_ext(r) else MxNone
-                val (op, _, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0))?
+                val (op, _, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0), align)?
                 var args: Buf[ValueId] = buf()
 
                 addr match
@@ -913,12 +920,12 @@ impl[L: Level] DSel[L]
 
                 self.bind(r, self.emit1(op, args.view(), self.vcls(r)?))
                 self.held[r.ix()] = ext
-            OpStore(_, _) ->
+            OpStore(align, _) ->
                 val v = self.src.arg(i, 0)
                 val wide = class_desc_of(self.t, self.vcls(v)?).bits
                 val narrow = self.vbits(v) < wide && self.vbits(v) > 1
                 val x = if narrow then self.low_bits(v)? else self.reg(v)?
-                val (op, value, addr) = self.mem_at(i, false, if narrow then self.vbits(v) else wide, if narrow then MxLow else MxNone, self.src.arg(i, 1))?
+                val (op, value, addr) = self.mem_at(i, false, if narrow then self.vbits(v) else wide, if narrow then MxLow else MxNone, self.src.arg(i, 1), align)?
                 val d = desc_of(self.t, op)
                 var args: Buf[ValueId] = buf()
 
@@ -1309,7 +1316,7 @@ impl[L: Level] DSel[L]
                     var got: Option[L::Op] = None
 
                     for mf in self.by.mem
-                        if mf.load && got.is_none() && mf.ext is MxNone && mf.bits == class_desc_of(self.t, c).bits
+                        if mf.load && got.is_none() && mf.ext is MxNone && mf.bits == class_desc_of(self.t, c).bits && off % mf.need == 0
                             mf.addr match
                                 MaIn(o) -> got = with_operand(mf.op, o, OvInt(i128(off))).and_then(x -> if imms_in_range(self.t, x) then Some(x) else None)
                                 _ -> ()

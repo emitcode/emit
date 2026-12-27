@@ -21962,3 +21962,42 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 **Question:** where do the expected bytes and clang's counts come from?
 **Choice:** two tools outside the workspace. One writes the table of words from `llvm-mc`, so the suite needs no LLVM; the other prints EMIT's code beside clang's for each function of the corpus.
 **Alternatives:** *Counts in the page alone* — nobody could check them after the engine changes.
+
+## D3010. A table that legalisation cannot serve is refused when it is checked, and a byte is always an access
+*2026-12-27 · `legal/…/table_check.sysl` `width_errors`, `legal/…/convert.sysl` `pieces` · Decided (Claude, 2026-12-27, D3010)*
+
+**Question:** with 8 taken from Hexagon's access widths, compiling its corpus never ended and took over 20 GB. The function was `byte`, a `load i8`: `pieces` cuts an access into the widest ones that fit what is left, found none for one byte, and appended a piece of no bytes for ever. What makes cutting end, and who says so?
+**Choice:** one fact: an access of a byte, at any address, is in every table. `pieces` starts from it, so each piece takes at least one byte of what is left, and an access of n bytes is at most n pieces. The table's check refuses a table without it (`hexagon: no access of i8, so nothing moves the last byte of a value`), and any other whose widths cannot be served: no register, widths out of order or of no whole bytes, an access wider than a register, an alignment that is no power of two or above the access's size. Nothing else in the pass repeats: each step reads every operation once and never what it wrote.
+**Alternatives:** *A bound on the pieces, met in the middle of a compile* — the defect is the table's, and one program would show it where another does not. *Write a byte by reading the word around it* — a store that writes its neighbours is a race the program did not have.
+
+## D3011. A form says what alignment its access needs, and the legal table reads it from there
+*2026-12-27 · `backend/…/select_mem.sysl` `MemForm.need`, `access_needs`; `legal/…/table.sysl` `needs` · Decided (Claude, 2026-12-27, D3011)*
+
+**Question:** `load i32, %p, align 1` became `memw` on Hexagon, which traps. The vocabulary could say what an access needs (`require`), and a form that said so was then no memory form (D2953). Where is the fact stated, and who acts on it?
+**Choice:** in the semantics, by `Sem.aligned`, and nowhere else. `mem_form` reads that requirement back as a number and still refuses any other. The table's `needs` are computed from the forms, for each width the least that some load through a register needs, or some store, whichever is more. Legalisation cuts an access that is not aligned enough into ones that are, and the selector takes the cheapest form whose need the access meets; so a machine with a second, dearer form for any address needs nothing in its table and has both used. `legal_errors` and `op_legal` refuse a short access, and the selection check now faults at one. `need_errors` holds a table that states no needs to its forms.
+**Alternatives:** *A field of the form's description beside its semantics* — said twice, and only one of the two is run by the checks. *A width the table lists by hand* — the same.
+
+## D3012. Where an address points is asked before an access is cut
+*2026-12-27 · `legal/…/convert.sysl` `aligned_to` · Decided (Claude, 2026-12-27, D3012)*
+
+**Question:** an operation may state less alignment than its address has: `align 1` on a field of a slot. Cutting it would be right and slow.
+**Choice:** an address in a slot, an `alloca` or a global, a constant distance past it, is as aligned as that makes it. It is asked only where the access would otherwise be cut, and the access is then written with what is known. Nothing through a block parameter or a variable distance: the front end states what it knows there.
+**Alternatives:** *A pass that raises every alignment* — worth having for vectors, and no need of this one.
+
+## D3013. A pointer moved in pieces is exposed, and a float goes by its bits
+*2026-12-27 · `legal/…/convert.sysl` `p_load`, `p_store` · Decided (Claude, 2026-12-27, D3013)*
+
+**Question:** what are the pieces of a pointer or a float that is not aligned enough?
+**Choice:** an integer's. A pointer is stored as `ptr.expose` of it and read as `ptr.from_exposed` of its bytes, which is what the IR says loading a pointer's bytes means (D94). A float is `bitcast` to or from the integer of its width, and goes through an aligned slot where no register is that wide (an `f64` with 32-bit registers). A volatile access that would take several is refused, as before: C's packed `volatile` fields are then refused by name on a strict machine, where clang splits them.
+A pointer stored in pieces and then read whole through an aligned load has no provenance by the IR's rules, so the interpreter would call an access through it undefined in the legalised module; no optimiser rule uses that.
+**Alternatives:** *`copy` to a slot* — keeps provenance, but the shared selector has no `copy` yet.
+
+## D3014. Which machines need alignment
+*2026-12-27 · `rv/…/semantics.sysl`, and the tables of the other targets · Decided (Claude, 2026-12-27, D3014)*
+
+**Question:** the item asks it of every target.
+**Choice:**
+- **Hexagon and the 48K** fault, and say so. The 48K's loads and stores become memory forms with it.
+- **RISC-V** needs it. The base leaves a misaligned access to the execution environment, which may trap or be very slow. clang 22 writes bytes for `rv64gc`, `rv32imac` and even with `zicclsm`; it writes one access for a core it knows to be fast at them (`-mcpu=sifive-p670`). A feature for that is left until something asks.
+- **PowerPC** (64-bit, server), **AArch64** and **Bitty8** need none. clang writes one access for `powerpc64le`. No access of AArch64 is cut, so a volatile one stays one, and an atomic one states its size as its alignment everywhere.
+**Alternatives:** *One access on RISC-V, as fast cores allow* — a trap in a program that is right, on others.

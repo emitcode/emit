@@ -1,13 +1,18 @@
 module org.emitcode.k48
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFAdd, FmFSub,
+import org.emitcode.backend.{access_needs}
+import org.emitcode.legal.{AccessNeed, LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFAdd, FmFSub,
     FmFMul, FmFDiv, SoftFloat, CmpRoutine, libgcc_convs, native, routine, widths}
+
+// What each width of access needs of its address, read from the forms once per thread.
+@thread_local
+private var K48_NEEDS: Option[Buf[AccessNeed]] = None
 
 // The 48K's table (`retro-targets.md` § 3, D1209), from its description and `isa79`'s `isa.md`: one
 // register width, 32 bits, so `i32` is held as it is, narrower integers are promoted into a register and
 // `i64` is two limbs; `i1` a condition in `nzcv`; loads and stores of 8, 16 and 32 bits (`LB`, `LH`,
-// `LW`).
+// `LW`), each at a multiple of its size, as the forms say.
 //
 // `MUL`, `DIV`/`DIVU`/`REM`/`REMU`, `SLL`/`SRL`/`SRA` (by a register and by an immediate) and `CLZ`
 // are instructions at 32 bits; above them a multiplication and a shift are the expansion over the
@@ -17,6 +22,8 @@ import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmSh
 // routines; the 48K holds no float in a register (`floats` is empty), so `f32` and `f64` are softened into
 // `i32` and `i64` (D1400) and those rows called.
 k48_table() -> LegalTable
+    if K48_NEEDS.is_none() then K48_NEEDS = Some(access_needs(k48_target()))
+
     var rows: Buf[Row] = buf()
 
     for f in [FmMul, FmShift, FmShiftConst, FmClz]
@@ -41,6 +48,7 @@ k48_table() -> LegalTable
     var t = LegalTable("k48", widths([32]), widths([8, 16, 32]), true, rows, buf(), buf(), 4, buf())
 
     t.soft = k48_soft()
+    t.needs = K48_NEEDS.unwrap()
     t
 end k48_table
 

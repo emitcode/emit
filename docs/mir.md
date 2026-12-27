@@ -96,6 +96,7 @@ target's **legality table**:
 | a vector wider than a register | **split** into registers |
 | a vector of an illegal element type, or an operation no vector instruction does | **scalarise** |
 | a float type with no hardware (`f32` and `f64` on Bitty8 and the 48K) | **soften**: the integer of its bits, and a call into the runtime per operation (below) |
+| an access whose address is not known to be aligned as its width needs | **cut** into ones it is aligned enough for (below) |
 | an operation with no instruction (`popcnt` on Bitty8, `frem`) | **expand** into other operations, or **call** the runtime |
 | an atomic wider than the target's lock-free width | **call** the runtime |
 | a `slot` or an `alloca` aligned above what the stack pointer keeps (`slot_align`, 16 on AArch64) | **place** it at an aligned address inside storage that much larger |
@@ -114,6 +115,14 @@ same way; a size too near the top of the address space for that is clamped, neve
 where the original would. A size narrower than an address is zero-extended first. The result is ordinary
 IR: the interpreter runs it, and no target writes anything for it. A table whose `slot_align` is 0 places
 nothing, and its frame pass refuses what it cannot align. **Decided (Claude, 2026-12-24, D2553).**
+
+**Accesses.** An access of a width the target does not move at once, or at an address not known to be aligned
+as that width needs, is the widest accesses that fit, least significant first, each at an address aligned enough
+for it. The table lists the widths and what each needs, read from the description's forms
+(**Decided (Claude, 2026-12-27, D3011)**). Every table has an access of one byte that may be anywhere, or is refused, so
+an access of n bytes is at most n pieces and the cutting ends (D3010). What an address is known to be aligned to is the more of
+what the operation states and what the slot, `alloca` or global it is in gives (D3012). A pointer or a float is cut as the integer of its bits
+(D3013). A volatile access is never cut but refused, and an atomic one always states enough.
 
 The runtime calls use the established names wherever a routine with the same meaning exists:
 compiler-rt's and libgcc's (`__udivti3`, `__addtf3`) and the `__atomic_*` generic ABI, so a wide
@@ -235,7 +244,7 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
 (**Decided (Claude, 2026-12-18, D1782)**). Its rules:
 
 - **The table is data** (`LegalTable`): register widths (the widest is the limb), the widths one
-  access moves, whether `i1` is a condition, the conventions the target names, and a **row per
+  access moves and the alignment each needs, whether `i1` is a condition, the conventions the target names, and a **row per
   operation family** (D997): `mul`, `div`/`rem`, a shift by a variable, a shift by a constant, `clz`,
   `ctz`, `popcnt`, and each float operation. A row is the widths an instruction covers (an instruction
   being whatever selection covers in one form, which may be several machine instructions, D1215); the
@@ -244,7 +253,7 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   expansion covers the rest; and, for a shift by a constant, its steps (the amounts one instruction
   shifts by at a width, D1206). A width takes the narrowest instruction or routine at least as wide (a
   float format only its own), an instruction where the two tie, then the expansion, then nothing
-  (D1200). `table_errors` checks a table before the pass reads it — two rows for a family, an
+  (D1200). `table_errors` checks a table before the pass reads it — widths that cannot be served (D3010), two rows for a family, an
   instruction off the registers, routines out of order or at a width neither a register nor whole
   limbs, a wrong count of names, a convention the target does not define, steps off the shift by a
   constant or without 1, a float row that expands, a register width nothing covers — and the pass

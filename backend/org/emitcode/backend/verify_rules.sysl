@@ -358,7 +358,9 @@ impl SemHost for RuleHost
 
     sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (self.float)(FloatOp(k, w, aw, a, b, c, rm))
 
-    sem_fault(*self, kind: string) -> string = ""
+    // A template's memory is real enough to fault at an address aligned for no such access (D3011). Whatever else a
+    // machine faults for is a state the check does not keep.
+    sem_fault(*self, kind: string) -> string = if kind == MISALIGNED then kind else ""
 
     // A template's code is run before layout: an instruction has no address (D1055).
     sem_pc(*self) -> Option[u64] = None
