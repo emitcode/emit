@@ -79,6 +79,12 @@ A form whose semantics computes one place from others is a **production**. On AA
 `ccmp`'s row is its semantics as `a64/semantics.sysl` already has it, word for word. Nothing about `&&` is stated:
 `a && b` is `select(a, b, false)`, and the production covers it.
 
+**A condition is a testable fact, wherever it is kept.** Machines keep it in different places: AArch64 in one set of flags, RISC-V in a whole
+register, the invented machine (below) in one of several predicates, and Motorola's 88000 in one bit of an ordinary register, whose other bits hold
+the other relations of the same comparison. So `State(units, p)` is one case of "predicate `p` of some storage", and the storage may be a register that is
+allocated like any other. The 88000 is not a target; it is a case this notion has to cover on paper. If one of the four needs
+code of its own in the engine, the notion is wrong.
+
 Two kinds of production need no pattern, and join places: `cset` puts a condition in a register, and a comparison with 0
 puts a register's condition in the flags. They are the price of having a value in the wrong place.
 
