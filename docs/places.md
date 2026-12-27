@@ -1,6 +1,6 @@
 # EMIT — places
 
-**Status: a proposal (Claude, 2026-12-26). Nothing here is built.** The direction is agreed (user, 2026-12-26), and so is
+**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what Hexagon and PowerPC found). Nothing here is built.** The direction is agreed (user, 2026-12-26), and so is
 bringing in RISC-V beside it, early. The details are open to change until each step's decisions are in
 [`decisions.md`](decisions.md) (D2900 on).
 
@@ -156,6 +156,73 @@ price the cover works out.
 **A pass stays a pass where the choice is not about one value.** `ldp` joins two values with nothing between them in the graph. It becomes a shared
 pass that asks the description which form makes two neighbouring accesses, with the same rule about what may lie between.
 
+## What the first targets found
+
+Hexagon and PowerPC were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
+(`hexagon.md` and `ppc.md`, on their branches). Of clang's code EMIT's was 114 instructions to 89 over Hexagon's 30 functions that selected, and 104 to
+60 over PowerPC's 18; 10 and 9 more were refused. RISC-V's list is still to come, and gets a column here before any of this is built.
+
+A gap found on machines that share no description belongs to the engine. Those found on one are at the end. AArch64's column says who does the
+work there today: a hand-written file is the same gap, paid for by hand.
+
+| ability | Hexagon | PowerPC | AArch64 today | where it goes |
+|---|---|---|---|---|
+| a price that counts the operands still to be made | 1 | 11, 17 | hand-kept orders | the cover (§ Selection) |
+| a branch or a joined condition on a condition where it is | 2 | 3 | `conds` | conditions |
+| one comparison read several ways | — | 1, 2 | `flags` | conditions |
+| a condition as a number | 6, 18 | 4 | `cset`, by hand | conditions |
+| a shift, a rotate, a mask, a field: one instruction | 4, 17 | 5 | `extend`, and rows of `rules` | bit maps |
+| what the upper bits hold | 16 | 9 | `extend` | bit maps |
+| a comparison or sum with a constant, one off or negated | 5 | 7 | `rules` | alternatives, below |
+| constants by search, read with their sign | 15 | 6 | `materialise` | constants |
+| an access as wide as the bits it moves | 16 | 13 | `rules` | addresses |
+| an index in the address, and a base that moves on | 8, 10 | 14 | `address`; the moved base not at all | addresses |
+| a result over one of its operands | 3 | 5 (`rlwimi`) | `movk` and `bfi`, by hand | tied results |
+| a carry between two additions | — | 12 | `carry` | conditions |
+
+**Four things change in the design.**
+
+**1. A comparison is a value, and a condition is a reading of it.** PowerPC's `cmpd` answers three questions at once, and so does AArch64's `cmp`. The setter is
+`compare(a, b)`, a pure value like any other and hash-consed like one. What it can leave behind is a few *outcomes*, found by running
+every reader's test over every setting the setter can leave: less, equal and greater. A condition is a set of outcomes. `sge a, b` is {equal, greater}, `sgt b, a`
+is {less} of the same setter, and a joined condition is `and` of two sets where the setter is one. So "one comparison read twice" and "negate the condition" and
+"swap the operands" stop being three abilities. The reading costs nothing where the machine can test the setter's own storage,
+and that storage may be **part of a register**, which is one more place.
+
+**2. Moving bits is one ability.** `shl`, `shr`, `rotl`, `and` with a constant, `ext`, `trunc`, `bswap`, and `or` of parts that do not overlap
+all say where each result bit comes from: a bit of an operand, a 0, or a copy of a sign. That is the value's **bit map**. A chain of any length has one map. Each form
+that only moves bits has one too, as a function of its immediates. Selection matches the maps, not the shapes, and reads the immediates back from the wanted map.
+`rlwinm`, `extractu`, `ubfx`, `sbfx`, `uxtw`, `bfi`, `extr` and `slli` are then found by one rule that names none of them.
+And `upper`, in `Reg(class, upper)`, is the part of the map above the value, so upper bits are not a separate notion.
+
+An operand that stands for two fields (a mask by its bounds) needs its codec to run both ways. That is a fact, and goes in the description.
+
+**3. An identity is an alternative in the graph and not a pattern.** `x − 5` is `x + (−5)`, and `x < 10` is `x ≤ 9`. The e-graph already holds both
+spellings, once the rule that makes the second is allowed in the back session. A form with an `Immediate(range)` then takes whichever fits, and needs no computed immediate.
+Only the bit maps compute immediates.
+
+**4. A result may have to lie over an operand.** `insert`, `rlwimi`, `bfi`, `movk`, `memw(p++#4)` and every instruction under a predicate write a register they also read.
+The production says so (`Reg = c ← select(P, add(Reg, Reg), Reg c)`), and its price has a copy added where `c` lives on. A pattern then needs as many
+operands as the instruction has, where a node now holds three.
+
+**Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design:
+
+- an access was chosen by its register's width, which is **wrong code** behind a refusal (PowerPC 13);
+- an argument was narrowed before all had arrived (Hexagon 7);
+- operations with a derived rule that the selector never asks for: `clz`, `popcnt`, `div` (Hexagon 14, PowerPC 16);
+- the IR says its memory is little-endian, and nothing else says anything. The byte order becomes one fact of the layout, read by the interpreter, the
+  vocabulary, legalisation and the encoder;
+- one form, right at every width its low bits are. PowerPC repeats 71 of its 232 forms only to say so. "The low n bits of `add` are `add` of the low n
+  bits" is a fact of the vocabulary, to be proved once for each operation.
+
+**On one target only, and left until a second asks:** memory as the place of a result, an effect under a condition, the trip counter, alignment in an
+address's shape, and a value in a pair of registers.
+
+**What a price cannot say.** Joining two conditions or branching twice depends on how well each branch is predicted, and on whether the second comparison
+may be made early. The cover prices instructions, so it would always join. The `||` chain that got slower with fewer instructions on AArch64 is this. The choice needs the price of a mispredicted
+branch from the target and a probability from the program, and `ppc.md` gives the inequality. Until the engine has both, a join is made where the second side
+costs less than the branch it removes, and never over a load.
+
 ## What stays a target's own
 
 - its description, with prices, and its conventions, object format and frame hook;
@@ -175,10 +242,13 @@ Each step ends with a hand-written file deleted.
 | 1 | `labels` moves to shared code, unchanged | `labels` |
 | 2 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
 | 3 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
-| 4 | upper bits | `extend` |
-| 5 | addresses and constants | `address`, `materialise` |
+| 4 | bit maps, with upper bits among them; results over an operand | `extend`, and the field rules |
+| 5 | addresses, with the moved base and the width of the access; constants | `address`, `materialise` |
 | 6 | the pass over neighbouring accesses | `pairs` |
 | 7 | AArch64's integers on the shared selector | most of `rules` and `select` |
+
+Every step from 2 on is shown on AArch64 **and** on at least one of the three new targets, whose corpus must shorten. Before step 2 the three
+descriptions land, with the defects above mended.
 
 **The bar for each step.** Every program in `bench`, `conform` and cmit's tests is right at every level. Instructions run are no more than
 before over `bench` as a whole at `-O0`, `-O1` and `-O2`, and any one program that gets worse is explained. The 48K's and Bitty8's code is no worse.
