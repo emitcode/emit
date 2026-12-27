@@ -203,7 +203,7 @@ gen_checked_arithmetic_is_made_and_judged()
             "= cmp.borrow.", "= select ", "= not ", "= or ", "= xor ", "= abs.wrap "]
         assert(made("checked", [w]) > 0, w)
 
-    assert_eq(made("checked", ["= div.", "= load", "call", "if %v"]), 0)
+    assert_eq(made("checked", ["= div.", "= rem.", "= alloca", "call", "fadd", "if %v"]), 0)
 
     for seed in 0u64..<120
         val j = judge(print_prog(generate(seed, only("checked")), true), full_oracle(None))

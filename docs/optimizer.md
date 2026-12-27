@@ -974,7 +974,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 173 of them (233 with the rules that read facts, D699), each proved by the exhaustive tier in every
+- rules as one term language (D342), 179 of them (239 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that

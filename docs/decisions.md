@@ -21194,7 +21194,7 @@ Neither variable set, those two parts are not run.
 *2026-12-26 · `a64/…/flags.sysl` · Decided (Claude, 2026-12-26, D2855)*
 
 **Question:** how do a branch, a `select` and a chain reach an overflow without a register?
-**Choice:** the operation makes its `cset` as before, and a reader looks back through the block for it: where nothing since wrote the flags, it takes the condition, and the last reader removes the `cset`. A write between costs one instruction and never an answer, and the state verifier proves what is read is what was set. It is the way carries already work (`read_flags`).
+**Choice:** the operation makes its `cset` as before, and a reader looks back through the block for it: where nothing since wrote the flags, it takes the condition, and the last reader removes the `cset`. A write between costs one instruction and never an answer, and the state verifier proves what is read is what was set. Two values may be names of one register (a `freeze` is its operand's); the last reader of one leaves the `cset` for the other's. It is the way carries already work (`read_flags`).
 **Alternatives:** *Defer the operation to its reader*, as a comparison is — the value has readers of its own, and moving an `adds` moves them. *A peephole after selection* — a second mechanism, blind to chains.
 
 ## D2856. `adds` of a constant that only fits negated is `subs`
