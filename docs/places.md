@@ -177,30 +177,37 @@ compiled with and without `zba` shows whether rules really follow the descriptio
 description may change for it. Its description needs nothing from this page, so it starts first, and what it cannot get
 from the shared selector as it is today is recorded before any step changes it.
 
-**An invented instruction set, next (user, 2026-12-26).** A real processor tests what its designers happened to choose. One made up
-for the purpose tests what we choose, and each choice is a switch:
+**An invented machine, next (user, 2026-12-26).** It is different enough from AArch64 that no line of description could be shared, and offers the same
+kinds of opportunity by other means. So whatever the engine does well on both, it does from the idea and not from the form:
 
-| switch | settings | what it tests |
+| the opportunity | AArch64 | the invented machine |
 |---|---|---|
-| sets of flags | none, one, eight | that nothing assumes flags, or one set of them |
-| who writes them | every operation, those that ask, comparisons only | the ledger, and its bets |
-| conditional execution | none, moves, every operation | `Reg ← select(State, add(Reg, Reg), Reg)` with no rule written |
-| second operand | plain, shifted, extended, from memory | fused operands, and when to fold a value several readers want |
-| results | a third register, or over the first operand | tied operands |
-| constants | how many bits, and how a long one is built | the search for constants |
-| addresses | base; with an offset; with a scaled index; moving the base | the memory forms |
-| two at once | none, load and store pairs | the pass over neighbouring accesses |
+| keep a condition out of the registers | one set of flags, and sixteen codes that read it | four one-bit predicates; a comparison names its relation and the predicate it writes |
+| join conditions | `ccmp` | a comparison that is `and`ed or `or`ed into a predicate |
+| avoid a branch | `csel` | any instruction can run under a predicate |
+| fold an operand | a shift or an extension of the second register | a field of a register (`b[8:16]`), or a value in memory |
+| get an extension for nothing | a 32-bit write clears the upper half | a 32-bit write copies the sign upwards |
+| multiply and add | `madd`, four registers | adds into the register it writes |
+| build a constant | `movz` and `movk`, 16 bits in place | a 20-bit constant, and one that shifts 12 more in from below |
+| address an array | base and a scaled index | the same, and a base that moves on after the access |
+| load neighbours at once | `ldp`, any two registers | two or four registers that follow each other |
+| end a loop | `subs` and `b.ne` | count down and branch, in one |
+| save space | none | instructions of 2, 4 or 6 bytes |
 
-It is data in the back end's tests, with no assembler or object format. The simulator comes from its own semantics, so any setting can run at once: IR
-goes through the interpreter and through the selected code, and the answers must agree. That allows a second use, which no real
-processor gives: **settings drawn at random**, so that the engine is tested over machines nobody has thought of, as the fuzzer tests it over
-programs.
+It is data in the back end's tests, with no assembler or object format of its own. Its simulator comes from its semantics: IR goes through the interpreter and
+through the selected code, and the answers must agree.
+
+Several rows ask more than AArch64 does. Predicates are a small class of registers that must be allocated, where flags are one place. Neighbouring
+registers and a result over an operand bind the allocator. A free sign extension and a free zero extension must both be the same rule.
+
+**Drawn at random, later.** Once it stands, its properties can be varied: more or fewer predicates, registers and fused operands. The engine is
+then tested over machines nobody has thought of, as the fuzzer tests it over programs.
 
 Its limits: there is no other compiler to compare its code with, so quality is judged against the shortest sequence that an exhaustive search finds for
 small functions. And a machine we invent can be one we find convenient, which is why RISC-V stands beside it.
 
 **Real ones later, if wanted.** 32-bit ARM is the closest to AArch64 in how much one instruction does: shifted operands and conditions on nearly everything. POWER has
-eight sets of flags, and `rlwinm`, a rotate and a mask at once. The switches above cover the same ground sooner.
+eight sets of flags, and `rlwinm`, a rotate and a mask at once. The invented machine covers most of the same ground sooner.
 
 **The result to publish** for RISC-V: the size of the description, the number of authored rules and hooks, and its code beside clang's
 on the first day.
