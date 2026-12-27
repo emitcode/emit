@@ -256,6 +256,7 @@ The specification is in `docs/`:
 | [`backends.md`](backends.md) | how a backend is written: the target description, its checks, CC as data, hooks, bring-up |
 | [`aarch64.md`](aarch64.md) | the first target: Darwin AAPCS64, selection, frame, Mach-O |
 | [`places.md`](places.md) | the plan for moving selection out of the targets: what a value's place is, what three targets lack, the steps |
+| [`exceptions.md`](exceptions.md) | the code in the targets that is more than facts, held to the code by a test: the measure of places.md |
 | [`riscv.md`](riscv.md) | RISC-V, a target that is data alone: what the description gives and what the engine lacks |
 | [`hexagon.md`](hexagon.md), [`ppc.md`](ppc.md) | Hexagon and 64-bit PowerPC, data alone too: what each measures beside clang, and its gaps |
 | [`cmit.md`](cmit.md) | lowering C to the IR |

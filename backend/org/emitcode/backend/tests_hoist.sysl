@@ -45,6 +45,8 @@ enum HOp derives Eq, Hash
     HBz
     HBnzn
     HTrap
+    // What a device answers to `n`, in `r0`: it may do anything besides.
+    HAsk
 
 h_desc(op: HOp) -> Desc[u8] = op match
     HLi(_) -> syntax_desc([def_any[u8]("d"), imm[u8]("k", -128, 127)], "li {d}, {k}")
@@ -70,6 +72,7 @@ h_desc(op: HOp) -> Desc[u8] = op match
     HBz -> syntax_desc([use_any[u8]("n"), label[u8]("t", -512, 508, 4), label[u8]("e", -512, 508, 4)], "bz {n}, {t}, {e}")
     HBnzn -> syntax_desc([use_any[u8]("n"), label[u8]("t", -512, 508, 4)], "bnzn {n}, {t}")
     HTrap -> syntax_desc[u8]([], "trap")
+    HAsk -> syntax_desc([def_any[u8]("d"), use_any[u8]("n")], "ask {d}, {n}", [Fixed("d", 0)])
 
 // Whether a call keeps `r8`–`r13`.
 @thread_local
@@ -123,6 +126,7 @@ impl Level for HL
             HReload(_) -> EFF_READS
             HInc -> EFF_READS
             HCall -> EFF_ALL
+            HAsk -> EFF_ALL
             HRet -> EFF_CONTROL
             HJmp -> EFF_CONTROL
             HBnz -> EFF_CONTROL
