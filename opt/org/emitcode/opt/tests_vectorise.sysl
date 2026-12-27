@@ -139,8 +139,8 @@ private plan(m: &Module, costs: Costs) -> Option[&Widening]
     val globals = globals_of(m)
     var escaped = buf_filled(nslots + m.globals.len(), false)
 
-    for g in 0..<globals.len()
-        if globals[g] then escaped[nslots + g] = true
+    for g in 0..<globals.escaped.len()
+        if globals.escaped[g] then escaped[nslots + g] = true
 
     for a in escapes_of(m, f)
         escaped[usize(a)] = true

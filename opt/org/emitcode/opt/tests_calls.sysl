@@ -59,7 +59,10 @@ private inside(lines: []const string, head: string, l: string) -> bool
     false
 
 // `body` in a function that gives `%n` back.
-private line(body: string) -> string = calls(HEAD + "func @main" + PARAMS + body + "ret %n\n}\n")
+// A function of the module that reads `@gl`, and so one the code outside may come back into.
+private val PEEK = "func @peek() -> i32 export {\n%v = load i32, @gl, align 4\nret %v\n}\n\n"
+
+private line(body: string) -> string = calls(HEAD + PEEK + "func @main" + PARAMS + body + "ret %n\n}\n")
 
 private lap(label: string, body: string) -> string =
     s"loop '${label} (%${label} = i32 0) {\n${body}%j${label} = add.wrap %${label}, i32 1\n%c${label} = cmp.eq %j${label}, %n\nif %c${label} {\nbreak '${label}\n}\ncontinue '${label} %j${label}\n}\n"
@@ -107,6 +110,8 @@ calls_that_read_find_memory_as_it_was()
     assert_eq(two(""), "0:r")
     assert_eq(two("store %n, %q, align 4\n"), "0:r 0:r")
     assert_eq(two("store %n, @gl, align 4\n"), "0:r 0:r")
+    // Without `@peek` nothing in the module reads `@gl`, so nothing outside it can.
+    assert_eq(calls(HEAD + "func @main" + PARAMS + "%a = call @r(%p)\nstore %n, @gl, align 4\n%b = call @r(%p)\nret %n\n}\n"), "0:r")
     // It cannot reach the function's own memory.
     assert_eq(two("store %n, %t, align 4\n"), "0:r")
     assert_eq(two("%z = call @e(%n)\n"), "0:r 0:e 0:r")
