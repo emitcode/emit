@@ -1015,7 +1015,7 @@ private struct Planner
 
                         any = true
                     None ->
-                        if self.costs.choose != 0 && self.costs.conds > 1
+                        if self.costs.choose != 0
                             val c = self.sides(i)
 
                             if c <= self.costs.choose && self.links(f.inst_at(i).result(0), i, self.costs.conds) < self.costs.conds

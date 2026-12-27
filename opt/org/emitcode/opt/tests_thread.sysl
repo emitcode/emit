@@ -854,7 +854,8 @@ thread_a_loops_ways_out_wait_for_rotation()
 @test
 thread_a_loop_whose_bottom_test_does_not_know_is_left()
     assert(kept(search("%t", "        %t = cmp.sgt %0, i32 2\n"), "exits"))
-    // Gone round from two places, a loop has no one test at its bottom.
+    // Gone round from two places, a loop has no one test at its bottom, whichever of the two does not know.
+    assert(!kept(search("%t", "        %t = cmp.sgt %0, i32 2\n        %k = cmp.eq %0, i32 3\n        if %k {\n            %u = cmp.slt %0, i32 9\n            if %u {\n                break 'l i1 0\n            }\n            continue 'l %2\n        }\n"), "exits"))
     assert(!kept(search("%t", "        %t = cmp.sgt %0, i32 2\n        %k = cmp.eq %0, i32 3\n        if %k {\n            continue 'l %2\n        }\n"), "exits"))
     assert(!kept(search("i1 0", "        %t = cmp.sgt %0, i32 2\n        %k = cmp.eq %0, i32 3\n        if %k {\n            %u = cmp.slt %0, i32 9\n            if %u {\n                break 'l %t\n            }\n            continue 'l %2\n        }\n"), "exits"))
 
