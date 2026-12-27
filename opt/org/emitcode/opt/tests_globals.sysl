@@ -296,6 +296,8 @@ own_the_initialiser_only_of_the_one_function_that_names_it()
     assert_eq(own_in(GET + "ret %v\n", "export"), "")
     // `@f` needs nothing from before it, and still may be what `@main` finds there.
     assert_eq(own_in(GET + "ret %v\n", "export once", func("f", PUT + GET + "ret %v\n")), "")
+    // Nor where that one is entered once too.
+    assert_eq(own_in(GET + "ret %v\n", "export once", func("f", PUT + GET + "ret %v\n", "export once")), "")
 
 @test
 own_what_an_initialiser_holds_at_each_place()
