@@ -12,6 +12,9 @@ import org.emitcode.interp.*
 
 // How many times a function is run, the operations one run may take, and how many more it may take after a pass.
 val ARRAY_SAMPLES: u32 = 12
+
+// How many samples there are with those of longer axes, which machine code is given too.
+val ARRAY_LONG_SAMPLES: u32 = 16
 private val RUN_STEPS: u64 = 400000
 private val MORE_STEPS: u64 = 4
 
@@ -51,7 +54,7 @@ lowering_differs(env: &ArrayEnv, on: Machine) -> string
     for f in env.fs
         if !f.is_defined() then continue
 
-        val why = samples_differ(env, f, made_ready(env, Some(f)), ready_by(env, Some(f), (e, m, h) -> lower_fast(e, m, h, on)), "lower")
+        val why = samples_differ(env, f, made_ready(env, Some(f)), ready_by(env, Some(f), (e, m, h) -> lower_fast(e, m, h, on, true)), "lower")
 
         if why != "" then return why
 
@@ -83,7 +86,9 @@ struct Sample
     said: string
 
 // How long the axes are in each sample: `size`, or where they differ `size` and more for each extent after the first.
-private val SIZES: []const (i64, bool) = [(3, true), (2, true), (0, true), (1, true), (4, true), (5, true), (2, false), (3, true), (0, false), (5, true), (4, true), (3, false)]
+private val SIZES: []const (i64, bool) = [(3, true), (2, true), (0, true), (1, true), (4, true), (5, true), (2, false), (3, true), (0, false), (5, true), (4, true), (3, false),
+    // Long enough for the loops of a vector unit, for those after them, and for none of those after.
+    (33, true), (16, false), (19, false), (8, true)]
 
 // Arguments for `f`, those of sample `s`: `None` where a parameter has a type no sample gives.
 sample(env: &ArrayEnv, f: &ArrayFunc, s: u32) -> Option[Sample]
@@ -253,7 +258,8 @@ private part_bits(m: &Module, t: TypeId, whole: bool, edges: bool, r: *Rng) -> u
             else r.below(8) match
                 0 -> all >> 1
                 1 -> all ^ (all >> 1)
-                2 -> (all >> 1) - 1
+                // One less than the greatest, where there is one: an `i1` has 0 alone above -1.
+                2 -> if top == 1 then 0 else (all >> 1) - 1
                 3 -> all
                 _ -> small
         TFloat(f) ->

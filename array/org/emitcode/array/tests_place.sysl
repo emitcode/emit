@@ -8,16 +8,16 @@ import org.emitcode.ir.*
 // Where `placed` puts the arrays of a function, each rule where it holds and where it does not. Every function here is also
 // run both ways: lowered by its placement it does what its plain lowering may (`lowering_differs`).
 
-// The placement of the program of one function `@f`, given from its parameters on.
-private homes(func: string) -> string
-    val env = read_array(s"emit 1\n\narray func @f${func}\n") match
+// The placement of the program of one function `@f`, given from its parameters on; `before` is what stands above it.
+private homes_with(before: string, func: string) -> string
+    val env = read_array(s"emit 1\n\n${before}array func @f${func}\n") match
         Ok(env) -> env
         Err(e) -> return s"error: ${e}"
     val errors = verify_array_text(env)
 
     if errors != "" then return s"verify: ${errors}"
 
-    val f = env.fs[0]
+    val f = env.fs[env.fs.len() - 1]
     val p = placed(env, f, a64_machine())
     val why = misplaced(env, f, p)
 
@@ -28,16 +28,263 @@ private homes(func: string) -> string
     if differs != "" then return differs
 
     placement_text(env, f, p)
-end homes
+end homes_with
+
+// The same of a function with parameters `params`, whose body is `ops`.
+private homes(params: string, ops: string) -> string = homes_with("", s"(${params}) order first {\n${ops}    ret\n}")
+
+// And of one that adds up the elements of `x` at its end, and returns the sum.
+private folded(params: string, ops: string, x: string) -> string =
+    homes_with("", s"(${params}) -> i64 order first {\n${ops}${total("total", x)}    ret %total\n}")
+
+private total(r: string, x: string) -> string =
+    s"    %${r} = fold (%${r}e = %${x}) -> i64 over(all) order(any) init i64 0 {\n        yield %${r}e\n    } with (%${r}a, %${r}b) {\n        %${r}c = add.wrap %${r}a, %${r}b\n        yield %${r}c\n    }\n"
+
+// `t` is a map over `x` that doubles, one that fails at 2 too, and one of two arrays that adds.
+private twice(t: string, x: string) -> string = s"    %${t} = map (%${t}e = %${x}) -> i64 {\n        %${t}s = add.wrap %${t}e, %${t}e\n        yield %${t}s\n    }\n"
+private checked(t: string, x: string) -> string =
+    s"    %${t} = map (%${t}e = %${x}) -> i64 {\n        %${t}c = cmp.eq %${t}e, i64 2\n        fail.if %${t}c, 1\n        %${t}s = add.wrap %${t}e, %${t}e\n        yield %${t}s\n    }\n"
+private sum(t: string, x: string, y: string) -> string =
+    s"    %${t} = map (%${t}e = %${x}, %${t}g = %${y}) -> i64 {\n        %${t}s = add.wrap %${t}e, %${t}g\n        yield %${t}s\n    }\n"
 
 private axpy(y: string) -> string =
     s"(%a: f64, %x: [f64; %n], %y: ${y}) order first {\n    %old = read %y\n    %new = map (%xe = %x, %ye = %old) -> f64 {\n        %p = fmul %a, %xe\n        %s = fadd %p, %ye\n        yield %s\n    }\n    write %y, %new\n    ret\n}"
 
+// -- into a place ---------------------------------------------------------------------------------
+
 @test
 place_axpy_in_place()
-    assert_eq(homes(axpy("inout [f64; %n] noalias")), "%old in %y\n%new in %y")
+    assert_eq(homes_with("", axpy("inout [f64; %n] noalias")), "%old in %y\n%new in %y")
 
 // `%x` may be the memory of `%y`, an element further on.
 @test
 place_axpy_that_may_overlap()
-    assert_eq(homes(axpy("inout [f64; %n]")), "%old in %y\n%new in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    assert_eq(homes_with("", axpy("inout [f64; %n]")), "%old in %y\n%new in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+
+@test
+place_into_what_is_written()
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias", twice("t", "x") + "    write %o, %t\n"), "%t in %o")
+    assert_eq(homes("%x: [i64; %n], %o: inout [i64; %n] noalias", twice("t", "x") + "    write %o, %t\n"), "%t in %o")
+    // The lent array may be `%o`'s memory.
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n]", twice("t", "x") + "    write %o, %t\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 1")
+    // A map that reads nothing meets nothing.
+    assert_eq(homes("%n: i64, %o: out [i64; %n]", "    %t = map at (%i: %n) -> i64 {\n        yield %i\n    }\n    write %o, %t\n"), "%t in %o")
+
+@test
+place_every_kind_of_maker()
+    val into = (op: string) -> homes("%z: i64, %x: [i64; 3], %o: out [i64; 3] noalias", op + "    write %o, %t\n")
+
+    assert_eq(into("    %t = splat %z, [3]\n"), "%t in %o")
+    assert_eq(into("    %t = elements %z, i64 2, %z\n"), "%t in %o")
+    assert_eq(into("    %t = unwritten [i64; 3]\n"), "%t in %o")
+    assert_eq(into("    %t = freeze %x\n"), "%t in %o")
+    assert_eq(into("    %t = map inorder (%e = %x) -> i64 {\n        yield %e\n    }\n"), "%t in %o")
+
+    val rows = (order: string) -> homes("%m: [i64; 3, %n], %o: out [i64; 3] noalias",
+        s"    %t = fold (%e = %m) -> i64 over(1) order(${order}) init i64 5 {\n        yield %e\n    } with (%a, %b) {\n        %c = add.wrap %a, %b\n        yield %c\n    }\n    write %o, %t\n")
+
+    assert_eq(rows("seq"), "%t in %o")
+    // A fold that is lowered as the plain lowering has it is told nothing.
+    assert_eq(rows("tree 2 i64 0"), "")
+end place_every_kind_of_maker
+
+// What was written is seen after a failure, unless the place is `out` and nothing shares it (D2769).
+@test
+place_a_map_that_fails()
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias", checked("t", "x") + "    write %o, %t\n"), "%t in %o")
+    assert_eq(homes("%x: [i64; %n], %o: inout [i64; %n] noalias", checked("t", "x") + "    write %o, %t\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 1")
+    assert_eq(homes("%n: i64, %o: out [i64; %n]", "    %t = map at (%i: %n) -> i64 {\n        %c = cmp.eq %i, i64 2\n        fail.if %c, 1\n        yield %i\n    }\n    write %o, %t\n"),
+        "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 1")
+
+    // Once an `out` place is written, a failure leaves that alone.
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias", "    write %o, %x\n" + checked("t", "x") + "    write %o, %t\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias, %q: out [i64; %n]", "    write %q, %x\n" + checked("t", "x") + "    write %o, %t\n"), "%t in %o")
+
+    // It is the same of a failure between the map and the write.
+    val between = (mode: string) -> homes(s"%x: [i64; %n], %o: ${mode} [i64; %n] noalias, %q: out [i64; %n] noalias",
+        twice("t", "x") + checked("u", "x") + "    write %q, %u\n    write %o, %t\n")
+
+    assert_eq(between("out"), "%t in %o\n%u in %q")
+    assert_eq(between("inout"), "%t in $0\n%u in %q\n$0: 8 bytes [%n]\n$0 ends after write 3")
+end place_a_map_that_fails
+
+// A failing map does not write over what it reads, for it is run again to find where it failed (D2865).
+@test
+place_a_failing_map_over_its_operand()
+    assert_eq(homes("%o: out [i64; %n] noalias, %x: [i64; %n]", "    write %o, %x\n    %y = read %o\n" + checked("t", "y") + "    write %o, %t\n"),
+        "%y in %o\n%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 3")
+    assert_eq(folded("%x: [i64; %n]", twice("t", "x") + checked("u", "t"), "u"), "%t in $0\n%u in $1\n$0: 8 bytes [%n]\n$0 ends after map 1\n$1: 8 bytes [%n]\n$1 ends after fold 2")
+
+// What stands between the map and the write.
+@test
+place_what_comes_between()
+    val between = (ops: string) -> homes_with("",
+        s"(%x: [i64; %n], %z: ptr, %i: i64, %o: inout [i64; %n] noalias, %q: inout [i64; %n] noalias, %r: inout [i64; %n]) order first {\n    %c = cmp.sgt %n, i64 0\n${twice("t", "x")}    if %c {\n${ops}        yield\n    }\n    write %o, %t\n    ret\n}")
+    val kept = "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 3"
+
+    // An element of another place, read or written.
+    assert_eq(between("        put %i, %q[0]\n"), "%t in %o")
+    assert_eq(between("        put %i, %r[0]\n"), "%t in %o")
+    assert_eq(between("        %g = get %q[0]\n"), "%t in %o")
+    // Of the same.
+    assert_eq(between("        put %i, %o[0]\n"), kept)
+    assert_eq(between("        %g = get %o[0]\n"), kept)
+    // Of a view of it.
+    assert_eq(between("        %v = view %o (%j: 1) = [%j]\n        put %i, %v[0]\n"), kept)
+    // Memory it may be.
+    assert_eq(between("        store %i, %z, align 8\n"), kept)
+    assert_eq(between("        %g = load i64, %z, align 8\n"), kept)
+end place_what_comes_between
+
+// A write of the same array to two places: it is made in the first that it may be.
+@test
+place_written_twice()
+    val o = "%x: [i64; %n], %o: out [i64; %n] noalias, %q: out [i64; %n]"
+
+    assert_eq(homes(o, twice("t", "x") + "    write %o, %t\n    write %q, %t\n"), "%t in %o")
+    assert_eq(homes(o, twice("t", "x") + "    write %q, %t\n    write %o, %t\n"), "%t in %o")
+    assert_eq(homes(o, twice("t", "x") + "    write %o, %t\n    write %o, %t\n"), "%t in %o")
+    // Another array comes between: the second write is one.
+    assert_eq(homes(o, twice("t", "x") + sum("u", "x", "x") + "    write %o, %t\n    write %o, %u\n    write %o, %t\n"),
+        "%t in $0\n%u in $1\n$0: 8 bytes [%n]\n$0 ends after write 4\n$1: 8 bytes [%n]\n$1 ends after write 3")
+end place_written_twice
+
+// An array that is read once it is written is read where it is, if nothing has changed it.
+@test
+place_read_after_the_write()
+    val after = (more: string) -> folded("%x: [i64; %n], %z: i64, %o: out [i64; %n] noalias", twice("t", "x") + "    write %o, %t\n" + more, "t")
+
+    assert_eq(after(""), "%t in %o")
+    assert_eq(after("    %c = cmp.sgt %n, i64 1\n    if %c {\n        put %z, %o[0]\n        yield\n    }\n"),"%t in $0\n$0: 8 bytes [%n]\n$0 ends after fold 4")
+
+@test
+place_a_view_that_is_written()
+    val o = "%x: [i64; %n], %o: out [i64; %n] noalias"
+
+    // The place must be known by the time the map runs.
+    assert_eq(homes(o, "    %v = view %o (%i: %n) = [%i]\n" + twice("t", "x") + "    write %v, %t\n"), "%t in %v")
+    assert_eq(homes(o, twice("t", "x") + "    %v = view %o (%i: %n) = [%i]\n    write %v, %t\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    // An array that is turned round first is not the one that was made.
+    assert_eq(homes(o, "    %m = add.wrap %n, i64 -1\n" + twice("t", "x") + "    %v = view %t (%i: %n) = [-1 * %i + %m]\n    write %o, %v\n"),
+        "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 3")
+
+// -- out of a place -------------------------------------------------------------------------------
+
+// What was read is read where it is until something may change it.
+@test
+place_a_read()
+    val p = "%x: [i64; %n], %z: ptr, %p: inout [i64; %n] noalias, %q: inout [i64; %n], %r: inout [i64; %n]"
+
+    assert_eq(homes(p, "    %v = read %p\n    write %q, %v\n"), "%v in %p")
+    assert_eq(homes(p, "    %v = read %q\n    write %p, %v\n"), "%v in %q")
+    // Neither says it is apart from the other.
+    assert_eq(homes(p, "    %v = read %q\n    write %r, %v\n"), "%v in $0\n$0: 8 bytes [%n]\n$0 ends after write 1")
+    assert_eq(homes(p, "    %v = read %p\n    %i = load i64, %z, align 8\n    write %q, %v\n"), "%v in %p")
+    assert_eq(homes(p, "    %v = read %p\n    store i64 0, %z, align 8\n    write %q, %v\n"), "%v in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    // Back where it was read is no change.
+    assert_eq(homes(p, "    %v = read %q\n    write %q, %v\n    write %p, %v\n"), "%v in %q")
+end place_a_read
+
+// Two places change what they hold: one array must be kept elsewhere.
+@test
+place_a_swap()
+    val swap = "    %a = read %p\n    %b = read %q\n    write %p, %b\n    write %q, %a\n"
+
+    assert_eq(homes("%p: inout [i64; %n] noalias, %q: inout [i64; %n] noalias", swap), "%a in $0\n%b in %q\n$0: 8 bytes [%n]\n$0 ends after write 3")
+    assert_eq(homes("%p: inout [i64; %n], %q: inout [i64; %n]", swap), "%a in $0\n%b in $1\n$0: 8 bytes [%n]\n$0 ends after write 3\n$1: 8 bytes [%n]\n$1 ends after write 2")
+
+// The old elements are needed after the new are written.
+@test
+place_the_old_after_the_new()
+    assert_eq(folded("%y: inout [i64; %n] noalias", "    %old = read %y\n" + twice("t", "old") + "    write %y, %t\n", "old"),
+        "%old in $0\n%t in %y\n$0: 8 bytes [%n]\n$0 ends after fold 3")
+
+// A map that looks at another element than its own cannot write over them.
+@test
+place_a_map_that_looks_beside()
+    val y = "%y: inout [i64; %n] noalias"
+    val old = "    %old = read %y\n"
+    val turned = "    %m = add.wrap %n, i64 -1\n    %v = view %old (%i: %n) = [-1 * %i + %m]\n"
+    val kept = (at: int) -> s"%old in %y\n%t in $$0\n$$0: 8 bytes [%n]\n$$0 ends after write ${at}"
+
+    assert_eq(homes(y, old + "    %t = map at (%i) (%e = %old) -> i64 {\n        %g = get %old[0]\n        %s = add.wrap %g, %e\n        yield %s\n    }\n    write %y, %t\n"), kept(2))
+    assert_eq(homes(y, old + turned + twice("t", "v") + "    write %y, %t\n"), kept(4))
+    assert_eq(homes(y, old + turned + sum("t", "old", "v") + "    write %y, %t\n"), kept(4))
+    // The same array twice is no other element.
+    assert_eq(homes(y, old + sum("t", "old", "old") + "    write %y, %t\n"), "%old in %y\n%t in %y")
+    // Elements that run in turn may see what those before them wrote.
+    assert_eq(homes(y, old + "    %t = map inorder (%e = %old) -> i64 {\n        yield %e\n    }\n    write %y, %t\n"), kept(2))
+    assert_eq(homes(y, old + "    %t = freeze %old\n    write %y, %t\n"), "%old in %y\n%t in %y")
+end place_a_map_that_looks_beside
+
+// Of two arrays one map makes, one may go over the operand.
+@test
+place_two_results()
+    val both = "    %s, %t = map (%e = %x) -> (i64, i64) {\n        %d = add.wrap %e, %e\n        %m = mul.wrap %e, %e\n        yield %d, %m\n    }\n"
+
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias, %q: out [i64; %n] noalias", both + "    write %q, %s\n    write %o, %t\n"), "%s in %q\n%t in %o")
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias", both + "    write %o, %s\n    write %o, %t\n"), "%s in %o\n%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    assert_eq(folded("%z: [i64; %n]", twice("x", "z") + both + sum("u", "s", "t"), "u"),
+        "%x in $0\n%s in $0\n%t in $1\n%u in $0\n$0: 8 bytes [%n]\n$0 ends after fold 3\n$1: 8 bytes [%n]\n$1 ends after map 2")
+
+// -- buffers --------------------------------------------------------------------------------------
+
+// A chain of maps goes on in one buffer.
+@test
+place_a_chain()
+    assert_eq(folded("%x: [i64; %n]", twice("t", "x") + twice("u", "t") + twice("v", "u"), "v"), "%t in $0\n%u in $0\n%v in $0\n$0: 8 bytes [%n]\n$0 ends after fold 3")
+    assert_eq(homes("%x: [i64; %n], %o: out [i64; %n] noalias", twice("t", "x") + twice("u", "t") + "    write %o, %u\n"), "%t in $0\n%u in %o\n$0: 8 bytes [%n]\n$0 ends after map 1")
+    // The first is needed again after the second is made.
+    assert_eq(folded("%x: [i64; %n]", twice("t", "x") + twice("u", "t") + sum("v", "t", "u"), "v"),
+        "%t in $0\n%u in $1\n%v in $0\n$0: 8 bytes [%n]\n$0 ends after fold 3\n$1: 8 bytes [%n]\n$1 ends after map 2")
+
+// A buffer whose array is done with is used again, for an array of the same extents and an element of the same size.
+@test
+place_a_buffer_again()
+    assert_eq(folded("%x: [i64; %n]", twice("t", "x") + total("r", "t") + "    %u = splat %r, [%n]\n", "u"), "%t in $0\n%u in $0\n$0: 8 bytes [%n]\n$0 ends after fold 3")
+    assert_eq(folded("%x: [i64; %n], %m: i64", twice("t", "x") + total("r", "t") + "    %u = splat %r, [%m]\n", "u"),
+        "%t in $0\n%u in $1\n$0: 8 bytes [%n]\n$0 ends after fold 1\n$1: 8 bytes [%m]\n$1 ends after fold 3")
+    assert_eq(homes("%x: [i64; %n], %y: [i8; %n], %o: out [i8; %n] noalias", twice("t", "x") + total("r", "t") + "    %u = freeze %y\n    %w = freeze %u\n    write %o, %w\n"),
+        "%t in $0\n%u in $1\n%w in %o\n$0: 8 bytes [%n]\n$0 ends after fold 1\n$1: 1 bytes [%n]\n$1 ends after freeze 3")
+    // Eight bytes of another type are eight bytes.
+    assert_eq(homes("%x: [i64; %n], %y: [f64; %n], %o: out [f64; %n] noalias", twice("t", "x") + total("r", "t") + "    %u = freeze %y\n    %w = freeze %u\n    write %o, %w\n"),
+        "%t in $0\n%u in $0\n%w in %o\n$0: 8 bytes [%n]\n$0 ends after freeze 3")
+end place_a_buffer_again
+
+// A buffer of a size that is known, and no more than 4096 bytes, is in the frame.
+@test
+place_in_the_frame()
+    val of = (by: string) -> folded("%x: i64", s"    %t = splat %x, [${by}]\n", "t")
+    val asked = (by: string) -> s"%t in $$0\n$$0: 8 bytes [${by}]\n$$0 ends after fold 1"
+    val framed = (by: string) -> s"%t in $$0\n$$0: 8 bytes [${by}] in the frame"
+
+    for by in ["512", "16, 2, 16", "0", "4096, 0"]
+        assert_eq(of(by), framed(by))
+
+    // An axis longer than the frame is not looked at further, nor one of a negative length.
+    for by in ["513", "16, 3, 16", "4097, 0", "-1"]
+        assert_eq(of(by), asked(by))
+end place_in_the_frame
+
+// What goes where it cannot be followed keeps its buffer to the end.
+@test
+place_what_escapes()
+    val chosen = "    %c = cmp.sgt %n, i64 2\n    %v = select %c, %t, %u\n"
+
+    assert_eq(folded("%x: [i64; %n]", twice("t", "x") + sum("u", "x", "x") + chosen, "v"), "%t in $0\n%u in $1\n$0: 8 bytes [%n]\n$1: 8 bytes [%n]")
+    // Not even the place it is written to will do.
+    assert_eq(folded("%x: [i64; %n], %o: out [i64; %n] noalias", twice("t", "x") + "    write %o, %t\n" + sum("u", "x", "x") + chosen, "v"),
+        "%t in $0\n%u in $1\n$0: 8 bytes [%n]\n$1: 8 bytes [%n]")
+
+// Only what the entry block makes has a home, and what is read inside one of its operations is needed until that is done.
+@test
+place_inside_an_operation()
+    val inside = (body: string) -> homes("%x: [i64; %n], %o: out [i64; %n] noalias", twice("t", "x") + s"    %c = cmp.sgt %n, i64 2\n    if %c {\n${body}        yield\n    } else {\n        write %o, %x\n        yield\n    }\n")
+
+    assert_eq(inside("        write %o, %t\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after if 2")
+    assert_eq(inside("        %u = splat i64 1, [%n]\n        write %o, %u\n"), "")
+
+// An array nobody reads has none.
+@test
+place_what_nobody_reads()
+    assert_eq(homes("%x: [i64; %n]", twice("t", "x") + checked("u", "x") + "    %s = splat i64 1, [%n]\n    %f = freeze %x\n"), "")

@@ -75,7 +75,8 @@ is_own(f: &ArrayFunc, p: ValueId) -> bool = param_of(f, p) match
     Some(a) -> f.is_noalias(a)
     None -> false
 
-// Whether nobody sees what `p` holds once the function has failed (D2769): it is `out`, and shares memory with nothing else.
+// Whether nobody sees what `p` holds once the function has failed, for as long as nothing has been written to it (D2769):
+// it is `out`, so that it holds poison until then, and shares memory with nothing else.
 is_unseen(env: &ArrayEnv, f: &ArrayFunc, p: ValueId) -> bool = param_of(f, p) match
     Some(a) -> f.is_noalias(a) && env.head(f).modes[usize(a)] == PmOut
     None -> false
@@ -331,7 +332,10 @@ private struct Placer
     // Whether operation `at` may put `v` into place `p`, though the program does so only at operation `j`.
     private may_go_early(self, at: usize, j: usize, p: ValueId, v: ValueId) -> bool
         val f = self.f
-        val unseen = is_unseen(self.env, f, p)
+        var unseen = is_unseen(self.env, f, p)
+
+        for q in 0..<at
+            if self.touches[q].may_write(f, p) then unseen = false
 
         if !self.defined_before(p, at) then return false
 

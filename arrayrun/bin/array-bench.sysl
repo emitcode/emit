@@ -1,0 +1,5 @@
+import org.emitcode.arrayrun.{bench_main}
+
+// `array-bench`, what array functions cost as machine code: everything it does is `bench_main`'s.
+main(args: []string)
+    exit(bench_main(args[1..<args.len]))

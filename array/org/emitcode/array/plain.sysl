@@ -244,7 +244,9 @@ private[array] struct Plain
 
             self.b.fill(all, self.b.int(8, 0), self.i64_of(i64(self.cells) * 16), 8)
 
-        if self.quick.is_none() then self.entry_promises()
+        self.quick match
+            None -> self.entry_promises()
+            Some(q) -> if q.marks_out then self.mark_out()
 
         self.region(f.body(), g.body(), g.entry())
     end function
@@ -311,6 +313,21 @@ private[array] struct Plain
                     seen.push(x)
                     self.not_negative(self.length(x))
 
+        self.mark_out()
+
+        for k in 0..<h.listed
+            if h.modes[usize(k)] == PmInOut && self.f.is_noalias(k)
+                val v = entry.param(k)
+                val t = self.f.type_of(v)
+
+                self.copy(self.held_of(v), self.held_of(v), self.lengths(extents_of(t)), elem_of(t), false)
+    end entry_promises
+
+    // What is in an `out` place at first is poison.
+    private[array] mark_out(*self)
+        val h = self.env.head(self.f)
+        val entry = self.f.block_at(self.f.entry())
+
         for k in 0..<h.listed
             if h.modes[usize(k)] == PmOut
                 val v = entry.param(k)
@@ -326,12 +343,7 @@ private[array] struct Plain
 
                 self.store_element(none.view(), p, e)
                 self.close(loops)
-            elif h.modes[usize(k)] == PmInOut && self.f.is_noalias(k)
-                val v = entry.param(k)
-                val t = self.f.type_of(v)
-
-                self.copy(self.held_of(v), self.held_of(v), self.lengths(extents_of(t)), elem_of(t), false)
-    end entry_promises
+    end mark_out
 
     // -- numbers ---------------------------------------------------------------------------------
 

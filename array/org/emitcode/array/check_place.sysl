@@ -21,6 +21,8 @@ private struct Walk
     // The places that hold an array before the program writes it there.
     early: Buf[(ValueId, ValueId)]
     rooms: Buf[RoomState]
+    // What the operations before did.
+    done: Buf[Touch] = buf()
     // The operation looked at, and the first thing wrong.
     at: InstId = InstId(0)
     wrong: string = ""
@@ -96,6 +98,7 @@ private struct Walk
                     HmBuffer(_) -> false)
 
         self.results(i, t, reads, lent)
+        self.done.push(t)
 
         for (e, b) in self.p.ends
             if e == i
@@ -112,10 +115,19 @@ private struct Walk
         for (p, v) in self.early
             if but == Some((p, v)) then continue
 
-            if t.leaves || t.fails && !is_unseen(self.env, self.f, p) then self.refuse(s"may leave the function while ${self.name(p)} already holds ${self.name(v)}")
+            if t.leaves || t.fails && !self.is_poison(p) then self.refuse(s"may leave the function while ${self.name(p)} already holds ${self.name(v)}")
 
             if t.may_read(self.f, p) || t.may_write(self.f, p) || lent && !is_own(self.f, p) then self.refuse(s"may reach ${self.name(p)}, which already holds ${self.name(v)}")
     end reach
+
+    // Whether all that place `p` holds by the program is poison, which anything may stand for once the function has failed.
+    private is_poison(self, p: ValueId) -> bool
+        if !is_unseen(self.env, self.f, p) then return false
+
+        for t in self.done
+            if t.may_write(self.f, p) then return false
+
+        true
 
     private write(*self, p: ValueId, v: ValueId, t: Touch, lent: bool)
         self.p.home(source_of(self.f, v)) match

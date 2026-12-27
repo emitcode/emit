@@ -22,7 +22,10 @@ struct Machine
     frame: u32 = 4096
 
 // A64: 32 registers for floats, and 31 for integers, of which a loop's body has what the frame, the platform and the
-// moving of values leave. That 16 arrays are followed at once, and that a load costs 4, are not measured.
+// moving of values leave. The other numbers are measured on an Apple M-series processor (D2874). A loop that reads 16
+// arrays from memory and writes one takes no longer for each than one that reads 8; one that reads 20 takes twice as
+// long. To read an integer of a vector loop costs about what 1 operation does where it is in the first cache, and 4 or 5
+// where it is not. Branches that are not taken cost nothing up to 1600 operations, so 100 bounds only the code.
 a64_machine() -> Machine = Machine(16, 26, 32, 4, 100)
 
 // About how many cycles `op` takes, 1 for the simplest; far more than any load for one that may take long.

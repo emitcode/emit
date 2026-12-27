@@ -1,0 +1,202 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// The placement checker on placements that are wrong, each in one way, and on ones beside them that are right. The
+// placements are written by hand, so the pass has no part in it.
+
+private named(f: &ArrayFunc, name: string) -> ValueId
+    for k in 0..<f.values.len()
+        if f.value_at(ValueId(u32(k))).name == name then return ValueId(u32(k))
+
+    panic(s"no value is called ${name}")
+
+// What the checker says of the function `text` with `homes` for its arrays, each a place or `$` and a buffer; `rooms`, each of
+// the shape of the array named; and `ends`, each an operation of the entry block and the buffer that ends after it.
+private says(text: string, homes: []const (string, string), rooms: []const string, ends: []const (usize, u32)) -> string
+    val env = read_array(s"emit 1\n\narray func @f${text}\n") match
+        Ok(env) -> env
+        Err(e) -> return s"error: ${e}"
+    val errors = verify_array_text(env)
+
+    if errors != "" then return s"verify: ${errors}"
+
+    val f = env.fs[0]
+    var p = unplaced(f)
+
+    for (v, h) in homes
+        p.homes[named(f, v).ix()] = Some(if h.starts_with("$") then HmBuffer(u32(h.bytes[1]) - 48) else HmPlace(named(f, h)))
+
+    for r in rooms
+        val t = f.type_of(named(f, r))
+        val layout = elem_layout(env.m, elem_of(t))
+
+        p.rooms.push(Room(extents_of(t), layout.size, layout.align, false))
+
+    for (i, b) in ends
+        p.ends.push((f.block_at(f.entry()).insts[i], b))
+
+    misplaced(env, f, p)
+end says
+
+private twice(t: string, x: string) -> string = s"    %${t} = map (%${t}e = %${x}) -> i64 {\n        %${t}s = add.wrap %${t}e, %${t}e\n        yield %${t}s\n    }\n"
+private checked(t: string, x: string) -> string =
+    s"    %${t} = map (%${t}e = %${x}) -> i64 {\n        %${t}c = cmp.eq %${t}e, i64 2\n        fail.if %${t}c, 1\n        yield %${t}e\n    }\n"
+
+private val PLACES = "(%x: [i64; %n], %p: inout [i64; %n] noalias, %q: inout [i64; %n] noalias, %r: inout [i64; %n], %s: inout [i64; %n], %o: out [i64; %n] noalias, %c: i1) order first {\n"
+
+private body(ops: string) -> string = PLACES + ops + "    ret\n}"
+
+@test
+check_nothing_placed()
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n"), [], [], []), "")
+
+@test
+check_an_array_another_took_the_home_of()
+    val two = body(twice("t", "x") + twice("u", "x") + "    write %p, %t\n    write %q, %u\n")
+
+    assert_eq(says(two, [("t", "$0"), ("u", "$0")], ["t"], []), "@f: write 2 reads %t, which is not in its home")
+    assert_eq(says(two, [("t", "$0"), ("u", "$1")], ["t", "t"], []), "")
+    // One buffer after the other.
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n" + twice("u", "x") + "    write %q, %u\n"), [("t", "$0"), ("u", "$0")], ["t"], []), "")
+    // A place that something wrote.
+    assert_eq(says(body("    %v = read %p\n    put i64 1, %p[0]\n    write %q, %v\n"), [("v", "p")], [], []), "@f: write 2 reads %v, which is not in its home")
+    assert_eq(says(body("    %v = read %p\n    put i64 1, %q[0]\n    write %q, %v\n"), [("v", "p")], [], []), "")
+    assert_eq(says(body("    %v = read %r\n    put i64 1, %s[0]\n    write %q, %v\n"), [("v", "r")], [], []), "@f: write 2 reads %v, which is not in its home")
+    assert_eq(says(body("    %v = read %p\n    write %p, %x\n    write %q, %v\n"), [("v", "p")], [], []), "@f: write 2 reads %v, which is not in its home")
+    // Its buffer has ended.
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n    write %q, %t\n"), [("t", "$0")], ["t"], [(1, 0)]), "@f: write 2 reads %t, which is not in its home")
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n    write %q, %t\n"), [("t", "$0")], ["t"], [(2, 0)]), "")
+end check_an_array_another_took_the_home_of
+
+@test
+check_an_operation_that_reads_what_it_writes_over()
+    val at = (p: string) -> body(s"    %v = read %p\n    if %c {\n        put i64 1, %${p}[0]\n        write %q, %v\n        yield\n    }\n")
+
+    assert_eq(says(at("p"), [("v", "p")], [], []), "@f: if 1 may write over %v as it reads it")
+    assert_eq(says(at("q"), [("v", "p")], [], []), "")
+
+@test
+check_buffers_that_end()
+    val one = body(twice("t", "x") + "    write %p, %t\n")
+
+    assert_eq(says(one, [("t", "$0")], ["t"], [(1, 0)]), "")
+    assert_eq(says(one, [("t", "$0")], ["t"], [(1, 0), (2, 0)]), "@f: ret 2 ends $0, which is not in use")
+    assert_eq(says(one, [("t", "$0")], ["t", "t"], [(1, 1)]), "@f: write 1 ends $1, which is not in use")
+    assert_eq(says(one, [("t", "$0")], ["t"], [(1, 1)]), "@f: write 1 ends $1, which is not in use")
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n" + twice("u", "x") + "    write %q, %u\n"), [("t", "$0"), ("u", "$0")], ["t"], [(1, 0)]),
+        "@f: map 2 puts %u in $0, which has ended")
+
+// A place that holds an array before its time is not to be seen so.
+@test
+check_leaving_while_a_place_is_early()
+    val between = (p: string, ops: string) -> says(body(twice("t", "x") + ops + s"    write %${p}, %t\n"), [("t", p)], [], [])
+
+    assert_eq(between("p", ""), "")
+    assert_eq(between("p", checked("u", "x")), "@f: map 1 may leave the function while %p already holds %t")
+    assert_eq(between("o", checked("u", "x")), "")
+    assert_eq(says(body(checked("t", "x") + "    write %p, %t\n"), [("t", "p")], [], []), "@f: map 0 may leave the function while %p already holds %t")
+    assert_eq(says(body(checked("t", "x") + "    write %o, %t\n"), [("t", "o")], [], []), "")
+    // An `out` place that was written holds what a failure leaves alone, whatever part of it was written.
+    val again = (first: string) -> says(body(first + checked("t", "x") + "    write %o, %t\n"), [("t", "o")], [], [])
+
+    assert_eq(again("    write %o, %x\n"), "@f: map 1 may leave the function while %o already holds %t")
+    assert_eq(again("    put i64 1, %o[0]\n"), "@f: map 1 may leave the function while %o already holds %t")
+    assert_eq(again("    write %p, %x\n"), "")
+    // Written, it is what the program says.
+    assert_eq(says(body(twice("t", "x") + "    write %p, %t\n" + checked("u", "x")), [("t", "p")], [], []), "")
+end check_leaving_while_a_place_is_early
+
+@test
+check_reaching_a_place_that_is_early()
+    val between = (p: string, ops: string) -> says(body(twice("t", "x") + ops + s"    write %${p}, %t\n"), [("t", p)], [], [])
+
+    assert_eq(between("p", "    put i64 1, %p[0]\n"), "@f: put 1 may reach %p, which already holds %t")
+    assert_eq(between("p", "    %g = get %p[0]\n"), "@f: get 1 may reach %p, which already holds %t")
+    assert_eq(between("p", "    %g = get %q[0]\n"), "")
+    assert_eq(between("p", "    write %p, %x\n"), "@f: write 1 may reach %p, which already holds %t")
+    // `%x` may be `%r`'s memory, and not `%p`'s.
+    assert_eq(between("p", "    %g = get %x[0]\n"), "")
+    assert_eq(says(body(twice("t", "x") + "    write %r, %t\n"), [("t", "r")], [], []), "@f: map 0 may reach %r, which already holds %t")
+    // Nor does the write of another array make it good.
+    assert_eq(says(body(twice("t", "x") + twice("u", "x") + "    write %p, %u\n    write %p, %t\n"), [("t", "p")], [], []), "@f: write 2 may reach %p, which already holds %t")
+end check_reaching_a_place_that_is_early
+
+// Elements are copied one by one, so the two places must be apart.
+@test
+check_a_copy_between_places()
+    val copy = (from: string, to: string) -> says(body(s"    %v = read %${from}\n    write %${to}, %v\n"), [("v", from)], [], [])
+
+    assert_eq(copy("r", "s"), "@f: write 1 copies %v to memory it may share")
+    assert_eq(copy("r", "p"), "")
+    assert_eq(copy("p", "r"), "")
+    assert_eq(copy("r", "r"), "")
+    // Turned round, it is not where it was.
+    assert_eq(says(body("    %m = add.wrap %n, i64 -1\n    %v = read %p\n    %w = view %v (%i: %n) = [-1 * %i + %m]\n    write %p, %w\n"), [("v", "p")], [], []), "@f: write 3 copies %w to memory it may share")
+
+@test
+check_an_operation_that_is_not_asked_where()
+    val f = body(twice("t", "x") + twice("u", "x") + "    %v = select %c, %t, %u\n    write %p, %v\n")
+
+    assert_eq(says(f, [("v", "$0")], ["t"], []), "@f: select 2 does not say where %v goes")
+    assert_eq(says(f, [("t", "$0"), ("u", "$1")], ["t", "t"], []), "")
+
+@test
+check_two_arrays_made_at_once()
+    val both = (ops: string) -> body("    %a, %b = map (%e = %x) -> (i64, i64) {\n        yield %e, %e\n    }\n" + ops)
+
+    assert_eq(says(both("    write %p, %a\n"), [("a", "$0"), ("b", "$0")], ["a"], []), "@f: map 0 puts %a and %b in one home")
+    assert_eq(says(both("    write %p, %a\n    write %q, %b\n"), [("a", "p"), ("b", "q")], [], []), "")
+    assert_eq(says(both("    write %p, %a\n"), [("a", "$0"), ("b", "$1")], ["a", "b"], []), "")
+
+@test
+check_writing_over_an_operand()
+    val over = (ops: string) -> says(body(twice("t", "x") + ops + "    write %p, %u\n"), [("t", "$0"), ("u", "$0")], ["t"], [])
+
+    assert_eq(over(twice("u", "t")), "")
+    assert_eq(over("    %u = map at (%i) (%e = %t) -> i64 {\n        %g = get %t[0]\n        yield %g\n    }\n"), "@f: map 1 writes %u over %t as it reads it")
+    assert_eq(over(checked("u", "t")), "@f: map 1 writes %u over %t as it reads it")
+    // Through places: one element of each may be another's.
+    assert_eq(says(body("    %v = read %r\n    %n0 = map (%e = %v) -> i64 {\n        yield %e\n    }\n    write %s, %n0\n"), [("v", "r"), ("n0", "s")], [], []), "@f: map 1 writes %n0 over %v as it reads it")
+    assert_eq(says(body("    %v = read %r\n    %n0 = map (%e = %v) -> i64 {\n        yield %e\n    }\n    write %r, %n0\n"), [("v", "r"), ("n0", "r")], [], []), "")
+end check_writing_over_an_operand
+
+@test
+check_a_place_that_is_not_known_yet()
+    assert_eq(says(body(twice("t", "x") + "    %w = view %p (%i: %n) = [%i]\n    write %w, %t\n"), [("t", "w")], [], []), "@f: map 0 comes before %w is known")
+    assert_eq(says(body("    %w = view %p (%i: %n) = [%i]\n" + twice("t", "x") + "    write %w, %t\n"), [("t", "w")], [], []), "")
+
+@test
+check_what_does_not_fit()
+    val f = "(%x: [i64; %n], %m: i64, %p: out [i64; %m] noalias, %q: out [i32; %n] noalias, %r: out [i64; %n] noalias, %d: out [f64; %n] noalias) order first {\n" + twice("t", "x") + "    write %r, %t\n    ret\n}"
+
+    assert_eq(says(f, [("t", "p")], [], []), "@f: map 0 has no room for %t in %p")
+    assert_eq(says(f, [("t", "q")], [], []), "@f: map 0 has no room for %t in %q")
+    assert_eq(says(f, [("t", "$0")], ["p"], []), "@f: map 0 has no room for %t in $0")
+    assert_eq(says(f, [("t", "$0")], ["q"], []), "@f: map 0 has no room for %t in $0")
+    assert_eq(says(f, [("t", "$0")], ["d"], []), "")
+    assert_eq(says(f, [("t", "$1")], ["t"], []), "@f: map 0 puts %t in $1, which there is not")
+end check_what_does_not_fit
+
+@test
+check_what_is_left_at_the_end()
+    assert_eq(says(body(twice("t", "x")), [("t", "p")], [], []), "@f: ret 1 may leave the function while %p already holds %t")
+    // No way out sees it, and so the end does.
+    assert_eq(says(PLACES + twice("t", "x") + "    unreachable\n}", [("t", "p")], [], []), "@f: unreachable 1 is the last, and %p still holds %t, which was not written")
+
+    val inside = body("    if %c {\n        %t = splat i64 1, [%n]\n        write %p, %x\n        yield\n    }\n")
+    val read = body("    if %c {\n        %t = splat i64 1, [%n]\n        write %p, %t\n        yield\n    }\n")
+
+    assert_eq(says(read, [("t", "$0")], ["t"], []), "@f: if 0 reads %t, which is not in its home")
+    assert_eq(says(inside, [("t", "$0")], ["t"], []), "@f: ret 1 is the last, and %t was not made in the entry block")
+    assert_eq(says(inside, [("x", "$0")], ["x"], []), "@f: if 0 reads %x, which is not in its home")
+
+    val chosen = (ops: string) -> body(twice("t", "x") + twice("u", "x") + "    %v = select %c, %t, %u\n" + ops + "    write %p, %v\n")
+
+    assert_eq(says(chosen(""), [("t", "$0"), ("u", "$1")], ["t", "t"], [(2, 0)]), "@f: ret 4 is the last, and %t is needed after it")
+    assert_eq(says(chosen(twice("w", "x") + "    write %q, %w\n"), [("t", "$0"), ("u", "$1"), ("w", "$0")], ["t", "t"], []), "@f: ret 6 is the last, and %t is needed after it")
+    assert_eq(says(chosen("    write %q, %t\n"), [("t", "q")], [], []), "@f: ret 5 is the last, and %t is needed after it, in a place")
+end check_what_is_left_at_the_end

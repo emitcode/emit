@@ -1,0 +1,24 @@
+module org.emitcode.arrayrun
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.array.*
+
+// Array functions as machine code: each does on every sample what its plain lowering does in the interpreter.
+
+private runs(env: &ArrayEnv, lower: Lowering) -> string
+    val b = batch()
+    val why = b.add(env, lower, "@f")
+    val said = if why == "" then b.run() else why
+
+    b.close()
+    said
+end runs
+
+@test
+native_kernels()
+    for k in kernels()
+        assert_eq(s"${k.name}: ${runs(kernel_env(k), fast_lowering())}", s"${k.name}: ")
+        assert_eq(s"${k.name}: ${runs(kernel_env(k), lower_plain)}", s"${k.name}: ")

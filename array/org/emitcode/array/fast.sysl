@@ -8,8 +8,10 @@ import org.emitcode.ir.*
 //
 // It says none of the rules the interpreter reports a program by: a program that breaks one is undefined.
 
-// Lowers every array function of `env`, which is well formed, into `m`, as `lower_plain` does.
-lower_fast(env: &ArrayEnv, m: &Module, host: &ArrayHost, on: Machine) -> Buf[VerifyError] =
+// Lowers every array function of `env`, which is well formed, into `m`, as `lower_plain` does. With `marks_out` an `out`
+// place is poison at first here too, so that a run in the interpreter may be held to one of the plain lowering: else a
+// condition that hangs on what such a place held is poison in the one and not in the other.
+lower_fast(env: &ArrayEnv, m: &Module, host: &ArrayHost, on: Machine, marks_out: bool = false) -> Buf[VerifyError] =
     lower_with(env, m, host, f ->
         val p = placed(env, f, on)
         val why = misplaced(env, f, p)
@@ -17,7 +19,7 @@ lower_fast(env: &ArrayEnv, m: &Module, host: &ArrayHost, on: Machine) -> Buf[Ver
         // The pass chose a home the checker refuses: that is a bug here, and wrong numbers would be its only other sign.
         if why != "" then panic(s"placement: ${why}")
 
-        Some(quick(env, f, p)))
+        Some(quick(env, f, p, marks_out)))
 
 // How the fast lowering runs an operation.
 private[array] enum Running
@@ -76,6 +78,7 @@ private[array] struct Quick
     env: &ArrayEnv
     f: &ArrayFunc
     placement: Placement
+    marks_out: bool
     rooms: Buf[Option[InUse]]
     // The operation being handed back to the plain lowering.
     handed: Option[InstId] = None
@@ -798,4 +801,4 @@ private[array] struct Quick
     end join_left
 end Quick
 
-private quick(env: &ArrayEnv, f: &ArrayFunc, p: Placement) -> &Quick = Quick(env, f, p, buf_filled(p.rooms.len(), None))
+private quick(env: &ArrayEnv, f: &ArrayFunc, p: Placement, marks_out: bool) -> &Quick = Quick(env, f, p, marks_out, buf_filled(p.rooms.len(), None))

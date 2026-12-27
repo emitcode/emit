@@ -309,7 +309,7 @@ impl ArrayHost for RunHost
 end ArrayHost
 
 // The value of type `t` in the first bytes of `im`; one with a poison byte is poison.
-private value_in(m: &Module, im: MemImage, t: TypeId) -> IVal = value_at(m, im, t, 0)
+value_in(m: &Module, im: MemImage, t: TypeId) -> IVal = value_at(m, im, t, 0)
 
 private value_at(m: &Module, im: MemImage, t: TypeId, from: usize) -> IVal
     val size = usize(m.store_size(t))
