@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import sysl.encoding.{hex_string}
 import org.emitcode.ir.{Module, Func, SlotId, BoBig, BoLittle, parse_module}
 import org.emitcode.opt.{OptLevel, O0, O2}
-import org.emitcode.backend.{FloatOp, MModule, RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleOut, RoValue, TrapKind, check_rules, check_selected, encode_form,
+import org.emitcode.backend.{FloatOp, MModule, RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleOut, RoValue, TrapKind, check_rules, check_selected, encode_form, CallSite, lower_call, call_code_text,
     form_index, mem_forms, swap_widths}
 
 // Memory with its most significant byte first (`docs/ppc.md § What big-endian memory found`, D3020–D3026): what the rule checks
@@ -138,6 +138,48 @@ ppc_order_arguments_on_the_stack()
         "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %c:g64 = arg r5\n    %d:g64 = arg r6\n    %e:g64 = arg r7\n    %f:g64 = arg r8\n    %g:g64 = arg r9\n    %h:g64 = arg r10\n    %w:g32 = lwz %w, 4(args)\n    %0:g64 = rlwinm %0, %w, 0, 0xffffffff\n    blr r3: %0\n")
     assert_eq(code_of(eight + ", %x: i128", "i128", "ret %x"),
         "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %c:g64 = arg r5\n    %d:g64 = arg r6\n    %e:g64 = arg r7\n    %f:g64 = arg r8\n    %g:g64 = arg r9\n    %h:g64 = arg r10\n    %x:g64 = ld %x, 0(args)\n    %x.1:g64 = ld %x.1, 8(args)\n    blr r3: %x, r4: %x.1\n")
+
+// An argument the caller narrowed: its two bytes are the last of the doubleword, and the word they are in is loaded.
+@test
+ppc_order_a_narrow_argument_on_the_stack()
+    val eight = "%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64"
+
+    for ty in ["i8", "i16", "i16 zext"]
+        val text = code_of(s"${eight}, %w: ${ty}", "i64", "%r = ext.u i64, %w\nret %r")
+
+        assert(text.contains(" = lwz ") && text.contains(", 4(args)\n"), s"${ty}: ${text}")
+
+// A call of `@g`, declared by `params` and returning `results`, each value a list of names, its least significant limb first.
+private call_text(decl: string, args: []const string, results: []const string) -> string
+    val m = parse_module("emit 1\nmemory big\ndecl @g" + decl + "\n", 64).unwrap()
+    val lists = (xs: []const string) ->
+        var out: Buf[Buf[string]] = buf()
+
+        for x in xs
+            var one: Buf[string] = buf()
+
+            for w in x.split(" ")
+                one.push(w)
+
+            out.push(one)
+
+        out
+
+    lower_call(ppc_cached(), m, "f", CallSite("g", "c", m.funcs[0].sig, buf(), lists(args), lists(results), 64)) match
+        Ok(c) -> call_code_text(ppc_cached(), c, (op, vs) -> ppc_text(ppc_cached().forms[form_index(op)], vs.view()))
+        Err(e) -> e
+
+// The limbs of an argument and of a result go to the registers high first, and to the stack by their bytes: an `i96`'s twelve
+// are the last of its two doublewords, its high word below its low doubleword.
+@test
+ppc_order_limbs_at_a_call()
+    val eight = ["%a", "%b", "%c", "%d", "%e", "%f", "%g", "%h"]
+    val at = (x: string) -> [eight[0], eight[1], eight[2], eight[3], eight[4], eight[5], eight[6], eight[7], x]
+    val seven = "i64, i64, i64, i64, i64, i64, i64, i64"
+
+    assert_eq(call_text("(i128) -> i128", ["%lo %hi"], ["%rl %rh"]), "")
+    assert_eq(call_text(s"(${seven}, i128)", at("%lo %hi"), []), "")
+    assert_eq(call_text(s"(${seven}, i96)", at("%lo %hi"), []), "")
 
 // -- accesses that swap ----------------------------------------------------------------------------------
 

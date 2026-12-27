@@ -235,7 +235,7 @@
     },
     "structure": {
       "name": "storage.type.emit",
-      "match": "(?<![\\w.%@^$'])(?:func|decl|global|layout|sig|slot|struct|array|init|fini|alias|inlined)(?![\\w.])"
+      "match": "(?<![\\w.%@^$'])(?:func|decl|global|memory|layout|sig|slot|struct|array|init|fini|alias|inlined)(?![\\w.])"
     },
     "control": {
       "name": "keyword.control.emit",
