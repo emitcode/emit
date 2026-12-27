@@ -490,9 +490,13 @@ the_optional_families_by_name()
 // others as they did (D2926).
 @test
 a_width_that_crosses_signed()
-    var t = wide64_table()
+    var rows: Buf[Row] = buf()
 
-    t.regs = widths([64])
+    for f in [FmMul, FmShift, FmShiftConst, FmDiv, FmClz, FmCtz, FmPopcnt]
+        rows.push(native(f, [64]))
+
+    var t = table_of("one", [64], rows, [])
+
     t.crosses_signed = 32
 
     val b = Bench(t, "", 64)
