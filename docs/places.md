@@ -159,8 +159,8 @@ pass that asks the description which form makes two neighbouring accesses, with 
 ## What the first targets found
 
 Hexagon and PowerPC were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
-(`hexagon.md` and `ppc.md`, on their branches). Of clang's code EMIT's was 114 instructions to 89 over Hexagon's 30 functions that selected, and 104 to
-60 over PowerPC's 18; 10 and 9 more were refused. RISC-V's list is still to come, and gets a column here before any of this is built.
+(`hexagon.md` and `ppc.md`, on their branches). EMIT wrote 121 instructions to clang's 95 over 32 of Hexagon's 43 functions, and 104 to
+60 over 18 of PowerPC's 27. It refused 8 and 9 more, and got one of Hexagon's wrong (a word at an odd address). RISC-V's list is still to come, and gets a column here before any of this is built.
 
 A gap found on machines that share no description belongs to the engine. Those found on one are at the end. AArch64's column says who does the
 work there today: a hand-written file is the same gap, paid for by hand.
@@ -208,7 +208,8 @@ operands as the instruction has, where a node now holds three.
 **Not about places, and first.** These are defects or omissions, found because a second machine asked. They need no design:
 
 - an access was chosen by its register's width, which is **wrong code** behind a refusal (PowerPC 13);
-- an argument was narrowed before all had arrived (Hexagon 7);
+- an argument was narrowed before all had arrived (Hexagon 7). Both met it, and it is mended (D3001);
+- a legal table without a byte access made compiling run past 20 GB (Hexagon). A table that cannot be served should be refused;
 - operations with a derived rule that the selector never asks for: `clz`, `popcnt`, `div` (Hexagon 14, PowerPC 16);
 - the IR says its memory is little-endian, and nothing else says anything. The byte order becomes one fact of the layout, read by the interpreter, the
   vocabulary, legalisation and the encoder;
