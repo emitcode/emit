@@ -2,11 +2,12 @@
 
 A design for an optional layer above EMIT's IR for programs that compute with whole arrays. It fuses array
 expressions, decides where arrays live, arranges the loops, and lowers the result to EMIT IR. Each decision is logged in
-[`decisions.md`](decisions.md), D2763–D2782 and D2820–D2834. Module: `org.emitcode.array`.
+[`decisions.md`](decisions.md), D2763–D2782 and D2820–D2844. Module: `org.emitcode.array`.
 
-**What is built** is the layer without its passes: the types, the text form, the builder and the verifier of § 2, the plain lowering
-that § 3 says is the meaning of a program, and the interpreter that runs it. Of the operations, `reshape`, `update`, `matmul`, `adopt`, `give`, `renew` and
-`nest` are not built, nor `own` parameters and `loose`; the reader refuses each by name. **No pass is built**: `tidy`, `fuse`, placement
+**What is built**: the types, the text form, the builder and the verifier of § 2, the plain lowering
+that § 3 says is the meaning of a program, the interpreter that runs it, and of the passes of § 4 `tidy`, `fuse` and the check that holds them to what
+the program did. Of the operations, `reshape`, `update`, `matmul`, `adopt`, `give`, `renew` and
+`nest` are not built, nor `own` parameters and `loose`; the reader refuses each by name. Placement
 and the fast loops of §§ 4 and 5 are design.
 
 | | in `array/` |
@@ -16,7 +17,10 @@ and the fast loops of §§ 4 and 5 are design.
 | builder | `build.sysl`: `array_func`, `array_builder`, an `emit_…` or `open_…` for each operation |
 | verifier | `verify.sysl`: `verify_array` |
 | plain lowering | `plain.sysl`: `lower_plain`, `ArrayHost`, `passing` |
-| reference interpreter | `run.sysl`: `interpret` |
+| reference interpreter | `run.sysl`: `interpret`, and `made_ready` for many runs of one program |
+| passes | `tidy.sysl`: `tidy`; `fuse.sysl`: `fuse`; `cost.sysl`: `Machine`, `a64_machine` |
+| what they stand on | `known.sysl`: what holds at an operation, and what one does besides giving a value; `views.sysl`: composing views; `edit.sysl`: copying and changing a function |
+| check of a pass | `validate.sysl`: `validated`, `refines` |
 
 ## 1. What it is for
 
@@ -104,7 +108,7 @@ would then have to know which checks stand before each use, and a pass that move
 ```
 
 The view costs nothing, and is right where `%n` is at most `%k`, which its own rule on subscripts holds it to. After it every operation sees one length.
-`tidy` may rewrite `%k` to `%n` below the check, and drop the view; no rule depends on that.
+Below the check `tidy` puts one of the two for the other, and then the view goes where its source was made below the check too. An array made above it, such as a parameter, keeps its type, and so its view. No rule depends on that.
 
 **An array has at least one axis, and a record at least two parts** (**D2821**). An array of rank 0 is a scalar, and a record of one part is that part; each would be a second way to
 say one thing. A record's parts lie as C lays out a struct of them: each aligned to the least power of two not below its size, 16 at most, and the whole rounded up to the greatest.
@@ -335,7 +339,9 @@ from, as in a loop that carries two arrays and makes a third. Each buffer has a 
 every way out of the function releases every cell.
 
 **Elements and poison.** An element is an EMIT value, and poison is per element. A map over a poison element gives what
-the body gives. Poison in an extent, a view's offset or step, an index, or a `fail.if` condition is undefined behaviour. So is a `select` between two arrays by poison: an array has no poison but its elements'.
+the body gives. Poison in an extent, a view's offset or step, or an index is undefined behaviour, and so it is in the condition of a `fail.if` that runs in a known order: outside bodies, in an `inorder` map, and where a fold combines.
+In a body whose elements run in any order such a `fail.if` **may fail or not** (**Decided (Claude, 2026-12-26, D2835)**): fused, a point runs for elements whose operands an earlier failure has spoilt, and that must not make the program undefined. Machine code that ors
+flags together must `freeze` each condition. Undefined behaviour is also a `select` between two arrays by poison: an array has no poison but its elements'.
 
 **Unwritten elements are poison** (**D2825**): those of `unwritten`, and those of an `out` place as the function begins, whatever its memory held. Reading one is no error, as in EMIT. Deciding by it is. After a
 failure an `out` place holds whatever it holds.
@@ -401,7 +407,7 @@ flag is replaced by the first failing element's index and operands.
 **What it costs.** On this machine, for `a*3 + b*5 - c` over 10⁷ `int32`s, one loop with four flags takes 12.5 ms and four checked
 loops take 18.0 ms (clang -O2, best of 40, at a load of 163, so only the direction is firm).
 
-**Four limits.**
+**Five limits.**
 
 - *A body that may not end.* If P can fail, C is not fused into it when C holds a loop with no known count or a call that may not
   return. C could run forever before P's failure was reported.
@@ -410,10 +416,13 @@ loops take 18.0 ms (clang -O2, best of 40, at a load of 163, so only the directi
 - *Another element order.* If C reads P through a view that changes the element order, "the first element" would mean another one. P is then fused only if
   its points have operands that are the same for every element.
 - *Effects.* An `inorder` map is never fused with anything that can fail.
+- *What may be undefined* (**D2837**). Apart, a failure of P keeps C from running at all. Fused, C runs for elements before P has failed in a later one. So if P can fail, nothing in C's body may be able
+  to be undefined: a `get` not known to be inside its array, a load, a call, or a branch on what may be poison.
 
 **A check between two maps** is the common case: nex computes `a * 2`, then checks the shapes for `+ b`, then adds. Fusing moves the product's failures past the shape
 check. So the branch where the check fails, which is cold, first runs P alone for its failures and then reports the shape. The order is kept, for some
-code that never runs.
+code that never runs. `fuse` writes that branch as an `if` on the check's own condition, just before the check, with weights that say it is cold; a second producer that passes the same check
+goes into the same branch, before the first (**D2840**).
 
 **A failure leaves places alone (D2769).** In `%v = map …; write %p, %v`, a failing map means `write` never ran, so `%p` holds
 what it held. Writing `%v` straight into `%p` would break that. Placement may do so only where `%p` cannot be seen after a
@@ -448,24 +457,43 @@ by comparison (below). None is needed for correctness: the plain lowering is alw
 | `split` | cuts `par` nests into work for threads |
 | `lower` | nests to EMIT IR loops |
 
+### Tidying
+
+`tidy` repeats five steps until none finds anything. Each removes operations or uses, so it ends.
+
+- **What a check proves.** Below `%d = cmp.ne %n, %k; fail.if %d`, `%d` is 0 and the two are one number. One of them, a constant or else the one defined
+  first, stands for the other there, in operands and in types. An array made above the check keeps its type, so what needs the other type below is given one
+  view of it. Nothing is renamed where an array of that type leaves the part the check covers (**D2839**).
+- **Value numbering** of what is outside bodies, whole maps and folds among it: two are one if they have the same operands and their bodies are the same but for names. That is right for ones that can fail: where the first gave its array, the second
+  cannot fail (**D2838**). What reads memory is numbered only as long as nothing may have written it. Integer constants are folded, and a check known to hold goes.
+- **Views.** A view of a view is one view, and one that changes nothing is its source.
+- **Bodies** are given each array once, and only those they use. An array that is one scalar everywhere is that scalar.
+- **What nobody uses** goes, if it cannot fail, ends, and changes nothing. That it might be undefined does not keep it.
+
 ### Fusion
 
 **Legal** for a producer P and a consumer C, a map or a fold, when all hold:
 
 1. C reads P's elements through views alone, or through `get` at subscripts a view could state.
-2. Nothing between them has an effect P's `reads` could notice, and no failure of P would move past a visible write, a call or an `inorder` map.
+2. Nothing between them has an effect P's `reads` could notice, and no failure of P would move past a visible write, a call or an `inorder` map. P moves *later*, and no `noalias` promise lets a read of
+   memory move later past a write (`ir.md` § The noalias promise), so one that reads a place or a lent array passes no write at all (**D2836**). What a `read` gave is a value, and passes.
 3. The limits of § 3 are respected.
 4. Each element of P is still computed once. A broadcast that reads one element many times would repeat work, so it is fused only where P's
    body costs less than a load. Halide exposes that trade to the programmer as a schedule ([Ragan-Kelley et al., 2013][halide]); here the cost
    model decides.
-5. If P has other readers, the fused map gives P's array as a further result. Maps with the same extents that share an operand are
-   joined the same way.
+5. If P has other readers, the fused map gives P's array as a further result, provided they all come after C and C works out every element in P's order. Maps with the same extents that share an operand are
+   joined the same way. Otherwise P stays, and is worked out again in C only if that costs less than a load.
+6. The two run the same way: `par` with `par`, and any order with any order. An `inorder` C takes in a P that cannot fail, ends, and reads nothing C writes.
 
 A fold takes maps in, and is never fused into the map that reads its result. TVM has the same rule: reductions are sinks
 ([TVM][tvm]). No table of operator kinds is needed here, since there are only two kinds.
 
 **Cost.** Fusing removes one stream of stores and one of loads for each temporary. It is refused when the joined body reads more arrays than
-the target follows at once, or needs more registers than it has. Both numbers come from the target description.
+the target follows at once, or needs more registers than it has. Both numbers come from the target description, a `Machine` given to the pass (**D2841**). A64's is 16 arrays, 26 integer and 32 float registers, 4 for a load, and 100 operations
+for the branches where checks fail. The registers are A64's less those a loop cannot have; the rest are guesses to be measured once there are loops.
+
+**The order of work.** The pass goes down each block. Into each map or fold it fuses the nearest map before it that may be, then again, first those it reads and then those it shares an operand with. The fused operation stands where C stood.
+Within a body, a `get` that a view could state is first made an operand.
 
 **Left to EMIT:** common subexpressions and all arithmetic inside the body.
 
@@ -552,12 +580,14 @@ EMIT's way (D1380, D272), one level up:
 
 - **After every pass**, in checked builds, the function before and after is lowered plainly and run by the interpreter on sampled arguments. Samples have extents 0, 1, 2, a
   vector's width and one more, unequal extents, negative strides, overlapping places where no promise forbids it, poison elements, and integers at
-  the edge of overflow. The outcome after must be one the function before allows.
+  the edge of overflow. The outcome after must be one the function before allows. `validated` does it for one pass, with 12 samples for each function (**D2842**): a run that was undefined, or came to no end, allows
+  anything, and a poison byte, operand or result allows any there. It also asks that the result be well formed and that no place in the source be lost unsaid.
 - **Free float orders are tested exactly.** On elements that are small whole numbers every order of a sum gives the same bits. EMIT gives such functions
   no samples today (D2571) and could use this too (D2779).
 - **Failures** are compared by point, operands and the contents of every place.
 - **The placement checker** (above) and a mutation pass, which breaks each legality condition and expects a red test.
-- **A fuzzer** that makes array functions, on the model of `fuzz/`.
+- **Random functions** (`tests_random.sysl`): 300 in every run of the tests, and as many more as `ARRAY_FROM` and `ARRAY_COUNT` ask for, each held to `tidy`, `fuse` and the two together. A test
+  counts the samples that show something, so that the comparison cannot quietly become one of nothing. A fuzzer on the model of `fuzz/` comes with the lowering to loops.
 - **The plain lowering itself** is held to expected values written by hand, and to gfortran's and nex's interpreter's answers, since nothing else would catch a mistake in it.
 
 MLIR has had this from outside: an SMT-based validator found mismatches between its specification and implementation
@@ -709,8 +739,8 @@ loops EMIT vectorises, so they should do better than that. Nothing has been meas
 Each stage ends usable and tested. The first is the smallest worth having: it answers whether fused failures and good loops are real.
 The ARM64 Linux half of gap 10 belongs to no stage: it is built beside the first (§ 10).
 
-Of stage 1, gap 1, the level, builder, verifier, text form, operations and plain lowering are built, with `get`, `put`, `place`, `pointer`, `splat`, `elements` and `unwritten` besides. `tidy` and `fuse` are next, then placement for
-straight-line code and the loops.
+Of stage 1, gap 1, the level, builder, verifier, text form, operations and plain lowering are built, with `get`, `put`, `place`, `pointer`, `splat`, `elements` and `unwritten` besides, and `tidy`, `fuse` and their check. Placement for
+straight-line code is next, then the loops.
 
 | stage | built | tested by |
 |---|---|---|

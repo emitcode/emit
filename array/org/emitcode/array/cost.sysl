@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf, buf_filled}
 import sysl.math.max
 import org.emitcode.ir.*
 
-// What decides whether two loops are better as one (`docs/array.md § 4`, D2843): how many arrays a loop follows at once,
+// What decides whether two loops are better as one (`docs/array.md § 4`, D2841): how many arrays a loop follows at once,
 // how many registers its body needs, and what an operation costs against a load. It is a count, not a schedule.
 
 // What a pass is told of the processor.

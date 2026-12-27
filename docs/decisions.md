@@ -21268,3 +21268,75 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Choice:** no. Reading files needs the operating system, which the whole package would then require, and it now builds for anything. `parse_layer`, `lower_plain` and `print_module` do it in three calls.
 **Alternatives:** *A member of its own for the command* — worth it when there are passes to look at.
 **Revisit when:** `fuse` is built and its output wants reading.
+
+## D2835. A poison `fail.if` in a body run in any order may fail or not
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2835)*
+
+**Question:** a poison condition of a `fail.if` was undefined behaviour everywhere. May a fused body keep that?
+**Choice:** no. In a body whose elements run in any order the element may fail or not, as if the condition were frozen. In a known order it stays undefined. Fused, a point of the consumer runs for elements before the producer has failed in a later one, on operands that failure would have hidden, and the program had a defined outcome: the failure.
+**Alternatives:** *Fuse only where the condition cannot be poison* — refuses most checked arithmetic, which is what the layer is for. *Undefined, with a `freeze` written by `fuse`* — an operation in every body for a rule the lowering can keep once.
+
+## D2836. A producer that reads memory passes no write
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2836)*
+
+**Question:** a lent array is `noalias`. May a map that reads one move down past a write to another place?
+**Choice:** no. A read that came before the write is defined whatever the write touches; moved after it, it reads poison if the two met. The promise lets reads move earlier, not later. The value a `read` gave is not memory in this sense and passes.
+**Alternatives:** *Proving the places apart* — right, and wants the analysis placement needs anyway. *Moving the consumer up instead* — the same question for what the consumer reads.
+**Revisit when:** placement knows which places cannot meet.
+
+## D2837. A fifth limit: past a failure, nothing that may be undefined
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2837)*
+
+**Question:** § 3 said fusion keeps failures exactly under four limits. Does it?
+**Choice:** a fifth is needed. A producer's failure kept the consumer from running; fused, the consumer runs for earlier elements. So where the producer can fail, the consumer's body, and what stands between the two, must be unable to be undefined.
+**Alternatives:** *A flag tested before each risky operation* — keeps more fusions and makes a branch in the loop, which is what the flags were to avoid.
+
+## D2838. Whole maps and folds are numbered, failing ones too
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2838)*
+
+**Question:** may value numbering merge two equal maps that can fail?
+**Choice:** yes. If the first came to its end, no element of an equal second fails; if it did not, the second never ran. Bodies are compared structurally, with their own names paired. A merged operation has both places in the source, except a `fail.if`, which keeps the first's: a failure's place is part of what the program does.
+**Alternatives:** *Scalars only* — a client that writes `x * x + x * x` would compute the array twice, and fusing first hides the pair inside a body.
+
+## D2839. After a check one extent stands for the other, in types too
+*2026-12-26 · `array.md` §§ 2, 4 · Decided (Claude, 2026-12-26, D2839)*
+
+**Question:** how does `tidy` use a check that two extents agree, when the equality of extents is identity (D2820)?
+**Choice:** below the check it renames one to the other in operands and types. An array made above keeps its type, and one view after the check gives it the other for all that need it. Where an array of the old type would leave the part the check covers, nothing is renamed. § 2 said the view after a check could simply go; for a parameter it cannot.
+**Alternatives:** *Leave types alone and let each pass ask what is equal* — `fuse` does ask as well, but value numbering, which compares types, would find less.
+
+## D2840. A producer passes a check by a copy on the check's cold path
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2840)*
+
+**Question:** how is "the failing branch runs P alone first" written?
+**Choice:** `if c weights(1, 2000) { P }` before `fail.if c`, both in the IR as it is. The copy's results are not used; it is there to fail. Its size is limited by the machine description.
+**Alternatives:** *A region on `fail.if`* — a new form for every pass and the lowering to know. *Moving the check up instead* — wrong: its failure would come before P's.
+
+## D2841. The cost of fusing is five numbers
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2841)*
+
+**Question:** what does `fuse` need to know of the processor?
+**Choice:** how many arrays a loop follows, integer and float registers, the cost of a load, and the size allowed on cold paths. The fused body is built, cleaned and counted, and thrown away if it does not fit: values alive at once in the order of the text, a pointer for each array, and a counter with its end.
+**Alternatives:** *Estimating before building* — two bodies share operands and lose loads in ways a sum of two counts gets wrong. *A schedule* — the backend makes one; this only has to see the cliff.
+**Revisit when:** loops are generated and the numbers can be measured. Only the registers are known today.
+
+## D2842. A pass is checked on twelve samples through an entry function
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2842)*
+
+**Question:** the interpreter's arguments cannot say "element 0 is in the middle of this object" or "this element is poison". How are such samples run?
+**Choice:** a function is added beside the lowered one that takes an offset and a poison position for each array, prepares the memory, and calls it. The program is lowered once and run twelve times.
+**Alternatives:** *More kinds of argument in `interp`* — another member's `match`es over them would have to change for a need only this check has.
+
+## D2843. What an array is made of may be read whenever the function runs
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2843)*
+
+**Question:** may a pass run a `get` that is inside its array earlier or more often than the program did?
+**Choice:** yes for array values and for places the function was given: the caller promises that their memory is there. A place made by `place` is only as good as its pointer, so its reads stay where they are.
+**Alternatives:** *Every read stays under what guarded it* — then no `get` could pass a failure.
+
+## D2844. A `get` becomes an operand only where wrapping cannot tell
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2844)*
+
+**Question:** a view's subscripts are worked out exactly, and a body's arithmetic may wrap. Which `get`s could a view state?
+**Choice:** an index plus or minus one value from outside, wrapping or not, since a wrapped one is as far outside the array as the exact one; and any affine subscript whose operations give poison on overflow. A `get` counts only if every element of the map comes to it, before any `fail.if`.
+**Alternatives:** *Any affine subscript* — `2 * i` may wrap back to an element that is there, where the view would be undefined.
