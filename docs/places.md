@@ -1,7 +1,8 @@
 # EMIT — places
 
-**Status: a proposal (Claude, 2026-12-26), for the user to read. Nothing here is built.** Its decisions get their
-numbers in [`decisions.md`](decisions.md) (D2900 on) once it is agreed.
+**Status: a proposal (Claude, 2026-12-26). Nothing here is built.** The direction is agreed (user, 2026-12-26), and so is
+bringing in RISC-V beside it, early. The details are open to change until each step's decisions are in
+[`decisions.md`](decisions.md) (D2900 on).
 
 ## In one paragraph
 
@@ -159,15 +160,34 @@ Each step ends with a hand-written file deleted.
 | 5 | addresses and constants | `address`, `materialise` |
 | 6 | the pass over neighbouring accesses | `pairs` |
 | 7 | AArch64's integers on the shared selector | most of `rules` and `select` |
-| 8 | RISC-V from a description alone | — |
 
 **The bar for each step.** Every program in `bench`, `conform` and cmit's tests is right at every level. Instructions run are no more than
 before over `bench` as a whole at `-O0`, `-O1` and `-O2`, and any one program that gets worse is explained. The 48K's and Bitty8's code is no worse.
 Compiling costs at most 3 % more instructions per step. A step that misses keeps the hand-written file, and says why.
 
-**Step 8 is the proof.** RISC-V has no flags: a comparison is a register or the branch itself. If any code in the engine
-assumes flags, it shows there. The result to publish is the size of the description, the number of authored rules, and
-its code beside clang's on the first day.
+## The targets it is built against
+
+An engine built against one processor takes its shape, whatever the intention. So two more come in, chosen for what they
+test and not for who would use them.
+
+**RISC-V, now, beside step 1.** It is as current as AArch64 and opposite in style: no flags, so a comparison is a register or the branch itself;
+few fused instructions; constants in two halves. Its extensions are features of the description, each optional: a base that is
+only integers, then `m`, `a`, `f`, `d`, `c`, and `zba`, `zbb`, `zbs` and `zicond`, which put some fused instructions back. The same program
+compiled with and without `zba` shows whether rules really follow the description: `sh2add` must appear, and nothing outside the
+description may change for it. Its description needs nothing from this page, so it starts first, and what it cannot get
+from the shared selector as it is today is recorded before any step changes it.
+
+**32-bit ARM (A32), next.** The closest to AArch64 in how much one instruction does, and in places it does more. Nearly every
+operation takes a shifted operand and may set the flags or leave them, and nearly every instruction can run under a
+condition. An access can move its base register, and one instruction loads many registers. If places are the right notion, `addlt` is a
+production, `Reg ← select(State, add(Reg, Reg), Reg)`, and nobody writes a rule for it. It has clang, an assembler and QEMU to check it by.
+
+**POWER, if a harder test is wanted.** It has eight sets of flags where this page assumes one, instructions that combine
+conditions with each other, and `rlwinm`, a rotate and a mask at once. It comes from another family, so it would find what
+AArch64 and A32 share by descent.
+
+**The result to publish** for each: the size of the description, the number of authored rules and hooks, and its code beside clang's
+on the first day.
 
 ## What would show this to be wrong
 
@@ -183,7 +203,8 @@ its code beside clang's on the first day.
   with C++ beside them for what patterns cannot say.
 - **More fused rules at level 1.** Fits what is built, but a chain of comparisons has no bound and the table grows as a product.
 - **Improve the machine code after selection**, with a peephole pass or a search. It sees only what selection left, and each peephole is
-  a special case. It is worth having later, for what no local rule finds.
+  a special case. It is worth having later, for what no
+  local rule finds.
 - **Choose instructions, registers and order together**, by constraint solving, as Unison does. The best code of all of these, at compile times far from
   what D6 promises.
 
