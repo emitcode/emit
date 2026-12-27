@@ -529,6 +529,7 @@ private struct Carrier
 
         for w in wides
             if self.reaches(w.inst, h)
+                // As most are, and as `after` would find of it or of one before it.
                 if self.rounds[usize(w.node)] then return None
 
                 early.push(w)

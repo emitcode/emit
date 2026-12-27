@@ -165,6 +165,15 @@ carry_a_global_is_stored_before_a_call_and_then_a_return()
         assert(got.contains("            store %y, @g, align 4\n            %z = call @reads()\n"))
         assert_eq(ends(text), if out == "break 'l\n" then "ret i32 0" else "ret i32 9")
 
+// What a tail call goes to finds it stored, where it reads it.
+@test
+carry_a_global_is_stored_before_a_tail_call_that_reads_it()
+    val text = HEAD + round(SUM + when("tail call @reads()\n"))
+
+    assert_eq(count(text), 1)
+    assert(held(text).contains("            store %y, @g, align 4\n            tail call @reads()\n"))
+    assert_eq(ends(text), "ret i32 8")
+
 // Only the first of several needs it.
 @test
 carry_a_global_is_stored_once_before_several_calls()

@@ -1371,8 +1371,9 @@ only in the optimising pipeline.
 - **What a call may reach** (`GlobalReach`, D2891). A global whose address escapes nowhere is touched only by the functions
   that name it. A call reaches it through what it calls, by name, or by leaving the module and coming back at an
   **entry**: a function that is not `internal`, is `used`, a hook's, aliased or address-taken, or that nothing visible leads to. Another
-  thread comes in the same way, so an operation with `sync` may let it do what a call outside may. What a `once`
-  function (`ir.md` § The once promise) reaches is not reached so, unless another entry reaches it too.
+  thread comes in the same way, so an operation with `sync` may let it do what a call outside may. What one
+  `once` function (`ir.md` § The once promise) alone reaches is not reached so. Where another entry reaches it too, both count:
+  the other may be running when the `once` one is entered.
 - **Which** (D2892): at most 64 bytes, used by plain loads, stores, copies and fills of known bytes alone, where every byte a load
   reads was stored before it in the same activation, on every path, with nothing between that may reach the global. The rule is
   per function, so a loop counter that several procedures use as a scratch variable becomes a slot in each.

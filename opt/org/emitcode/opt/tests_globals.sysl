@@ -272,10 +272,30 @@ own_a_once_function_beside_another_way_in()
     // One that nothing leads to is there for something this module does not show.
     assert_eq(own_in(body, "export once", put), "")
 
+// A function only `@main` calls is no way in, until something else may start it: each thing that may.
+@test
+own_a_function_a_once_function_calls_and_another_way_into_it()
+    val body = PUT + "call @ext()\n" + GET + "%z = call @f()\ncall @i()\nret %v\n"
+    val with_f = (how: string, more: string) -> own_in(body, "export once", func("f", PUT + RET, how) + "func @i() {\n" + PUT + "ret\n}\n\n" + more)
+
+    assert_eq(with_f("", ""), "g")
+    assert_eq(with_f("used", ""), "")
+    assert_eq(with_f("export", ""), "")
+    assert_eq(with_f("", "decl @a() -> i32 export alias @f\n\n"), "")
+    assert_eq(with_f("", "init @i\n\n"), "")
+    assert_eq(with_f("", "fini @i\n\n"), "")
+    assert_eq(with_f("", func("e", "%c = ptr.addr @f\nret i32 0\n")), "")
+    assert_eq(with_f("", "global @p : ptr = @f, align 8, export\n\n"), "")
+    // As one member of a constant.
+    assert_eq(own(replace_all(HEAD, "emit 1\n\n", "emit 1\n\nlayout %pair = struct { ptr @0, ptr @8 } size 16 align 8\n\n") + G + "global @p : %pair = { 8: @f }, align 8, export\n\n" +
+        func("f", PUT + RET, "") + func("main", PUT + "call @ext()\n" + GET + "%z = call @f()\nret %v\n", "export once")), "")
+
 @test
 own_the_initialiser_only_of_the_one_function_that_names_it()
     assert_eq(own_in(GET + "ret %v\n", "export once", func("f", PUT + RET, "")), "")
     assert_eq(own_in(GET + "ret %v\n", "export"), "")
+    // `@f` needs nothing from before it, and still may be what `@main` finds there.
+    assert_eq(own_in(GET + "ret %v\n", "export once", func("f", PUT + GET + "ret %v\n")), "")
 
 @test
 own_what_an_initialiser_holds_at_each_place()
@@ -352,6 +372,15 @@ own_a_wrong_rewrite_is_refused()
     assert_eq(n, 1)
     assert_eq(e, "internal error (a bug in EMIT, not in the program): the pass 'localise' changed what @main does: on sample 0, (), it gave ret i32 1 before and ret i32 2 after")
 
+// The phase says so.
+@test
+own_a_wrong_rewrite_refuses_the_phase()
+    val m = parsed(HEAD + G + func("main", PUT + GET + "ret %v\n") + func("wrong", "store i32 2, @g, align 4\n" + GET + "ret %v\n"))
+    val r = module_phase(m, O1, unit_costs(), true, rule_table(), plant(m, "localise"))
+
+    assert_eq(r.localised, 1)
+    assert(r.refused.contains("the pass 'localise' changed what @main does"))
+
 // What another global holds at the end is still compared.
 @test
 own_another_globals_end_is_held()
@@ -387,14 +416,77 @@ reach_what_each_call_may_do()
 
     assert_eq(reaches_text(HEAD + G + func("f", GET + "ret %v\n", "") + func("h", PUT + RET, "") + func("n", RET, "") + func("c", "%x = call @f()\nret %x\n", "") + func("main", "%x = call @c()\n%y = call @h()\nret %x\n")),
         outside("rw") + " f:r h:w n:- c:r main:rw")
-    // `@e` is entered once, and nothing else leads to the store.
+    // `@e` is entered once, but may be while `@main`, which reads what it writes, runs.
     val once = func("e", "%x = call @h()\nret %x\n", "export once")
 
     assert_eq(reaches_text(HEAD + G + func("f", GET + "ret %v\n", "") + func("h", PUT + RET, "") + once + func("o", "call @ext()\n" + RET) + func("main", "%x = call @f()\nret %x\n")),
-        outside("r") + " f:r h:w e:w o:r main:r")
+        outside("rw") + " f:r h:w e:w o:rw main:r")
     assert_eq(reaches_text(HEAD + G + func("h", PUT + RET, "") + once + func("main", RET)), outside("-") + " h:w e:w main:-")
     // One nothing leads to is a way in itself.
     assert_eq(reaches_text(HEAD + G + func("h", PUT + RET, "") + func("main", RET)), outside("w") + " h:w main:-")
+
+// A `copy` reads one address and writes the other, and a `fill` writes.
+@test
+reach_what_a_copy_and_a_fill_do()
+    val slot = "slot $s : 4 align 4\n%s = addr $s\n"
+    val of = (body: string) -> reaches_text(HEAD + G + func("f", slot + body + RET, "") + func("main", "%x = call @f()\nret %x\n")).split(" f:")[1]
+
+    assert_eq(of("copy %s, @g, i64 4, align 4\n"), "r main:r")
+    assert_eq(of("copy @g, %s, i64 4, align 4\n"), "w main:w")
+    assert_eq(of("fill @g, i8 0, i64 4, align 4\n"), "w main:w")
+
+// Functions that call each other do what any of them does.
+@test
+reach_what_a_recursion_does_each_of_it_does()
+    val text = HEAD + G + func("a", "%x = call @b()\nret %x\n", "") + func("b", "%x = call @c()\nret %x\n", "") + func("c", GET + "%x = call @a()\nret %x\n", "") + func("main", RET)
+
+    assert(reaches_text(text).ends_with(" a:r b:r c:r main:-"))
+
+// What two functions that are each entered once both do, either may do while the other runs.
+@test
+reach_what_two_once_functions_share()
+    val m = (a: string, b: string) -> parsed(HEAD + G + func("a", a + RET, "export once") + func("b", b + RET, "export once"))
+    val outer = (a: string, b: string) -> globals_of(m(a, b)).outer(0)
+
+    assert_eq(outer(PUT, ""), 0)
+    assert_eq(outer(PUT, PUT), G_WRITES)
+    assert_eq(outer(GET, GET), G_READS)
+
+// What the operations of function `k` that `op` holds of may do to the first global.
+private leading(m: &Module, r: &GlobalReach, k: u32, op: (Op) -> bool) -> u8
+    val f = m.func_at(FuncId(k))
+    var out: u8 = 0
+
+    for i in 0..<f.insts.len()
+        if op(f.insts[i].op) then out = out | r.leads(m, f, InstId(u32(i)), 0)
+
+    out
+
+// What a `once` function writes, an ordinary one may find written: across a call out of the module, and across what
+// orders threads. In whichever order the module has them.
+@test
+reach_what_a_once_function_writes_while_another_runs()
+    val e = func("e", PUT + RET, "export once")
+    val k = func("k", "%a = load i32, @g, align 4\ncall @ext()\n%b = load i32, @g, align 4\n%c = add.wrap %a, %b\nret %c\n")
+
+    for text in [HEAD + G + e + k, HEAD + G + k + e]
+        assert_eq(globals_of(parsed(text)).outer(0), G_READS | G_WRITES)
+
+    assert_eq(after_session(HEAD + G + e + k).split("load i32").len - 1, 2)
+    assert_eq(after_session(HEAD + G + e + replace_all(k, "call @ext()", "fence seq_cst")).split("load i32").len - 1, 2)
+    // Where nothing writes it, one load is enough.
+    assert_eq(after_session(HEAD + G + func("e", RET, "export once") + k).split("load i32").len - 1, 1)
+
+// An operation that leaves the function, or calls what a pointer names, is as a call of what it goes to.
+@test
+reach_what_a_tail_call_and_a_call_through_a_pointer_may_do()
+    val m = parsed(HEAD + G + func("f", GET + "ret %v\n", "") + func("t", "tail call @f()\n", "") + "func @main(%h: ptr) -> i32 export {\n" + PUT + "call.indirect (), %h()\n%y = call @t()\nret %y\n}\n\n")
+    val r = globals_of(m)
+    // The seven declarations come first.
+    assert_eq(leading(m, r, 8, (o) -> o is OpTailCall(_)), G_READS)
+    // `@main` stores, and whatever `%h` is may call it.
+    assert_eq(leading(m, r, 9, (o) -> o is OpCallIndirect(_)), G_READS | G_WRITES)
+    assert_eq(leading(m, r, 9, (o) -> o is OpCall(_)), G_READS)
 
 // More globals than a word has bits, each its own.
 @test

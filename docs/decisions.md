@@ -21422,7 +21422,7 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 *2026-12-26 · `opt/globals.sysl` `global_reach` · Decided (Claude, 2026-12-26, D2891)*
 
 **Question:** every call was taken to write every global. What may it touch?
-**Choice:** what the callee and its callees name, and, if any of them leaves the module or synchronises, what the module's entries lead to. Threads need no rule of their own: another thread runs this module's code only through an entry. A `once` entry adds nothing, unless a second entry reaches the same global. A function no entry leads to counts as one.
+**Choice:** what the callee and its callees name, and, if any of them leaves the module or synchronises, what the module's entries lead to. Threads need no rule of their own: another thread runs this module's code only through an entry. A global that one `once` entry alone reaches is not reached so; any other is, with all that every entry does to it, a `once` one among them: an ordinary function that reads it may be running when the `once` one, which writes it, is entered. A function no entry leads to counts as one.
 **Alternatives:** *Effects alone* — `writes` does not say what.
 One table (`globals_of`) is made for a module and handed to every pass that had the escape table.
 

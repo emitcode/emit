@@ -17,6 +17,7 @@ import org.emitcode.ir.*
 // A `once` function (`docs/ir.md § The once promise`) is entered one time. Where one such entry is the only
 // way to a global, whoever runs an operation that touches the global is inside that activation, and nothing
 // comes that way again: no call out of the module reaches it. Two such entries may each be the other's way in.
+// Beside an ordinary entry it is as any other: the ordinary one may be running when it is entered.
 //
 // **Which become slots** (`localise`, D2892, D2893). A global of at most `LOCAL_BYTES` bytes, every use of
 // which is a plain load or store, a `copy` or a `fill`, of bytes known to be inside it, where no value of
@@ -239,9 +240,11 @@ globals_of(m: &Module) -> &GlobalReach
         for f in members
             join(r, usize(f), to)
 
-    // What the ways in lead to: anything a `once` function reaches, only where another way in does too.
+    // What the ways in lead to, all of it, where one of them may run while another does or again: every global
+    // but one that a single way in reaches, which is `once`.
     val entry = entries_of(m, edges)
-    var single: Buf[u64] = buf_filled(words, 0)
+    var seen: Buf[u64] = buf_filled(words, 0)
+    var again: Buf[u64] = buf_filled(words, 0)
 
     for k in 0..<n
         if !entry[k] then continue
@@ -249,12 +252,15 @@ globals_of(m: &Module) -> &GlobalReach
         for w in 0..<words
             val rd = r.reads[k * words + w]
             val wr = r.writes[k * words + w]
-            val both = single[w] & (rd | wr)
 
-            if m.funcs[k].once then single[w] = single[w] | rd | wr
+            again[w] = again[w] | (if m.funcs[k].once then seen[w] & (rd | wr) else rd | wr)
+            seen[w] = seen[w] | rd | wr
+            r.outer_reads[w] = r.outer_reads[w] | rd
+            r.outer_writes[w] = r.outer_writes[w] | wr
 
-            r.outer_reads[w] = r.outer_reads[w] | (if m.funcs[k].once then both else rd)
-            r.outer_writes[w] = r.outer_writes[w] | (if m.funcs[k].once then both else wr)
+    for w in 0..<words
+        r.outer_reads[w] = r.outer_reads[w] & again[w]
+        r.outer_writes[w] = r.outer_writes[w] & again[w]
 
     r
 end globals_of
