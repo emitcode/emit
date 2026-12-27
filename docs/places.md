@@ -1,0 +1,207 @@
+# EMIT — places
+
+**Status: a proposal (Claude, 2026-12-26), for the user to read. Nothing here is built.** Its decisions get their
+numbers in [`decisions.md`](decisions.md) (D2900 on) once it is agreed.
+
+## In one paragraph
+
+A description says what each instruction does, and the shared engine turns that into selection rules. But the engine
+knows one place for a value, a register. An instruction that leaves its result in the flags, takes an operand extended,
+or reads memory through a sum gives no rule, and a target writes code by hand for it. This page adds the missing notion:
+a value has a **place**, every instruction form moves values between places, and selection finds the cheapest way to put
+each value where it is wanted. The places and the rules between them are read from the description. A new target gets
+them without writing any.
+
+## What prompted it
+
+The founding aim is that a target is a fairly small description, and good code follows from the design. Measured at
+`9157978`, in lines of sysl without tests:
+
+| target | lines | selection |
+|---|---|---|
+| 48K | 1,745 | the shared selector |
+| Bitty8 | 2,125 | the shared selector, with 19 authored rules |
+| AArch64 | 13,523 | its own selector |
+
+AArch64 has more instructions, so it will always be the largest. But its selection is written by hand: `select.sysl`
+(1,458), `rules.sysl` (730), and seven files that each add one improvement (1,461 together). On 2026-12-17 derived rules
+made 25 % of the instructions selected (`optimizer.md` § Rules derived from instruction semantics).
+
+The seven files hold sound ideas. What is wrong is where they are: a new target gets nothing from them. They have one
+cause in common.
+
+| file | what it does | the place it needs |
+|---|---|---|
+| `flags`, `carry` | reads a condition the flags still hold | the flags |
+| `conds` | `a && b` as `cmp` and `ccmp` | the flags, on both sides of an instruction |
+| `zero` | `tst`, `cbz`, `tbz` | the flags, or none: the branch itself |
+| `extend` | an extension that costs nothing | a register whose upper bits are known |
+| `pairs` | two accesses in one `ldp` or `stp` | none; a pass over any target's accesses |
+| `labels` | moves a computation to the labels that want it | none; it knows nothing of AArch64 |
+
+And in `select.sysl`, `address` needs the place *an address* and `materialise` a search for constants.
+
+## Places
+
+| place | the value is | where the description says so |
+|---|---|---|
+| `Reg(class, upper)` | in a register, with what is known of the bits above it: `any`, `zero` or `sign` | the class: what a write does to the rest of the register |
+| `State(units, p)` | predicate `p` of some units of the machine's state, for example "`n` differs from `v`" | `states`, and the semantics of the forms that read them |
+| `Address(shape)` | the address of an access, not computed anywhere else | the memory forms' address terms |
+| `Immediate(range)` | a constant inside the instruction | the operand's range or predicate |
+
+A form whose semantics computes one place from others is a **production**. On AArch64:
+
+| form | production |
+|---|---|
+| `add` | `Reg ← add(Reg, Reg)` |
+| `add … uxtw` | `Reg ← add(Reg, ext.u(Reg))` |
+| `cmp` | `State ← compare(Reg, Reg)` |
+| `cset` | `Reg ← State` |
+| `csel` | `Reg ← select(State, Reg, Reg)` |
+| `ccmp` | `State ← select(State, compare(Reg, Reg), constant)` |
+| `cbz` | `branch ← compare(Reg, 0)` |
+| `ldr [x, w, sxtw 3]` | `Reg ← load(Address)`, `Address ← add(Reg, shl(ext.s(Reg), 3))` |
+
+`ccmp`'s row is its semantics as `a64/semantics.sysl` already has it, word for word. Nothing about `&&` is stated:
+`a && b` is `select(a, b, false)`, and the production covers it.
+
+Two kinds of production need no pattern, and join places: `cset` puts a condition in a register, and a comparison with 0
+puts a register's condition in the flags. They are the price of having a value in the wrong place.
+
+**What the level-1 table loses.** It pairs each flag setter with each reader today, so it grows with the product of the
+two and cannot say a chain of three. With a place between them, setters and readers are separate rules, and chains of
+any length are covered by what covers one link.
+
+## How each is derived
+
+**Predicates of a state.** The conditions a target can test are the distinct functions of the state's units that its
+forms read. There are at most 2ⁿ settings of the units a predicate reads (16 for `nzcv`), so each is a truth table, found by running
+the semantics. Two forms agree on a condition when the tables are equal, one condition inverts another when they are
+complements, and the constant `ccmp` needs is the least setting a predicate holds for. AArch64's sixteen condition
+codes are not named anywhere in the engine.
+
+**What a comparison leaves.** For each form that sets the units and each predicate, which comparison of the operands is it?
+The level-1 search answers this today for a setter and reader together (D1328): candidates run on sample inputs, and the
+selection check judges what is left. The search stays, over setters alone, against every predicate.
+
+**Which readers take which predicates.** `b.cond` takes any and `adc` takes the carry only. That is read from the
+reader's semantics, so a borrow is never handed to an `adc`, which `carry.sysl` takes care of by hand.
+
+**Upper bits.** What a form leaves above its result follows from its semantics and the class's write rule. An unsigned
+extension of a value whose upper bits are `zero` is then a production that costs nothing. This is a fact about one instruction's
+result, so a value that arrives from a call or a block parameter has `any`, unless the convention or every edge says otherwise.
+
+**Addresses.** The engine already reads each memory form's address term and prices it (`Costs`, D2369). The change is that selection
+emits from the same terms, with the extended and scaled index among them.
+
+**Constants.** A constant is found by a search over the forms that need no register (`movz`, `movn`, `mov` of a bitmask; `lui` on RISC-V) and
+those that change one register by an immediate (`movk`, `addi`, a shift). Each is run backwards: which register value would this
+form need to give `v`? Depth is bounded, and answers are kept per constant.
+
+**Two results.** `adds` gives a number and an overflow at once: a register and a state. Rules of one group say this already (D1322).
+`add.flag`'s second result is then in the flags for whoever reads it.
+
+## The flags hold one value
+
+A register can be spilled. The flags hold one thing and most arithmetic overwrites them, so choosing the flags is a bet that
+the reader comes in time. Three parts share the work:
+
+1. **Selection chooses by cost**, as if the bet were won, where the reader is in the setter's block. Elsewhere it
+   asks for a register.
+2. **Emission keeps a ledger** for each block: which value and predicate each unit holds now, from each form's effects. It
+   makes a comparison just before its reader. A reader finding its value in the ledger uses it. One finding it gone makes it again
+   from the operands or tests the register, whichever costs less.
+3. **The state verifier proves it** (D1181), as today: a use that does not find the value it was selected for is refused.
+
+So a clobber can cost an instruction and never a right answer. `flags.sysl` and `carry.sysl` follow the same rule; this makes it the
+engine's. Holding a condition over a block's edge is left out at first (§ Open).
+
+## Selection
+
+It stays what `optimizer.md` calls extraction, over a larger question:
+
+> cost(value, place) = the least, over the value's alternatives and the productions into that place, of the form's price and the
+> costs of its operands in the places it reads them.
+
+- **Above `-O0`** this runs in the back session's graph. The second pass, which charges a value once however many read it (D2365),
+  counts readings by place.
+- **At `-O0`** there is no graph: each value has one alternative, and the same productions are tried on it.
+- **The number of places is small.** A condition has two (a register, the flags), another integer a register or an address, and
+  only an address's readers ask for the second. Costs are kept for the places someone asks for.
+
+The selector's hand-kept orders of preference go: `better_first`, `on_flags` and `JOIN_MOST` in `conds.sysl` each approximate a
+price the cover works out.
+
+**A pass stays a pass where the choice is not about one value.** `ldp` joins two values with nothing between them in the graph. It becomes a shared
+pass that asks the description which form makes two neighbouring accesses, with the same rule about what may lie between.
+
+## What stays a target's own
+
+- its description, with prices, and its conventions, object format and frame hook;
+- authored rules, for a key that derivation leaves open. Each is checked like a derived one and says why it is there;
+- nothing else without a decision naming the reason.
+
+Calls and atomics have their own shared code or need their own look, and floating point and vectors (`float.sysl`, `vector.sysl`, 1,102 lines)
+need derivation to read those classes. The notion of a place holds there too: a scalar is lane 0 of a register, and a constant lane operand
+is one more shape. They come after the integers, with their own design.
+
+## The order of work
+
+Each step ends with a hand-written file deleted.
+
+| step | what | goes |
+|---|---|---|
+| 1 | `labels` moves to shared code, unchanged | `labels` |
+| 2 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
+| 3 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
+| 4 | upper bits | `extend` |
+| 5 | addresses and constants | `address`, `materialise` |
+| 6 | the pass over neighbouring accesses | `pairs` |
+| 7 | AArch64's integers on the shared selector | most of `rules` and `select` |
+| 8 | RISC-V from a description alone | — |
+
+**The bar for each step.** Every program in `bench`, `conform` and cmit's tests is right at every level. Instructions run are no more than
+before over `bench` as a whole at `-O0`, `-O1` and `-O2`, and any one program that gets worse is explained. The 48K's and Bitty8's code is no worse.
+Compiling costs at most 3 % more instructions per step. A step that misses keeps the hand-written file, and says why.
+
+**Step 8 is the proof.** RISC-V has no flags: a comparison is a register or the branch itself. If any code in the engine
+assumes flags, it shows there. The result to publish is the size of the description, the number of authored rules, and
+its code beside clang's on the first day.
+
+## What would show this to be wrong
+
+- **Step 2 needs AArch64 facts in shared code.** Then places are the wrong cut, and it is known after the first real step.
+- **The search for what setters leave is too slow or finds too little.** Its table is generated ahead of time and checked in, as level 1's is, so slowness
+  costs the developer and not the compilation. Too little means authored rules, and their number is the measure.
+- **The cover costs too much compile time.** The bound above stops the step.
+- **The bet on the flags is lost often.** The ledger counts bets won and lost, and the bench table shows both.
+
+## Alternatives
+
+- **Go on by hand.** Good AArch64 code soonest, and each target starts again. This is LLVM's position: patterns in TableGen,
+  with C++ beside them for what patterns cannot say.
+- **More fused rules at level 1.** Fits what is built, but a chain of comparisons has no bound and the table grows as a product.
+- **Improve the machine code after selection**, with a peephole pass or a search. It sees only what selection left, and each peephole is
+  a special case. It is worth having later, for what no local rule finds.
+- **Choose instructions, registers and order together**, by constraint solving, as Unison does. The best code of all of these, at compile times far from
+  what D6 promises.
+
+## Prior art
+
+Places are what tree-pattern selectors call *nonterminals*: Aho and Johnson's dynamic programming, then BURS and Fraser, Hanson and Proebsting's `iburg`, where a condition-code
+nonterminal is a known technique. Koes and Goldstein's NOLTIS (2008) covers graphs instead of trees nearly as well as an exact solver. Dias and Ramsey (2010)
+derive a selector from a machine description, and Buchwald and others (2018) synthesize selection rules from instructions' semantics.
+
+What is put together here: the nonterminals themselves come from the semantics, where those systems have them written by a person. The cover
+runs over an e-graph's alternatives, and each rule is checked against the semantics it came from. I know of no production compiler that does all
+three, but I have not searched the literature for this page.
+
+## Open
+
+- **Conditions over a block's edge.** A comparison whose readers are in two blocks is made twice, or kept in a register. A successor with one
+  predecessor could inherit the ledger.
+- **Order within a block.** Moving an unrelated `adds` from between a comparison and its reader would win some bets. That belongs to a scheduler,
+  which would read the same effects.
+- **What the 48K and Bitty8 gain.** Both have flags, and the shared selector uses them only for a comparison read by one branch. Step 3
+  should improve their code with no work in either target.
