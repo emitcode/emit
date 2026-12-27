@@ -71,13 +71,15 @@ order_the_pieces_of_a_big_endian_integer()
     val f = (ty: string) -> big(s"emit 1\nfunc @main(%p: ptr) -> ${ty} {\n    %x = load ${ty}, %p, align 1\n    ret %x\n}\n")
     val loads = (text: string) -> legalised(text).split("\n").filter((l) -> l.contains(" = load ") || l.contains("ptr.add") || l.contains("shl")).map((l) -> l.trim()).join("; ")
 
-    assert_eq(loads(f("i24")), "")
-    assert_eq(loads(f("i100")), "")
-    assert_eq(loads(f("i128")), "")
-
     val s = big("emit 1\nfunc @main(%p: ptr, %a: i24) {\n    store %a, %p, align 1\n    ret\n}\n")
 
-    assert_eq(legalised(s), "")
+    // Its high two bytes, then its low one.
+    assert_eq(loads(f("i24")), "%0 = load i16, %p, align 1; %2 = shl.mod %1, i32 8; %3 = ptr.add %p, i64 2; %4 = load i8, %3, align 1")
+    assert_eq(loads(f("i100")),
+        "%0 = load i32, %p, align 1; %2 = shl.mod %1, i64 8; %3 = ptr.add %p, i64 4; %4 = load i8, %3, align 1; %6 = ptr.add %p, i64 5; %x.1 = load i64, %6, align 1")
+    assert_eq(loads(f("i128")), "%x = load i64, %p, align 1; %0 = ptr.add %p, i64 8; %x.1 = load i64, %0, align 1")
+    assert_eq(legalised(s), "emit 1\nmemory big\n\nfunc @main(%p: ptr, %a: i32) {\n    %0 = and %a, i32 16777215\n    %1 = shr.u.mod %0, i32 8\n    %2 = trunc.wrap i16, %1\n" +
+        "    store %2, %p, align 1\n    %3 = trunc.wrap i8, %0\n    %4 = ptr.add %p, i64 2\n    store %3, %4, align 1\n    ret\n}\n")
 
 // Limbs cross a call as the integer's bytes lie: high first, in a function's own parameters and results and in a call's, and
 // each callee takes them so.
@@ -208,9 +210,9 @@ private swapping() -> Bench
     t.swap_mem = widths([32])
 
     for k in 0..<t.rows.len()
-        if t.rows[k].family == FmByteSwap then t.rows[k].native = buf()
+        if t.rows[k].fam == FmByteSwap then t.rows[k].insns = buf()
 
-    if !t.rows.any((r) -> r.family == FmByteSwap) then t.rows.push(Row(FmByteSwap, buf(), buf(), true, buf()))
+    if !t.rows.any((r) -> r.fam == FmByteSwap) then t.rows.push(Row(FmByteSwap, buf(), buf(), true, buf()))
 
     Bench(t, "", 64)
 

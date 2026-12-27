@@ -69,10 +69,13 @@ private main_of(slots: string, body: string, globals: string = "") -> string = s
 
 // What loading a `ty` from `off` bytes into the constant `g` declares folds to, in a module beginning `head`.
 private folded(head: string, ty: string, off: u32, g: string) -> string
-    val m = optimised(head + s"${g}func @main(%a: i32) -> ${ty} export {\n    %p = ptr.add @g, i64 ${off}\n    %x = load ${ty}, %p, align 1\n    ret %x\n}\n", O1)
+    val m = parsed(head + s"${g}func @main(%a: i32) -> ${ty} export {\n    %p = ptr.add @g, i64 ${off}\n    %x = load ${ty}, %p, align 1\n    ret %x\n}\n")
+
+    constant_globals(m)
+
     val s = print_module(m)
 
-    if s.contains("load") then s"not folded: ${s}" else run_on(m, 0)
+    if s.contains(" = load ") then s"not folded: ${s}" else run_on(m, 0)
 
 // A load of a constant global folds to the bytes it has in the module's order: part of a number, several together, across
 // two pieces, and of a float and a vector.

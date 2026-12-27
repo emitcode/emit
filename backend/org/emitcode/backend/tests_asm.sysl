@@ -927,24 +927,19 @@ asm_a_big_endian_word_and_its_references()
     assert_eq(refs_text(c), "3 abs16 puts 5")
 end asm_a_big_endian_word_and_its_references
 
-// A branch relaxed writes each step in the order as well: `bz` over 200 bytes is `bnz` past a `jmp`.
+// A branch relaxed writes each step in the order as well: `bz` over 200 bytes is `bnz` past a `jmp`, whose address, the
+// function's byte 205, is the relocation's to write.
 @test
 asm_a_big_endian_relaxation()
-    val f = af()
-    val far = f.block(f.body(), [], "far")
+    val f = forward(AxBz, 200)
 
-    ai(f, f.entry(), AxBz, [], [far])
-    pad(f, f.entry(), 200)
-    ai(f, far, AxRet)
     AX_DESC = Some(ax_big())
 
     val c = assemble_func[AxT](f, regs_of(f), bitty8_big()).unwrap()
 
     AX_DESC = None
-
-    // `bnz` past three bytes, then `jmp` to 207, relocated within the function.
-    assert_eq(hex(c.bytes[0..<5]), "0505" + "00cf06")
-end asm_a_big_endian_relaxation
+    assert_eq(hex(c.bytes[0..<5]), "0505" + "000006")
+    assert_eq(refs_text(c), "2 abs16 f 205")
 
 @test
 asm_a_format_of_the_other_order_is_refused()

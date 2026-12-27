@@ -380,7 +380,7 @@ global_address(m: &Module, f: &Function, v: ValueId) -> Option[(u32, i64)]
             DParam(_, _) -> return None
 end global_address
 
-// The bytes constant `c` stores, least significant first, when it is a number, `null` or a vector of them.
+// The bytes constant `c` stores, by ascending address in `m`'s byte order, when it is a number, `null` or a vector of them.
 private bytes_of(m: &Module, c: ConstId) -> Option[Buf[u8]]
     if m.const_at(c) is CVec(_, lanes)
         var all: Buf[u8] = buf()
