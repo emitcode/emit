@@ -45,7 +45,7 @@ refines(before: &ArrayEnv, after: &ArrayEnv, name: string) -> string
             val xs = sample(before, f, s) match
                 Some(xs) -> xs
                 None -> break
-            val rb = b.run(b.entry, xs.args, Options(b.entry, false, 0, RUN_STEPS, 100, 4194304))
+            val rb = run_sample(b, xs)
             val ra = a.run(a.entry, xs.args, Options(a.entry, false, 0, RUN_STEPS * MORE_STEPS, 100, 4194304))
             val why = run_differs(rb, ra)
 
@@ -55,10 +55,13 @@ refines(before: &ArrayEnv, after: &ArrayEnv, name: string) -> string
     ""
 end refines
 
+// What a function does on sample `xs`.
+run_sample(b: Ready, xs: Sample) -> ArrayRun = b.run(b.entry, xs.args, Options(b.entry, false, 0, RUN_STEPS, 100, 4194304))
+
 // -- arguments ------------------------------------------------------------------------------------
 
 // The arguments of a run, for `Ready.entry`, and what they are, for a reader.
-private struct Sample
+struct Sample
     args: Buf[RunArg]
     said: string
 
@@ -66,7 +69,7 @@ private struct Sample
 private val SIZES: []const (i64, bool) = [(3, true), (2, true), (0, true), (1, true), (4, true), (5, true), (2, false), (3, true), (0, false), (5, true), (4, true), (3, false)]
 
 // Arguments for `f`, those of sample `s`: `None` where a parameter has a type no sample gives.
-private sample(env: &ArrayEnv, f: &ArrayFunc, s: u32) -> Option[Sample]
+sample(env: &ArrayEnv, f: &ArrayFunc, s: u32) -> Option[Sample]
     val h = env.head(f)
     val (size, equal) = SIZES[usize(s) % SIZES.len]
     var r = rng(20261226, u64(s))
@@ -262,20 +265,23 @@ private scalar_sample(m: &Module, t: TypeId, size: i64, whole: bool, poison: boo
 
 // -- comparing ------------------------------------------------------------------------------------
 
+// Whether run `b` of a function says anything of what it may do: whether it returned, or failed at a point of its own.
+tells(b: ArrayRun) -> bool = b.failed match
+    Some(f) -> f.why is FaCode(_)
+    None -> b.outcome.end match
+        EUndefined(_, _, _) -> false
+        EInconclusive(_) -> false
+        EError(_) -> false
+        _ -> true
+
 // Why run `a` is none the function that gave `b` may do, or "". Undefined behaviour allows anything, and so does poison
 // where it stands. A run that came to no end shows nothing. That memory ran out is no part of what a program does.
 run_differs(b: ArrayRun, a: ArrayRun) -> string
     if b.refused != "" then return s"it cannot be run: ${b.refused}"
 
-    b.outcome.end match
-        EUndefined(_, _, _) -> return ""
-        EInconclusive(_) -> return ""
-        EError(_) -> return s"it cannot be run: ${b.text()}"
-        _ -> ()
+    if b.outcome.end is EError(_) then return s"it cannot be run: ${b.text()}"
 
-    b.failed match
-        Some(f) -> if !(f.why is FaCode(_)) then return ""
-        None -> ()
+    if !tells(b) then return ""
 
     val both = s"before `${b.text()}`, after `${a.text()}`"
     val ends = (b.failed, a.failed) match

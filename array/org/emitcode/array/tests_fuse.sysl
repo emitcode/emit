@@ -455,6 +455,19 @@ fuse_siblings()
             ret
         """)
 
+// Nobody reads the second, so there is nothing to fuse and nothing to keep.
+@test
+fuse_drops_a_consumer_nobody_reads()
+    assert_eq(lines(DOUBLED + raw"""
+            %w = map (%g = %v) -> f64 {
+                %u = fadd %g, %x
+                yield %u
+            }
+            ret
+        """), raw"""
+            ret
+        """)
+
 // They share nothing.
 @test
 fuse_keeps_strangers()

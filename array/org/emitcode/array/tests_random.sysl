@@ -3,7 +3,9 @@ module org.emitcode.array
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.env
 import sysl.rand.{Rng, rng}
+import sysl.text.parse_int
 import org.emitcode.ir.*
 
 // Small array functions made at random, each held to `refines` through `tidy`, `fuse`, and the two one after the other.
@@ -296,6 +298,36 @@ private hold(from: u64, count: u64)
     assert(after < before)
 end hold
 
+// The first few, or `ARRAY_COUNT` of them from `ARRAY_FROM` on.
 @test
 random_functions()
-    hold(0, 300)
+    hold(setting("ARRAY_FROM", 0), setting("ARRAY_COUNT", 300))
+
+private setting(name: string, otherwise: u64) -> u64 = env.get(name) match
+    Some(x) -> u64(parse_int(x).unwrap())
+    None -> otherwise
+
+// What the samples of a hundred functions come to. The comparison says nothing where the function before the pass was
+// undefined, so most must not be, and enough must fail for the order of the points to be seen.
+@test
+random_functions_say_something()
+    var returned: u32 = 0
+    var failed: u32 = 0
+    var silent: u32 = 0
+
+    for seed in 0u64..<100
+        val e = read_array(random_func(seed)).unwrap()
+        val b = made_ready(e, Some(e.fs[0]))
+
+        for s in 0..<ARRAY_SAMPLES
+            val r = run_sample(b, sample(e, e.fs[0], s).unwrap())
+
+            if !tells(r) then silent += 1
+            elif r.failed is Some(_) then failed += 1
+            else returned += 1
+
+    println(s"${returned} returned, ${failed} failed, ${silent} say nothing")
+    assert(returned > 300)
+    assert(failed > 300)
+    assert(silent < 300)
+end random_functions_say_something

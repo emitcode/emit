@@ -21,6 +21,11 @@ fused(env: &ArrayEnv, given: &ArrayFunc, on: Machine) -> &ArrayFunc
     val f = copied(given)
     var blocks: Buf[BlockId] = buf()
 
+    // What nobody reads is no reason to fuse, and no reader. What is left stays needed, so no consumer is swept from under
+    // the walk below.
+    while sweep(env, f)
+        ()
+
     plain_blocks(f, f.body(), blocks)
 
     for b in blocks
