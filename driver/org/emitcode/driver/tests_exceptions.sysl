@@ -581,7 +581,7 @@ exceptions_comments_and_strings_are_no_code()
     assert_eq(code_of("\"a\\\"b\" c"), "\"\"\"\"\"\" c")
     assert_eq(code_of("'\"' x '\\'' y '\\n'"), "\"\"\" x \"\"\"\" y \"\"\"\"")
     // A quote that opens no character is itself, and a string left open ends with its line.
-    assert_eq(code_of("it's \"ab\nc"), "it's \"\"\"\"c")
+    assert_eq(code_of("it's \"ab\nc"), "it's \"\"\"\nc")
     assert_eq(code_of("raw\"\"\"a\n\"b\" // c\n\"\"\" d"), "raw\"\"\"\"\n\"\"\"\"\"\"\"\"\n\"\"\" d")
     assert_eq(code_of("\"\"\"open"), "\"\"\"\"\"\"\"")
     assert_eq(code_of(""), "")
