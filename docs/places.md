@@ -13,6 +13,18 @@ a value has a **place**, every instruction form moves values between places, and
 each value where it is wanted. The places and the rules between them are read from the description. A new target gets
 them without writing any.
 
+## The rule
+
+**A target holds facts, never optimisations (user, 2026-12-26).** An optimisation written in a target's code is the trap LLVM is in, and staying
+out of it is what EMIT is for. So:
+
+- a target states what its instructions do and cost. Which to use, and when, is the engine's to work out;
+- an opportunity found on one target is built as a general ability, and shown to work on a second target that shares no description with the first;
+- where that proves impossible, the code stays in the target as a listed exception, with what was tried and why it failed;
+- a test holds that list, for every target. New selection code in a target fails it until the exception is written down.
+
+The length of that list is the measure of this design. It starts long, for AArch64, and each step below has to shorten it.
+
 ## What prompted it
 
 The founding aim is that a target is a fairly small description, and good code follows from the design. Measured at
