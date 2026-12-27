@@ -87,6 +87,13 @@ b8_select_a_runtime_call()
     assert_eq(b8_selected(b8_func("%a: i16, %b: i16", "i16", "%r = mul.wrap %a, %b\nret %r")),
         "func @main {\n    %a:r16 = LD %a, [ARGS+0]\n    %b:r16 = LD %b, [ARGS+2]\n    %r:r16 = CALL @__mul16(D: %a, X: %b) -> D\n    RET D: %r\n}\n")
 
+// Two parameters narrower than the registers they arrive in: both arrive before either is cut to its low
+// half, since an argument follows nothing but arguments.
+@test
+b8_select_narrow_parameters_in_registers()
+    assert_eq(b8_selected("emit 1\nfunc @__mul16(%a: i8, %b: i8) -> i8 {\n    %r = sub.wrap %a, %b\n    ret %r\n}\n"),
+        "func @__mul16 {\n    %0:r16 = ARG D\n    %1:r16 = ARG X\n    %a:r8 = LO %a, %0\n    %b:r8 = LO %b, %1\n    %r:r8 = SUB %a, %b\n    %2:r8 = LD %2, #0x00\n    %3:r8 = LD %3, %r\n    %4:r16 = PAIR %4, %2, %3\n    RET D: %4\n}\n")
+
 // Block parameters carry a loop's values; the exit compare is the branch.
 @test
 b8_select_a_loop()
