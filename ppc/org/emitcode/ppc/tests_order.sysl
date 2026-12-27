@@ -1,0 +1,215 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{hex_string}
+import org.emitcode.ir.{Module, Func, FloatOp, SlotId, BoBig, BoLittle, parse_module}
+import org.emitcode.opt.{OptLevel, O0, O2}
+import org.emitcode.backend.{MModule, RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleOut, RoValue, TrapKind, check_rules, check_selected, encode_form,
+    form_index, mem_forms, swap_widths}
+
+// Memory with its most significant byte first (`docs/ppc.md § What big-endian memory found`, D3020–D3026): what the rule checks
+// refuse, how a wide integer and an instruction lie, and the accesses that swap their bytes.
+
+// -- the rule checks --------------------------------------------------------------------------------------
+
+private inst(op: POp, args: []const u32, results: []const u32) -> RuleInst[POp]
+    var a: Buf[u32] = buf()
+    var r: Buf[u32] = buf()
+
+    a.extend(args)
+    r.extend(results)
+    RuleInst(op, a, r)
+
+// The defects of code that stores the `bits`-bit input into a frame object of 8 bytes, and answers with what `load` reads at
+// its address, as a refinement of `ir`: a store of `%a` at `%p`, then `reads`, whose `%v` is returned.
+private refused(bits: u32, load: POp, out: string, reads: string) -> bool
+    val ir = s"emit 1\nmemory big\nfunc @main(%a: i${bits}) -> ${out} {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n    store %a, %p, align 8\n${reads}    ret %v\n}\n"
+    var insts: Buf[RuleInst[POp]] = buf()
+    var widths: Buf[u32] = buf()
+    var inputs: Buf[u32] = buf()
+    var outs: Buf[RuleOut] = buf()
+    var blocks: Buf[RuleBlock[POp]] = buf()
+    var keys: Buf[string] = buf()
+    var cases: Buf[RuleCase[POp]] = buf()
+    var traps: Buf[TrapKind] = buf()
+
+    insts.push(inst(PStoreF(if bits == 64 then WD else WW, SlotId(0), 0), [0], []))
+    insts.push(inst(PAddrF(SlotId(0), 0), [], [1]))
+    insts.push(inst(load, [1], [2]))
+    widths.extend([bits, 64, 64])
+    inputs.push(0)
+    outs.push(RoValue(2))
+    blocks.push(RuleBlock(buf(), insts, Some(outs)))
+    keys.push("load@x")
+
+    val code = RuleCode(blocks, widths, inputs)
+
+    code.slots.push(8)
+    cases.push(RuleCase("read", keys, parse_module(ir, 64).unwrap(), code))
+    traps.push(TrapKind(1, "trap"))
+
+    val errors = check_rules(ppc_cached(), RuleSet(keys, buf(), cases, buf(), traps, buf(), (op: FloatOp) -> (u64(0), u32(0)))).errors
+
+    for e in errors
+        assert(e.starts_with("case 'read' (load@x) is no refinement at "), e)
+
+    !errors.is_empty()
+end refused
+
+private val BYTE = "    %v = load i8, %p, align 8\n"
+
+// The first byte of a word is its most significant: the byte at offset 0 is what `lbz` reads there, and not the number's low
+// byte, which is at offset 3, or 7 of a doubleword.
+@test
+ppc_order_the_checks_refuse_a_byte_from_the_wrong_end()
+    assert(!refused(32, PLoad(LBz, 0), "i8", BYTE))
+    assert(refused(32, PLoad(LBz, 3), "i8", BYTE))
+
+    val cut = (n: u32) -> s"    %w = load i${n}, %p, align 8\n    %v = trunc.wrap i8, %w\n"
+
+    assert(refused(32, PLoad(LBz, 0), "i8", cut(32)))
+    assert(!refused(32, PLoad(LBz, 3), "i8", cut(32)))
+    assert(refused(64, PLoad(LBz, 0), "i8", cut(64)))
+    assert(refused(64, PLoad(LBz, 3), "i8", cut(64)))
+    assert(!refused(64, PLoad(LBz, 7), "i8", cut(64)))
+
+// `lwz` is the IR's `load i32`, and `lwbrx` its `bswap`, for each width.
+@test
+ppc_order_the_checks_refuse_a_reversed_load_for_a_plain_one()
+    val plain = (n: u32) -> s"    %v = load i${n}, %p, align 8\n"
+    val turned = (n: u32) -> s"    %w = load i${n}, %p, align 8\n    %v = bswap %w\n"
+
+    assert(!refused(32, PLoadV(WWz, 0), "i32", plain(32)))
+    assert(refused(32, PLoadRevZ(RW), "i32", plain(32)))
+    assert(refused(32, PLoadV(WWz, 0), "i32", turned(32)))
+    assert(!refused(32, PLoadRevZ(RW), "i32", turned(32)))
+    assert(!refused(64, PLoad(LD, 0), "i64", plain(64)))
+    assert(refused(64, PLoadRevZ(RD), "i64", plain(64)))
+    assert(!refused(64, PLoadRevZ(RD), "i64", turned(64)))
+    assert(!refused(32, PLoadRevZ(RH), "i16", turned(16)))
+    assert(refused(32, PLoadRevZ(RH), "i16", plain(16)))
+
+// A module says its order, and the other order's is refused where compiling starts and where selection does.
+@test
+ppc_order_a_little_endian_module_is_refused()
+    val text = "emit 1\nfunc @main(%a: i64) -> i64 {\n    ret %a\n}\n"
+    val why = "the module's memory is little-endian, and ppc's is big-endian"
+
+    assert_eq(ppc_compiled(text, O2).unwrap_err(), why)
+    assert_eq(ppc_select(parse_module(text, 64).unwrap()).unwrap_err(), why)
+
+// -- how numbers lie --------------------------------------------------------------------------------------
+
+// `addi r3, r4, 1` is the word 38640001.
+@test
+ppc_order_an_instruction_is_written_most_significant_byte_first()
+    val t = ppc_cached()
+    val e = encode_form(t, t.forms[form_index(PAddi(WD, 0))], [3, 4, 1]).unwrap()
+
+    assert_eq(hex_string(e.bytes(t.order).view()), "38640001")
+    assert_eq(hex_string(e.bytes(BoLittle).view()), "01006438")
+
+private code_of(params: string, result: string, lines: string, opt: OptLevel = O2) -> string = ppc_compiled(ppc_func(params, result, lines), opt) match
+    Ok(mm) ->
+        val text = ppc_written(mm)
+        val head = "func @main {\n"
+
+        text[head.len..<text.len - 2]
+    Err(e) -> e
+
+// ELFv2: the high doubleword of an `i128` is at the lower address and in the lower register.
+@test
+ppc_order_a_quadword_in_memory_and_in_registers()
+    assert_eq(code_of("%p: ptr", "i128", "%x = load i128, %p, align 16\nret %x"), "")
+    assert_eq(code_of("%p: ptr, %x: i128", "", "store %x, %p, align 16\nret"), "")
+    // The low doubleword is the second register.
+    assert_eq(code_of("%x: i128", "i64", "%r = trunc.wrap i64, %x\nret %r"), "")
+
+// A value narrower than its doubleword on the stack is at its end, and an `i128` there lies as in memory.
+@test
+ppc_order_arguments_on_the_stack()
+    val eight = "%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64"
+
+    assert_eq(code_of(eight + ", %w: i32", "i32", "ret %w"), "")
+    assert_eq(code_of(eight + ", %x: i128", "i128", "ret %x"), "")
+
+// -- accesses that swap ----------------------------------------------------------------------------------
+
+@test
+ppc_order_a_swapped_load_is_one_instruction()
+    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\nret %r"), "")
+    assert_eq(code_of("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r"), "")
+    // The loaded number is read as well: each load is made.
+    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\n%s = xor %x, %r\nret %s"), "")
+    // At an address the reversed forms do not reach by an offset.
+    assert_eq(code_of("%p: ptr", "i32", "%q = ptr.add %p, i64 8\n%x = load i32, %q, align 4\n%r = bswap %x\nret %r"), "")
+
+@test
+ppc_order_a_swapped_store_is_one_instruction()
+    assert_eq(code_of("%p: ptr, %a: i32", "", "%r = bswap %a\nstore %r, %p, align 4\nret"), "")
+    assert_eq(code_of("%p: ptr, %a: i64", "", "%r = bswap %a\nstore %r, %p, align 8\nret"), "")
+
+// Beside no access the bytes are moved by shifts and masks, and an access of a halfword is not swapped yet.
+@test
+ppc_order_what_is_not_an_access_is_written_out()
+    for (p, r, body) in [("%a: i32", "i32", "%r = bswap %a\nret %r"), ("%p: ptr", "i32", "%x = load.volatile i32, %p, align 4\n%r = bswap %x\nret %r"),
+            ("%p: ptr", "i16", "%x = load i16, %p, align 2\n%r = bswap %x\nret %r")]
+        val text = code_of(p, r, body)
+
+        assert(!text.contains("brx") && text.contains("rlwinm"), text)
+
+// A `bswap` parted from its access after legalisation goes through a frame object, so nothing is refused.
+@test
+ppc_order_a_swap_alone_goes_through_the_frame()
+    for (w, st, ld) in [("i32", "stw", "lwbrx"), ("i64", "std", "ldbrx")]
+        val m = parse_module(ppc_func(s"%a: ${w}", w, "%r = bswap %a\nret %r"), 64).unwrap()
+        val text = ppc_select(m) match
+            Ok(s) -> ppc_written(MModule[PpcL](m, s.funcs))
+            Err(e) -> e
+
+        assert_eq((w, text), (w, st + ld))
+
+// The table's widths are the ones the forms' own meanings give.
+@test
+ppc_order_the_table_swaps_what_the_forms_do()
+    val got = swap_widths(mem_forms(ppc_cached()))
+    val want = ppc_table().swap_mem
+
+    assert_eq(got.len(), want.len())
+
+    for w in want
+        assert(got.contains(w))
+
+// Each kind of access run against the interpreter, through a frame object read at one width and written at another.
+@test
+ppc_order_run_through_the_frame()
+    var texts: Buf[string] = buf()
+
+    for w in ["i32", "i64"]
+        val slot = (tail: string) -> s"emit 1\nmemory big\nfunc @main(%a: ${w}) -> ${w} {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n${tail}}\n"
+
+        texts.push(slot(s"    store %a, %p, align 8\n    %x = load ${w}, %p, align 8\n    %r = bswap %x\n    ret %r\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    %x = load ${w}, %p, align 8\n    %r = bswap %x\n    %y = xor %r, %x\n    ret %y\n"))
+        texts.push(slot(s"    %r = bswap %a\n    store %r, %p, align 8\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    %q = ptr.add %p, i64 1\n    %b = load i8, %q, align 1\n    %x = ext.u ${w}, %b\n    ret %x\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    store i8 7, %p, align 1\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
+        texts.push(s"emit 1\nmemory big\nfunc @main(%a: ${w}) -> ${w} {\n    %r = bswap %a\n    ret %r\n}\n")
+
+    for opt in [O0, O2]
+        var funcs: Buf[&Func[PpcL]] = buf()
+        var ir: Buf[&Module] = buf()
+
+        for text in texts
+            val mm = ppc_compiled(text, opt) match
+                Ok(mm) -> mm
+                Err(e) -> panic(e + " in\n" + text)
+
+            funcs.push(mm.funcs[0])
+            ir.push(parse_module(text, 64).unwrap())
+
+        val r = check_selected(ppc_cached(), funcs, ir)
+
+        assert_eq(r.errors.join("\n"), "")
+        assert_eq((r.exhaustive + r.boundary, r.refused), (u32(texts.len()), 0))
+end ppc_order_run_through_the_frame

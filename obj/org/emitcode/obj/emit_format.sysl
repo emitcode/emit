@@ -7,6 +7,7 @@ import sysl.fmt
 import sysl.math.is_power_of_two
 import sysl.slices.align_up
 import sysl.text.from_utf8_lossy
+import org.emitcode.ir.{ByteOrder, BoLittle, BoBig, order_name}
 
 // EMIT's own object format (`docs/toolchain.md § The object format`, D562–D565): a 64-byte header, a
 // directory of tables, and the tables, every one 8-aligned and every number little-endian. `write_emit`
@@ -118,6 +119,9 @@ check_emit(o: Object, t: TargetDesc) -> Option[Fault]
     if bad != "" then return fault(TAG_TARGET, 0, bad)
 
     if has_nul(t.name) then return fault(TAG_TARGET, 0, "the target's name holds a NUL")
+
+    if o.order != t.order
+        return fault(TAG_TARGET, 0, s"the object's bytes are ${order_name(o.order)} and ${t.name}'s ${order_name(t.order)}")
 
     for k in 0..<t.hows.len()
         if has_nul(t.hows[k].name) then return fault(TAG_KINDS, k, s"kind ${k}'s name holds a NUL")
@@ -337,6 +341,7 @@ write_emit(o: Object, t: TargetDesc) -> Result[Buf[u8], string]
     tgt.push(t.page_log2)
     push_u16_le(tgt, t.pointer)
     push_u16_le(tgt, u16(t.hows.len()))
+    tgt.push(if t.order == BoBig then 1 else 0)
     pad_to(tgt, TARGET_REC)
 
     for h in t.hows
@@ -609,7 +614,12 @@ read_emit(b: []const u8) -> Result[EmitFile, ReadError]
 
     if u64(nkinds) != kindt.count then return err(ta + 8, s"the target names ${nkinds} relocation kinds, and the table has ${kindt.count}")
 
-    if !x.zeros(ta + 10, 22) then return err(ta + 10, "reserved target bytes are not zero")
+    val order = x.u8_at(ta + 10) match
+        0 -> BoLittle
+        1 -> BoBig
+        n -> return err(ta + 10, s"unknown byte order ${n}")
+
+    if !x.zeros(ta + 11, 21) then return err(ta + 11, "reserved target bytes are not zero")
 
     var hows: Buf[RelocHow] = buf()
 
@@ -684,7 +694,7 @@ read_emit(b: []const u8) -> Result[EmitFile, ReadError]
         bytes.extend(b[usize(dt.offset + doff)..<usize(dt.offset + doff + size)])
         tmpls.push(Template(role, bytes, trs))
 
-    val t = TargetDesc(tname, ptr_log2, page_log2, pointer, hows, tmpls)
+    val t = TargetDesc(tname, ptr_log2, page_log2, pointer, hows, tmpls, order)
 
     // Held to the model's rules where the target is about, before any relocation reads a kind.
     val tbad = check_target(t)
@@ -692,7 +702,7 @@ read_emit(b: []const u8) -> Result[EmitFile, ReadError]
     if tbad != "" then return err(ta, tbad)
 
     // The sections, each with its run of relocations.
-    var o = new_object()
+    var o = new_object(order)
     var next_rel: u64 = 0
 
     for k in 0..<sect.count

@@ -93,7 +93,7 @@ was first written.
 | 15 | a counted loop | `addi; cmpd; bne` | `bdnz` | a counter kept in a register that holds no other integer | **No.** It is a choice over a loop, in a place no arithmetic reads |
 | 16 | `clz`, `popcnt`, `div`, `rem` | selected, since RISC-V asked for them | one instruction (a remainder, three) | nothing now: the derived rules existed, and the selector's own list left them out | not a matter of places |
 | 17 | `and (not %p), %q` of two conditions | `crset; crxor; crand` | `crandc` | a `not` of a condition that folds into its reader | **Yes** for the price; conditions as truth tables give the `not` |
-| 18 | any function | one form a width; 71 of the 232 forms are views or pseudo forms | one | a form is right at every width its low bits are | **Not said.** "The low n bits of `add` are `add` of the low n bits" is a fact of the vocabulary, provable once for each of its operations |
+| 18 | any function | one form a width; 71 of the 238 forms are views or pseudo forms | one | a form is right at every width its low bits are | **Not said.** "The low n bits of `add` are `add` of the low n bits" is a fact of the vocabulary, provable once for each of its operations |
 
 **Row 13 hid wrong code.** The shared selector took a form as wide as the value's *register*, so a byte's copy became `lwz; stw`: four bytes read and written where the
 program moves one. It now asks for the value's own bits (D2928), and `ppc_a_byte_is_copied_as_one_byte` holds it.
@@ -156,19 +156,23 @@ Two sources give `rlwimi`, `rldimi` and AArch64's `bfi` and `extr`; one gives `r
 `extractu`; a sign gives `sbfx` and `extsw`; whole bytes give `lwbrx`. The codec is an addition to the description: a
 mask operand that stands for two fields, with its map both ways, so the views of D2992 disappear.
 
-## What big-endian memory finds
+## What big-endian memory found
 
-- **The IR says its memory is little-endian** (`ir.md`, `interpreter.md`), and the vocabulary's `load` is run so. `backends.md`
-  says "the layout's endianness", but no field holds one: neither the description, nor the legal table, nor the module.
-- **So the checks accept the wrong instruction.** `lwz` passes as the IR's `load i32`. By the IR's own words the right one is
-  `lwbrx`. The two readings agree while a program reads what it wrote at the same width, and part when it does not.
-- **Legalisation puts the low limb first**, so an `i128` in memory is the wrong way round for this ABI, and a struct's bytes
-  reach their registers reversed.
-- **`Encoded` has only `le_bytes()`**, which the assembler, the object model and the ELF writer use. Here a word's first byte
-  is its most significant.
+The IR once said that its memory was little-endian, and no field anywhere held a byte order. So `lwz` passed the checks as the
+IR's `load i32`, which by the IR's own words was `lwbrx`; an `i128` lay in memory low half first; and an instruction word could
+only be written least significant byte first. Now the module states its order (`memory big`, D3020), and `ppc` states its
+machine's in one line of its description. A module of the other order is refused: "the module's memory is little-endian, and
+ppc's is big-endian".
 
-The byte order should be one fact of the layout, read by the interpreter, the vocabulary's `load` and `store`, legalisation and
-the encoder. An optimisation that splits or joins accesses must read it as well.
+- **The checks refuse the wrong instruction.** `lbz` at offset 0 is the low byte of a stored word in little-endian memory
+  only; here the check wants offset 3, and 7 for a doubleword. `lwbrx` as a plain `load i32` is refused, and `lwz` is right.
+- **`lwbrx`, `stwbrx`, `ldbrx` and `stdbrx` are what a `bswap` beside an access selects** (D3026), as one instruction each. The
+  legal table says which widths, and the shared selector does the rest. A `bswap` of a register is still written out in shifts
+  and masks: the machine has no such instruction. `lhbrx` and `sthbrx` are described and not selected, since a halfword is
+  held in a word by then.
+- **An `i128` lies as ELFv2 says**: its high half at the lower address and in the lower register (D3024). A value narrower
+  than its stack slot is at the slot's end.
+- **A word's first byte is its most significant** (`Encoded.bytes(order)`, D3025).
 
 ## What the convention cannot say
 

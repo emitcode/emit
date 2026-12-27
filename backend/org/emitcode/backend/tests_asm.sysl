@@ -3,7 +3,7 @@ module org.emitcode.backend
 
 import sysl.buf.{Buf, buf}
 import sysl.encoding.hex_string
-import org.emitcode.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, Func, new_func, SigId, LkInternal, NOWHERE, EFF_CONTROL,
+import org.emitcode.ir.{BoBig, Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, Func, new_func, SigId, LkInternal, NOWHERE, EFF_CONTROL,
     EFF_ALL, FuncId, GlobalId, SymFunc, SymGlobal, SymLabel}
 import org.emitcode.obj.{bitty8_target, k48_link_target, CodeRef, RtName, RtSym, FuncPlace, emit_reloc_type, RelocHow, BitField, FmPcRel, CkSigned,
     TargetDesc as LinkDesc}
@@ -888,3 +888,67 @@ asm_a_modules_functions_are_placed_in_order_at_their_alignment()
     assert_eq(hex(one.bytes.view()), "0102030405")
     assert_eq(one.funcs[1].at, 3)
     assert_eq(module_code(buf(), 4).bytes.len(), 0)
+
+// -- a target of the other byte order ----------------------------------------------------------------------
+
+private bitty8_big() -> LinkDesc
+    var l = bitty8_target()
+
+    l.order = BoBig
+    l
+
+// The toy with its instructions' bytes most significant first.
+private ax_big() -> TargetDesc[AxOp, AxCls]
+    var t = ax_target()
+
+    t.order = BoBig
+    t
+
+// An instruction's word is written from its most significant byte, and a field's patched bytes are one number in that order:
+// a call's address, bits 8 to 23, is its first two bytes, where the little-endian machine's are its last two.
+@test
+asm_a_big_endian_word_and_its_references()
+    val f = af()
+
+    ai(f, f.entry(), AxJmp(0x1234))
+    ai(f, f.entry(), AxCallS("puts", 5))
+    ai(f, f.entry(), AxRet)
+
+    val small = ax(f).unwrap()
+
+    assert_eq(hex(small.bytes.view()), "063412" + "070000" + "0b")
+    assert_eq(refs_text(small), "4 abs16 puts 5")
+    AX_DESC = Some(ax_big())
+
+    val c = assemble_func[AxT](f, regs_of(f), bitty8_big()).unwrap()
+
+    AX_DESC = None
+    assert_eq(hex(c.bytes.view()), "123406" + "000007" + "0b")
+    assert_eq(refs_text(c), "3 abs16 puts 5")
+end asm_a_big_endian_word_and_its_references
+
+// A branch relaxed writes each step in the order as well: `bz` over 200 bytes is `bnz` past a `jmp`.
+@test
+asm_a_big_endian_relaxation()
+    val f = af()
+    val far = f.block(f.body(), [], "far")
+
+    ai(f, f.entry(), AxBz, [], [far])
+    pad(f, f.entry(), 200)
+    ai(f, far, AxRet)
+    AX_DESC = Some(ax_big())
+
+    val c = assemble_func[AxT](f, regs_of(f), bitty8_big()).unwrap()
+
+    AX_DESC = None
+
+    // `bnz` past three bytes, then `jmp` to 207, relocated within the function.
+    assert_eq(hex(c.bytes[0..<5]), "0505" + "00cf06")
+end asm_a_big_endian_relaxation
+
+@test
+asm_a_format_of_the_other_order_is_refused()
+    val f = af()
+
+    ai(f, f.entry(), AxRet)
+    assert_eq(assemble_func[AxT](f, regs_of(f), bitty8_big()).unwrap_err(), "@f: bitty8-none's bytes are big-endian, and ax's little-endian")

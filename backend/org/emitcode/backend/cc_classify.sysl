@@ -38,7 +38,7 @@ classify_sig[F, C: Eq](t: TargetDesc[F, C], name: string, m: &Module, s: SigId, 
 
 // The boundary of a call under `t`'s convention `name` passing `params`, the first `named` of them named
 // and the rest variadic, and returning `results`. A value may be wider than a register: it then travels as
-// limbs (a `PsLimbs` list, or one stack slot holding them, low limb first).
+// limbs (a `PsLimbs` list, or one stack slot holding them, laid out as in memory).
 classify_values[F, C: Eq](t: TargetDesc[F, C], name: string, m: &Module, params: []const CcValue, named: usize,
         results: []const TypeId) -> Result[Boundary, string]
     val cc = find_convention(t, name) match
@@ -465,7 +465,7 @@ private[backend] struct Classifier[F, C: Eq]
         if g.item >= 0
             val it = self.items[usize(g.item)]
 
-            return Ok(if v.kind == CkStruct then PsStackCopy(it.off, v.bytes) else PsStack(it.off, u32(v.bytes)))
+            return Ok(if v.kind == CkStruct then PsStackCopy(it.off, v.bytes) else PsStack(it.off + u32(self.m.order.place(it.slot, 0, v.bytes)), u32(v.bytes)))
 
         if v.kind == CkStruct
             return Ok(if g.members then PsHfa(g.regs, u32(v.bytes / u64(g.regs.len()))) else PsSplit(g.regs, v.bytes))

@@ -321,6 +321,11 @@ private passed[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]], c: 
 // optimiser runs after the first check, and its back session on the legal IR before flattening (D253,
 // D1250).
 pipeline_compile[T: Stages](m: &Module, c: Checks[T]) -> Result[MModule[T::L], string]
+    val d = T.description()
+    val clash = order_clash(m, d.name, d.order)
+
+    if clash != "" then return Err(clash)
+
     val none: Buf[Buf[PReg]] = buf()
     val ir = MModule[T::L](m, buf())
     var e = passed[T](StInput, ir, none, c)

@@ -95,22 +95,27 @@ private fill_gaps(m: &Module, code: Code, name: string, d: GlobalData) -> Result
         if bits < 64 && (n >= i64(1) << (bits - 1) || n < -(i64(1) << (bits - 1)))
             return Err(s"@${name}: labels ${g.to} and ${g.from} of @${m.func_at(g.f).name} are ${n} bytes apart, which does not fit ${bits} bits")
 
-        for j in 0..<g.bytes
-            d.bytes[usize(g.at + u64(j))] = u8(u64.wrap(n >> i64(if j < 8 then 8 * j else 63)) & 0xff)
+        for j in 0..<u64(g.bytes)
+            val b = m.order.place(u64(g.bytes), j)
+
+            d.bytes[usize(g.at + j)] = u8(u64.wrap(n >> i64(if b < 8 then 8 * b else 63)) & 0xff)
 
     Ok(())
 end fill_gaps
 
-// Constant `c`'s bytes at `at` of `out`, little-endian; an address leaves zeros and a pointer, and a
+// The `n` bytes of the number `w` at `at` of `out`, in `m`'s order.
+private put_number(m: &Module, out: GlobalData, at: u64, n: u64, w: []const u64)
+    for j in 0..<n
+        val b = m.order.place(n, j)
+
+        out.bytes[usize(at + j)] = u8((w[usize(b / 8)] >> (8 * (b % 8))) & 0xff)
+
+// Constant `c`'s bytes at `at` of `out`, in `m`'s order; an address leaves zeros and a pointer, and a
 // distance between labels zeros and a gap.
 private put_const(m: &Module, out: GlobalData, at: u64, c: Const)
     c match
-        CInt(t, w) ->
-            for j in 0..<m.store_size(t)
-                out.bytes[usize(at + j)] = u8((w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
-        CFloat(t, w) ->
-            for j in 0..<m.store_size(t)
-                out.bytes[usize(at + j)] = u8((w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
+        CInt(t, w) -> put_number(m, out, at, m.store_size(t), w.view())
+        CFloat(t, w) -> put_number(m, out, at, m.store_size(t), w.view())
         CNull(_) -> ()
         CPoison(_) -> ()
         CAddr(_, s, off) -> out.ptrs.push(DataPtr(at, s, off))
@@ -201,7 +206,7 @@ enum HookLists derives Hash
 // The object of module `m` with code `code`, a pointer in data relocated by `pointer` (D184), and the functions run
 // around the program listed as `lists` says.
 assemble(m: &Module, code: Code, pointer: RelocType, lists: HookLists = HlInits) -> Result[Object, string]
-    var o = new_object()
+    var o = new_object(m.order)
     // Each kind's section index, or the number of kinds where it has none.
     var sec: Buf[u32] = buf()
     var datas: Buf[GlobalData] = buf()

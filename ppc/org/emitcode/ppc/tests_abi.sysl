@@ -7,7 +7,7 @@ import org.emitcode.legal.{convention_errors}
 
 // ELFv2's C convention as data, as far as the shared engine has words for it (`abi.sysl`).
 
-private val LAYOUTS = "emit 1\n" +
+private val LAYOUTS = "emit 1\nmemory big\n" +
     "layout %s8 = struct { i32 @0, i32 @4 } size 8 align 4\n" +
     "layout %s16 = struct { i64 @0, i64 @8 } size 16 align 8\n" +
     "layout %s24 = struct { i64 @0, i64 @8, i64 @16 } size 24 align 8\n"
@@ -27,7 +27,7 @@ ppc_abi_eight_doublewords_in_r3_to_r10_then_the_stack()
     assert_eq(abi_bound("decl @g()"), "() -> () stack 0 va 0 ret none back 255")
     assert_eq(abi_bound("decl @g(i64, ptr, i32, i8)"), "(reg 3, reg 4, reg 5, reg 6) -> () stack 0 va 0 ret none back 255")
     assert_eq(abi_bound("decl @g(i64, i64, i64, i64, i64, i64, i64, i64, i64, i32)"),
-        "(reg 3, reg 4, reg 5, reg 6, reg 7, reg 8, reg 9, reg 10, stack 0:8, stack 8:4) -> () stack 16 va 16 ret none back 255")
+        "(reg 3, reg 4, reg 5, reg 6, reg 7, reg 8, reg 9, reg 10, stack 0:8, stack 12:4) -> () stack 16 va 16 ret none back 255")
 
 @test
 ppc_abi_a_quadword_takes_two_registers()

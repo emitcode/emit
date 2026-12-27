@@ -1,6 +1,7 @@
 module org.emitcode.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.{Module, ByteOrder, BoLittle, order_name}
 
 // The target description (`docs/backends.md § The target description`, D150, D851–D855): a target's
 // register file and, for each form of its op type, the form's operands, constraints, assembly syntax and
@@ -24,6 +25,10 @@ struct ImmRange derives Eq
     lo: i64
     hi: i64
     scale: i64
+
+// Why module `m` is not one for a target named `name` whose memory is in `order`, or "": the two state one order (D3020).
+order_clash(m: &Module, name: string, order: ByteOrder) -> string =
+    if m.order == order then "" else s"the module's memory is ${order_name(m.order)}, and ${name}'s is ${order_name(order)}"
 
 // What an operand is (D851, D855, D893). The register kinds are the instruction's values: a register of
 // a class; one of any class, which the target's own check relates to the rest (a copy's); or a list of
@@ -483,6 +488,9 @@ struct TargetDesc[F, C]
     // not the target's (D2921).
     feature_descs: Buf[FeatureDesc] = buf()
     features: FeatureSet = FeatureSet()
+    // The order of a number's bytes in the target's memory, its instruction words' among them: what a module compiled
+    // for it states, and what everything that lays out or reads bytes of its goes by (D3020, D3025).
+    order: ByteOrder = BoLittle
 
 // Whether the form `d` describes is `t`'s: every feature it requires is in force (D2921). Nothing derives,
 // selects, encodes, decodes or checks one that is not.

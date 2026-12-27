@@ -627,9 +627,9 @@ PNVI-ae model the C committee published, and close to Rust's strict and exposed 
 | `stack.restore %m` | frees every `alloca` made by this activation since `%m` was taken |
 | `slot.end $slot` | what the slot held is gone (§ The end of a slot's life); effect `writes` |
 
-**Values in memory.** An `iN` takes ⌈N/8⌉ bytes, least significant first (every target EMIT has is
-little-endian); a `store` writes the bits above N in its last byte as zero, and a `load` ignores
-them, so an `i13` stored and read back as an `i16` gives its zero extension. A `ptr` takes the
+**Values in memory.** An `iN` takes ⌈N/8⌉ bytes, in the module's **byte order** (below); a `store`
+writes the bits above N in its most significant byte as zero, and a `load` ignores them, so an `i13`
+stored and read back as an `i16` gives its zero extension. A `ptr` takes the
 target's pointer width in bytes. A `copy` or `fill` of zero bytes touches nothing, so its pointers
 need no provenance, no live allocation and no alignment; they and the length are still decisions,
 so none of them may be poison. **Decided (Claude, 2026-12-10, D90):** whole bytes, the upper bits
@@ -637,6 +637,25 @@ zero when stored and ignored when loaded — a legalised `i13` lives in a wider 
 bits are unspecified, so the back end masks before a store (one `and`, or a zero-extending
 legalisation it already does) and needs nothing at a load (`ldrh` then `ubfx`), and a program that
 reads the storage wider sees the same zeros the interpreter does.
+
+**The byte order** is a fact of the module, and the one place it is stated. `memory big` after the
+version line says that a number's most significant byte is at its lowest address; `memory little`, the
+default, that its least significant is. Everything that takes a number apart or puts one together in
+memory follows it: a load of any part of what a store wrote, a global's initial bytes, an atomic, the
+order of a `.pair`'s halves and of an integer's limbs in a signature. A float is its bit pattern and a
+pointer its address, so both follow it too. **Decided (Claude, 2026-12-27, D3020):** a module's
+meaning must be complete without a target, since the interpreter runs it alone and the optimiser
+folds by it; a target states the order its machine has, and a module of the other order is refused
+for it, never quietly converted.
+
+- **A vector lies lane 0 first** in both orders, each lane's own bytes in the module's. `bitcast` is a
+  matter of values and reads no order: lane 0 is the least significant in both. So in a big-endian
+  module storing a vector and loading the integer of its width is not a `bitcast`: the lanes come out
+  the other way round. **Decided (Claude, 2026-12-27, D3021).**
+- **One rule finds a part** (`ByteOrder.place`): the part of `k` bytes at offset `at` in a number of `n`
+  bytes begins at its byte `at`, counted from the least significant, in a little-endian module and at
+  `n - at - k` in a big-endian one. Whoever takes a number apart asks it. **Decided (Claude,
+  2026-12-27, D3022).**
 
 **`load.indet`** is how a front end reads memory whose bytes its language calls unspecified: C's
 padding, the rest of a union past the member last stored, an allocated object nobody wrote. Its rules,
@@ -768,9 +787,9 @@ C's `consume` is written `acquire`, as every compiler treats it.
 | `cmpxchg O_ok O_fail %p, %expected, %new, align A` | two results: the old value and an `i1` that is set when it equalled `%expected` and `%new` was stored. `O_fail` is not `release` or `acq_rel`, and may be stronger than `O_ok`. `cmpxchg.weak` may fail spuriously |
 | `fence O` | a fence; O is not `relaxed` |
 | `fence.signal O` | orders only with a signal handler on the same thread (C's `atomic_signal_fence`): a compiler barrier, no instruction; O is not `relaxed` |
-| `load.atomic.pair O T, %p, align A` | two results of integer type `T`: the halves of one atomic access of twice `T`'s bytes, the low half (at `%p`) first |
-| `store.atomic.pair O %lo, %hi, %p, align A` | one atomic store of two halves |
-| `cmpxchg.pair O_ok O_fail %p, %elo, %ehi, %nlo, %nhi, align A` | three results: the old halves and the `i1`, set when both halves equalled the expected ones |
+| `load.atomic.pair O T, %p, align A` | two results of integer type `T`: the halves of one atomic access of twice `T`'s bytes, the half at `%p` first: the low one in a little-endian module, the high one in a big-endian one (D3023) |
+| `store.atomic.pair O %a, %b, %p, align A` | one atomic store of two halves, `%a` at `%p` |
+| `cmpxchg.pair O_ok O_fail %p, %ea, %eb, %na, %nb, align A` | three results: the old halves, in the same order, and the `i1`, set when both halves equalled the expected ones |
 
 The `.pair` forms are what legalisation writes for an atomic two registers wide (`ldp`/`stp` and
 `casp` on AArch64); a front end may write them too. Each takes `.volatile`, and `cmpxchg.pair` takes
@@ -926,7 +945,9 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
   of i100`, `i64 limb 1 of i100`, so a target places the limbs as the one integer they make: only
   an integer is a limb, of an integer wider than itself, its index below its count of limbs, and
   the limbs of one value stand together, in order and complete. **Decided (Claude, 2026-12-18,
-  D1760).** A `byval` parameter is the callee's own copy: its writes never reach the
+  D1760).** The order is that of their bytes in memory: limb 0 first in a little-endian module and
+  last in a big-endian one, limb 0 being the least significant in both. **Decided (Claude, 2026-12-27,
+  D3024).** A `byval` parameter is the callee's own copy: its writes never reach the
   caller's struct, and the copy dies with the callee; the interpreter makes it. **Decided (Claude,
   2026-12-10, D127).**
 
@@ -1426,6 +1447,8 @@ numbers of threads, write identical object bytes, and a test checks it.
 
 - The first line is `emit <version>`. The IR's version is one integer, raised whenever the meaning of
   any existing text changes; a reader refuses a version it does not know.
+- `memory big`, a line of its own right after the version, makes the module big-endian (§ Memory).
+  `memory little` may be written and says the default; the printer leaves it out.
 - Sigils: `%value`, `^block`, `@global`, `$slot`, `'label`, `#location`. Comments are `//`.
 - An operation's result types are written where the operands do not determine them (`load`, `call`,
   conversions, constants); elsewhere they are inferred, and the printer omits them.

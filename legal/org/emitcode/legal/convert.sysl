@@ -15,17 +15,20 @@ impl Legaliser
         HLegal -> (vs[0], self.bits(self.b.f.type_of(vs[0])))
         _ -> (vs[0], self.reg_of(h))
 
-    // The pieces a `bytes`-byte access is made of, each `(offset, bytes)`, least significant first:
-    // the widest access the table has that fits what is left, so a limb is never split across two.
+    // The pieces a `bytes`-byte access is made of, each `(offset, bytes)`, by ascending address: the widest
+    // access the table has that fits what is left, so a limb is never split across two. A big-endian
+    // integer has its narrow limb first, and what is left is then what is left of the limb.
     pieces(self, bytes: u64) -> Buf[(u64, u64)]
+        val limb = u64(self.t.limb()) / 8
         var out: Buf[(u64, u64)] = buf()
         var at: u64 = 0
 
         while at < bytes
+            val left = if self.m.order == BoBig then (bytes - at - 1) % limb + 1 else bytes - at
             var take: u64 = 0
 
             for w in self.t.mem
-                if u64(w) / 8 <= bytes - at then take = u64(w) / 8
+                if u64(w) / 8 <= left then take = u64(w) / 8
 
             out.push((at, take))
             at += take
@@ -59,7 +62,7 @@ impl Legaliser
     end signed_lane
 
     // The address `off` bytes past `p`.
-    offset(*self, p: ValueId, off: u64) -> ValueId = if off == 0 then p else self.b.ptr_add(false, p, self.int(64, i64(off)))
+    offset(*self, p: ValueId, off: u64) -> ValueId = if off == 0 then p else self.b.ptr_add(false, p, self.int(self.m.ptr_bits, i64(off)))
 
     // Whether a volatile access of `t` at alignment `align`, which the table's plain accesses move in
     // several pieces, is one access as the `.pair` form (D1782): exactly two limbs, aligned to their
@@ -173,8 +176,8 @@ p_trunc(c: *Legaliser, i: InstId) -> string
 end p_trunc
 
 // `load` of a width no single access moves: the pieces the table's accesses make, each loaded,
-// zero-extended, shifted to its place and joined into the register or limb it belongs to. A byte or
-// half is loaded as `i8` or `i16` and extended at once, the shape `ldrb`/`ldrh` select. A volatile
+// zero-extended, shifted to its place in the module's byte order (D3022) and joined into the register or
+// limb it belongs to. A byte or half is loaded as `i8` or `i16` and extended at once, the shape `ldrb`/`ldrh` select. A volatile
 // load must stay one access, so one that needs several is refused. Each piece of a `load.indet` is one:
 // a poison byte is chosen in its own piece and touches no other.
 p_load(c: *Legaliser, i: InstId) -> string
@@ -203,8 +206,9 @@ p_load(c: *Legaliser, i: InstId) -> string
         val from = c.offset(p, off)
         val al = align_at(align, off)
         val x = if indet then c.b.load_indet(t, from, al, volatile) else c.b.load(t, from, al, volatile)
-        val j = off * 8 / u64(w)
-        val placed = c.shl_by(c.widen(false, x, w), w, u32(off * 8 - j * u64(w)))
+        val low = 8 * c.m.order.place((u64(n) + 7) / 8, off, bytes)
+        val j = low / u64(w)
+        val placed = c.shl_by(c.widen(false, x, w), w, u32(low - j * u64(w)))
 
         acc[usize(j)] = acc[usize(j)] match
             Some(y) -> Some(c.or(y, placed))
@@ -223,7 +227,7 @@ end p_load
 
 // `store` of a width no single access moves: the value zero-extended from its width (the bits above it
 // in the last byte are written as zero), cut into the table's pieces, each shifted down from its place
-// and stored, least significant first. A piece narrower than the register is stored as `i8` or `i16`
+// and stored, by ascending address. A piece narrower than the register is stored as `i8` or `i16`
 // cut from it, the shape `strb`/`strh` select. A volatile store needing several accesses is refused.
 p_store(c: *Legaliser, i: InstId) -> string
     val (align, volatile) = c.src.inst_at(i).op match
@@ -255,8 +259,9 @@ p_store(c: *Legaliser, i: InstId) -> string
     else vs
 
     for (off, bytes) in ps
-        val j = off * 8 / u64(w)
-        val piece = c.shr_by(parts[usize(j)], w, u32(off * 8 - j * u64(w)))
+        val low = 8 * c.m.order.place((u64(n) + 7) / 8, off, bytes)
+        val j = low / u64(w)
+        val piece = c.shr_by(parts[usize(j)], w, u32(low - j * u64(w)))
 
         c.b.store(c.narrow(piece, u32(bytes * 8)), c.offset(p, off), align_at(align, off), volatile)
 

@@ -454,7 +454,8 @@ private struct Promoter
     // The integer constant `n` of type `t`.
     int_const(*self, t: TypeId, n: u64) -> ValueId = self.g.constant(self.m.const_int(t, i64.wrap(n)), t)
 
-    // `v`, the `t` a piece holds, read as a `u` at `rel` bytes into it (D731).
+    // `v`, the `t` a piece holds, read as a `u` at `rel` bytes into it (D731), which the memory's order says are
+    // which of its bits (D3022).
     read_as(*self, v: ValueId, t: TypeId, u: TypeId, rel: u64, loc: LocId) -> ValueId
         if u == t then return v
 
@@ -462,7 +463,9 @@ private struct Promoter
 
         var x = v
 
-        if rel != 0 then x = self.emit(OpShift(ShShrU, AmMod), [x, self.int_const(t, rel * 8)], t, loc)
+        val low = self.m.order.place(self.m.store_size(t), rel, self.m.store_size(u))
+
+        if low != 0 then x = self.emit(OpShift(ShShrU, AmMod), [x, self.int_const(t, low * 8)], t, loc)
 
         if self.m.int_bits(u) < self.m.int_bits(t) then return self.emit(OpTrunc(TrWrap, u), [x], u, loc)
 
@@ -567,7 +570,9 @@ private struct Promoter
             val v = self.part(g.dst, c.doff + g.lo - self.sp.pieces[usize(g.dst)].lo, pt, align_at(align, g.lo), indet, x.loc)
             var w = self.emit(OpExt(false, wide), [v], wide, x.loc)
 
-            if g.lo != 0 then w = self.emit(OpShift(ShShl, AmMod), [w, self.int_const(wide, 8 * g.lo)], wide, x.loc)
+            val low = self.m.order.place(c.size, g.lo, g.hi - g.lo)
+
+            if low != 0 then w = self.emit(OpShift(ShShl, AmMod), [w, self.int_const(wide, 8 * low)], wide, x.loc)
 
             acc = if acc == NONE then u32(w) else u32(self.emit(OpBit(BwOr), [ValueId(acc), w], wide, x.loc))
 
@@ -598,7 +603,8 @@ private struct Promoter
             if pc.fate != FaValue && pc.fate != FaMemory then continue
 
             val pt = self.m.int(u32(8 * (g.hi - g.lo)))
-            val s = if g.lo == 0 then w else self.emit(OpShift(ShShrU, AmMod), [w, self.int_const(wide, 8 * g.lo)], wide, x.loc)
+            val low = self.m.order.place(c.size, g.lo, g.hi - g.lo)
+            val s = if low == 0 then w else self.emit(OpShift(ShShrU, AmMod), [w, self.int_const(wide, 8 * low)], wide, x.loc)
             val part = self.emit(OpTrunc(TrWrap, pt), [s], pt, x.loc)
 
             if pc.fate == FaValue

@@ -273,7 +273,8 @@ struct Legaliser
                     mine.push(params[at])
                     at += 1
 
-                self.bind(v, mine)
+                // A function's own parameters cross a call, and another block's do not.
+                self.bind(v, if made.is_some() then self.turned(mine.view(), usize(n)) else mine)
         end for
 
         // Then each block's operations, in reverse postorder, so every operand is written first.
@@ -388,7 +389,7 @@ struct Legaliser
     end listed_extras
 
     // `va.arg` of an integer held in two limbs: the list is rounded up to the slot's alignment, then each
-    // limb is read by a `va.arg` of its own, the low one first (D2111).
+    // limb is read by a `va.arg` of its own, the one at the lower address first (D2111).
     va_arg_pair(*self, i: InstId) -> string
         val ap = self.get(self.src.arg(i, 0))[0]
         val align = i64(self.t.va_pair_align)
@@ -403,7 +404,7 @@ struct Legaliser
         for _ in 0..<2
             limbs.push(self.b.va_arg(self.ty(self.t.limb()), ap))
 
-        self.bind_result(i, 0, limbs)
+        self.bind_result(i, 0, self.turned(limbs.view(), 2))
         ""
     end va_arg_pair
 
@@ -753,7 +754,7 @@ enum Phase
 // Signature `s` with every type replaced by what it becomes. Attributes travel with their values: a
 // promoted `i8 sext` becomes `i32 sext from i8` (the extension is made at the boundary, and the target
 // still sees the C width), `byval` and `sret` stay on their pointers, and each limb of an expanded
-// integer says which it is (`i64 limb 0 of i100`). The arguments a call's signature lists after its
+// integer says which it is (`i64 limb 0 of i100`), in the order they have in memory (D3024). The arguments a call's signature lists after its
 // `...` stay after it: what each becomes is counted, so an expanded one's limbs are all listed.
 legal_sig(m: &Module, t: LegalTable, s: SigId) -> Result[SigId, string]
     val sig = m.sig_at(s)
@@ -792,7 +793,7 @@ private held_attrs(m: &Module, t: LegalTable, ty: TypeId, a: PAttr, out: Buf[Typ
     // An expanded integer's limbs say which value they make and where in it they stand (D1760).
     if out.len() > before + 1 && n != 0
         for k in 0..<out.len() - before
-            attrs.push(PaLimb(u32(k), n))
+            attrs.push(PaLimb(m.limb_place(out[before], n, u32(k)), n))
 
         return ""
 
@@ -922,7 +923,7 @@ copy_plain(c: *Legaliser, i: InstId) -> string
         val t = c.src.type_of(v)
         val got = c.handed(v)
 
-        if boundary then args.extend(c.at_boundary(got, t, c.boundary_attr(i, k) == PaSext).view()) else args.extend(got.view())
+        if boundary then args.extend(c.turned(c.at_boundary(got, t, c.boundary_attr(i, k) == PaSext).view(), got.len()).view()) else args.extend(got.view())
 
     var results: Buf[TypeId] = buf()
 
@@ -977,7 +978,7 @@ copy_plain(c: *Legaliser, i: InstId) -> string
             mine.push(c.b.f.inst_at(j).result(at))
             at += 1
 
-        c.bind_result(i, k, mine)
+        c.bind_result(i, k, if boundary then c.turned(mine.view(), usize(w)) else mine)
 
     val here = c.b.cur
 

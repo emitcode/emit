@@ -342,6 +342,10 @@ end with_descriptors
 
 // `o` as a Mach-O relocatable object for target `mt`, or why it cannot be one.
 write_macho(given: Object, mt: MachoTarget) -> Result[Buf[u8], string]
+    val wrong = little_only(given, "a Mach-O object")
+
+    if wrong != "" then return Err(wrong)
+
     val o = with_descriptors(given)?
     val bad = check_sections(o)
 

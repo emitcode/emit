@@ -49,7 +49,7 @@ private rows() -> Buf[Row]
 private hex(e: Encoded) -> string
     var out = ""
 
-    for x in e.le_bytes()
+    for x in e.bytes(b8_cached().order)
         out = out + f"${x}%02x"
 
     out

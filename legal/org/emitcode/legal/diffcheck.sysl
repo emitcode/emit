@@ -58,7 +58,9 @@ private passed(tb: LegalTable, m: &Module, t: TypeId, v: IVal, out: Buf[IVal])
             w.push(if v.poison then 0 else v.w[0])
             out.push(IVal(r, v.poison, w, false, 0, false))
         HExpand(k) ->
-            for j in 0..<k
+            // The limbs as a signature has them (D3024).
+            for i in 0..<k
+                val j = u32(m.order.place(u64(k), u64(i)))
                 var w: Buf[u64] = buf()
 
                 w.push(if v.poison then 0 else limb_bits(v.w, j * l, l) & low_mask(l))
@@ -97,7 +99,7 @@ private read_back(tb: LegalTable, m: &Module, ts: Buf[TypeId], ws: Buf[IVal]) ->
             words.push(0)
 
         for j in 0..<usize(k)
-            val x = ws[at + j]
+            val x = ws[at + usize(m.order.place(u64(k), u64(j)))]
             val pos = u32(j) * r
 
             if x.poison then poison = true
@@ -419,10 +421,10 @@ legalised_on(b: Bench, text: string) -> string
 
 // The IR body of routine `name` as a bench names it: operation `op` (`mul.wrap`, `div.s.poison`;
 // `shl`, `shr.s` or `shr.u` when `count`) on `bits`-bit operands, each passed as `l`-bit limbs least
-// significant first (one value when `bits` is `l`), with a shift's count after them as one limb, and
+// significant first, or last where `order` is big-endian (one value when `bits` is `l`), with a shift's count after them as one limb, and
 // the result passed back the same way. A shift by a count of the width or more gives 0, or the sign
 // for `shr.s`, as `libb8rt`'s and compiler-rt's helpers do.
-routine_ir(name: string, op: string, bits: u32, l: u32, count: bool) -> string
+routine_ir(name: string, op: string, bits: u32, l: u32, count: bool, order: ByteOrder = BoLittle) -> string
     val k = bits / l
     val ty = s"i${bits}"
     var ps: Buf[string] = buf()
@@ -433,7 +435,7 @@ routine_ir(name: string, op: string, bits: u32, l: u32, count: bool) -> string
         val x = if v == 0 then "a" else "b"
 
         for j in 0..<k
-            ps.push(s"%${x}${j}: i${l}")
+            ps.push(s"%${x}${order.place(u64(k), u64(j))}: i${l}")
 
         if k == 1
             body.push(s"    %${x} = freeze %${x}0\n")
@@ -467,7 +469,7 @@ routine_ir(name: string, op: string, bits: u32, l: u32, count: bool) -> string
     else
         for j in 0..<k
             rs.push(s"i${l}")
-            outs.push(s"%t${j}")
+            outs.push(s"%t${order.place(u64(k), u64(j))}")
 
             if j == 0
                 body.push(s"    %t0 = trunc.wrap i${l}, %r\n")
@@ -484,9 +486,9 @@ end routine_ir
 // its values as the table holds the integers of their widths (a register, a promoted register, or limbs),
 // joins them, computes with the interpreter's own float operations, and splits the answer again. The
 // arithmetic routines are the float rows' at softened formats, the comparisons answer as their data
-// says, and the conversions convert in `poison` mode. The softening, not the routines, is what this
+// says, limbs crossing the calls in `order`, and the conversions convert in `poison` mode. The softening, not the routines, is what this
 // checks; EMIT's own routines are checked against the same operations elsewhere.
-soft_routines_ir(t: LegalTable) -> string
+soft_routines_ir(t: LegalTable, order: ByteOrder = BoLittle) -> string
     var out = str_builder()
 
     for r in t.rows
@@ -501,7 +503,7 @@ soft_routines_ir(t: LegalTable) -> string
             for _ in 0..<2
                 ins.push(f)
 
-            out.push(soft_body(t, rt.names[0], ins, f, s"    %r = ${fam_name(r.fam)} %v0, %v1\n"))
+            out.push(soft_body(t, order, rt.names[0], ins, f, s"    %r = ${fam_name(r.fam)} %v0, %v1\n"))
 
     for c in t.soft.compares
         val f = float_ty(c.bits)
@@ -515,7 +517,7 @@ soft_routines_ir(t: LegalTable) -> string
             s"    %s1 = select %gt, ${a} ${c.gt}, ${a} ${c.un}\n    %s2 = select %eq, ${a} ${c.eq}, %s1\n" +
             s"    %r = select %lt, ${a} ${c.lt}, %s2\n"
 
-        out.push(soft_body(t, c.name, ins, int_ty(c.answer, true), core))
+        out.push(soft_body(t, order, c.name, ins, int_ty(c.answer, true), core))
 
     for c in t.soft.convs
         var ins: Buf[SoftTy] = buf()
@@ -530,20 +532,20 @@ soft_routines_ir(t: LegalTable) -> string
         elif c.from.float
             core = s"    %r = ftoi.${sign}.poison i${c.to.bits}, %v0\n"
 
-        out.push(soft_body(t, c.name, ins, c.to, core))
+        out.push(soft_body(t, order, c.name, ins, c.to, core))
 
     out.finish()
 end soft_routines_ir
 
 // The parameters value `j` of `bits` bits takes under table `t`, and the lines joining them into `%u<j>`,
 // an integer of the value's width.
-private soft_unpack(t: LegalTable, j: usize, bits: u32, ps: Buf[string], body: *StrBuilder)
+private soft_unpack(t: LegalTable, order: ByteOrder, j: usize, bits: u32, ps: Buf[string], body: *StrBuilder)
     t.hold(bits) match
         HExpand(k) ->
             val l = t.limb()
 
             for x in 0..<k
-                ps.push(s"%p${j}x${x}: i${l}")
+                ps.push(s"%p${j}x${order.place(u64(k), u64(x))}: i${l}")
                 body.push(s"    %e${j}x${x} = ext.u i${bits}, %p${j}x${x}\n")
 
                 if x == 0
@@ -563,14 +565,14 @@ end soft_unpack
 
 // A routine `name` of table `t` taking values `ins` and giving one of `out`, whose body is `core`: lines
 // computing `%r` from `%v0`, `%v1`…, each a float of its format or an integer of its width.
-private soft_body(t: LegalTable, name: string, ins: Buf[SoftTy], out: SoftTy, core: string) -> string
+private soft_body(t: LegalTable, order: ByteOrder, name: string, ins: Buf[SoftTy], out: SoftTy, core: string) -> string
     var ps: Buf[string] = buf()
     var body = str_builder()
 
     for j in 0..<ins.len()
         val x = ins[j]
 
-        soft_unpack(t, j, x.bits, ps, &body)
+        soft_unpack(t, order, j, x.bits, ps, &body)
         body.push(if x.float then s"    %v${j} = bitcast f${x.bits}, %u${j}\n" else s"    %v${j} = freeze %u${j}\n")
 
     body.push(core)
@@ -586,7 +588,7 @@ private soft_body(t: LegalTable, name: string, ins: Buf[SoftTy], out: SoftTy, co
 
             for x in 0..<k
                 rs.push(s"i${l}")
-                outs.push(s"%t${x}")
+                outs.push(s"%t${order.place(u64(k), u64(x))}")
 
                 if x == 0
                     body.push(s"    %t0 = trunc.wrap i${l}, %ri\n")

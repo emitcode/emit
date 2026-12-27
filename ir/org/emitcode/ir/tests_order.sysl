@@ -1,0 +1,102 @@
+module org.emitcode.ir
+@tests
+
+// The byte order of a module's memory (`docs/ir.md § Memory`, D3020–D3024): the arithmetic every reader of it does
+// through `place`, the line of the text that states it with each refusal, and the order of an integer's limbs in a
+// signature, which follows it.
+
+private again(text: string) -> string = parse_module(text, 64) match
+    Ok(m) ->
+        val errors = verify_text(m)
+
+        if errors == "" then print_module(m) else s"verify: ${errors}"
+    Err(d) -> s"at ${d.span.start}: ${d.message}"
+
+// -- the arithmetic ---------------------------------------------------------------------------------
+
+@test
+order_place_is_the_bytes_below_a_part()
+    // Each byte of four, then halves, then the whole and its last byte.
+    assert_eq([0, 1, 2, 3].map((k) -> s"${BoLittle.place(4, u64(k))}").join(" "), "0 1 2 3")
+    assert_eq([0, 1, 2, 3].map((k) -> s"${BoBig.place(4, u64(k))}").join(" "), "3 2 1 0")
+    assert_eq(s"${BoLittle.place(8, 4, 4)} ${BoLittle.place(8, 0, 4)}", "4 0")
+    assert_eq(s"${BoBig.place(8, 4, 4)} ${BoBig.place(8, 0, 4)}", "0 4")
+    assert_eq(s"${BoLittle.place(1, 0)} ${BoBig.place(1, 0)} ${BoBig.place(13, 0, 13)} ${BoBig.place(13, 12)}", "0 0 0 0")
+
+// The place of an address is the address of the place: a store finds a part's address with what a load finds its bits with.
+@test
+order_place_is_its_own_inverse()
+    for o in [BoLittle, BoBig]
+        for part in [1, 2, 4]
+            for at in 0..u64(12 - part)
+                assert_eq(o.place(12, o.place(12, at, u64(part)), u64(part)), at)
+
+@test
+order_names()
+    assert_eq(s"${order_word(BoLittle)} ${order_word(BoBig)} ${order_name(BoLittle)} ${order_name(BoBig)}", "little big little-endian big-endian")
+
+@test
+order_limb_place_by_the_limbs_an_integer_has()
+    val little = new_module(64)
+    val big = new_module(64, BoBig)
+
+    assert(little.order == BoLittle && big.order == BoBig)
+    assert_eq(s"${little.limb_place(little.int(64), 128, 0)} ${little.limb_place(little.int(64), 128, 1)}", "0 1")
+    assert_eq(s"${big.limb_place(big.int(64), 128, 0)} ${big.limb_place(big.int(64), 128, 1)}", "1 0")
+    // An `i65` has two limbs of `i64`, and an `i24` three of `i8`.
+    assert_eq(s"${big.limb_place(big.int(64), 65, 0)} ${big.limb_place(big.int(8), 24, 0)} ${big.limb_place(big.int(8), 24, 1)}", "1 2 1")
+
+@test
+order_a_copy_keeps_it()
+    assert(new_module(64, BoBig).copy().order == BoBig)
+    assert(new_module(64).copy().order == BoLittle)
+
+// -- the text ---------------------------------------------------------------------------------------
+
+@test
+order_the_line_of_the_text()
+    assert_eq(again("emit 1\nmemory big\n\nglobal @g : i32 = i32 1, align 4\n"), "emit 1\nmemory big\n\nglobal @g : i32 = i32 1, align 4\n")
+    // Little is what a module with no line is, so it is not written.
+    assert_eq(again("emit 1\nmemory little\n\nglobal @g : i32 = i32 1, align 4\n"), "emit 1\n\nglobal @g : i32 = i32 1, align 4\n")
+    assert_eq(again("emit 1\nmemory big\n"), "emit 1\nmemory big\n")
+    assert(parse_module("emit 1\nmemory big\n", 32).unwrap().order == BoBig)
+    assert(parse_module("emit 1\n", 32).unwrap().order == BoLittle)
+
+@test
+order_refusals_in_the_text()
+    assert_eq(again("emit 1\nmemory middle\n"), "at 14: `little` or `big` expected, found `middle`")
+    assert_eq(again("emit 1\nmemory\n"), "at 14: `little` or `big` expected, found the end of the text")
+    assert_eq(again("emit 1 memory big\n"), "at 7: `memory` must start its own line")
+    // It comes first, and once.
+    assert_eq(again("emit 1\nmemory big\nmemory big\n"), "at 18: `layout`, `global`, `init`, `fini`, `decl` or `func` expected, found `memory`")
+    assert_eq(again("emit 1\nglobal @g : i32 = i32 1, align 4\nmemory big\n"), "at 40: `layout`, `global`, `init`, `fini`, `decl` or `func` expected, found `memory`")
+
+// -- limbs in a signature ---------------------------------------------------------------------------
+
+@test
+order_limbs_stand_as_the_integers_bytes_do()
+    for t in ["decl @g(i64 limb 1 of i100, i64 limb 0 of i100, i32) -> (i64 limb 1 of i128, i64 limb 0 of i128)\n",
+            "decl @g(i64 limb 1 of i65, i64 limb 0 of i65, i64 limb 1 of i128, i64 limb 0 of i128)\n",
+            "decl @g(i8 limb 2 of i24, i8 limb 1 of i24, i8 limb 0 of i24)\n"]
+        assert_eq(again("emit 1\nmemory big\n\n" + t), "emit 1\nmemory big\n\n" + t)
+        assert(again("emit 1\n\n" + t).starts_with("verify: "))
+
+@test
+order_limbs_the_other_way_round_are_refused()
+    val m = new_module(64, BoBig)
+    val i64t = m.int(64)
+    val i8t = m.int(8)
+
+    // 0: the little-endian order. 1: it ends inside a run. 2: a run broken by a plain value. 3: a limb repeated.
+    m.sig_with([i64t, i64t], [PaLimb(0, 128), PaLimb(1, 128)], [], [], false, CvC)
+    m.sig_with([i8t, i8t], [PaLimb(2, 24), PaLimb(1, 24)], [], [], false, CvC)
+    m.sig_with([i64t, i64t, i64t], [PaLimb(1, 128), PaNone, PaLimb(0, 128)], [], [], false, CvC)
+    m.sig_with([], [], [i64t, i64t], [PaLimb(1, 128), PaLimb(1, 128)], false, CvC)
+    assert_eq(verify_text(m), raw"""
+        module: signature 0: parameter 0 is limb 0 of an `i128`, and no limb 1 comes before it
+        module: signature 0: the parameters end before limb 0 of an `i128`
+        module: signature 1: the parameters end before limb 0 of an `i24`
+        module: signature 2: parameter 1 is not limb 0 of an `i128`, which the limbs before it need
+        module: signature 2: parameter 2 is limb 0 of an `i128`, and no limb 1 comes before it
+        module: signature 3: result 1 is not limb 0 of an `i128`, which the limbs before it need
+        module: signature 3: the results end before limb 0 of an `i128`""")

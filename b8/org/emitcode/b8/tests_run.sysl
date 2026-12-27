@@ -90,7 +90,7 @@ b8_run(c: B8Case, k: usize) -> string
     val fd = t.forms[c.form]
     val d = fd.desc
     val st = b8_start(k)
-    val bytes = org.emitcode.backend.encode_form(t, fd, c.vals.view()).unwrap().le_bytes()
+    val bytes = org.emitcode.backend.encode_form(t, fd, c.vals.view()).unwrap().bytes(t.order)
     var mem: Buf[u8] = buf()
 
     for i in 0..<65536

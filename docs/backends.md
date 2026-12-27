@@ -40,7 +40,7 @@ generator's do:
 | part | what it states | section |
 |---|---|---|
 | `id` | arch, os, abi, typed features (D129) | — |
-| `layout` | the data layout: sizes, alignments, endianness, pointer width. cmit reads it (D129). | — |
+| `layout` | the data layout: sizes, alignments, pointer width. cmit reads it (D129). The byte order is `TargetDesc.order`, and a module whose own (`ir.md § Memory`) differs is refused (D3020). | — |
 | `features` | the feature enum, implications, named CPUs | Features |
 | `regs` | register units, registers, classes, sub-registers, write semantics | Register file |
 | `instrs` | one `Desc` per instruction form | Instructions |
@@ -311,7 +311,7 @@ them comes a small set of machine primitives (D152):
 |---|---|
 | `r(op)`, `set(op, e)` | read or write a register operand at its class's width. The class states what a write does to the rest of the register (A64 `w`: zero to 64 bits; x86 8-bit: keep the rest; a register pair: both halves). |
 | `state(name, w)`, `set_state(name, e)` | named machine state of a declared width: A64's `nzcv` (4 bits), `fpcr` and `fpsr` (64). A target's states are declared once in its description (D932). A state may have one-bit units, listed from bit 0 (`state_desc("nzcv", 4, ["c", "v", "z", "n"])`), and `nzcv.z` names one of them; effects and semantics must agree unit by unit (D991, D1057). |
-| `load(w, addr)`, `store(w, addr, e)` | memory, in the layout's endianness |
+| `load(w, addr)`, `store(w, addr, e)` | memory, in the machine's byte order (`TargetDesc.order`): the rule checks run a form's `load` and the IR's over the same bytes, in the one order (D3020) |
 | `pc(w)`, `next(w)` | the instruction's own address and the address after it, `TargetDesc.addr_bits` wide; on a host with no addresses (MIR before layout), reading either faults with "the instruction has no address" (D1056) |
 | `branch(target)`, `branch_if(c, target)`, `jump(addr)` | control flow: to a successor, or to a computed address (D1056) |
 | `trap(kind)` | `brk`, `udf`, or an x86 `#DE` on division |

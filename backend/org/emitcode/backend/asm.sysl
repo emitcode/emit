@@ -3,7 +3,7 @@ module org.emitcode.backend
 import sysl.buf.{Buf, buf}
 import sysl.math.gcd
 import sysl.slices.align_up
-import org.emitcode.ir.{Func, GlobalId, FuncId, SymGlobal, SymFunc, SymLabel, InstId, ValueId, count_of}
+import org.emitcode.ir.{Func, GlobalId, FuncId, SymGlobal, SymFunc, SymLabel, InstId, ValueId, count_of, order_name}
 import org.emitcode.obj.{Code, CodeRef, FuncPlace, RefTo, RtSym, RtName, TargetDesc as LinkDesc, emit_reloc_type, patch_bits}
 
 // The function assembler built from the description (`docs/backends.md § Assembler and objects`,
@@ -360,6 +360,8 @@ private way_error[F, C: Eq](t: TargetDesc[F, C], x: AsmInst[F], w: WayOf, at: u6
 // Instructions `xs` of function `name` of `t`, the labels starting at the instructions `starts` gives, laid
 // out and written, with the references a format of `link` relocates (D1490–D1497); or why they cannot be.
 assemble_insts[F, C: Eq](t: TargetDesc[F, C], link: LinkDesc, name: string, xs: Buf[AsmInst[F]], starts: Buf[u32]) -> Result[AsmCode, string]
+    if link.order != t.order then return Err(s"@${name}: ${link.name}'s bytes are ${order_name(link.order)}, and ${t.name}'s ${order_name(t.order)}")
+
     var ways: Buf[Buf[WayOf]] = buf()
 
     for x in xs
@@ -420,11 +422,11 @@ assemble_insts[F, C: Eq](t: TargetDesc[F, C], link: LinkDesc, name: string, xs: 
 
         w.way match
             AwEnc(k) ->
-                val bs = encode_with(t, fd, k, vals_at(x, addrs[i], labels).view()).unwrap().le_bytes()
+                val bs = encode_with(t, fd, k, vals_at(x, addrs[i], labels).view()).unwrap().bytes(t.order)
 
                 w.fit match
                     Some(f) ->
-                        patch_bits(link.hows[usize(f.kind)], bs, usize(f.at), 0)
+                        patch_bits(link.hows[usize(f.kind)], link.order, bs, usize(f.at), 0)
 
                         for a in x.refs
                             a match
@@ -451,7 +453,7 @@ assemble_insts[F, C: Eq](t: TargetDesc[F, C], link: LinkDesc, name: string, xs: 
                     val sd = t.forms[form_index(s.form)]
                     val e = step_encoding(sd.desc, s.operand).unwrap()
                     val dest = if s.to == RxTarget then target else past
-                    val bs = encode_with(t, sd, e, step_vals(t, s, p, dest).view()).unwrap().le_bytes()
+                    val bs = encode_with(t, sd, e, step_vals(t, s, p, dest).view()).unwrap().bytes(t.order)
 
                     // An address of the function's own is the function's symbol plus its offset (D1495).
                     if operand_named(sd.desc, s.operand).unwrap().kind is OkImm(_)
@@ -459,7 +461,7 @@ assemble_insts[F, C: Eq](t: TargetDesc[F, C], link: LinkDesc, name: string, xs: 
                             Some(f) -> f
                             None -> return Err(s"@${name}: the relaxation of '${x.word}' holds an address in '${s.operand}' of '${sd.form.name}', and no relocation of ${link.name} writes it")
 
-                        patch_bits(link.hows[usize(f.kind)], bs, usize(f.at), 0)
+                        patch_bits(link.hows[usize(f.kind)], link.order, bs, usize(f.at), 0)
                         refs.push(CodeRef(p + u64(f.at), RtName(name), emit_reloc_type(link, f.kind), i64(dest) + f.delta))
 
                     bytes.extend(bs.view())

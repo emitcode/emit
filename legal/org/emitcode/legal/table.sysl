@@ -371,6 +371,9 @@ struct LegalTable
     // ask once legalised: legalisation makes one that asks for more an aligned address inside a larger
     // one (`align.sysl`, D2553). 0 where the target states none, and nothing is rewritten.
     slot_align: u32 = 0
+    // The widths a load and a store swap the bytes of on their way (D3026): a `bswap` with no instruction of its own stays
+    // where it is of what a load gave, or only stored, for selection to make one access of the two.
+    swap_mem: Buf[u32] = buf()
 
     // The routine converting from `from` to `to`, the integer side at least as wide as `to`'s or
     // `from`'s and the narrowest such, of the integer's sign and the float's format; `None` when the

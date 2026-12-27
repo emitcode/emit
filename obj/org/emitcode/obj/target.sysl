@@ -2,6 +2,7 @@ module org.emitcode.obj
 
 import sysl.buf.{Buf, buf}
 import sysl.math.is_power_of_two
+import org.emitcode.ir.{ByteOrder, BoLittle}
 
 // A target's link description (`docs/toolchain.md § The target block`, D564, D565): its relocation kinds as
 // formulas and bit fields, the kind a pointer takes, and the code a linker writes for it. An EMIT object
@@ -58,7 +59,7 @@ check_name(c: Check) -> string = c match
     CkUnsigned -> "unsigned"
 
 // One run of the scaled value's bits, `width` of them from bit `from`, written at bit `to` of the patched
-// bytes read as one little-endian number.
+// bytes read as one number in the target's order.
 struct BitField derives Eq, Hash
     from: u8
     width: u8
@@ -114,6 +115,9 @@ struct TargetDesc derives Eq
     pointer: u16
     hows: Buf[RelocHow]
     templates: Buf[Template]
+    // The order of a number's bytes, a pointer's in data and an instruction word's: what `patch_bits` reads and
+    // writes a field through (D3025).
+    order: ByteOrder = BoLittle
 
     // The template for role `r`, if the target has one.
     template(self, r: Role) -> Option[Template]
@@ -234,28 +238,30 @@ end how_bits
 
 private ones(width: u8) -> u64 = if width >= 64 then ~u64(0) else (u64(1) << u64(width)) - 1
 
-// The `h.bytes` bytes of `b` at `at` with each of `h`'s fields cleared and given its run of `bits`.
-patch_bits(h: RelocHow, b: Buf[u8], at: usize, bits: u64)
+// The `h.bytes` bytes of `b` at `at`, a number whose bytes lie in `order`, with each of `h`'s fields cleared and given its run of `bits`.
+patch_bits(h: RelocHow, order: ByteOrder, b: Buf[u8], at: usize, bits: u64)
+    val n = u64(h.bytes)
     var w: u64 = 0
 
-    for j in 0..<usize(h.bytes)
-        w |= u64(b[at + j]) << u64(8 * j)
+    for j in 0..<n
+        w |= u64(b[at + usize(j)]) << (8 * order.place(n, j))
 
     for f in h.fields
         val m = ones(f.width)
 
         w = (w & ~(m << u64(f.to))) | (((bits >> u64(f.from)) & m) << u64(f.to))
 
-    for j in 0..<usize(h.bytes)
-        b[at + j] = u8((w >> u64(8 * j)) & 0xff)
+    for j in 0..<n
+        b[at + usize(j)] = u8((w >> (8 * order.place(n, j))) & 0xff)
 end patch_bits
 
-// The bits of kind `h`'s fields read back from the bytes of `b` at `at`: the inverse of `patch_bits`.
-read_bits(h: RelocHow, b: []const u8, at: usize) -> u64
+// The bits of kind `h`'s fields read back from the bytes of `b` at `at`, which lie in `order`: the inverse of `patch_bits`.
+read_bits(h: RelocHow, order: ByteOrder, b: []const u8, at: usize) -> u64
+    val n = u64(h.bytes)
     var w: u64 = 0
 
-    for j in 0..<usize(h.bytes)
-        w |= u64(b[at + j]) << u64(8 * j)
+    for j in 0..<n
+        w |= u64(b[at + usize(j)]) << (8 * order.place(n, j))
 
     var out: u64 = 0
 
@@ -276,10 +282,10 @@ wrap_address(v: i128, ptr_log2: u8, c: Check) -> i128
 end wrap_address
 
 // Kind `h` applied at `x` to the bytes of `b` at `at`, on pages of 2^`page_log2` bytes and with addresses of
-// 2^`ptr_log2` bytes, or why it cannot be.
-apply_how(h: RelocHow, page_log2: u8, ptr_log2: u8, x: RelocAt, b: Buf[u8], at: usize) -> Result[unit, string]
+// 2^`ptr_log2` bytes, the bytes of a number lying in `order`, or why it cannot be.
+apply_how(h: RelocHow, page_log2: u8, ptr_log2: u8, order: ByteOrder, x: RelocAt, b: Buf[u8], at: usize) -> Result[unit, string]
     if at + usize(h.bytes) > b.len() then return Err(s"${h.name}: ${h.bytes} bytes at ${at} lie past the ${b.len()} there are")
 
-    patch_bits(h, b, at, how_bits(h, wrap_address(how_value(h, page_log2, x)?, ptr_log2, h.check))?)
+    patch_bits(h, order, b, at, how_bits(h, wrap_address(how_value(h, page_log2, x)?, ptr_log2, h.check))?)
     Ok(())
 end apply_how

@@ -272,10 +272,13 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   (D1214). Six more families are optional (D2939): `min`/`max`, the rotates, `bswap`, `bitrev`, `abs`, and an
   addition, subtraction or product whose overflow is asked for. A table with no row for one leaves its operations
   to selection; a table with a row has them written out at each width with no instruction. `legal_errors` checks that every such operation left is an instruction's, or a raise.
+- **A `bswap` beside an access** stays where the table's `swap_mem` names its width and the machine has no `bswap` of
+  registers: its operand is what a `load` gave, or its one reader is the `store` of it. Selection makes the two one access
+  that swaps (`lwbrx`). Any other is written out. **Decided (Claude, 2026-12-27, D3026).**
 - **Promotion** leaves the bits above the width unspecified; an operation that reads them extends
   first, and a narrow overflow is checked with the operands at the top of the register. **Decided
   (Claude, 2026-12-10, D96).** Expansion uses limbs of the widest register (64 bits on AArch64, 16 on
-  Bitty8), least significant first, the top limb's
+  Bitty8), least significant first inside a function, the top limb's
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
@@ -285,7 +288,8 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended. **Decided
   (Claude, 2026-12-10, D125).** A limb says which limb of which integer it is (`i64 limb 0 of
   i100`), and an expanded value's `sext`/`zext` is not kept. **Decided (Claude, 2026-12-18,
-  D1760).**
+  D1760).** In a signature, and in memory, the limbs stand in the module's byte order, so a big-endian
+  one's begin with the most significant. **Decided (Claude, 2026-12-27, D3024).**
 - **Division** at a width its row gives a routine (65 to 128 bits on AArch64) calls it with each
   operand as limbs, after the
   zero divisor and MIN / −1 are checked and the operands frozen, so the routine never sees what it

@@ -130,13 +130,13 @@ impl Legaliser
     // the object's, which may be more).
     scratch(*self, bytes: u32, align: u32) -> ValueId = self.b.addr(self.b.f.slot("atomic", u64(bytes), self.t.limb() / 8))
 
-    // The limbs of the `bytes` bytes of buffer `r`.
+    // The limbs of the `bytes` bytes of buffer `r`, least significant first.
     limbs_at(*self, r: ValueId, bytes: u32, align: u32) -> Buf[ValueId]
         val l = self.t.limb()
         var out: Buf[ValueId] = buf()
 
         for j in 0..<bytes * 8 / l
-            val off = u64(j * l / 8)
+            val off = self.m.order.place(u64(bytes), u64(j * l / 8), u64(l / 8))
 
             out.push(self.b.load(self.ty(l), self.offset(r, off), l / 8, false))
 
@@ -148,7 +148,7 @@ impl Legaliser
         val l = self.t.limb()
 
         for j in 0..<vs.len()
-            val off = u64(j) * u64(l / 8)
+            val off = self.m.order.place(u64(bytes), u64(j) * u64(l / 8), u64(l / 8))
 
             self.b.store(vs[j], self.offset(r, off), l / 8, false)
 
@@ -175,8 +175,7 @@ impl Legaliser
                 val l = self.ty(self.t.limb())
                 val j = self.emit(OpLoadAtomicPair(l, o, align, vol), [p], [l, l])
 
-                out.push(self.b.result(j, 0))
-                out.push(self.b.result(j, 1))
+                out = self.turned([self.b.result(j, 0), self.b.result(j, 1)], 2)
             ShCall(bytes) ->
                 if vol then return Err(self.called(t))
 
@@ -205,7 +204,9 @@ impl Legaliser
             return Ok(())
 
         if shape == ShPair
-            self.emit(OpStoreAtomicPair(o, align, vol), [vs[0], vs[1], p], [])
+            val at = self.turned(vs.view(), 2)
+
+            self.emit(OpStoreAtomicPair(o, align, vol), [at[0], at[1], p], [])
             return Ok(())
 
         val x = shape match
@@ -236,10 +237,11 @@ impl Legaliser
                 self.b.result(j, 1)
             ShPair ->
                 val l = self.ty(self.t.limb())
-                val j = self.emit(OpCmpxchgPair(ok, fail, spurious, align, vol), [p, e[0], e[1], n[0], n[1]], [l, l, flag])
+                val have = self.turned(e.view(), 2)
+                val want = self.turned(n.view(), 2)
+                val j = self.emit(OpCmpxchgPair(ok, fail, spurious, align, vol), [p, have[0], have[1], want[0], want[1]], [l, l, flag])
 
-                old.push(self.b.result(j, 0))
-                old.push(self.b.result(j, 1))
+                old = self.turned([self.b.result(j, 0), self.b.result(j, 1)], 2)
                 self.b.result(j, 2)
             ShCall(bytes) ->
                 if vol then return Err(self.called(t))

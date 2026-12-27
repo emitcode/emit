@@ -2,7 +2,7 @@ module org.emitcode.backend
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{Module, parse_module, SlotId, CcEq, CcUlt}
+import org.emitcode.ir.{Module, parse_module, SlotId, CcEq, CcUlt, ByteOrder, BoLittle, BoBig}
 
 // The selection check (`verify_rules.sysl`, D153, D1030–D1039) on a toy of its own: rule code written by
 // hand against templates, each refutation refused with its exact message. The toy has a form writing two
@@ -594,7 +594,7 @@ rules_run_ends_are_written()
 
 // -- one machine for every run (D2190) --------------------------------------------------------------------
 
-private machine() -> RuleHost = RuleHost((op: FloatOp) -> (u64(0), u32(0)))
+private machine(order: ByteOrder = BoLittle) -> RuleHost = RuleHost((op: FloatOp) -> (u64(0), u32(0)), order)
 
 private words(xs: []const u64) -> Buf[u64]
     var out: Buf[u64] = buf()
@@ -805,3 +805,53 @@ rules_cases_checked_together_answer_as_each_does_alone()
     assert_eq(lines(together.errors), alone)
     assert_eq(together.assignments, runs)
 end rules_cases_checked_together_answer_as_each_does_alone
+
+// -- byte order --------------------------------------------------------------------------------------------
+
+// `%a` stored as an `i64`, and its byte `at` read.
+private byte_of(at: u32, head: string = "") -> string =
+    s"emit 1\n${head}func @main(%a: i64) -> i8 {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n    store %a, %p, align 8\n    %q = ptr.add %p, i64 ${at}\n" +
+        "    %v = load i8, %q, align 1\n    ret %v\n}\n"
+
+private checked_in(order: ByteOrder, ir: string, c: RuleCode[QOp]) -> string
+    var t = q_target(None)
+
+    t.order = order
+    lines(check_rules(t, rules_of([case_of("byte", "load@x", ir, c)])).errors)
+
+// The first byte of a stored number is its lowest in little-endian memory and its highest in big-endian: code that answers
+// with the register is right for one byte only, and which one is the order's.
+@test
+rules_memory_has_the_targets_byte_order()
+    val low = straight([], 1, [0], [RoValue(0)])
+
+    assert_eq(checked_in(BoLittle, byte_of(0), low), "")
+    assert_eq(checked_in(BoBig, byte_of(7, "memory big\n"), low), "")
+    assert(checked_in(BoLittle, byte_of(7), low).starts_with("case 'byte' (load@x) is no refinement at "))
+    assert(checked_in(BoBig, byte_of(0, "memory big\n"), low).starts_with("case 'byte' (load@x) is no refinement at "))
+
+// The machine's own memory, read at one place and stored at another.
+@test
+rules_a_machine_stores_in_its_order()
+    val ir = (head: string) -> s"emit 1\n${head}func @main(%a: i64) -> i64 {\n    slot $$s : 16 align 8\n\n    %p = addr $$s\n    store %a, %p, align 8\n    %q = ptr.add %p, i64 8\n" +
+        "    store %a, %q, align 8\n    %r = ptr.add %p, i64 4\n    %v = load i64, %r, align 4\n    ret %v\n}\n"
+    val c = with_slots(straight([qi(QAddr(SlotId(0)), [], [1]), qi(QSt, [0, 1], []), qi(QAddI(8), [1], [2]), qi(QSt, [0, 2], []),
+        qi(QAddI(4), [1], [3]), qi(QLd, [3], [4])], 5, [0], [RoValue(4)]), [16])
+
+    assert_eq(checked_in(BoLittle, ir(""), c), "")
+    assert_eq(checked_in(BoBig, ir("memory big\n"), c), "")
+
+    for order in [BoLittle, BoBig]
+        var h = machine(order)
+        val one = with_slots(straight([qi(QAddr(SlotId(0)), [], [1]), qi(QSt, [0, 1], []), qi(QAddI(4), [1], [2]), qi(QLd, [2], [3])], 4, [0],
+            [RoValue(3)]), [16])
+
+        // Four bytes of the number, then four of zeros.
+        assert_eq(ran(&h, one, [0x1122334455667788], 0), if order == BoBig then "ret 0x5566778800000000" else "ret 0x11223344")
+
+@test
+rules_a_case_of_the_other_order_is_refused()
+    val low = straight([], 1, [0], [RoValue(0)])
+
+    assert_eq(checked_in(BoBig, byte_of(0), low), "case 'byte' (load@x): the module's memory is little-endian, and q's is big-endian\n")
+    assert_eq(checked_in(BoLittle, byte_of(0, "memory big\n"), low), "case 'byte' (load@x): the module's memory is big-endian, and q's is little-endian\n")

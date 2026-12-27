@@ -11,6 +11,29 @@ import sysl.buf.{Buf, buf}
 // IR never repeats a language's layout rules. A struct's fields may overlap, which is how a union is
 // written.
 
+// The order of a number's bytes in memory (`docs/ir.md § Memory`, D3020): the least significant byte at the lowest
+// address, or the most significant one. A module states it, and whatever reads a number's bytes apart, or puts
+// parts of one together, asks it here.
+enum ByteOrder derives Hash
+    BoLittle
+    BoBig
+
+impl ByteOrder
+    // Of a number of `whole` bytes, the part of `part` bytes that lies `at` bytes from the number's address stands
+    // above how many less significant bytes; and as well, where the part that stands above `at` of them lies.
+    // The two questions have one answer: `at` as it is, or counted from the other end.
+    place(self, whole: u64, at: u64, part: u64 = 1) -> u64 = self match
+        BoLittle -> at
+        BoBig -> whole - at - part
+end ByteOrder
+
+// The order's word in the text form, and the name it goes by in a message.
+order_word(o: ByteOrder) -> string = o match
+    BoLittle -> "little"
+    BoBig -> "big"
+
+order_name(o: ByteOrder) -> string = order_word(o) + "-endian"
+
 // What a field or an array's element is: a value type, or another layout held by value.
 enum LElem derives Eq, Hash
     LeType(t: TypeId)
@@ -44,9 +67,9 @@ enum PAttr derives Eq, Hash
     // the C width where it matters (a stack argument's size and alignment).
     PaSextFrom(bits: u32)
     PaZextFrom(bits: u32)
-    // Limb `k` of an integer `bits` wide that legalisation expanded into register-width limbs, low limb
-    // first (`i64 limb 0 of i100`): the limbs of one value stand together, so a target places them as
-    // its convention places the integer they make (D1760).
+    // Limb `k`, counted from the least significant, of an integer `bits` wide that legalisation expanded into
+    // register-width limbs (`i64 limb 0 of i100`): the limbs of one value stand together, in the order its bytes
+    // have in memory (D3024), so a target places them as its convention places the integer they make (D1760).
     PaLimb(k: u32, bits: u32)
     PaByval(l: LayoutId)
     PaSret(l: LayoutId)

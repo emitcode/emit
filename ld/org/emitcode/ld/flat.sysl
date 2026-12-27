@@ -622,7 +622,7 @@ private place_flat(units: Buf[Unit], defs: Map[string, GDef], pulls: Buf[Pull], 
                 val p = (run_of[u][s] + rel.at) & mask
                 val at = usize(phys_of[u][s] + rel.at - base)
 
-                apply_how(t.hows[usize(rel.rel.kind)], t.page_log2, t.ptr_log2, RelocAt(addr, rel.addend, p, 0), image, at) match
+                apply_how(t.hows[usize(rel.rel.kind)], t.page_log2, t.ptr_log2, t.order, RelocAt(addr, rel.addend, p, 0), image, at) match
                     Ok(_) -> ()
                     Err(why) -> errors.push(s"${units[u].name}: ${small_section_name(x)}+${hex_at(rel.at, digits)}: '${y.name}': ${why}")
 

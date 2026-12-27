@@ -1,0 +1,238 @@
+module org.emitcode.legal
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
+import org.emitcode.ir.{BoLittle, BoBig}
+
+// Legalisation in a module of either byte order (`docs/ir.md § Memory`, D3020–D3024): what one access becomes several, or a limb
+// crosses a call, is where the order shows. Each program is run legalised against the original (`tests_diff.sysl`) in both
+// orders, and most read at one width what they wrote at another, which a pass that keeps its own idea of the order gets
+// wrong; the text shows the pieces of a big-endian integer.
+
+// `text` as a module whose memory is big-endian.
+private big(text: string) -> string = "emit 1\nmemory big\n" + text["emit 1\n".len..<text.len]
+
+// `sweep` of `text` in each order, which must agree.
+private swept(text: string, vals: Buf[string], arity: u32) -> string
+    val a = sweep(text, vals, arity)
+    val b = sweep(big(text), vals, arity)
+
+    if a == b then a else s"${a} little, ${b} big"
+
+// What `swept` answers where every one of the edge values and the poison did as it should: the counts of `n` edges.
+private refined(n: u32) -> string = if n == 1 then "2/1/0/0" elif n > 128 then "14/1/0/0" elif n > 64 then "12/1/0/0" else "9/1/0/0"
+
+private val WIDTHS: [13]u32 = [1, 8, 13, 16, 24, 32, 40, 64, 65, 100, 128, 200, 256]
+
+// Every byte a store writes is the byte the original's does, and every load reads those of the original's store: each
+// width stored whole and read by the byte, and written by the byte and loaded whole.
+@test
+order_every_width_beside_its_bytes()
+    for w in WIDTHS
+        val n = (w + 7) / 8
+        var out = str_builder()
+        var into = str_builder()
+        var rets = ""
+        var tys = ""
+
+        for k in 0..<n
+            out.push(s"    %p${k} = ptr.add %s, i64 ${k}\n    %b${k} = load i8, %p${k}, align 1\n")
+            into.push(s"    %p${k} = ptr.add %s, i64 ${k}\n    %q${k} = ptr.add %t, i64 ${k}\n    %b${k} = load i8, %p${k}, align 1\n    store %b${k}, %q${k}, align 1\n")
+            rets = rets + (if k == 0 then "" else ", ") + s"%b${k}"
+            tys = tys + (if k == 0 then "" else ", ") + "i8"
+
+        val res = if n == 1 then "i8" else s"(${tys})"
+        val slots = "    slot $s : 48 align 16\n    slot $t : 48 align 16\n    %s = addr $s\n    %t = addr $t\n"
+
+        for a in [1, 16]
+            val read = s"emit 1\nfunc @main(%a: i${w}) -> ${res} {\n${slots}    store %a, %s, align ${a}\n${out.finish()}    ret ${rets}\n}\n"
+            val write = s"emit 1\nfunc @main(%a: i${w}) -> i${w} {\n${slots}    store %a, %s, align ${a}\n${into.finish()}    %x = load i${w}, %t, align ${a}\n    ret %x\n}\n"
+
+            assert_eq(s"i${w} align ${a}: ${swept(read, edges(w), 1)}", s"i${w} align ${a}: ${refined(w)}")
+            assert_eq(s"i${w} align ${a}: ${swept(write, edges(w), 1)}", s"i${w} align ${a}: ${refined(w)}")
+end order_every_width_beside_its_bytes
+
+// The values themselves, so that both runs being wrong alike would show.
+@test
+order_the_values_read()
+    val halves = "emit 1\nfunc @main(%a: i128) -> (i64, i64) {\n    slot $s : 16 align 16\n    %s = addr $s\n    store %a, %s, align 16\n    %p = ptr.add %s, i64 8\n    %x = load i64, %s, align 8\n    %y = load i64, %p, align 8\n    ret %x, %y\n}\n"
+    val narrow = "emit 1\nfunc @main(%a: i24) -> (i8, i16) {\n    slot $s : 4 align 4\n    %s = addr $s\n    store %a, %s, align 1\n    %p = ptr.add %s, i64 1\n    %x = load i8, %s, align 1\n    %y = load i16, %p, align 1\n    ret %x, %y\n}\n"
+
+    check_diff(halves, [("0x00000000000000010000000000000002", "ret i64 2, i64 1")])
+    check_diff(big(halves), [("0x00000000000000010000000000000002", "ret i64 1, i64 2")])
+    check_diff(narrow, [("0x010203", "ret i8 3, i16 258")])
+    check_diff(big(narrow), [("0x010203", "ret i8 1, i16 515")])
+
+// The pieces are by ascending address, and none reaches over a limb's end: a big-endian integer's narrow limb is its first,
+// so an `i100`'s 13 bytes are the five of its high limb and then the low one whole.
+@test
+order_the_pieces_of_a_big_endian_integer()
+    val f = (ty: string) -> big(s"emit 1\nfunc @main(%p: ptr) -> ${ty} {\n    %x = load ${ty}, %p, align 1\n    ret %x\n}\n")
+    val loads = (text: string) -> legalised(text).split("\n").filter((l) -> l.contains(" = load ") || l.contains("ptr.add") || l.contains("shl")).map((l) -> l.trim()).join("; ")
+
+    assert_eq(loads(f("i24")), "")
+    assert_eq(loads(f("i100")), "")
+    assert_eq(loads(f("i128")), "")
+
+    val s = big("emit 1\nfunc @main(%p: ptr, %a: i24) {\n    store %a, %p, align 1\n    ret\n}\n")
+
+    assert_eq(legalised(s), "")
+
+// Limbs cross a call as the integer's bytes lie: high first, in a function's own parameters and results and in a call's, and
+// each callee takes them so.
+@test
+order_limbs_cross_a_call_as_they_lie()
+    val prog = (ty: string) -> s"emit 1\nfunc @sub(%x: ${ty}, %k: i32, %y: ${ty}) -> (${ty}, i32) {\n    %r = sub.wrap %x, %y\n    ret %r, %k\n}\nfunc @main(%a: ${ty}) -> ${ty} {\n    %s, %k = call @sub(%a, i32 7, ${ty} 1)\n    ret %s\n}\n"
+
+    for w in [u32(65), 100, 128, 256]
+        assert_eq(s"i${w}: ${swept(prog(s"i${w}"), edges(w), 1)}", s"i${w}: ${refined(w)}")
+
+    val text = legalised(big(prog("i128")))
+
+    assert(text.contains("func @sub(%x: i64 limb 1 of i128, %x.1: i64 limb 0 of i128, %k: i32, %y: i64 limb 1 of i128, %y.1: i64 limb 0 of i128) -> (i64 limb 1 of i128, i64 limb 0 of i128, i32) {"), text)
+    assert(text.contains("call @sub(%a, %a.1, i32 7, i64 0, i64 1)"), text)
+
+    val tail = "emit 1\nfunc @dec(%x: i128) -> i128 {\n    %r = sub.wrap %x, i128 1\n    ret %r\n}\nfunc @main(%a: i128) -> i128 {\n    %s = add.wrap %a, i128 3\n    tail call @dec(%s)\n}\n"
+
+    assert_eq(swept(tail, edges(128), 1), refined(128))
+
+    val through = "emit 1\nglobal @fp : ptr = @neg, align 8\nfunc @neg(%x: i100) -> i100 {\n    %r = neg.wrap %x\n    ret %r\n}\nfunc @main(%a: i100) -> i100 {\n    %f = load ptr, @fp, align 8\n    %r = call.indirect (i100) -> i100, %f(%a)\n    ret %r\n}\n"
+
+    assert_eq(swept(through, edges(100), 1), refined(100))
+end order_limbs_cross_a_call_as_they_lie
+
+// What does not cross a call keeps the order the pass holds limbs in: a block's parameter, and a loop's.
+@test
+order_limbs_inside_a_function()
+    val prog = "emit 1\nfunc @main(%a: i128) -> i128 {\n    %c = cmp.slt %a, i128 5\n    br.if %c, ^x(%a), ^y(%a, i128 9)\n^x(%p: i128):\n    %q = add.wrap %p, i128 1\n    br ^y(%q, %p)\n^y(%r: i128, %t: i128):\n    %u = xor %r, %t\n    ret %u\n}\n"
+
+    // The branch on a poison value is the undefined one.
+    assert_eq(swept(prog, edges(128), 1), "12/0/0/1")
+
+// The runtime's routines take and give limbs the same way.
+@test
+order_a_routines_limbs()
+    for op in ["div.s.poison", "div.u.poison", "rem.s.poison", "rem.u.poison"]
+        assert_eq(s"${op}: ${swept(bin(op, "i128"), edges(128), 2)}", s"${op}: ${sweep(bin(op, "i128"), edges(128), 2)}")
+        assert_eq(s"${op}: ${swept(bin(op, "i100"), edges(100), 2)}", s"${op}: ${sweep(bin(op, "i100"), edges(100), 2)}")
+
+    val text = legalised(big(bin("div.u.poison", "i128")))
+
+    assert(text.contains("decl @__udivti3(i64 limb 1 of i128, i64 limb 0 of i128, i64 limb 1 of i128, i64 limb 0 of i128) -> (i64 limb 1 of i128, i64 limb 0 of i128)"), text)
+    assert_eq(diff(big(bin("div.u.poison", "i128")), ["0x30000000000000006, 3"]), "0x30000000000000006, 3: ret i128 0x10000000000000002")
+
+// An atomic of two limbs is a pair by ascending address, one of more a call through a buffer in memory, and one narrower than
+// a register an access of its width; each beside plain accesses of its halves.
+@test
+order_atomics()
+    for w in [u32(8), 16, 32, 64, 128, 256]
+        val h = w / 2
+        val n = w / 16
+        val halves = if w == 8 then "" else s"    %q = ptr.add %s, i64 ${n}\n    %u = load i${h}, %s, align 1\n    %v = load i${h}, %q, align 1\n"
+        val res = if w == 8 then s"i${w}" else s"(i${w}, i${h}, i${h})"
+        val out = if w == 8 then "%x" else "%x, %u, %v"
+        val round = s"emit 1\nfunc @main(%a: i${w}) -> ${res} {\n    slot $$s : 32 align 32\n    %s = addr $$s\n    store.atomic release %a, %s, align 32\n${halves}    %x = load.atomic acquire i${w}, %s, align 32\n    ret ${out}\n}\n"
+
+        assert_eq(s"i${w}: ${swept(round, edges(w), 1)}", s"i${w}: ${refined(w)}")
+
+        val add = s"emit 1\nfunc @main(%a: i${w}, %b: i${w}) -> (i${w}, i${w}) {\n    slot $$s : 32 align 32\n    %s = addr $$s\n    store %a, %s, align 32\n    %o = rmw.nand acq_rel %s, %b, align 32\n    %n = load i${w}, %s, align 32\n    ret %o, %n\n}\n"
+        val cas = s"emit 1\nfunc @main(%a: i${w}, %b: i${w}) -> (i${w}, i1, i${w}) {\n    slot $$s : 32 align 32\n    %s = addr $$s\n    store %a, %s, align 32\n    %o, %k = cmpxchg acq_rel acquire %s, %b, i${w} 5, align 32\n    %n = load i${w}, %s, align 32\n    ret %o, %k, %n\n}\n"
+
+        for p in [add, cas]
+            val got = swept(p, edges(w), 2)
+
+            assert(got.ends_with("/0/0") && !got.contains("little"), s"i${w}: ${got}")
+
+    val pair = legalised(big("emit 1\nfunc @main(%p: ptr, %a: i128) {\n    store.atomic release %a, %p, align 16\n    ret\n}\n"))
+
+    assert_eq(pair, "emit 1\nmemory big\n\nfunc @main(%p: ptr, %a: i64 limb 1 of i128, %a.1: i64 limb 0 of i128) {\n    store.atomic.pair release %a, %a.1, %p, align 16\n    ret\n}\n")
+end order_atomics
+
+// A `va.arg` of two limbs reads first the one at the lower address, the high one.
+@test
+order_a_variadic_argument_of_two_limbs()
+    var t = wide64_table()
+
+    t.va_pair_align = 16
+
+    val b = Bench(t, "", 64)
+    val prog = "emit 1\nfunc @take(%n: i32, ...) -> i128 {\n    slot $ap : 8 align 8\n    %ap = addr $ap\n    va.start %ap\n    %r = va.arg i128, %ap\n    ret %r\n}\nfunc @main(%a: i128) -> i128 {\n    %r = call @take(i32 1, %a)\n    ret %r\n}\n"
+    val text = legalised_on(b, big("emit 1\nfunc @main(%ap: ptr) -> i128 {\n    %r = va.arg i128, %ap\n    ret %r\n}\n"))
+
+    assert(text.contains("    ret %r, %r.1\n"), text)
+    assert_eq(sweep_on(b, prog, edges(128), 1), refined(128))
+    assert_eq(sweep_on(b, big(prog), edges(128), 1), refined(128))
+
+// A softened `f64` on a 32-bit machine is two limbs, to its routines and through memory.
+@test
+order_soft_floats()
+    val b = Bench(soft32_table(), soft_routines_ir(soft32_table(), BoBig), 32)
+    val vals = float_edges(64)
+
+    for text in [bin("fadd", "f64"), bin("fmul", "f64"), pred("fcmp.olt", "f64")]
+        assert_eq(sweep_on(b, big(text), vals, 2), sweep_on(soft32(), text, vals, 2))
+
+    val bits = "emit 1\nfunc @main(%a: f64) -> (f64, i32, i32) {\n    slot $s : 8 align 8\n    %s = addr $s\n    %d = fadd %a, f64 0\n    store %d, %s, align 8\n    %p = ptr.add %s, i32 4\n    %x = load i32, %s, align 4\n    %y = load i32, %p, align 4\n    %z = load f64, %s, align 8\n    ret %z, %x, %y\n}\n"
+
+    check_diff_on(soft32(), bits, [("1.5", "ret f64 1.5, i32 0, i32 1073217536")])
+    check_diff_on(b, big(bits), [("1.5", "ret f64 1.5, i32 1073217536, i32 0")])
+
+    for (op, from, to) in [("itof.s", "i64", "f64"), ("ftoi.s.poison", "f64", "i64")]
+        val vs = if from == "i64" then edges(64) else float_edges(64)
+
+        assert_eq(sweep_on(b, big(conv(op, from, to)), vs, 1), sweep_on(soft32(), conv(op, from, to), vs, 1))
+
+// A vector's lanes lie by ascending address whatever the order, split into pieces or held; and cast to an integer its lane 0
+// is the least significant, memory or none (D3021).
+@test
+order_vectors()
+    val prog = "emit 1\nfunc @main(%a: i64) -> (i64, i16, i64, i32) {\n    slot $s : 16 align 16\n    %s = addr $s\n    %v = bitcast <4 x i16>, %a\n    store %v, %s, align 8\n    %x = load i64, %s, align 8\n    %y = load i16, %s, align 2\n    %w = load <4 x i16>, %s, align 8\n    %z = bitcast i64, %w\n    %u = load <2 x i32>, %s, align 8\n    %t = vec.extract %u, i32 0\n    ret %x, %y, %z, %t\n}\n"
+
+    check_diff(prog, [("0x0004000300020001", "ret i64 1125912791875585, i16 1, i64 1125912791875585, i32 131073")])
+    check_diff(big(prog), [("0x0004000300020001", "ret i64 281483566841860, i16 1, i64 1125912791875585, i32 65538")])
+    assert_eq(swept(prog, edges(64), 1), refined(64))
+
+// The offset of an access's second piece is as wide as a pointer: an `i64` one is no value of a machine of 32 bits.
+@test
+order_an_offset_is_as_wide_as_a_pointer()
+    val prog = "emit 1\nfunc @main(%p: ptr, %a: i64) {\n    store %a, %p, align 8\n    ret\n}\n"
+
+    assert_eq(legalised_on(soft32(), prog),
+        "emit 1\n\nfunc @main(%p: ptr, %a: i32 limb 0 of i64, %a.1: i32 limb 1 of i64) {\n    store %a, %p, align 8\n    %0 = ptr.add %p, i32 4\n    store %a.1, %0, align 4\n    ret\n}\n")
+
+// A table whose accesses swap 32 bits and which has no `bswap` of a register, as PowerPC's.
+private swapping() -> Bench
+    var t = wide64_table()
+
+    t.swap_mem = widths([32])
+
+    for k in 0..<t.rows.len()
+        if t.rows[k].family == FmByteSwap then t.rows[k].native = buf()
+
+    if !t.rows.any((r) -> r.family == FmByteSwap) then t.rows.push(Row(FmByteSwap, buf(), buf(), true, buf()))
+
+    Bench(t, "", 64)
+
+// Whether each `bswap` of `body` over `%p` and `%a` is kept: beside its access it is, and any other is written out (D3026).
+private kept(body: string, ty: string = "i32") -> bool
+    val text = s"emit 1\nfunc @main(%p: ptr, %a: ${ty}) -> ${ty} {\n${body}}\n"
+
+    legalised_on(swapping(), text).contains("bswap")
+
+@test
+order_a_byte_swap_is_kept_beside_its_access_alone()
+    // Of what a load gave, whoever reads it, and whether or not the loaded number is read as well.
+    assert(kept("    %x = load i32, %p, align 4\n    %r = bswap %x\n    ret %r\n"))
+    assert(kept("    %x = load i32, %p, align 4\n    %r = bswap %x\n    %s = add.wrap %r, %x\n    ret %s\n"))
+    // Of what is stored, read by that store alone.
+    assert(kept("    %r = bswap %a\n    store %r, %p, align 4\n    ret %a\n"))
+    assert(!kept("    %r = bswap %a\n    store %r, %p, align 4\n    ret %r\n"))
+    assert(!kept("    %r = bswap %a\n    store %r, %p, align 4\n    store %r, %p, align 4\n    ret %a\n"))
+    // Beside no access, passed to a block, or beside a volatile load, which is made once.
+    assert(!kept("    %r = bswap %a\n    ret %r\n"))
+    assert(!kept("    %r = bswap %a\n    br ^b(%r)\n^b(%k: i32):\n    ret %k\n"))
+    assert(!kept("    %x = load.volatile i32, %p, align 4\n    %r = bswap %x\n    ret %r\n"))
+    // A width no access swaps.
+    assert(!kept("    %x = load i64, %p, align 8\n    %r = bswap %x\n    ret %r\n", "i64"))
+end order_a_byte_swap_is_kept_beside_its_access_alone

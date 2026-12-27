@@ -89,7 +89,7 @@ main(args: []string)
 
     for c in cases
         val fd = t.forms[c.form]
-        val b = encode_form(t, fd, c.vals.view()).unwrap().le_bytes()
+        val b = encode_form(t, fd, c.vals.view()).unwrap().bytes(t.order)
 
         texts.push(hex_text(t, fd, c.vals.view()))
         ours.push(hex_of(b.view()))

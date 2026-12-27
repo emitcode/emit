@@ -1,0 +1,245 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+import org.emitcode.ir.*
+import org.emitcode.interp.{run_func, default_options, IVal}
+
+// The optimiser in a module of either byte order (`docs/ir.md § Memory`, D3020–D3022). Each program reads at one width what it
+// wrote at another, which is the only place the order shows: what is folded, split, forwarded or made a vector must give
+// what the memory would have. Each is run as written and as each stage leaves it, in both orders, and the values the two
+// orders give are pinned, so that a pass and the interpreter being wrong alike would show too.
+
+private big(text: string) -> string = "emit 1\nmemory big\n" + text["emit 1\n".len..<text.len]
+
+private run_on(m: &Module, c: i64) -> string
+    var args: Buf[IVal] = buf()
+
+    args.push(value_of(c))
+    run_func(m, "main", args, default_options()).text()
+
+// A target whose 128-bit registers hold every operation in one instruction, so that lanes are always worth making.
+private vector_costs() -> Costs
+    var c = unit_costs()
+
+    c.offset = Some(Price(0, 0))
+    c.vector = Some(VecCosts(128, (m: &Module, op: Op, e: TypeId) -> 1, 32))
+    c
+
+// `text` optimised at `level`, with the vectors' passes at `-O2`.
+private optimised(text: string, level: OptLevel) -> &Module
+    val m = parsed(text)
+    val e = optimise_for(m, level, true, if level == O2 then vector_costs() else unit_costs(), (name: string) -> verify_text(m))
+
+    if e != "" then panic(s"verify: ${e}\n${print_module(m)}")
+
+    m
+
+// What `@main(c)` of `text` answers, run as written, promoted, and at each level, which must all agree.
+private agreed(text: string, c: i64) -> string
+    val m = parsed(text)
+    val bad = verify_text(m)
+
+    if bad != "" then return s"verify before: ${bad}"
+
+    val want = run_on(m, c)
+    val pm = parsed(text)
+
+    promote(pm)
+
+    val p = run_on(pm, c)
+
+    if p != want then return s"${want} ≠ ${p} promoted"
+
+    for level in [O1, O2]
+        val got = run_on(optimised(text, level), c)
+
+        if got != want then return s"${want} ≠ ${got} at ${if level == O1 then "-O1" else "-O2"}\n${print_module(optimised(text, level))}"
+
+    want
+end agreed
+
+// `agreed` in a little-endian module, `|`, and in a big-endian one.
+private orders(text: string, c: i64 = 0) -> string = agreed(text, c) + " | " + agreed(big(text), c)
+
+private main_of(slots: string, body: string, globals: string = "") -> string = s"emit 1\n\n${globals}func @main(%a: i32) -> i32 {\n${slots}\n${body}}\n"
+
+// -- globals ----------------------------------------------------------------------------------------
+
+// What loading a `ty` from `off` bytes into the constant `g` declares folds to, in a module beginning `head`.
+private folded(head: string, ty: string, off: u32, g: string) -> string
+    val m = optimised(head + s"${g}func @main(%a: i32) -> ${ty} export {\n    %p = ptr.add @g, i64 ${off}\n    %x = load ${ty}, %p, align 1\n    ret %x\n}\n", O1)
+    val s = print_module(m)
+
+    if s.contains("load") then s"not folded: ${s}" else run_on(m, 0)
+
+// A load of a constant global folds to the bytes it has in the module's order: part of a number, several together, across
+// two pieces, and of a float and a vector.
+@test
+order_folds_a_load_of_a_constant()
+    val each = (ty: string, off: u32, g: string) -> folded("emit 1\n", ty, off, g) + " | " + folded("emit 1\nmemory big\n", ty, off, g)
+    val word = "global @g : i32 = i32 0x01020304, align 4, constant\n"
+
+    assert_eq(each("i8", 0, word), "ret i8 4 | ret i8 1")
+    assert_eq(each("i8", 3, word), "ret i8 1 | ret i8 4")
+    assert_eq(each("i16", 2, word), "ret i16 258 | ret i16 772")
+    assert_eq(each("i32", 0, word), "ret i32 16909060 | ret i32 16909060")
+
+    val two = "layout %p = struct { i16 @0, i16 @2 } size 4 align 2\nglobal @g : %p = { 0: i16 0x0102, 2: i16 0x0304 }, align 2, constant\n"
+
+    assert_eq(each("i32", 0, two), "ret i32 50594050 | ret i32 16909060")
+    assert_eq(each("i16", 1, two), "ret i16 1025 | ret i16 515")
+
+    val wide = "global @g : i128 = i128 0x0102030405060708090a0b0c0d0e0f10, align 16, constant\n"
+
+    assert_eq(each("i64", 0, wide), "ret i64 651345242494996240 | ret i64 72623859790382856")
+    assert_eq(each("i24", 6, wide), "ret i24 526602 | ret i24 460809")
+    assert_eq(each("i32", 0, "global @g : f64 = f64 1.5, align 8, constant\n"), "ret i32 0 | ret i32 1073217536")
+    assert_eq(each("i32", 0, "global @g : <4 x i8> = <4 x i8> [1, 2, 3, 4], align 4, constant\n"), "ret i32 67305985 | ret i32 16909060")
+    assert_eq(each("<2 x i16>", 0, "global @g : i32 = i32 0x00010002, align 4, constant\n"), "ret <2 x i16> [2, 1] | ret <2 x i16> [1, 2]")
+end order_folds_a_load_of_a_constant
+
+// A global only `@main` touches becomes a local starting from its bytes, whatever width reads them.
+@test
+order_a_global_made_a_local()
+    assert_eq(orders(main_of("", "    store i8 9, @g, align 1\n    %x = load i32, @g, align 4\n    ret %x\n", "global @g : i32 = i32 0x01020304, align 4\n")),
+        "ret i32 16909065 | ret i32 151126788")
+
+// -- slots ------------------------------------------------------------------------------------------
+
+// One store read by its parts, and what the promoted code is: the parts at the other ends of the number.
+@test
+order_reads_the_parts_of_a_wider_store()
+    val text = main_of("    slot $s : 4 align 4\n", "    %p = addr $s\n    store %a, %p, align 4\n    %q = ptr.add %p, i64 3\n    %b = load i8, %q, align 1\n    %w = ext.u i32, %b\n    ret %w\n")
+
+    assert_eq(orders(text, 0x12345678), "ret i32 18 | ret i32 120")
+    assert(promoted(text).contains("shr.u.mod %a, i32 24"), promoted(text))
+    assert(!promoted(big(text)).contains("shr"), promoted(big(text)))
+
+    val first = main_of("    slot $s : 4 align 4\n", "    %p = addr $s\n    store %a, %p, align 4\n    %b = load i8, %p, align 1\n    %w = ext.u i32, %b\n    ret %w\n")
+
+    assert_eq(orders(first, 0x12345678), "ret i32 120 | ret i32 18")
+    assert(promoted(big(first)).contains("shr.u.mod %a, i32 24"), promoted(big(first)))
+
+    // An `i24`'s middle byte is the middle one in both.
+    val mid = main_of("    slot $s : 4 align 4\n", "    %p = addr $s\n    %n = trunc.wrap i24, %a\n    store %n, %p, align 1\n    %q = ptr.add %p, i64 1\n    %b = load i8, %q, align 1\n    %w = ext.u i32, %b\n    ret %w\n")
+
+    assert_eq(orders(mid, 0x12345678), "ret i32 86 | ret i32 86")
+end order_reads_the_parts_of_a_wider_store
+
+// Parts stored and the whole read, and a part written over a whole.
+@test
+order_puts_the_whole_together_of_its_parts()
+    val halves = main_of("    slot $s : 4 align 4\n", "    %p = addr $s\n    %q = ptr.add %p, i64 2\n    %h = trunc.wrap i16, %a\n    store %h, %p, align 2\n    store i16 7, %q, align 2\n    %w = load i32, %p, align 4\n    ret %w\n")
+
+    assert_eq(orders(halves, 3), "ret i32 458755 | ret i32 196615")
+    assert_eq(split_whole(halves), split_whole(big(halves)))
+
+    val over = main_of("    slot $s : 4 align 4\n", "    %p = addr $s\n    store %a, %p, align 4\n    store i8 0, %p, align 1\n    %w = load i32, %p, align 4\n    ret %w\n")
+
+    assert_eq(orders(over, 0x12345678), "ret i32 305419776 | ret i32 3430008")
+
+private split_whole(text: string) -> string
+    val m = parsed(text)
+
+    split_text(m, subject(m))
+
+// A float read as its halves, a vector's lanes read as a number, and a copy between slots read at another width.
+@test
+order_reads_other_kinds()
+    assert_eq(orders(main_of("    slot $s : 8 align 8\n", "    %p = addr $s\n    %f = itof.s f64, %a\n    store %f, %p, align 8\n    %q = ptr.add %p, i64 4\n    %w = load i32, %q, align 4\n    ret %w\n"), 3),
+        "ret i32 1074266112 | ret i32 0")
+    assert_eq(orders(main_of("    slot $s : 8 align 8\n", "    %p = addr $s\n    store <4 x i16> [1, 2, 3, 4], %p, align 8\n    %q = ptr.add %p, i64 4\n    %w = load i32, %q, align 4\n    %r = add.wrap %w, %a\n    ret %r\n")),
+        "ret i32 262147 | ret i32 196612")
+    assert_eq(orders(main_of("    slot $s : 8 align 8\n    slot $t : 8 align 8\n", "    %p = addr $s\n    %t = addr $t\n    %e = ext.s i64, %a\n    store %e, %p, align 8\n    copy %t, %p, i64 8, align 8\n    %q = ptr.add %t, i64 4\n    %w = load i32, %q, align 4\n    ret %w\n"), 5),
+        "ret i32 0 | ret i32 5")
+    // Each byte of a fill is the same, so its order is not seen.
+    assert_eq(orders(main_of("    slot $s : 8 align 8\n", "    %p = addr $s\n    fill %p, i8 1, i64 8, align 8\n    store i8 2, %p, align 1\n    %w = load i32, %p, align 4\n    ret %w\n")),
+        "ret i32 16843010 | ret i32 33620225")
+
+// A number stored in one block and read by the byte in others: the parts cross the edges.
+@test
+order_parts_across_blocks()
+    val text = main_of("    slot $s : 4 align 4\n", "    %p = addr $s\n    %c = cmp.sgt %a, i32 0\n    if %c {\n        store %a, %p, align 4\n        yield\n    } else {\n        store i32 0x01020304, %p, align 4\n        yield\n    }\n" +
+        "    %q = ptr.add %p, i64 1\n    %x = load i8, %q, align 1\n    %w = ext.u i32, %x\n    ret %w\n")
+
+    assert_eq(orders(text, 0x12345678), "ret i32 86 | ret i32 52")
+    assert_eq(orders(text, -1), "ret i32 3 | ret i32 2")
+
+// -- vectors ----------------------------------------------------------------------------------------
+
+// Accesses made one vector's by the loop and by the block go lane by lane up the addresses, so what is then read at
+// another width is what the scalars left. The store is of `i16`s, and the read of `i32`s.
+@test
+order_lanes_of_a_loop_and_of_a_block()
+    val slots = "    slot $s : 32 align 16\n    slot $t : 32 align 16\n"
+    val head = "    %s = addr $s\n    %t = addr $t\n"
+    val looped = main_of(slots, head + "    loop 'x (%i = i64 0) {\n        %o = shl.mod %i, i64 1\n        %p = ptr.add %s, %o\n        %n = trunc.wrap i16, %i\n        store %n, %p, align 2\n        %j = add.wrap %i, i64 1\n        %e = cmp.uge %j, i64 16\n        if %e {\n            break 'x\n        }\n        continue 'x %j\n    }\n" +
+        "    %r = loop 'y (%i2 = i64 0, %x = %a) -> i32 {\n        %o2 = shl.mod %i2, i64 2\n        %p2 = ptr.add %s, %o2\n        %v = load i32, %p2, align 4\n        %y = add.wrap %x, %v\n        %j2 = add.wrap %i2, i64 1\n        %e2 = cmp.uge %j2, i64 8\n        if %e2 {\n            break 'y %y\n        }\n        continue 'y %j2, %y\n    }\n    ret %r\n")
+    var body = head
+
+    for k in 0..<8
+        body = body + s"    %c${k} = add.wrap %a, i32 ${k}\n    %h${k} = trunc.wrap i16, %c${k}\n    %p${k} = ptr.add %s, i64 ${2 * k}\n    store %h${k}, %p${k}, align 2\n"
+
+    for k in 0..<4
+        body = body + s"    %q${k} = ptr.add %s, i64 ${4 * k}\n    %v${k} = load i32, %q${k}, align 4\n    %d${k} = ptr.add %t, i64 ${4 * k}\n    store %v${k}, %d${k}, align 4\n"
+
+    body = body + "    %z = ptr.add %t, i64 6\n    %u = load i32, %z, align 2\n    ret %u\n"
+    assert_eq(orders(looped, 0), "ret i32 4194360 | ret i32 3670080")
+    assert_eq(orders(main_of(slots, body), 1), "ret i32 327684 | ret i32 262149")
+end order_lanes_of_a_loop_and_of_a_block
+
+// -- at random --------------------------------------------------------------------------------------
+
+private val WIDTHS: [8]u32 = [8, 16, 24, 32, 40, 64, 72, 128]
+
+// `@main` writing 16 bytes of a slot, and then a run of stores and loads of any width at any offset there, a few beside a copy
+// or inside an `if`, every load mixed into what it returns.
+private random_program(seed: u64) -> string
+    var r = rng(seed, 1)
+    var out = "    %p = addr $s\n    %t = addr $t\n    %e0 = ext.s i128, %a\n    %e = mul.wrap %e0, i128 0x0123456789abcdeffedcba9876543211\n    store %e, %p, align 16\n    store %e, %t, align 16\n"
+    var acc = "%a"
+
+    for k in 0..<r.range(3, 9)
+        val w = WIDTHS[usize(r.below(8))]
+        val off = r.below(u64(17 - w / 8))
+        val base = if r.below(4) == 0 then "%t" else "%p"
+
+        out = out + s"    %q${k} = ptr.add ${base}, i64 ${off}\n"
+
+        val kind = r.below(6)
+
+        if kind < 3
+            out = out + s"    %x${k} = load i${w}, %q${k}, align 1\n    %y${k} = ${if w < 128 then s"ext.u i128, %x${k}" else s"add.wrap %x${k}, i128 0"}\n    %z${k} = rem.u.trap %y${k}, i128 4294967291\n    %h${k} = trunc.wrap i32, %z${k}\n" +
+                s"    %m${k} = mul.wrap ${acc}, i32 31\n    %n${k} = add.wrap %m${k}, %h${k}\n"
+            acc = s"%n${k}"
+        elif kind < 5
+            val v = if w < 32 then s"trunc.wrap i${w}, %a" elif w == 32 then "xor %a, i32 0x5a3c1e0f" else s"ext.s i${w}, %a"
+            val store = s"    %v${k} = ${v}\n    %w${k} = mul.wrap %v${k}, i${w} 25\n    store %w${k}, %q${k}, align 1\n"
+
+            out = out + (if r.below(3) == 0 then s"    %c${k} = cmp.sgt %a, i32 ${k}\n    if %c${k} {\n${store}        yield\n    }\n" else store)
+        else
+            out = out + "    copy %t, %p, i64 16, align 16\n"
+
+    s"emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $$s : 16 align 16\n    slot $$t : 16 align 16\n\n${out}    ret ${acc}\n}\n"
+end random_program
+
+// Random programs of accesses of mixed widths answer as they did, in both orders; and the two orders differ in most, which
+// is that the programs can tell.
+@test
+order_random_programs_of_mixed_widths()
+    var differ = 0
+
+    for seed in 1..200
+        val text = random_program(u64(seed))
+        val c = i64(seed) * 7919 - 800000
+        val a = agreed(text, c)
+        val b = agreed(big(text), c)
+
+        assert(!a.contains("≠") && !b.contains("≠") && !a.starts_with("verify") && !b.starts_with("verify"), s"seed ${seed}: ${a} | ${b}\n${text}")
+
+        if a != b then differ += 1
+
+    assert(differ > 100, s"${differ} differ")
+end order_random_programs_of_mixed_widths

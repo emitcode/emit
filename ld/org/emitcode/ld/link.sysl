@@ -5,6 +5,7 @@ import sysl.container.{Map, map}
 import sysl.fmt
 import sysl.math.max
 import sysl.slices.align_up
+import org.emitcode.ir.{BoLittle, order_name}
 import org.emitcode.obj.{EmitFile, Object, Section, Symbol, Reloc, SecKind, SkText, SkConst, SkConstRel, SkCString, SkData,
                          SkZero, SkTData, SkTZero, SkTlv, SkInit, SkFini, sec_label, section_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, DfAbs, TargetDesc,
                          RelocHow, RelocAt, Role, RlStub, RlIsland, Template, FmAbs, FmGotPage, FmGotPageOff, uses_got,
@@ -439,6 +440,8 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
 
     val t = inputs[0].file.target
 
+    if t.order != BoLittle then return Err(one(s"a Mach-O image is little-endian, and target ${quote(t.name)} is ${order_name(t.order)}"))
+
     for i in 1..<inputs.len()
         val u = inputs[i].file.target
 
@@ -756,7 +759,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
                             continue
                         _ -> s_addr = addr_of(to).unwrap()
 
-                apply_how(h, t.page_log2, t.ptr_log2, RelocAt(s_addr, addend, pc, got_addr(key)), out.bytes, usize(at)) match
+                apply_how(h, t.page_log2, t.ptr_log2, t.order, RelocAt(s_addr, addend, pc, got_addr(key)), out.bytes, usize(at)) match
                     Ok(_) -> ()
                     Err(e) -> errors.push(s"${where}: ${e}")
 
@@ -772,7 +775,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
                 CtStub(m) -> stub_addr(m)
 
             for tr in island_t.unwrap().relocs
-                apply_how(t.hows[usize(tr.kind)], t.page_log2, t.ptr_log2, RelocAt(target, addend, code.addr + at + u64(tr.at), 0), code.bytes, usize(at + u64(tr.at))) match
+                apply_how(t.hows[usize(tr.kind)], t.page_log2, t.ptr_log2, t.order, RelocAt(target, addend, code.addr + at + u64(tr.at), 0), code.bytes, usize(at + u64(tr.at))) match
                     Ok(_) -> ()
                     Err(e) -> errors.push(s"an island at text+${hex_of(at)}: ${e}")
 
@@ -781,7 +784,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
         val g = got_addr(TgImport(stubs[k]))
 
         for tr in stub_t.unwrap().relocs
-            apply_how(t.hows[usize(tr.kind)], t.page_log2, t.ptr_log2, RelocAt(0, 0, code.addr + at + u64(tr.at), g), code.bytes, usize(at + u64(tr.at))) match
+            apply_how(t.hows[usize(tr.kind)], t.page_log2, t.ptr_log2, t.order, RelocAt(0, 0, code.addr + at + u64(tr.at), g), code.bytes, usize(at + u64(tr.at))) match
                 Ok(_) -> ()
                 Err(e) -> errors.push(s"the stub of ${quote(r.imports[usize(stubs[k])].name)}: ${e}")
 

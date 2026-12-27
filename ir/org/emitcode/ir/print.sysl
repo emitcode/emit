@@ -941,11 +941,13 @@ print_layer[L: Layer](env: L::Env) -> string
 
     b.finish()
 
-// `m` as text: the version line, the globals and the hooks, then each function, in the order of their ids.
+// `m` as text: the version line, the order of its memory where it is not little-endian, the globals and the hooks, then each function, in the order of their ids.
 print_module(m: &Module) -> string
     var b = str_builder()
 
     b.push(s"emit ${IR_VERSION}\n")
+
+    if m.order != BoLittle then b.push(s"memory ${order_word(m.order)}\n")
 
     if !m.layouts.is_empty()
         b.push("\n")
