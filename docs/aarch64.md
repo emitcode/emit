@@ -12,8 +12,9 @@ what is **decided**: by the user (AArch64 first), or by Claude under the user's 
 ## Platform
 
 The first platform is **macOS on Apple silicon** (`arm64-apple-macos`): the machine EMIT is built on,
-so every test runs natively. Linux on AArch64 (`aarch64-linux-gnu`, ELF, the standard AAPCS64)
-follows with the ELF writer; the two differ only in the places this page marks **Darwin**.
+so every test runs natively. **Linux on AArch64** (`aarch64-linux-gnu`, ELF) is the second: its objects are written,
+and what of the standard AAPCS64 differs from Darwin's convention is refused by name until it is described
+([§ Linux](#linux)). The two differ only in the places this page marks **Darwin**.
 
 The baseline is **the feature set of Apple's M1**, which every later M-series chip has, named feature
 by feature rather than as an architecture version (LLVM models the M1 as Armv8.4-A plus selected
@@ -645,6 +646,45 @@ code and data, each fixup a kind of its own table: `abs64`, `call26`, `page21`, 
 `got.page21` and `got.pageoff12` (`a64_target`, `a64/object.sysl`), with its stub (`adrp`/`ldr`/`br x16`
 through the GOT) and its branch island (`adrp`/`add`/`br x16`). `cmit --ld=emit` links them with EMIT's
 linker instead of `clang`; Mach-O and the system linker stay the default.
+
+## Linux
+
+**Decided (Claude, 2026-12-26, D2800–D2807):** `aarch64-linux-gnu` is compiled from the same description
+as Darwin, the system a field of the compilation (`Checks.os`). What differs is `a64/linux.sysl` and
+`linux_pieces` in the encoder:
+
+| | Darwin | Linux |
+|---|---|---|
+| object | Mach-O, `_` before each symbol | ELF64, the C name itself |
+| thread-local | a call through its descriptor | initial-exec: `adrp x, :gottprel:v`; `ldr x, [x, :gottprel_lo12:v]`; `mrs x16, tpidr_el0`; `add x, x16, x` (D2803) |
+| frame over a page | `bl ___chkstk_darwin` | a loop that loads from each page, in `x9` and `x17` (D2804) |
+| below `sp` | 128 bytes a leaf may use | nothing (D2806) |
+| acquiring load | `ldapr` | `ldar` (D2807) |
+| functions run after the program | registered by those run before | `.fini_array` (D2802) |
+
+| fixup | relocation of "ELF for the Arm 64-bit Architecture" | number |
+|---|---|---|
+| `call26` | `R_AARCH64_CALL26` | 283 |
+| `page21`, `pageoff12` | `R_AARCH64_ADR_PREL_PG_HI21`, `R_AARCH64_ADD_ABS_LO12_NC` | 275, 277 |
+| `gotpage21`, `gotpageoff12` | `R_AARCH64_ADR_GOT_PAGE`, `R_AARCH64_LD64_GOT_LO12_NC` | 311, 312 |
+| `tlvpage21`, `tlvpageoff12` | `R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21`, `R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC` | 541, 542 |
+| a pointer in data | `R_AARCH64_ABS64` | 257 |
+
+The low 12 bits of an address are only ever added (`add`), never the offset of a load or a store, so
+the relocations scaled by the access's size do not arise.
+
+**What is refused** (`linux_refusal`, D2805, D2807), over the functions compiled, each named with its
+function: `va.start`, `va.arg`, `va.copy`, `va.end`; an argument after the `...`; a value on the stack
+that Darwin puts at another byte than AAPCS64; a value aligned to 16 bytes that begins at an odd
+register; a struct aligned to 16 bytes on the stack at a byte that is no multiple of 16; and `rmw`,
+`cmpxchg` and the 16-byte atomics. IR for Linux marks no parameter `sext` or `zext` unless its caller
+does extend it, which a C caller there does not promise.
+
+**Nothing has been run on Linux yet.** The code is checked by linking with LLVM's `ld.lld` at a fixed
+address and reading back each relocated place against the formula its type has (`tests_linux_link.sysl`),
+by running the probe's loop here, and by compiling the whole corpus, where `llvm-objdump` must know every
+instruction as one of Armv8.0-A (`conform/…/tests_objects.sysl`). `EMIT_LINUX_RUN`, a command that runs an
+ARM64 Linux executable, has the driver's tests run their free-standing programs there (D2816).
 
 ## Runtime (`emitrt`)
 

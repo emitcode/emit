@@ -646,6 +646,24 @@ frame_pass_a_slot_only_its_address_is_taken_of_goes_after_those_accessed()
     assert_eq(fr.slot_at[1], 0)
     assert_eq(fr.slot_at[0], 4)
 
+// The bytes a leaf may keep below the stack pointer are the description's, or fewer where the system leaves fewer.
+@test
+frame_pass_a_system_may_leave_nothing_below_the_stack_pointer()
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 4, 4)
+    var t = f_target()
+
+    t.frame = FrameDesc(4, 64, false, None, Some(6), None)
+    PX_DESC = Some(t)
+    fi(f, e, PxLdS(a, 0), [])
+    fi(f, e, PxRet, [fi(f, e, PxLi(0), [])])
+    assert_eq(frameLayout[PxT](f, buf()).unwrap().slot_at[0], -4)
+    assert_eq(frameLayout[PxT](f, buf(), Some(4)).unwrap().slot_at[0], -4)
+    assert_eq(frameLayout[PxT](f, buf(), Some(3)).unwrap().slot_at[0], 0)
+    assert_eq(frameLayout[PxT](f, buf(), Some(0)).unwrap().slot_at[0], 0)
+    PX_DESC = None
+
 // -- the bound before allocation (D1359) -------------------------------------------------------------
 
 // `$b` (4 bytes) read and `$a` (`n` bytes) stored to at 8; `$b` goes first.

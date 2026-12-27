@@ -28,6 +28,8 @@ dependencies {
   backend { workspace = true }
   // The AArch64 target, the first machine the suite runs on.
   a64 { workspace = true }
+  // The object formats, to know an ELF object by.
+  obj { workspace = true }
   // EMIT's linker, which links the native program with libSystem.
   ld { workspace = true }
 }

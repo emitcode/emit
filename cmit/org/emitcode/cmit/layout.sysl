@@ -52,6 +52,8 @@ struct Layout
     // is Bitty8's rule.
     dense: bool
     rules: RecordRules
+    // Whether an unnamed bit-field raises the record's alignment as a named one does, which is Linux's rule (D2812).
+    unnamed: bool = false
     // The first bit no member has, and the end of the bytes taken so far, in bits. `end` is `bits`
     // rounded up to a byte but where a Microsoft storage unit reaches further.
     bits: u64 = 0
@@ -102,7 +104,7 @@ struct Layout
 
         if cap > 0 && width != 0 then at = min(at, cap)
 
-        if named then self.align = max(self.align, at / 8)
+        if named || self.unnamed then self.align = max(self.align, at / 8)
 
         if self.is_union
             self.end = max(self.end, align_up(width, u64(8)))

@@ -677,7 +677,7 @@ A **fixup kind** is data (D161): the field it fills, a transform (`abs`, `pcrel`
 `scaled(k)`), its range, and whether overflow is an error or a relaxation. A fixup within one section
 is resolved by the generic applier, which is the encoder's own field code. One that is not becomes a
 relocation through the per-format table `reloc(format, kind)`. The object writers stay target-neutral
-(D36): Mach-O (D44) and ELF know relocations by the numbers this table gives them, never by
+(D36): Mach-O (D44) and ELF (D2800) know relocations by the numbers this table gives them, never by
 instruction. **Decided (Claude, 2026-12-11, D179, D181):** the writers and the layout of a module's
 data live in the member `obj/`, which imports no target; a table entry is a `RelocType` — the type
 number, pc-relative or not, the log₂ of the bytes it writes, and where its addend goes (none, a paired
@@ -699,7 +699,7 @@ encoding lengths (D1490). Bitty8 and the 48K link, through `emit-ld`, to images 
 `b8ld` and `k48as` + `k48ld` byte for byte (`b8/tests_asm.sysl`, `k48/tests_asm.sysl`). A64 keeps its
 own encoder.
 
-The object format follows from the target id's os: `darwin` → Mach-O, `linux`/`none-elf` → ELF, and
+The object format follows from the target id's os: `darwin` → Mach-O, `linux-gnu` → ELF (D2800), and
 `none` → `emit-ld`'s **flat image** (D1004, superseding D37 with D560), for Bitty8 and other bare
 targets.
 A target lists the formats it supports. The checks require every fixup kind to have a relocation in

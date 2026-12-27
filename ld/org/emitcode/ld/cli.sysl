@@ -7,7 +7,7 @@ import sysl.fs.{read_bytes, read_text, write_bytes_atomic}
 import sysl.process.{capture, Exited}
 import sysl.encoding.json.parse as parse_json
 import sysl.text.from_utf8_lossy
-import org.emitcode.obj.{read_emit, is_emit_object, small_kind_of, read_small, read_small_archive, SmallFormat}
+import org.emitcode.obj.{read_emit, is_emit_object, is_elf, small_kind_of, read_small, read_small_archive, SmallFormat}
 
 // `emit-ld`, EMIT's linker as a command (`docs/toolchain.md § The linker`), and the one call the driver
 // makes: files in, a signed executable out. The SDK it links against is the one `--syslibroot` names, or
@@ -89,7 +89,7 @@ link_files(paths: []const string, shown: []const string, out: string, entry: str
                 continue
 
         if !is_emit_object(b)
-            errors.push(if is_macho(b) then s"${n}: a Mach-O object, which the EMIT linker does not read; link it with the system's linker" else s"${n}: not an EMIT object")
+            errors.push(if is_macho(b) then s"${n}: a Mach-O object, which the EMIT linker does not read; link it with the system's linker" elif is_elf(b) then s"${n}: an ELF object, which the EMIT linker does not read; link it with a linker for its system" else s"${n}: not an EMIT object")
             continue
 
         read_emit(b) match

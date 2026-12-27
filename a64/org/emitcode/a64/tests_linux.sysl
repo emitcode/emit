@@ -1,0 +1,288 @@
+module org.emitcode.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Exited}
+import org.emitcode.ir.{parse_module, SymGlobal, GlobalId}
+import org.emitcode.backend.{Os, Darwin, Backend, CodegenOptions, TargetId, Aarch64, Linux, Aapcs64, OfEmit}
+import org.emitcode.obj.{RelocType, AmRecord, ElfTarget}
+
+// AArch64 on Linux (D2800–D2807): the ELF relocation of each fixup kind, by the numbers of "ELF for the Arm 64-bit
+// Architecture" (AAELF64); the code the encoder writes otherwise than for Darwin, each word as clang 21's assembler
+// writes the instruction for `aarch64-linux-gnu`; no red zone; and every construct refused, by its message.
+
+private rel(n: u32, pc: bool, size: u8, name: string) -> RelocType = RelocType(n, pc, size, AmRecord, "R_AARCH64_" + name)
+
+@test
+linux_relocation_of_each_fixup_kind()
+    assert_eq(elf_reloc(FkCall26), rel(283, true, 2, "CALL26"))
+    assert_eq(elf_reloc(FkPage21), rel(275, true, 2, "ADR_PREL_PG_HI21"))
+    assert_eq(elf_reloc(FkPageOff12), rel(277, false, 2, "ADD_ABS_LO12_NC"))
+    assert_eq(elf_reloc(FkGotPage21), rel(311, true, 2, "ADR_GOT_PAGE"))
+    assert_eq(elf_reloc(FkGotPageOff12), rel(312, false, 2, "LD64_GOT_LO12_NC"))
+    assert_eq(elf_reloc(FkTlvPage21), rel(541, true, 2, "TLSIE_ADR_GOTTPREL_PAGE21"))
+    assert_eq(elf_reloc(FkTlvPageOff12), rel(542, false, 2, "TLSIE_LD64_GOTTPREL_LO12_NC"))
+    assert_eq(elf_pointer(), rel(257, false, 3, "ABS64"))
+
+@test
+linux_the_target()
+    assert_eq(elf_target(), ElfTarget(183, 0, "$x"))
+    assert_eq(A64Linux().id(), TargetId(Aarch64, Linux, Aapcs64))
+    assert_eq(A64Linux().id().name(), "aarch64-linux-gnu")
+
+// -- the code ---------------------------------------------------------------------------------------
+
+// The words function 0 of `text` is encoded to for `os`, eight hexadecimal digits each, with its fixups.
+private coded(text: string, os: Os) -> string
+    val fm = final_with(parse_module(text, 64).unwrap(), Checks(true, None, os = os)) match
+        Ok(fm) -> fm
+        Err(e) -> return "refused: " + e
+    val t = encode_module(fm, os).unwrap()
+    var out = ""
+    var k: usize = 0
+
+    while k < usize(t.funcs[0].size)
+        out = out + (if k == 0 then "" else " ") + f"${u32(t.bytes[k]) | (u32(t.bytes[k + 1]) << 8) | (u32(t.bytes[k + 2]) << 16) | (u32(t.bytes[k + 3]) << 24)}%08x"
+
+        for x in t.fixups
+            if x.at == u64(k) then out = out + "/" + fix_kind_name(x.kind) + (if x.addend == 0 then "" else s"+${x.addend}")
+
+        k += 4
+
+    out
+end coded
+
+private tls_at(offset: i64) -> string =
+    coded(s"emit 1\nglobal @t : i32 = i32 5, align 4, thread_local, export\nfunc @f() -> ptr {\n    ret ptr.add(@t, i64 ${offset})\n}\n", Linux)
+
+// Initial-exec: the distance from the thread pointer out of the GOT, `tpidr_el0`, their sum, and the offset, which is
+// no addend of the relocations since the slot is the variable's.
+@test
+linux_a_thread_local_is_a_distance_from_the_thread_pointer()
+    val ie = "90000000/tlv.page21 f9400000/tlv.pageoff12 d53bd050 8b000200"
+
+    assert(tls_at(0).contains(ie), tls_at(0))
+    assert(!tls_at(0).contains("d63f"), tls_at(0))
+    assert(tls_at(8).contains(ie + " 91002000"), tls_at(8))
+    assert(tls_at(-8).contains(ie + " d1002000"), tls_at(-8))
+    // 0x23456789: `movz x16, #0x6789`; `movk x16, #0x2345, lsl 16`; `add x0, x0, x16`.
+    assert(tls_at(0x23456789).contains(ie + " d28cf130 f2a468b0 8b100000"), tls_at(0x23456789))
+
+@test
+linux_a_thread_locals_address_has_two_registers()
+    var out: Buf[Piece] = buf()
+
+    assert_eq(tls_words([16], out), "the result cannot be x16, which holds the thread pointer")
+    assert_eq(tls_words([XZR], out), "the result cannot be xzr")
+    assert_eq(tls_words([3], out), "")
+    assert_eq(out.len(), 4)
+
+// `linux_pieces` of `tlv` into register `d`, into `out`: its error or "".
+private tls_words(d: []const PReg, out: Buf[Piece]) -> string = linux_pieces(MTlv(SymGlobal(GlobalId(0)), 0), d, [], true, out).unwrap() match
+    Ok(_) -> ""
+    Err(e) -> e
+
+// What only Linux has code of its own for: anything else is `encode_op`'s.
+@test
+linux_other_code_is_the_same()
+    var out: Buf[Piece] = buf()
+
+    assert(linux_pieces(MLdar(AcX, false), [0], [1], false, out).is_none())
+    assert(linux_pieces(MStlr(AcX), [], [0, 1], false, out).is_none())
+    assert_eq(out.len(), 0)
+
+// The probe of a frame of `bytes`, as words.
+private probe_words(bytes: u32) -> Buf[u32]
+    var out: Buf[Piece] = buf()
+    var ws: Buf[u32] = buf()
+
+    linux_pieces(MProbe(bytes), [], [], false, out).unwrap().unwrap()
+
+    for p in out
+        p match
+            PcWord(w) -> ws.push(w)
+            _ -> panic("a probe is words alone")
+
+    ws
+end probe_words
+
+private hexes(ws: Buf[u32]) -> string
+    var s = ""
+
+    for w in ws
+        s = if s == "" then f"${w}%08x" else s + f" ${w}%08x"
+
+    s
+
+// `x9` the bytes and `x17` the stack pointer; the loop; the rest. No routine is called.
+@test
+linux_a_probe_is_a_loop()
+    val rest = " 910003f1 d1400631 f940023f d1400529 f140053f 54ffff88 cb090231 f940023f"
+
+    assert_eq(hexes(probe_words(0x1234)), "52824689" + rest)
+    assert_eq(hexes(probe_words(0xffff)), "529fffe9" + rest)
+    assert_eq(hexes(probe_words(0x10000)), "52800009 72a00029" + rest)
+    assert_eq(hexes(probe_words(0x12000)), "52840009 72a00029" + rest)
+
+    val big = "emit 1\ndecl @g(ptr)\nfunc @f() {\n    slot $p : 5000 align 8\n    %p = addr $p\n    call @g(%p)\n    ret\n}\n"
+
+    assert(coded(big, Linux).contains(rest), coded(big, Linux))
+    assert(!coded(big, Darwin).contains(rest))
+end linux_a_probe_is_a_loop
+
+// The loop's words run here, whatever the system: it goes down the bytes asked for, exactly.
+@test
+linux_a_probe_goes_down_its_bytes()
+    val sizes = [u32(4097), 8191, 8192, 8193, 12288, 70000, 1048576]
+    var src = "#include <stdio.h>\n"
+    var calls = ""
+    var want = ""
+
+    for n in sizes
+        src = src + s"__attribute__((naked)) static long p${n}(void) { __asm__(\""
+
+        for w in probe_words(n)
+            src = src + s".long ${w}\\n"
+
+        src = src + "mov x0, sp\\nsub x0, x0, x17\\nret\"); }\n"
+        calls = calls + s" printf(\"%ld\\n\", p${n}());"
+        want = want + s"${n}\n"
+
+    val dir = temp_dir("emit-probe-").unwrap()
+
+    write_text(dir + "/p.c", src + "int main(void) {" + calls + " return 0; }\n").unwrap()
+
+    val built = capture("clang", ["-o", dir + "/p", dir + "/p.c"], stderr = true, timeout = 60000).unwrap()
+
+    assert_eq(built.err.unwrap_or(""), "")
+
+    val ran = capture(dir + "/p", [], timeout = 60000).unwrap()
+
+    remove_dir_all(dir).unwrap()
+    assert(ran.status is Exited(0))
+    assert_eq(ran.text, want)
+end linux_a_probe_goes_down_its_bytes
+
+// Armv8.0-A has no `ldapr`, so an acquiring load is `ldar`, at each size.
+@test
+linux_an_acquiring_load_is_ldar()
+    val at = (ty: string, n: int, os: Os) -> coded(s"emit 1\nfunc @f(%p: ptr) -> ${ty} {\n    %a = load.atomic acquire ${ty}, %p, align ${n}\n    ret %a\n}\n", os)
+
+    assert(at("i8", 1, Linux).contains("08dffc00"), at("i8", 1, Linux))
+    assert(at("i16", 2, Linux).contains("48dffc00"), at("i16", 2, Linux))
+    assert(at("i32", 4, Linux).contains("88dffc00"), at("i32", 4, Linux))
+    assert(at("i64", 8, Linux).contains("c8dffc00"), at("i64", 8, Linux))
+    assert(at("i64", 8, Darwin).contains("f8bfc000"), at("i64", 8, Darwin))
+
+// A function that calls nothing keeps its slots below `sp` on Darwin, and takes a frame for them on Linux, where a
+// signal's handler would write over them.
+@test
+linux_a_leaf_takes_a_frame()
+    val leaf = "emit 1\nfunc @f(%x: i64) -> i64 {\n    slot $p : 8 align 8\n    %p = addr $p\n    store.volatile %x, %p, align 8\n    %y = load.volatile i64, %p, align 8\n    ret %y\n}\n"
+
+    // The frame record, then `sub sp, sp, #16`.
+    assert(coded(leaf, Linux).starts_with("a9bf7bfd 910003fd d10043ff "), coded(leaf, Linux))
+    assert(!coded(leaf, Darwin).contains("d10043ff"), coded(leaf, Darwin))
+
+// -- what is refused --------------------------------------------------------------------------------
+
+private refused(text: string) -> string = elf_object(parse_module("emit 1\nlayout %a16 = struct { i64 @0, i64 @8 } size 16 align 16\n" +
+    "layout %f1 = struct { f32 @0 } size 4 align 4\nlayout %s8 = struct { i32 @0, i32 @4 } size 8 align 4\n" + text, 64).unwrap()) match
+    Ok(_) -> "written"
+    Err(e) -> e
+
+private val TAIL = " is not supported for aarch64-linux-gnu"
+
+@test
+linux_variadic_arguments_are_refused()
+    val reading = TAIL + ": its va_list describes registers, and Darwin's is an address on the stack"
+
+    assert_eq(refused("func @f(%x: i32, ...) {\n    slot $p : 8 align 8\n    %p = addr $p\n    va.start %p\n    ret\n}\n"), "@f: va.start: reading variadic arguments" + reading)
+    assert_eq(refused("func @f(%p: ptr) -> i32 {\n    %a = va.arg i32, %p\n    ret %a\n}\n"), "@f: va.arg: reading variadic arguments" + reading)
+    assert_eq(refused("func @f(%p: ptr, %q: ptr) {\n    va.copy %p, %q\n    ret\n}\n"), "@f: va.copy: reading variadic arguments" + reading)
+
+    val passing = "passing arguments after the `...`" + TAIL + ": its convention puts them in registers, and Darwin's on the stack"
+
+    assert_eq(refused("decl @g(i32, ...)\nfunc @f() {\n    call @g(i32 1, i32 2)\n    ret\n}\n"), "@f: call: " + passing)
+    assert_eq(refused("func @f(%p: ptr) {\n    call.indirect (i32, ..., i32), %p(i32 1, i32 2)\n    ret\n}\n"), "@f: call.indirect: " + passing)
+    // Without one, a variadic function is called as any other, and defined as one that reads none.
+    assert_eq(refused("decl @g(i32, ...)\nfunc @f(%x: i32, ...) {\n    call @g(i32 1)\n    ret\n}\n"), "written")
+    assert_eq(refused("func @f(%p: ptr) {\n    call.indirect (i32, ...), %p(i32 1)\n    ret\n}\n"), "written")
+end linux_variadic_arguments_are_refused
+
+@test
+linux_atomics_past_the_baseline_are_refused()
+    val rmw = "an atomic read-modify-write" + TAIL + ": its instructions (FEAT_LSE) are not in Armv8.0-A, where that target starts"
+    val pair = "a 16-byte atomic access" + TAIL + ": its instructions (FEAT_LSE2) are not in Armv8.0-A, where that target starts"
+
+    assert_eq(refused("func @f(%p: ptr) -> i32 {\n    %a = rmw.add relaxed %p, i32 1, align 4\n    ret %a\n}\n"), "@f: rmw.add: " + rmw)
+    assert_eq(refused("func @f(%p: ptr) -> i32 {\n    %a, %b = cmpxchg seq_cst seq_cst %p, i32 1, i32 2, align 4\n    ret %a\n}\n"), "@f: cmpxchg: " + rmw)
+    assert_eq(refused("func @f(%p: ptr) -> i64 {\n    %a, %b, %c = cmpxchg.pair seq_cst seq_cst %p, i64 1, i64 2, i64 3, i64 4, align 16\n    ret %a\n}\n"), "@f: cmpxchg.pair: " + rmw)
+    assert_eq(refused("func @f(%p: ptr) -> i64 {\n    %a, %b = load.atomic.pair relaxed i64, %p, align 16\n    ret %a\n}\n"), "@f: load.atomic.pair: " + pair)
+    assert_eq(refused("func @f(%p: ptr) {\n    store.atomic.pair relaxed i64 1, i64 2, %p, align 16\n    ret\n}\n"), "@f: store.atomic.pair: " + pair)
+    // One access of at most 8 bytes is in the baseline.
+    assert_eq(refused("func @f(%p: ptr) {\n    %a = load.atomic seq_cst i64, %p, align 8\n    store.atomic release %a, %p, align 8\n    ret\n}\n"), "written")
+end linux_atomics_past_the_baseline_are_refused
+
+private val EIGHT = "i64, i64, i64, i64, i64, i64, i64, i64"
+
+private declared(params: string, args: string) -> string = refused(s"decl @g(${params})\nfunc @f(%p: ptr) {\n    call @g(${args})\n    ret\n}\n")
+
+private val ONES = "i64 1, i64 1, i64 1, i64 1, i64 1, i64 1, i64 1, i64 1"
+
+// AAPCS64: a value on the stack takes 8 bytes at least, where Darwin packs them.
+@test
+linux_small_values_on_the_stack_are_refused()
+    val on = (k: int, at: int, there: int) -> s"@f: call: argument ${k} is at byte ${at} of the stack, which" + TAIL + s": its convention gives each at least 8 bytes, and puts it at byte ${there}"
+
+    assert_eq(declared(EIGHT + ", i32, i32", ONES + ", i32 1, i32 2"), on(10, 4, 8))
+    assert_eq(declared(EIGHT + ", i32 sext from i8, i32 zext from i16", ONES + ", i32 1, i32 2"), on(10, 2, 8))
+    assert_eq(declared("f32, f32, f32, f32, f32, f32, f32, f32, f32, f32", "f32 1.0, f32 1.0, f32 1.0, f32 1.0, f32 1.0, f32 1.0, f32 1.0, f32 1.0, f32 1.0, f32 1.0"), on(10, 4, 8))
+    assert_eq(declared("f64, f64, f64, f64, f64, f64, f64, f64, byval %f1, byval %f1",
+        "f64 1.0, f64 1.0, f64 1.0, f64 1.0, f64 1.0, f64 1.0, f64 1.0, f64 1.0, %p, %p"), on(10, 4, 8))
+    // One of them, and one followed by 8 bytes, are where Linux has them.
+    assert_eq(declared(EIGHT + ", i32", ONES + ", i32 1"), "written")
+    assert_eq(declared(EIGHT + ", i32, i64, i64", ONES + ", i32 1, i64 1, i64 1"), "written")
+    assert_eq(declared(EIGHT + ", byval %s8, i64", ONES + ", %p, i64 1"), "written")
+    // The function called through an address, and the one defined.
+    assert_eq(refused(s"func @f(%p: ptr) {\n    call.indirect (${EIGHT}, i32, i32), %p(${ONES}, i32 1, i32 2)\n    ret\n}\n"),
+        "@f: call.indirect: argument 10 is at byte 4 of the stack, which" + TAIL + ": its convention gives each at least 8 bytes, and puts it at byte 8")
+    assert_eq(refused("func @f(%0: i64, %1: i64, %2: i64, %3: i64, %4: i64, %5: i64, %6: i64, %7: i64, %8: i32, %9: i32) {\n    ret\n}\n"),
+        "@f: parameter 10 is at byte 4 of the stack, which" + TAIL + ": its convention gives each at least 8 bytes, and puts it at byte 8")
+end linux_small_values_on_the_stack_are_refused
+
+// AAPCS64: a value aligned to 16 bytes begins at an even register, and at a multiple of 16 on the stack.
+@test
+linux_values_aligned_to_16_are_refused_where_they_move()
+    val odd = (k: int) -> s"@f: call: argument ${k} is aligned to 16 bytes and begins at an odd register, which" + TAIL + ": its convention begins it at an even one"
+
+    assert_eq(declared("i64, i128", "i64 1, i128 2"), odd(2))
+    assert_eq(declared("i64, byval %a16", "i64 1, %p"), odd(2))
+    assert_eq(declared("i128, i128", "i128 1, i128 2"), "written")
+    assert_eq(declared("i64, i64, byval %a16", "i64 1, i64 1, %p"), "written")
+    // With one register left neither uses it, and the stack is as good as Linux's.
+    assert_eq(declared("i64, i64, i64, i64, i64, i64, i64, i128", "i64 1, i64 1, i64 1, i64 1, i64 1, i64 1, i64 1, i128 2"), "written")
+    assert_eq(declared(EIGHT + ", i128, i64", ONES + ", i128 1, i64 1"), "written")
+    // A scalar of 16 bytes goes to the next multiple of 16 in both, past the 8 bytes before it.
+    assert_eq(declared(EIGHT + ", i64, i128, i64", ONES + ", i64 1, i128 1, i64 1"), "written")
+    assert_eq(declared(EIGHT + ", i64, byval %a16", ONES + ", i64 1, %p"),
+        "@f: call: argument 10 is a struct aligned to 16 bytes on the stack after 8 bytes, which" + TAIL + ": its convention asks whether its members are")
+    assert_eq(declared(EIGHT + ", byval %a16", ONES + ", %p"), "written")
+end linux_values_aligned_to_16_are_refused_where_they_move
+
+// What no path reaches is not compiled, and so is not refused.
+@test
+linux_unreachable_code_is_not_asked_about()
+    assert_eq(refused("func @f(%p: ptr) -> i32 {\n    ret i32 0\n    ^dead:\n    %a = rmw.add relaxed %p, i32 1, align 4\n    ret %a\n}\n"), "written")
+
+@test
+linux_an_emit_object_is_refused()
+    val m = parse_module("emit 1\nfunc @f() {\n    ret\n}\n", 64).unwrap()
+
+    assert_eq(A64Linux().object(m, CodegenOptions(format = OfEmit)).unwrap_err(), "an EMIT object for aarch64-linux-gnu is not supported: its description of the target is Darwin's")
+
+    val text = A64Linux().machine_text(parse_module("emit 1\nfunc @f(%p: ptr) -> i64 {\n    %a = load.atomic acquire i64, %p, align 8\n    ret %a\n}\n", 64).unwrap(), CodegenOptions()).unwrap()
+
+    assert(text.contains("@f"), text)
+end linux_an_emit_object_is_refused

@@ -73,6 +73,8 @@ struct FrameFacts
     has_call: bool
     dynamic: bool
     saved: Buf[PReg]
+    // The bytes below the stack pointer it may keep where it calls nothing, or none for the description's.
+    leaf: Option[u32] = None
 
 // The frame of a function with no body.
 private emptyFrame() -> Frame = Frame(0, buf(), 0, buf(), 0, false, false, 0)
@@ -149,7 +151,7 @@ lay_frame[F, C](t: TargetDesc[F, C], x: FrameFacts) -> Result[Frame, string]
             saved[k - 1] = y
             k -= 1
 
-    if !x.has_call && !x.dynamic && saved.len() == 0 && locals <= t.frame.red_zone
+    if !x.has_call && !x.dynamic && saved.len() == 0 && locals <= x.leaf.unwrap_or(t.frame.red_zone)
         for k in 0..<count
             at[k] = at[k] - i64(locals)
 
@@ -220,11 +222,15 @@ frame_facts[T: Target](f: &Func[T::L], saved: Buf[PReg]) -> FrameFacts
 
     FrameFacts(f.name, slots, out, has_call, dynamic, saved)
 
-// The layout of `f`, whose allocation saved `saved`; or why it cannot be framed.
-frameLayout[T: Target](f: &Func[T::L], saved: Buf[PReg]) -> Result[Frame, string]
+// The layout of `f`, whose allocation saved `saved` and which may keep `leaf` bytes below the stack pointer where it
+// calls nothing (the description's where none is given); or why it cannot be framed.
+frameLayout[T: Target](f: &Func[T::L], saved: Buf[PReg], leaf: Option[u32] = None) -> Result[Frame, string]
     if !f.is_defined() then return Ok(emptyFrame())
 
-    lay_frame(T.description(), frame_facts[T](f, saved))
+    var facts = frame_facts[T](f, saved)
+
+    facts.leaf = leaf
+    lay_frame(T.description(), facts)
 
 // -- the frame bound, before allocation (D1359) --------------------------------------------------------------
 
@@ -717,8 +723,8 @@ end insert_frame_code
 // Lays out `f`'s frame, has the target give each frame address its distance, and, on a target the shared
 // frame pass frames (`TargetDesc.frames`), writes the prologue and the epilogues: the layout, or the first
 // refusal. `reg` is the register of each value of `f` and gains one for each value the frame pass makes.
-frame[T: Target](f: &Func[T::L], reg: Buf[PReg], saved: Buf[PReg]) -> Result[Frame, string]
-    val fr = frameLayout[T](f, saved)?
+frame[T: Target](f: &Func[T::L], reg: Buf[PReg], saved: Buf[PReg], leaf: Option[u32] = None) -> Result[Frame, string]
+    val fr = frameLayout[T](f, saved, leaf)?
 
     if f.is_defined()
         val e = T.frame(f, reg, fr)

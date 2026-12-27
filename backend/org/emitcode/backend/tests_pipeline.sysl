@@ -171,6 +171,13 @@ impl Stages for ToyT
 
         ""
 
+    // Linux takes no function called `darwins`.
+    override os_check(m: &Module, os: Os) -> string
+        for f in m.funcs
+            if f.name == "darwins" && os == Linux then return "@darwins: not for Linux"
+
+        ""
+
     // Every defined function becomes a constant and a return; `unselectable` has no rule.
     select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&ToyFunc], string]
         var out: Buf[&ToyFunc] = buf()
@@ -215,6 +222,17 @@ private final_under(text: string, c: Checks[ToyT]) -> Result[FramedModule[ToyL],
 private refused_with(text: string, h: Hook) -> string = final_under(text, Checks[ToyT](true, Some(h))) match
     Ok(_) -> "accepted"
     Err(e) -> e
+
+// The system a compilation is for is asked about before anything is selected, and only then.
+@test
+pipe_a_target_is_asked_about_its_system()
+    val text = "emit 1\nfunc @darwins() {\n    ret\n}\nfunc @unselectable() {\n    ret\n}\n"
+    val at = (os: Os) -> final_under(text, Checks[ToyT](true, None, os = os)) match
+        Ok(_) -> "accepted"
+        Err(e) -> e
+
+    assert_eq(at(Linux), "@darwins: not for Linux")
+    assert_eq(at(Darwin), "@unselectable: the toy selector has no rule for it")
 
 // The stages `text` passes, each as `stage_code` names it, with `h` added where it is given: `c` decides
 // the level and whether checkers run.

@@ -3,7 +3,7 @@ module org.emitcode.objdump
 import sysl.buf.{Buf, buf}
 import sysl.args.{options, parse, short_flag, Ready, HelpRequested, VersionRequested, help, Options, Parsed}
 import sysl.fs.read_bytes
-import org.emitcode.obj.{EmitFile, read_emit}
+import org.emitcode.obj.{EmitFile, read_emit, is_elf}
 
 // The commands `emit-objdump`, `emit-nm` and `emit-size`: each reads the objects its command line names and
 // prints what `dump.sysl` makes of them; an object that cannot be read is reported on standard error, and
@@ -44,6 +44,10 @@ private object_of(tool: string, name: string) -> Option[EmitFile]
         Err(e) ->
             eprints(s"${tool}: error: cannot read '${name}': ${e}\n")
             return None
+
+    if is_elf(b)
+        eprints(s"${tool}: error: ${name}: an ELF object, and ${tool} reads EMIT objects; llvm-readelf and llvm-objdump read this one\n")
+        return None
 
     read_emit(b) match
         Ok(f) -> Some(f)

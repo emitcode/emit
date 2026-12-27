@@ -354,7 +354,9 @@ impl Checker
     end expr
 
     // `r`, the value of `e`, recorded against the node.
-    private record(*self, e: Expr, r: EInfo) -> EInfo
+    private record(*self, e: Expr, given: EInfo) -> EInfo
+        val r = self.representable(e, given)
+
         self.nodes.put(e.kind, self.typed.len())
         self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival, r.is_null && (is_ptr(r.ty) || is_nullptr(r.ty)), r.gap, r.ivalue))
 
@@ -362,6 +364,19 @@ impl Checker
 
         r
     end record
+
+    // `r`, the value of `e`, or no value after the refusal of one whose type cmit cannot compute in: a `long double`,
+    // which a constant or a builtin makes with no type written, on Linux (D2813).
+    private representable(*self, e: Expr, r: EInfo) -> EInfo
+        if self.tables.target.long_double_size != 16 then return r
+
+        val fp = is_floating(r.ty) || is_imaginary(r.ty) || (is_complex(r.ty) && !is_complex_int(r.ty))
+
+        if !fp || float_kind(r.ty) != LDouble then return r
+
+        self.err(e.span, linux_gap("'long double'", LONG_DOUBLE_WHY))
+        bad()
+    end representable
 
     // The node `e` over its operands' values as checked (`v`): undefined where an operand it evaluates is.
     private chained(*self, e: Expr, v: Buf[EInfo]) -> EInfo
@@ -2081,6 +2096,10 @@ impl Checker
     private va_list_lvalue(*self, ap: Expr, what: string) -> bool
         val v = self.expr(ap)
 
+        if self.tables.target.platform == Platform.LinuxArm64
+            self.err(ap.span, linux_gap(s"'${what}'", "its 'va_list' is a struct of the registers' places, which cmit does not describe yet"))
+            return false
+
         if is_error(v.ty) then return false
 
         if !v.lvalue || !self.tables.compatible(unqual(v.ty), ptr_to(t_char())) || !self.tables.is_modifiable(v.ty) then
@@ -2695,6 +2714,9 @@ impl Checker
 
                     for i in 0..<params.len()
                         if i < vs.len() then self.assignable(params[i], vs[i], s"argument ${i + 1} of ${who}", args[i].span)
+
+                if variadic && vs.len() > params.len() && self.tables.target.platform == Platform.LinuxArm64 then
+                    self.err(args[params.len()].span, linux_gap("an argument after the '...'", "it goes in a register there, and cmit puts it on the stack"))
 
                 for i in 0..<vs.len()
                     if is_void(vs[i].ty) then self.err(args[i].span, s"argument ${i + 1} of ${who} has the type 'void'")

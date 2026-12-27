@@ -429,7 +429,7 @@ write_small(f: SmallFormat, o: Object) -> Result[Buf[u8], string]
         val code = small_code(x.kind) match
             Some(c) -> c
             None ->
-                val what = if x.kind == SkInit then "functions run before the program" else "thread-local data"
+                val what = if x.kind == SkInit then "functions run before the program" elif x.kind == SkFini then "functions run after the program" else "thread-local data"
 
                 return Err(s"section ${label} holds ${what}, which ${where} cannot hold")
         val name = if x.name == "" then "." + SMALL_KIND_NAMES[usize(code)] else x.name

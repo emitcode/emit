@@ -3,7 +3,7 @@ module org.emitcode.a64
 import sysl.buf.{Buf}
 import org.emitcode.ir.{Module, Op, TypeId}
 import org.emitcode.legal.{LegalTable, vec_price}
-import org.emitcode.backend.{Stage, Stages, MModule, pipeline_compile, pipeline_final, Derivation, derive_all, register_costs, register_finis, LoopAlign}
+import org.emitcode.backend.{Os, Linux, Stage, Stages, MModule, pipeline_compile, pipeline_final, Derivation, derive_all, register_costs, register_finis, LoopAlign}
 import org.emitcode.backend.{stage_errors as stage_errors_for}
 import org.emitcode.backend.{Checks as StageChecks, checked as checked_for, unchecked as unchecked_for}
 import org.emitcode.opt.{Costs, MachTable, Pick, Price, VecCosts}
@@ -72,9 +72,17 @@ impl Stages for A64T
 
     // Darwin's loader calls what `__mod_init_func` lists, and nothing at the end but what `__cxa_atexit` was
     // given (D2519).
-    override ready_hooks(m: &Module) -> string
-        register_finis(m)
+    // An ELF object lists both itself (D2802).
+    override ready_hooks(m: &Module, os: Os) -> string
+        if os != Linux then register_finis(m)
+
         ""
+
+    // What Darwin's description says and Linux does not (D2805, D2807).
+    override os_check(m: &Module, os: Os) -> string = if os == Linux then linux_refusal(m) else ""
+
+    // A signal's handler runs on the stack from `sp` down on Linux, which has no red zone (D2806).
+    override leaf_area(os: Os) -> u32 = if os == Linux then 0 else A64T.red_zone()
 
     // `tlv`: `adrp`, `ldr`, `ldr` and `blr` (D615, D2286).
     override thread_local_cost() -> u64 = 4

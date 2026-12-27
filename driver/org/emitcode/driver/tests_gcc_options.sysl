@@ -542,7 +542,10 @@ gcc_help_lists_the_options()
         "  -fcheck             every arithmetic undefined behaviour traps where the C has it\n" +
         "  -march=native       code for this machine (the only -march cmit takes)\n" +
         "  -fPIC, -fpic, -fPIE, -fpie and their -fno- forms\n" +
-        "                      accepted: aarch64-darwin code is always position independent\n"))
+        "                      accepted: aarch64-darwin code is always position independent, and\n" +
+        "                      aarch64-linux-gnu code is -fPIE's (-fPIC is refused there)\n"))
+    assert(help_text.contains("\n  --target <name>     the target to compile for (the default is the first of --version's list);\n" +
+        "                      aarch64-linux-gnu makes ELF objects, and links nothing\n"))
     assert(help_text.contains("\nwarnings:\n  -Werror             make every warning an error (-Wno-error undoes it)\n" +
         "  -pedantic-errors    make the warnings of extensions errors\n" +
         "  -w                  give no warnings at all\n" +

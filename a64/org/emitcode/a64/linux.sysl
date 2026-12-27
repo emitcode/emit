@@ -1,0 +1,173 @@
+module org.emitcode.a64
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.align_up
+import org.emitcode.ir.*
+import org.emitcode.legal.rpo
+import org.emitcode.backend.{Backend, CodegenOptions, TargetId, Aarch64, Linux, Aapcs64, OfSystem, OfEmit, Pass, PsReg, PsStack, PsSplit, PsStackCopy,
+    PsRefStack}
+import org.emitcode.obj.{RelocType, AmRecord, ElfTarget, assemble, write_elf, HlArrays}
+
+// AArch64 on Linux (`docs/aarch64.md § Linux`, D2800–D2807): its ELF relocation for each fixup kind, what its objects name,
+// and what a module asks that EMIT cannot do for it yet. The code is Darwin's, made from one description, but for
+// what the encoder writes otherwise (`linux_pieces`) and the stack below `sp`, which Linux lets no function keep.
+
+// The relocation types of "ELF for the Arm 64-bit Architecture" (AAELF64) that the encoder's fixups become.
+val R_AARCH64_ABS64: u32 = 257
+val R_AARCH64_ADR_PREL_PG_HI21: u32 = 275
+val R_AARCH64_ADD_ABS_LO12_NC: u32 = 277
+val R_AARCH64_CALL26: u32 = 283
+val R_AARCH64_ADR_GOT_PAGE: u32 = 311
+val R_AARCH64_LD64_GOT_LO12_NC: u32 = 312
+val R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: u32 = 541
+val R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: u32 = 542
+
+// The ELF relocation of fixup kind `k` (D2800), its addend in its RELA record. A thread-local's slot is that of the
+// initial-exec model (D2803).
+elf_reloc(k: FixKind) -> RelocType = k match
+    FkCall26 -> RelocType(R_AARCH64_CALL26, true, 2, AmRecord, "R_AARCH64_CALL26")
+    FkPage21 -> RelocType(R_AARCH64_ADR_PREL_PG_HI21, true, 2, AmRecord, "R_AARCH64_ADR_PREL_PG_HI21")
+    FkPageOff12 -> RelocType(R_AARCH64_ADD_ABS_LO12_NC, false, 2, AmRecord, "R_AARCH64_ADD_ABS_LO12_NC")
+    FkGotPage21 -> RelocType(R_AARCH64_ADR_GOT_PAGE, true, 2, AmRecord, "R_AARCH64_ADR_GOT_PAGE")
+    FkGotPageOff12 -> RelocType(R_AARCH64_LD64_GOT_LO12_NC, false, 2, AmRecord, "R_AARCH64_LD64_GOT_LO12_NC")
+    FkTlvPage21 -> RelocType(R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21, true, 2, AmRecord, "R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21")
+    FkTlvPageOff12 -> RelocType(R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC, false, 2, AmRecord, "R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC")
+
+// A pointer in data, in ELF.
+elf_pointer() -> RelocType = RelocType(R_AARCH64_ABS64, false, 3, AmRecord, "R_AARCH64_ABS64")
+
+// `EM_AARCH64`, no flags (AAELF64), and `$x` where a section's instructions begin.
+elf_target() -> ElfTarget = ElfTarget(183, 0, "$x")
+
+// Module `m` compiled for Linux under checks `c`, in place, as the bytes of an ELF object.
+elf_object_with(m: &Module, c: Checks) -> Result[Buf[u8], string]
+    val t = encode_module(final_with(m, on_linux(c))?, Linux)?
+
+    write_elf(assemble(m, text_code_with(t, elf_reloc), elf_pointer(), HlArrays)?, elf_target())
+end elf_object_with
+
+// The same with every checker on.
+elf_object(m: &Module) -> Result[Buf[u8], string] = elf_object_with(m, checked())
+
+// Checks `c` of a compilation for Linux.
+private on_linux(c: Checks) -> Checks
+    var x = c
+
+    x.os = Linux
+    x
+end on_linux
+
+// AArch64 on Linux, as the driver holds it behind the `Backend` seam.
+struct A64Linux
+end A64Linux
+
+impl Backend for A64Linux
+    id(self) -> TargetId = TargetId(Aarch64, Linux, Aapcs64)
+
+    object(self, m: &Module, o: CodegenOptions) -> Result[Buf[u8], string] = o.format match
+        OfSystem -> elf_object_with(m, Checks(o.verify, None, o.opt, o.validate))
+        OfEmit -> Err("an EMIT object for aarch64-linux-gnu is not supported: its description of the target is Darwin's")
+
+    machine_text(self, m: &Module, o: CodegenOptions) -> Result[string, string] =
+        Ok(print_final(final_with(m, Checks(o.verify, None, o.opt, o.validate, Linux))?))
+end Backend
+
+// -- what is refused ------------------------------------------------------------------------------------
+
+private val NOT_YET = "is not supported for aarch64-linux-gnu"
+
+// Why legal, flat module `m` cannot be compiled for Linux, or "": where its code, which is Darwin's, would be wrong
+// there (D2805, D2807).
+linux_refusal(m: &Module) -> string
+    for f in m.funcs
+        if !f.is_defined() then continue
+
+        val own = placed_alike(m, f.sig, "parameter")
+
+        if own != "" then return s"@${f.name}: ${own}"
+
+        for b in rpo(f, f.body())
+            for i in f.block_at(b).insts
+                val why = refused_op(m, f, i)
+
+                if why != "" then return s"@${f.name}: ${op_word(f.inst_at(i).op)}: ${why}"
+
+    ""
+end linux_refusal
+
+private refused_op(m: &Module, f: &Function, i: InstId) -> string = f.inst_at(i).op match
+    OpCall(g) -> refused_call(m, f, i, m.func_at(g).sig, 0)
+    OpCallIndirect(s) -> refused_call(m, f, i, s, 1)
+    OpVaStart | OpVaArg(_) | OpVaArgInto(_) | OpVaCopy | OpVaEnd ->
+        s"reading variadic arguments ${NOT_YET}: its va_list describes registers, and Darwin's is an address on the stack"
+    OpRmw(_, _, _, _) | OpCmpxchg(_, _, _, _, _) | OpCmpxchgPair(_, _, _, _, _) ->
+        s"an atomic read-modify-write ${NOT_YET}: its instructions (FEAT_LSE) are not in Armv8.0-A, where that target starts"
+    OpLoadAtomicPair(_, _, _, _) | OpStoreAtomicPair(_, _, _) ->
+        s"a 16-byte atomic access ${NOT_YET}: its instructions (FEAT_LSE2) are not in Armv8.0-A, where that target starts"
+    _ -> ""
+
+// The same for call `i` at signature `s`, its arguments from operand `first`.
+private refused_call(m: &Module, f: &Function, i: InstId, s: SigId, first: u32) -> string
+    val sig = m.sig_at(s)
+
+    if sig.variadic && usize(f.inst_at(i).args_len - first) > sig.named()
+        return s"passing arguments after the `...` ${NOT_YET}: its convention puts them in registers, and Darwin's on the stack"
+
+    placed_alike(m, s, "argument")
+end refused_call
+
+// Why the procedure call standard (AAPCS64) puts a value of signature `s`, `what` it is called, elsewhere than
+// Darwin's convention, which `classify` answers, does; or "" where the two agree on every one. They differ where
+// a value of less than 8 bytes is on the stack, which takes 8 there, and where one aligned to 16 bytes begins at an odd
+// register, which it skips there. Whether a struct's alignment is its members' own, which alone counts there, its
+// layout does not say, so one aligned to 16 is refused wherever that would tell.
+private placed_alike(m: &Module, s: SigId, what: string) -> string
+    val sig = m.sig_at(s)
+
+    // A convention of EMIT's own is between functions EMIT compiles.
+    if sig.cc != CvC then return ""
+
+    // The one refusal of `classify` is selection's to make, which says more.
+    val b = classify(m, s, []) match
+        Ok(b) -> b
+        Err(_) -> return ""
+    // The first byte of the stack no value has, by the standard.
+    var next: u64 = 0
+
+    for k in 0..<b.params.len()
+        val a = sig.attr(k)
+        val (align, limb) = a match
+            PaLimb(j, _) -> (u64(16), j)
+            PaByval(l) -> (u64(m.layout_at(l).align), u32(0))
+            _ -> (u64(8), u32(0))
+
+        // The rest of an integer whose first limb said where it is.
+        if limb > 0 then continue
+
+        val odd = b.params[k] match
+            PsReg(r) -> a is PaLimb(_, _) && r % 2 != 0
+            PsSplit(rs, _) -> align >= 16 && rs[0] % 2 != 0
+            _ -> false
+
+        if odd then return s"${what} ${k + 1} is aligned to 16 bytes and begins at an odd register, which ${NOT_YET}: its convention begins it at an even one"
+
+        // Where it is, its bytes, and whether it is a struct.
+        val (at, size, copied) = b.params[k] match
+            PsStack(off, bytes) -> (u64(off), if a is PaLimb(_, _) then u64(16) else u64(bytes), false)
+            PsStackCopy(off, size) -> (u64(off), size, true)
+            PsRefStack(off) -> (u64(off), u64(8), false)
+            _ -> continue
+
+        if copied && align >= 16 && next % 16 != 0
+            return s"${what} ${k + 1} is a struct aligned to 16 bytes on the stack after ${next} bytes, which ${NOT_YET}: its convention asks whether its members are"
+
+        // A scalar's alignment is its size.
+        val there = if copied || size <= 8 then next else align_up(next, size)
+
+        if at != there
+            return s"${what} ${k + 1} is at byte ${at} of the stack, which ${NOT_YET}: its convention gives each at least 8 bytes, and puts it at byte ${there}"
+
+        next = at + align_up(size, u64(8))
+
+    ""
+end placed_alike

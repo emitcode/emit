@@ -1,0 +1,420 @@
+module org.emitcode.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.slices.sort
+import sysl.text.replace_all
+import sysl.fs.{read_bytes, remove_dir_all, exists}
+
+// `cmit --target=aarch64-linux-gnu` (D2800, D2815): objects for Linux read by LLVM's tools beside clang's of the same
+// source, linked by `ld.lld`, and each option that has no meaning there refused. No program is run: the machine these
+// tests run on is no Linux. The free-standing programs at the end run there where `EMIT_LINUX_RUN` names a command that can.
+
+private val LLD = "/opt/homebrew/bin/ld.lld"
+private val READELF = "/opt/homebrew/opt/llvm/bin/llvm-readelf"
+private val TARGET = "--target=aarch64-linux-gnu"
+
+private err(args: []const string) -> string
+    val d = dir_with([("t.c", "int f(void) { return 1; }\n"), ("x.o", "")])
+    val r = cmit_in(d, args)
+
+    remove_dir_all(d).unwrap()
+    assert_eq(r.code, 1)
+    r.err
+end err
+
+@test
+linux_cli_what_is_refused()
+    val link = "cmit: error: cmit does not link for aarch64-linux-gnu: make objects with -c and link them with a linker for it, such as ld.lld\n"
+
+    assert_eq(err([TARGET, "t.c"]), link)
+    assert_eq(err([TARGET, "x.o", "-o", "x"]), link)
+    assert_eq(err([TARGET, "-shared", "t.c"]), link)
+    assert_eq(err(["--target", "aarch64-linux-gnu", "t.c"]), link)
+    assert_eq(err([TARGET, "--obj=emit", "-c", "t.c"]), "cmit: error: '--obj=emit' and '--ld=emit' are not supported for aarch64-linux-gnu: its objects are ELF\n")
+    assert_eq(err([TARGET, "--ld=emit", "t.c"]), "cmit: error: '--obj=emit' and '--ld=emit' are not supported for aarch64-linux-gnu: its objects are ELF\n")
+    assert_eq(err([TARGET, "--sysroot", "/", "-c", "t.c"]), "cmit: error: '--sysroot' is not supported for aarch64-linux-gnu: cmit reads no C library's headers for it, only its own\n")
+
+    for f in ["-fPIC", "-fpic"]
+        assert_eq(err([TARGET, f, "-c", "t.c"]), s"cmit: error: '${f}' is not supported for aarch64-linux-gnu: cmit's code there is for an executable (-fPIE)\n")
+
+    assert_eq(err([TARGET, "-march=native", "-c", "t.c"]), "cmit: error: '-march=native': cmit makes code for one aarch64-linux-gnu machine and takes no -march for it\n")
+end linux_cli_what_is_refused
+
+// Each output cmit makes for it, and the flags that ask for what its code is.
+@test
+linux_cli_what_is_made()
+    val d = dir_with([("t.c", "int f(void) { return __LONG_WIDTH__ - 60; }\n")])
+
+    for f in ["-fPIE", "-fpie", "-fno-PIC"]
+        val r = cmit_in(d, [TARGET, f, "-c", "t.c"])
+
+        assert_eq(r.err, "")
+        assert_eq(r.code, 0)
+
+    val o = read_bytes(d + "/t.o").unwrap()
+
+    // ELF's magic, 64 bits, little-endian; a relocatable file for AArch64, 183.
+    assert_eq(o[0], 0x7f)
+    assert_eq(o[1], 0x45)
+    assert_eq(o[4], 2)
+    assert_eq(o[5], 1)
+    assert_eq(o[16], 1)
+    assert_eq(o[18], 183)
+    assert(cmit_in(d, [TARGET, "-S", "t.c"]).out.contains("@f"))
+    assert(cmit_in(d, [TARGET, "-E", "-dM", "t.c"]).out.contains("#define __linux__ 1\n"))
+    assert(cmit_in(d, [TARGET, "--emit-ir", "t.c"]).out.contains("func @f"))
+    assert_eq(cmit_in(d, [TARGET, "-fsyntax-only", "t.c"]).code, 0)
+    remove_dir_all(d).unwrap()
+end linux_cli_what_is_made
+
+// What the back end alone sees, a place in the argument list or an atomic, is an error of the file, and no object is left.
+@test
+linux_cli_what_the_back_end_refuses()
+    val small = "int g(int, int, int, int, int, int, int, int, int, int);\nint f(void) { return g(1, 2, 3, 4, 5, 6, 7, 8, 9, 10); }\n"
+    val atomic = "#include <stdatomic.h>\nint f(atomic_int *p) { return atomic_fetch_add(p, 1); }\n"
+    val d = dir_with([("a.c", small), ("b.c", atomic)])
+    val a = cmit_in(d, [TARGET, "-c", "a.c"])
+    val b = cmit_in(d, [TARGET, "-c", "b.c"])
+
+    assert_eq(a.err, "a.c: error: @f: call: argument 10 is at byte 4 of the stack, which is not supported for aarch64-linux-gnu: its convention gives each at least 8 bytes, and puts it at byte 8\n")
+    assert_eq(a.code, 1)
+    assert_eq(b.err, "b.c: error: @f: rmw.add: an atomic read-modify-write is not supported for aarch64-linux-gnu: its instructions (FEAT_LSE) are not in Armv8.0-A, where that target starts\n")
+    assert(!exists(d + "/a.o") && !exists(d + "/b.o"))
+    remove_dir_all(d).unwrap()
+end linux_cli_what_the_back_end_refuses
+
+// -- beside clang -----------------------------------------------------------------------------------
+
+// One of each thing an object names: every linkage, each kind of data, thread-locals, functions run around the program.
+private val EVERY = raw"""
+    int data = 5;
+    int zero;
+    static int own = 3;
+    static long own_zero;
+    const int ro = 9;
+    int *const relocated = &data;
+    const char *text = "hello";
+    __attribute__((weak)) int weak_data = 1;
+    _Thread_local int tl = 4;
+    _Thread_local int tl_zero;
+    static _Thread_local int tl_own = 6;
+    extern _Thread_local int tl_there;
+    extern int there;
+    extern int maybe __attribute__((weak));
+    int elsewhere(int);
+    static __attribute__((noinline)) int local(int x) { return x + own; }
+    __attribute__((weak)) int weak_f(int x) { return x; }
+    __attribute__((constructor)) void first(void) { data = 6; }
+    __attribute__((constructor(200))) void early(void) { data = 7; }
+    __attribute__((destructor)) void last(void) { data = 8; }
+    int f(int x)
+    {
+        own_zero += x;
+        own += 1;
+        tl += tl_there + tl_own + tl_zero;
+        tl_own = x;
+        return local(x) + elsewhere(there) + (&maybe ? maybe : 0) + (int)own_zero;
+    }
+    """
+
+// Every symbol of object `file`, but those of a mapping and of a compiler's own, as `name size type binding visibility
+// section`, sorted by name, the section by its name.
+private symbols(d: string, file: string) -> string
+    val names = run_tool(READELF, ["-SW", d + "/" + file])
+    var out: Buf[string] = buf()
+
+    for l in run_tool(READELF, ["-sW", d + "/" + file]).split("\n")
+        val w = words(l)
+
+        // `Num: Value Size Type Bind Vis Ndx Name`.
+        if w.len() != 8 || w[0] == "Num:" || w[7].starts_with("$") || w[7].starts_with(".L") || w[7].starts_with("str.") || w[3] == "FILE" || w[3] == "SECTION" then continue
+
+        // The size of a function is its compiler's.
+        val size = if w[3] == "FUNC" then "-" else w[2]
+
+        out.push(s"${w[7]} ${size} ${w[3]} ${w[4]} ${w[5]} ${section_name(names, w[6])}")
+
+    sort(out.view_mut())
+    out.join("\n")
+end symbols
+
+// The words of `l`, one or more blanks between them.
+private words(l: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for w in l.split(" ")
+        if w != "" then out.push(w)
+
+    out
+
+private section_name(table: string, index: string) -> string
+    for l in table.split("\n")
+        val w = words(replace_all(replace_all(l, "[", " "), "]", " "))
+
+        if w.len() > 2 && w[0] == index then return w[1]
+
+    index
+end section_name
+
+// The sections of `file` that a program holds: `name type flags entsize align` with no size or place, sorted.
+private sections(d: string, file: string) -> string
+    var out: Buf[string] = buf()
+
+    for l in run_tool(READELF, ["-SW", d + "/" + file]).split("\n")
+        val w = words(replace_all(replace_all(l, "[", " "), "]", " "))
+
+        // `Nr Name Type Address Off Size ES Flg Lk Inf Al`.
+        if w.len() == 11 && w[7].contains("A") then out.push(s"${w[1]} ${w[2]} ${w[7]} ${w[6]}")
+
+    sort(out.view_mut())
+    out.join("\n")
+end sections
+
+// clang's object of the same source has the same symbols, each of the same size, type, binding and visibility in a section
+// of the same name; and its sections have the same types and flags.
+@test
+linux_an_object_beside_clangs()
+    val d = dir_with([("t.c", EVERY)])
+    val r = cmit_in(d, [TARGET, "-c", "t.c", "-o", "ours.o"])
+
+    assert_eq(r.err, "")
+    assert_eq(run_tool("clang", ["-target", "aarch64-linux-gnu", "-fPIE", "-fno-asynchronous-unwind-tables", "-std=gnu23", "-c", d + "/t.c", "-o", d + "/theirs.o"]), "exit 0\n")
+    // clang writes a priority without leading zeros; each linker sorts both alike.
+    assert_eq(symbols(d, "ours.o"), symbols(d, "theirs.o"))
+    assert_eq(sections(d, "ours.o"), replace_all(sections(d, "theirs.o"), ".init_array.200", ".init_array.00200"))
+    assert_eq(run_tool(LLD, ["-pie", "-e", "f", "-z", "notext", "--unresolved-symbols=ignore-all", "-o", d + "/x", d + "/ours.o"]), "exit 0\n")
+    remove_dir_all(d).unwrap()
+end linux_an_object_beside_clangs
+
+// -- programs that need no library --------------------------------------------------------------------
+
+// What starts such a program, for clang: `_start` finds the image of the thread-locals through the auxiliary vector, gives
+// the one thread its copy two words past the thread pointer as AAELF64's variant 1 has it, runs the constructors,
+// `main`, and the destructors backwards, and leaves by the `exit` system call (93); `put` is `write` (64) to standard output.
+private val START = raw"""
+    typedef unsigned long u64;
+    typedef struct { unsigned type, flags; u64 off, va, pa, filesz, memsz, align; } phdr;
+    typedef void hook(void);
+    extern hook *__init_array_start[], *__init_array_end[], *__fini_array_start[], *__fini_array_end[];
+    extern const char __ehdr_start[];
+    int main(void);
+
+    static long call(long n, long a, long b, long c)
+    {
+        register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
+
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+        return x0;
+    }
+
+    void put(const char *s, long n) { call(64, 1, (long)s, n); }
+
+    static char block[4096] __attribute__((aligned(256)));
+
+    __attribute__((used, noreturn)) static void begin(u64 *sp)
+    {
+        u64 *p = sp + 1 + *sp + 1;
+        const phdr *ph = 0;
+        u64 n = 0;
+
+        while (*p++) ;
+
+        for (; *p; p += 2) {
+            if (*p == 3) ph = (const phdr *)p[1];
+            if (*p == 5) n = p[1];
+        }
+
+        for (u64 k = 0; k < n; k++) {
+            if (ph[k].type != 7) continue;
+
+            char *to = block + ((16 + ph[k].align - 1) & -ph[k].align);
+
+            for (u64 i = 0; i < ph[k].filesz; i++) to[i] = ((const char *)ph[k].va)[i];
+        }
+
+        __asm__ volatile("msr tpidr_el0, %0" : : "r"(block));
+
+        for (hook **h = __init_array_start; h < __init_array_end; h++) (*h)();
+
+        int code = main();
+
+        for (hook **h = __fini_array_end; h > __fini_array_start; ) (*--h)();
+
+        for (;;) call(93, code, 0, 0);
+    }
+
+    __asm__(".globl _start\n_start: mov x0, sp\n mov x29, xzr\n mov x30, xzr\n b begin\n");
+    """
+
+// The same `put` for this machine, on which each program is run as well: what it must write is right wherever it runs.
+private val HERE = "#include <unistd.h>\nvoid put(const char *s, long n) { write(1, s, n); }\n"
+
+// A program, its exit status and what it writes.
+private struct Free
+    name: string
+    text: string
+    status: int
+    out: string
+
+private val DIGITS = raw"""
+    void put(const char *, long);
+
+    static void number(long n)
+    {
+        char b[24];
+        int k = 24;
+
+        b[--k] = '\n';
+
+        do b[--k] = (char)('0' + n % 10); while ((n /= 10) != 0);
+
+        put(b + k, 24 - k);
+    }
+
+    """
+
+private programs() -> Buf[Free]
+    var out: Buf[Free] = buf()
+
+    out.push(Free("hello", "void put(const char *, long);\nint main(void) { put(\"hello\\n\", 6); return 7; }\n", 7, "hello\n"))
+    // Addresses in data, of data and of functions, past an offset too; a jump by an address; a constant the loader relocates.
+    out.push(Free("data", DIGITS + raw"""
+        static int table[4] = { 10, 20, 30, 40 };
+        int *const third = &table[2];
+        int zeros[3];
+        static int twice(int x) { return 2 * x; }
+        static int next(int x) { return x + 1; }
+        int (*const steps[])(int) = { twice, next, twice };
+        const char *const words[] = { "ab\n", "cde\n" };
+
+        int main(void)
+        {
+            int v = *third;
+
+            for (int k = 0; k < 3; k++) v = steps[k](v);
+
+            number(v);
+            zeros[1] = table[3];
+            number(zeros[0] + zeros[1]);
+            put(words[1], 4);
+            return 0;
+        }
+        """, 0, "122\n40\ncde\n"))
+    out.push(Free("thread_local", DIGITS + raw"""
+        _Thread_local int a = 5;
+        _Thread_local char pad = 1;
+        static _Thread_local long b[3] = { 7, 8, 9 };
+        _Thread_local int z;
+        _Thread_local _Alignas(64) char wide[2] = { 3, 4 };
+
+        int main(void)
+        {
+            a += 1;
+            b[2] += a;
+            z += pad;
+            number(a);
+            number(b[1] + b[2]);
+            number(z);
+            number(wide[0] + wide[1]);
+
+            // macOS's loader gives a thread's copy no more than malloc's alignment, whoever compiled it.
+            #ifdef __linux__
+            number((long)((unsigned long)wide % 64));
+            #else
+            number(0);
+            #endif
+
+            return 0;
+        }
+        """, 0, "6\n23\n1\n7\n0\n"))
+    // Frames of more than a page, one whose size is known as it runs, and a leaf's own slots.
+    out.push(Free("stack", DIGITS + raw"""
+        __attribute__((noinline)) long fill(volatile unsigned char *p, long n)
+        {
+            long s = 0;
+
+            for (long k = 0; k < n; k += 1000) p[k] = 1;
+            for (long k = 0; k < n; k += 1000) s += p[k];
+
+            return s;
+        }
+
+        __attribute__((noinline)) long big(void) { volatile unsigned char b[300000]; return fill(b, 300000); }
+        __attribute__((noinline)) long page(void) { volatile unsigned char b[5000]; return fill(b, 5000); }
+        __attribute__((noinline)) long run(long n) { volatile unsigned char b[n]; return fill(b, n); }
+
+        int main(void) { number(big()); number(page()); number(run(70000)); return 0; }
+        """, 0, "300\n5\n70\n"))
+    // The constructors by priority, then in the order of the file; the destructors the other way.
+    out.push(Free("hooks", raw"""
+        void put(const char *, long);
+        __attribute__((constructor)) static void a(void) { put("a", 1); }
+        __attribute__((constructor(300))) static void b(void) { put("b", 1); }
+        __attribute__((constructor(200))) static void c(void) { put("c", 1); }
+        __attribute__((constructor)) static void d(void) { put("d", 1); }
+        __attribute__((destructor(200))) static void y(void) { put("y", 1); }
+        __attribute__((destructor)) static void x(void) { put("x", 1); }
+        int main(void) { put("-", 1); return 0; }
+        """, 0, "cbad-xy"))
+    // Numbers of every kind across calls, structs in registers and in memory among them.
+    out.push(Free("calls", DIGITS + raw"""
+        struct two { long a; int b; };
+        struct four { float a, b, c, d; };
+        struct big { long a[5]; };
+
+        __attribute__((noinline)) struct two swap(struct two t) { struct two r = { t.b, (int)t.a }; return r; }
+        __attribute__((noinline)) struct four back(struct four f) { struct four r = { f.d, f.c, f.b, f.a }; return r; }
+        __attribute__((noinline)) struct big up(struct big b, int by) { for (int k = 0; k < 5; k++) b.a[k] += by; return b; }
+        __attribute__((noinline)) unsigned char low(unsigned x) { return (unsigned char)x; }
+        __attribute__((noinline)) _Bool odd(int x) { return x & 1; }
+        __attribute__((noinline)) double mean(double a, float b) { return (a + b) / 2; }
+
+        int main(void)
+        {
+            struct two t = swap((struct two){ 3, 40 });
+            struct four f = back((struct four){ 1, 2, 3, 4 });
+            struct big b = up((struct big){ { 1, 2, 3, 4, 5 } }, 10);
+
+            number(t.a * 100 + t.b);
+            number((long)(f.a * 1000 + f.b * 100 + f.c * 10 + f.d));
+            number(b.a[0] + b.a[4]);
+            number(low(0x1234) + odd(7) + odd(8));
+            number((long)mean(3.0, 6.0f));
+            return 3;
+        }
+        """, 3, "4003\n4321\n26\n53\n4\n"))
+    out
+end programs
+
+// The words of the command that runs an ARM64 Linux executable, its path the last argument, from `EMIT_LINUX_RUN`; none where
+// it is not set, as on a machine that has no Linux.
+private linux_runner() -> Option[Buf[string]] = env.get("EMIT_LINUX_RUN") match
+    Some(c) if c.trim() != "" -> Some(words(c))
+    _ -> None
+
+// Each program at each level: compiled and linked for Linux, with no name undefined; run there where `EMIT_LINUX_RUN` names
+// how; and compiled and run on this machine, where it must write what it is said to.
+@test
+linux_free_standing_programs()
+    for p in programs()
+        for level in ["-O0", "-O1", "-O2"]
+            val d = dir_with([("p.c", p.text), ("start.c", START), ("here.c", HERE)])
+            val want = s"exit ${p.status}\n${p.out}"
+            val r = cmit_in(d, [TARGET, level, "-ffreestanding", "-c", "p.c"])
+
+            assert_eq(r.err, "")
+            assert_eq(run_tool("clang", ["-target", "aarch64-linux-gnu", "-O1", "-ffreestanding", "-fno-stack-protector", "-c", d + "/start.c", "-o", d + "/start.o"]), "exit 0\n")
+            assert_eq(run_tool(LLD, ["--fatal-warnings", "-o", d + "/p", d + "/start.o", d + "/p.o"]), "exit 0\n")
+
+            linux_runner() match
+                Some(how) ->
+                    how.push(d + "/p")
+                    assert_eq(run_tool(how[0], how.view()[1..<how.len()]), want)
+                None -> ()
+
+            assert_eq(cmit_in(d, [level, "p.c", "here.c", "-o", "h"]).err, "")
+            assert_eq(run_tool(d + "/h", []), want)
+            remove_dir_all(d).unwrap()
+end linux_free_standing_programs

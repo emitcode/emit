@@ -1,0 +1,311 @@
+module org.emitcode.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, read_bytes, write_bytes}
+import sysl.process.{capture, Exited}
+import sysl.slices.align_up
+import org.emitcode.ir.parse_module
+
+// Objects for Linux as a linker reads them: two that need each other, linked by LLVM's `ld.lld` at a fixed address, and
+// each place their relocations name read back and checked against the formula "ELF for the Arm 64-bit Architecture" (AAELF64)
+// gives its type, `S` the address of the symbol, `A` the addend and `P` the place. No program is run.
+
+private val LLD = "/opt/homebrew/bin/ld.lld"
+
+private le(b: []const u8, at: u64, n: u64) -> u64
+    var v: u64 = 0
+
+    for k in 0..<n
+        v = v | (u64(b[usize(at + k)]) << (8 * k))
+
+    v
+end le
+
+private struct Sec
+    name: string
+    kind: u64
+    addr: u64
+    off: u64
+    size: u64
+    info: u64
+
+private struct Sy
+    name: string
+    kind: u64
+    shndx: u64
+    value: u64
+
+private struct Rel
+    // The section it is of, or 0.
+    sec: u64
+    at: u64
+    kind: u64
+    sym: u64
+    addend: u64
+
+// What the tests ask of an ELF file.
+private struct Elf
+    bytes: []const u8
+    secs: Buf[Sec]
+    syms: Buf[Sy]
+    rels: Buf[Rel]
+    // The alignment of the thread-local segment, or 0.
+    tls_align: u64
+
+    // The `n` bytes at address `a`.
+    at(self, a: u64, n: u64) -> u64
+        for s in self.secs
+            if s.addr != 0 && s.kind != 8 && a >= s.addr && a + n <= s.addr + s.size then return le(self.bytes, s.off + a - s.addr, n)
+
+        panic(f"no section holds 0x${a}%x")
+    end at
+
+    symbol(self, name: string) -> Sy
+        for y in self.syms
+            if y.name == name then return y
+
+        panic(s"no symbol ${name}")
+    end symbol
+
+    section(self, name: string) -> Sec
+        for s in self.secs
+            if s.name == name then return s
+
+        panic(s"no section ${name}")
+    end section
+end Elf
+
+private text_at(b: []const u8, at: u64) -> string
+    var s = ""
+    var k = usize(at)
+
+    while b[k] != 0
+        s = s + s"${char(b[k])}"
+        k += 1
+
+    s
+
+private read_elf(b: []const u8) -> Elf
+    var e = Elf(b, buf(), buf(), buf(), 0)
+    val shoff = le(b, 40, 8)
+    val names = le(b, shoff + 64 * le(b, 62, 2) + 24, 8)
+
+    for k in 0..<le(b, 60, 2)
+        val s = shoff + 64 * k
+
+        e.secs.push(Sec(text_at(b, names + le(b, s, 4)), le(b, s + 4, 4), le(b, s + 16, 8), le(b, s + 24, 8), le(b, s + 32, 8), le(b, s + 44, 4)))
+
+    for k in 0..<le(b, 60, 2)
+        val x = e.secs[usize(k)]
+
+        // The symbols, not the dynamic ones, and every RELA section.
+        if x.kind == 2
+            val strs = e.secs[usize(le(b, shoff + 64 * k + 40, 4))].off
+
+            for j in 0..<x.size / 24
+                val y = x.off + 24 * j
+
+                e.syms.push(Sy(text_at(b, strs + le(b, y, 4)), le(b, y + 4, 1) & 15, le(b, y + 6, 2), le(b, y + 8, 8)))
+        elif x.kind == 4
+            for j in 0..<x.size / 24
+                val r = x.off + 24 * j
+
+                e.rels.push(Rel(x.info, le(b, r, 8), le(b, r + 8, 4), le(b, r + 12, 4), le(b, r + 16, 8)))
+
+    for k in 0..<le(b, 56, 2)
+        val p = le(b, 32, 8) + 56 * k
+
+        if le(b, p, 4) == 7 then e.tls_align = le(b, p + 48, 8)
+
+    e
+end read_elf
+
+// Where section `k` of object `o` lies in `x`: by a symbol the object defines in it.
+private base_of(o: Elf, x: Elf, k: u64) -> u64
+    for y in o.syms
+        if y.shndx == k && y.name != "$x" then return x.symbol(y.name).value - y.value
+
+    // The arrays hold no symbol, and each is one object's alone.
+    x.section(o.secs[usize(k)].name).addr
+end base_of
+
+// What `adrp` word `w` adds to its own page.
+private page_of(w: u64) -> u64
+    val v = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)
+
+    (if v >= 0x100000 then v | ~u64(0x1fffff) else v) << 12
+
+private page(a: u64) -> u64 = a & ~u64(0xfff)
+
+// The slot of the GOT the `adrp` at `p` and the `ldr` after it read.
+private slot_at(x: Elf, p: u64) -> u64 = page(p) +% page_of(x.at(p, 4)) + 8 * ((x.at(p + 4, 4) >> 10) & 0xfff)
+
+// The relocations of `o` checked in the linked `x`: a line for each, `ok` or what is wrong.
+private checked_in(o: Elf, x: Elf) -> string
+    var out = ""
+
+    for r in o.rels
+        val y = o.syms[usize(r.sym)]
+        val p = base_of(o, x, r.sec) + r.at
+        val s = x.symbol(y.name).value
+        val sa = s +% r.addend
+        // The register the object's instruction names, and a thread-local's distance from the thread pointer: the segment
+        // begins two words past it, aligned as the segment is, and `s` is the symbol's place in the segment.
+        val rd = le(o.bytes, o.secs[usize(r.sec)].off + r.at, 4) & 31
+        val tp = align_up(u64(16), if x.tls_align == 0 then 1 else x.tls_align) + s
+        val (name, got, want) = r.kind match
+            // S + A.
+            257 -> ("abs64", x.at(p, 8), sa)
+            // Page(S + A) - Page(P).
+            275 -> ("page", page(p) +% page_of(x.at(p, 4)), page(sa))
+            // S + A, its low 12 bits.
+            277 -> ("lo12", (x.at(p, 4) >> 10) & 0xfff, sa & 0xfff)
+            // S + A - P in words, 26 bits, the instruction `bl`.
+            283 -> ("call", x.at(p, 4), 0x94000000 | (((sa -% p) >> 2) & 0x3ffffff))
+            // The slot the pair reaches holds S.
+            311 -> ("got", x.at(slot_at(x, p), 8), s)
+            312 -> ("got lo12", x.at(slot_at(x, p - 4), 8), s)
+            // The linker writes the distance itself: `movz x, #hi, lsl 16`, `movk x, #lo`.
+            541 -> ("tls hi", x.at(p, 4), 0xd2a00000 | ((tp >> 16) << 5) | rd)
+            542 -> ("tls lo", x.at(p, 4), 0xf2800000 | ((tp & 0xffff) << 5) | rd)
+            n -> (s"type ${n}", u64(0), u64(1))
+
+        out = out + s"${name} ${y.name}: " + (if got == want then "ok" else f"0x${got}%x is not 0x${want}%x") + "\n"
+
+    out
+end checked_in
+
+private val ONE = raw"""
+    emit 1
+
+    layout %a40 = array 40 x i8 size 40 align 1
+    layout %a100 = array 100 x i8 size 100 align 1
+    layout %two = array 2 x ptr size 16 align 8
+
+    global @far : i64, align 8, extern
+    global @near : %a40 = {}, align 8
+    global @seven : i64 = i64 7, align 8
+    global @hold : %two = { 0: ptr.add(@near, i64 24), 8: @here }, align 8, constant, export
+    global @table : %two = { 0: @far, 8: ptr.add(@far, i64 -8) }, align 8, export
+    global @mine : i32 = i32 3, align 4, thread_local
+    global @blank : %a100 = {}, align 32, thread_local
+    global @theirs : i64, align 8, thread_local, extern
+
+    decl @there(i64) -> i64
+
+    init @here
+    fini @here
+
+    func @_start() -> i64 export {
+        %a = load i64, @seven, align 8
+        %b = load i64, @far, align 8
+        %c = load i8, ptr.add(@near, i64 9), align 1
+        %d = load i32, @mine, align 4
+        %e = load i64, @theirs, align 8
+        %f = load i8, ptr.add(@blank, i64 5), align 1
+        call @here()
+        %g = call @there(%a)
+        %h = add.wrap %b, %g
+        %i = add.wrap %e, %h
+        store %d, ptr.add(@near, i64 16), align 4
+        store %c, ptr.add(@near, i64 1), align 1
+        store %f, @near, align 1
+        ret %i
+    }
+
+    func @here() {
+        store i64 1, @seven, align 8
+        ret
+    }
+    """
+
+private val TWO = raw"""
+    emit 1
+
+    global @far : i64 = i64 9, align 8, export
+    global @theirs : i64 = i64 4, align 8, thread_local, export
+
+    func @there(%x: i64) -> i64 export {
+        %y = load i64, @far, align 8
+        %z = add.wrap %x, %y
+        ret %z
+    }
+    """
+
+// The two objects linked with `args`: each object and the file, read.
+private linked(args: []const string) -> (Elf, Elf, Elf)
+    val dir = temp_dir("emit-elf-").unwrap()
+    val a = elf_object(parse_module(ONE, 64).unwrap()).unwrap()
+    val b = elf_object(parse_module(TWO, 64).unwrap()).unwrap()
+
+    write_bytes(dir + "/a.o", a.view()).unwrap()
+    write_bytes(dir + "/b.o", b.view()).unwrap()
+
+    var all: Buf[string] = buf()
+
+    all.extend(args)
+    all.extend(["--fatal-warnings", "-o", dir + "/x", dir + "/a.o", dir + "/b.o"])
+
+    val got = capture(LLD, all.view(), stderr = true, timeout = 60000).unwrap()
+
+    assert_eq(got.err.unwrap_or(""), "")
+    assert(got.status is Exited(0))
+
+    val x = read_bytes(dir + "/x").unwrap()
+
+    remove_dir_all(dir).unwrap()
+    (read_elf(a.view()), read_elf(b.view()), read_elf(x))
+end linked
+
+// Every relocation of both, each type among them, holds what its formula says.
+@test
+linux_linked_places_hold_their_formulas()
+    val (a, b, x) = linked(["--no-relax", "-Ttext=0x7654000", "-Tdata=0x12345000"])
+    val got = checked_in(a, x) + checked_in(b, x)
+
+    for l in got.split("\n")
+        assert(l == "" || l.ends_with(": ok"), got)
+
+    for t in ["abs64 far", "abs64 near", "abs64 here", "page seven", "page near", "lo12 seven", "lo12 near", "call here", "call there", "got far", "got lo12 far",
+            "tls hi mine", "tls lo mine", "tls hi theirs", "tls lo theirs", "tls hi blank", "tls lo blank"]
+        assert(got.contains(t + ": ok\n"), t + " is not among\n" + got)
+
+    assert(x.symbol("_start").value >= 0x7654000 && x.symbol("_start").value < 0x7655000)
+end linux_linked_places_hold_their_formulas
+
+// The hooks are the loader's arrays, and the address of each function in them.
+@test
+linux_linked_hooks_are_the_loaders_arrays()
+    val (_, _, x) = linked(["-Ttext=0x7654000"])
+
+    for n in [".init_array", ".fini_array"]
+        assert_eq(x.section(n).size, 8)
+        assert_eq(x.at(x.section(n).addr, 8), x.symbol("here").value)
+
+// In a shared library, its names bound within it, the same code stays as it was written: the slot is the loader's to fill, by
+// `R_AARCH64_TLS_TPREL64` (1030), and the library says it must be loaded with the program (`DF_STATIC_TLS`, 0x10, in
+// `DT_FLAGS`, 30).
+@test
+linux_a_shared_library_has_the_loader_fill_the_slot()
+    val (a, _, x) = linked(["-shared", "-Bsymbolic", "-z", "notext", "--no-relax"])
+    var slots = 0
+
+    for r in a.rels
+        if r.kind != 541 then continue
+
+        val slot = slot_at(x, base_of(a, x, r.sec) + r.at)
+
+        assert(x.rels.any((d) -> d.at == slot && d.kind == 1030), s"no TPREL64 at the slot of ${a.syms[usize(r.sym)].name}")
+        slots += 1
+
+    assert(slots >= 3)
+
+    val dyn = x.section(".dynamic")
+    var flags: u64 = 0
+
+    for k in 0..<dyn.size / 16
+        if le(x.bytes, dyn.off + 16 * k, 8) == 30 then flags = le(x.bytes, dyn.off + 16 * k + 8, 8)
+
+    assert_eq(flags & 0x10, 0x10)
+end linux_a_shared_library_has_the_loader_fill_the_slot

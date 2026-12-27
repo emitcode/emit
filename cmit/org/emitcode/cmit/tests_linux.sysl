@@ -1,0 +1,249 @@
+module org.emitcode.cmit
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Exited}
+import sysl.text.replace_all
+import org.emitcode.ir as ir
+
+// C for Linux on arm64 (D2812–D2815): its types, the layout of its records, its macros and its headers as
+// `clang -target aarch64-linux-gnu` has them; how narrow values cross a call; and each construct cmit would compile
+// wrongly there, refused by name. Sizes and alignments are clang 21's `sizeof` and `_Alignof`.
+
+private lin(text: string) -> string = lowered(text, linux_arm64())
+
+// `text`, whose `#include <…>` find cmit's Linux headers, lowered for Linux: "" or the diagnostics.
+private hosted(text: string) -> string
+    var files = linux_headers()
+
+    files.add("t.c", text)
+
+    var r = HostedReader(files)
+    val l = lower(check_file(&r, "t.c", hosted_dirs(buf(), no_libc(), ""), target = linux_arm64()))
+
+    if l.ok() then "" else l.diagnostics()
+end hosted
+
+// Whether every one of `facts` is true of the declarations `decls`.
+private holds(decls: string, facts: []const string)
+    for f in facts
+        assert_eq(hosted(decls + "\n_Static_assert(" + f + ", \"\");\n"), "")
+
+@test
+linux_types_of_c()
+    holds("#include <stddef.h>\n#include <stdint.h>\n#include <limits.h>\n", ["sizeof(long) == 8", "sizeof(void *) == 8", "(char)-1 > 0", "CHAR_MIN == 0", "CHAR_MAX == 255",
+        "_Generic((wchar_t)0, unsigned int: 1, default: 0)", "_Generic(L'a', unsigned int: 1, default: 0)", "_Generic((int64_t)0, long: 1, default: 0)",
+        "_Generic((uint64_t)0, unsigned long: 1, default: 0)", "_Generic((size_t)0, unsigned long: 1, default: 0)", "_Generic(INT64_C(1), long: 1, default: 0)",
+        "_Generic(UINT64_C(1), unsigned long: 1, default: 0)", "_Generic(INT64_MAX, long: 1, default: 0)", "_Generic(UINT64_MAX, unsigned long: 1, default: 0)",
+        "_Generic((__INT64_TYPE__)0, long: 1, default: 0)", "WCHAR_MIN == 0", "WCHAR_MAX == 4294967295U", "WINT_MIN == 0", "WINT_MAX == 4294967295U",
+        "sizeof(max_align_t) == 32", "_Alignof(max_align_t) == 16", "__BIGGEST_ALIGNMENT__ == 16",
+        "sizeof(__int128) == 16", "_Alignof(_BitInt(100)) == 16", "sizeof(_BitInt(65)) == 16", "__BITINT_MAXWIDTH__ == 128"])
+    // Darwin's are its own still.
+    assert(lowered("_Static_assert(_Generic((__INT64_TYPE__)0, long long: 1, default: 0) && (char)-1 < 0, \"\");\n").starts_with("emit 1"))
+end linux_types_of_c
+
+// An unnamed bit-field raises its record's alignment there, one of zero width too, and in a union; Darwin's does not.
+@test
+linux_unnamed_bit_fields_align_their_record()
+    val cases = [("struct { char c; int : 0; char d; }", 8, 4, 5, 1), ("struct { char c; int : 5; }", 4, 4, 2, 1), ("struct { char c; long : 0; }", 8, 8, 8, 1),
+        ("struct { char c; long : 3; char d; }", 8, 8, 3, 1), ("struct { int : 0; char c; }", 4, 4, 1, 1),
+        ("struct { char c; int : 0; char d; } __attribute__((packed))", 8, 4, 5, 1), ("struct { char c; int : 5; } __attribute__((packed))", 2, 1, 2, 1),
+        ("struct { char c; int : 5 __attribute__((aligned(8))); }", 16, 8, 9, 1), ("union { char c; int : 5; }", 4, 4, 1, 1), ("union { char c; long : 0; }", 8, 8, 1, 1),
+        // One with a name is alike on both.
+        ("struct { char c; int x : 5; }", 4, 4, 4, 4), ("struct { char c; _Bool : 1; }", 2, 1, 2, 1)]
+
+    for (t, size, align, size_d, align_d) in cases
+        val facts = (s: int, a: int) -> s"_Static_assert(sizeof(${t}) == ${s} && _Alignof(${t}) == ${a}, \"\");\n"
+
+        assert(lin(facts(size, align)).starts_with("emit 1"), t)
+        assert(lowered(facts(size_d, align_d)).starts_with("emit 1"), t)
+
+    // Under a cap a zero-width one is not capped, and another is.
+    val packed = (n: int, t: string, s: int, a: int) -> lin(s"#pragma pack(push, ${n})\nstruct s { ${t} };\n#pragma pack(pop)\n_Static_assert(sizeof(struct s) == ${s} && _Alignof(struct s) == ${a}, \"\");\n")
+
+    assert(packed(1, "char c; int : 0; char d;", 8, 4).starts_with("emit 1"))
+    assert(packed(1, "char c; int : 5; char d;", 3, 1).starts_with("emit 1"))
+    assert(packed(2, "char c; int : 0; char d;", 8, 4).starts_with("emit 1"))
+    assert(packed(2, "char c; int : 5; char d;", 4, 2).starts_with("emit 1"))
+end linux_unnamed_bit_fields_align_their_record
+
+// -- the macros -------------------------------------------------------------------------------------
+
+// Every macro cmit predefines for Linux is clang's for `aarch64-linux-gnu`, value and all, but those listed: the time,
+// one clang answers without listing it, the two headers cmit has not, and the compiler's own name.
+@test
+linux_macros_are_clangs()
+    val dir = temp_dir("cmit-linux-").unwrap()
+
+    write_text(dir + "/e.c", "").unwrap()
+
+    val clang = capture("clang", ["-target", "aarch64-linux-gnu", "-std=gnu17", "-dM", "-E", dir + "/e.c"], timeout = 60000).unwrap()
+
+    remove_dir_all(dir).unwrap()
+    assert(clang.status is Exited(0))
+
+    // clang spells the types its own way round, and an empty macro with a blank after its name.
+    val theirs = "\n" + replace_all(replace_all(clang.text, "long unsigned int", "unsigned long"), "long int", "long")
+    var other = ""
+
+    for l in with_std(linux_arm64(), CStd.C17).predefined().split("\n")
+        if l == "" || theirs.contains("\n" + l + "\n") || theirs.contains("\n" + l + " \n") then continue
+
+        other = other + l.split(" ")[1] + "\n"
+
+    assert_eq(other, "__DATE__\n__TIME__\n__FLT_EVAL_METHOD__\n__STDC_NO_THREADS__\n__STDC_NO_COMPLEX__\n__VERSION__\n")
+end linux_macros_are_clangs
+
+@test
+linux_macros_name_the_system()
+    val m = linux_arm64().predefined()
+
+    for name in ["__linux__ 1", "__linux 1", "__gnu_linux__ 1", "__unix__ 1", "__unix 1", "__ELF__ 1", "__CHAR_UNSIGNED__ 1", "__aarch64__ 1", "__PIE__ 2", "__pie__ 2",
+            "__PIC__ 2", "__pic__ 2", "__USER_LABEL_PREFIX__", "__STDC_NO_THREADS__ 1", "__STDC_NO_COMPLEX__ 1", "__LDBL_MANT_DIG__ 113", "__SIZEOF_LONG_DOUBLE__ 16"]
+        assert(m.contains(s"#define ${name}\n"), name)
+
+    for name in ["__APPLE__", "__MACH__", "__arm64__", "__DYNAMIC__", "__STDC_IEC_559__", "define linux", "define unix"]
+        assert(!m.contains(name), name)
+
+    // Darwin's have none of them.
+    for name in ["linux", "unix", "__ELF__", "__PIE__", "NO_THREADS"]
+        assert(!darwin_arm64().predefined().contains(name), name)
+end linux_macros_name_the_system
+
+// A symbol is the C name itself, and an assembler label is the symbol.
+@test
+linux_a_symbol_has_no_prefix()
+    assert_eq(linux_arm64().user_label_prefix(), "")
+    assert(lin("int f(void) __asm__(\"other\");\nint g(void) { return f(); }\n").contains("@other"))
+
+// -- calls ------------------------------------------------------------------------------------------
+
+// AAPCS64 leaves the bits of a register above a narrow value unspecified, so nothing says they are extended;
+// a `_Bool` is a byte.
+@test
+linux_narrow_values_cross_unextended()
+    val m = lin("signed char f(signed char a, unsigned short b, _Bool c, int d) { return a; }\n_Bool g(_Bool b) { return !b; }\n_Bool h(int *p) { return g(f(1, 2, *p, 4)); }\n")
+
+    assert(m.contains("func @f(%a: i8, %b: i16, %c: i8, %d: i32) -> i8 export"), m)
+    assert(m.contains("func @g(%b: i8) -> i8 export"), m)
+    assert(!m.contains("sext from") && !m.contains("zext from"), m)
+
+    // Where Darwin's says they are.
+    val d = lowered("signed char f(signed char a, unsigned short b, _Bool c, int d) { return a; }\n")
+
+    assert(d.contains("sext"), d)
+end linux_narrow_values_cross_unextended
+
+@test
+linux_a_bool_that_crosses_is_its_low_bit()
+    val m = lin("_Bool g(_Bool b) { return b; }\n")
+
+    assert(m.contains("trunc.wrap i1, "), m)
+    assert(m.contains("ext.u i8, "), m)
+
+// -- what is refused --------------------------------------------------------------------------------
+
+private val LD = "'long double' is not supported for aarch64-linux-gnu: it is IEEE binary128 there, and cmit computes in binary64"
+
+private only(text: string, want: string)
+    val got = hosted(text)
+
+    assert(got.contains(want), s"${text}\n${got}")
+    // Refused once where it is written, and not again for what is made of it.
+    assert_eq(got.split(want).len, 2)
+
+@test
+linux_long_double_is_refused_wherever_it_is()
+    for t in ["long double x;", "long double f(int);", "int f(long double);", "typedef long double T;", "struct s { long double a; };", "int n = sizeof(long double);",
+            "long double _Complex z;", "double d = 1.0L;", "int f(void) { return 1.0L > 0; }", "double g(double x) { return x * 2.0l; }",
+            "double h(void) { return __builtin_infl(); }", "double h(void) { return __builtin_nanl(\"\"); }", "double h(void) { return __builtin_huge_vall(); }"]
+        only(t + "\n", LD)
+
+    only("#include <float.h>\ndouble d = LDBL_MAX;\n", LD)
+    // Its limits that are integers are numbers like any other.
+    holds("#include <float.h>\n", ["LDBL_MANT_DIG == 113", "LDBL_DIG == 33", "LDBL_MAX_EXP == 16384", "LDBL_MIN_EXP == -16381", "DECIMAL_DIG == 36"])
+    assert(lowered("long double x = 1.0L;\n").starts_with("emit 1"))
+end linux_long_double_is_refused_wherever_it_is
+
+@test
+linux_other_floating_types_are_not()
+    assert_eq(hosted("float a = 1.0f; double b = 2.0; double _Complex c; float _Complex d;\ndouble f(double x) { return x * 2 + a; }\n_Complex int e;\n"), "")
+
+@test
+linux_variadic_arguments_are_refused()
+    val why = " is not supported for aarch64-linux-gnu"
+    val tag = "struct va_list, which is not supported for aarch64-linux-gnu"
+
+    only("int p(const char *, ...);\nint f(void) { return p(\"\", 1, 2); }\n", "t.c:2:28: an argument after the '...'" + why + ": it goes in a register there, and cmit puts it on the stack")
+    only("int f(int (*p)(const char *, ...)) { return p(\"\", 1); }\n", "an argument after the '...'" + why)
+    // A call with none, and the function defined, are as any other's.
+    assert_eq(hosted("int p(const char *, ...);\nint f(void) { return p(\"\"); }\nint g(int a, ...) { return a; }\n"), "")
+    // Its type is read in a prototype, and has no object.
+    assert_eq(hosted("#include <stdarg.h>\nint v(const char *, va_list);\nint w(const char *, __builtin_va_list);\n"), "")
+    only("#include <stdarg.h>\nint v(const char *s, va_list ap) { return 0; }\n", s"the parameter 'ap' has the incomplete type '${tag}'")
+    only("#include <stdarg.h>\nva_list g;\n", s"'g' has the incomplete type '${tag}'")
+    only("#include <stdarg.h>\nstruct s { va_list a; };\n", s"member 'a' has the incomplete type '${tag}'")
+    only("#include <stdarg.h>\nint n = sizeof(va_list);\n", s"'sizeof' of the incomplete type '${tag}'")
+
+    val gap = why + ": its 'va_list' is a struct of the registers' places, which cmit does not describe yet"
+
+    only("#include <stdarg.h>\nvoid f(char *p, ...) { va_start(p, p); }\n", "'va_start'" + gap)
+    only("#include <stdarg.h>\nint f(char *p) { return va_arg(p, int); }\n", "'va_arg'" + gap)
+    only("#include <stdarg.h>\nvoid f(char *p, char *q) { va_copy(p, q); }\n", "'va_copy'" + gap)
+    only("#include <stdarg.h>\nvoid f(char *p) { va_end(p); }\n", "'va_end'" + gap)
+end linux_variadic_arguments_are_refused
+
+// The attributes that name another object format's things.
+@test
+linux_attributes_refused()
+    assert(hosted("int x __attribute__((section(\".mine\"))) = 1;\n").contains("the 'section' attribute is not supported on this target: it names a Mach-O section"))
+    assert(hosted("int f(void); int g(void) __attribute__((alias(\"f\")));\n").contains("the 'alias' attribute is not supported"))
+
+// -- the headers ------------------------------------------------------------------------------------
+
+@test
+linux_headers_each_read_alone()
+    for h in ["stddef", "stdbool", "stdint", "limits", "stdarg", "float", "stdatomic", "stdalign", "stdnoreturn", "iso646", "stdbit", "stdckdint"]
+        assert_eq(hosted(s"#include <${h}.h>\n"), "")
+
+    // What the C library has is not found.
+    for h in ["stdio", "string", "stdlib", "math", "complex", "threads", "time", "fenv", "tgmath", "uchar", "wchar", "assert"]
+        assert(hosted(s"#include <${h}.h>\n").contains(s"${h}.h"), h)
+end linux_headers_each_read_alone
+
+@test
+linux_no_library_needs_no_sysroot()
+    val s = find_sysroot(no_libc(), None, Some("/nowhere")).unwrap()
+
+    assert_eq(s.dir, "")
+    assert_eq(hosted_dirs(buf(), no_libc(), s.dir).join(","), include_dir)
+
+// -- the target's description -----------------------------------------------------------------------
+
+@test
+linux_a_target_that_is_not_linuxs_is_refused()
+    assert_eq(target_problem(linux_arm64()), None)
+
+    var t = linux_arm64()
+
+    t.long_double_size = 8
+    assert_eq(target_problem(t), Some("the size of long double is 8 bytes, and Linux arm64's is 16"))
+    t = linux_arm64()
+    t.wchar_type = IInt
+    assert_eq(target_problem(t), Some("wchar_t is 'int', and Linux arm64's is 'unsigned int'"))
+    t = linux_arm64()
+    t.bitint_max = 64
+    assert_eq(target_problem(t), Some("BITINT_MAXWIDTH is 64, and Linux arm64's is 128"))
+    t = linux_arm64()
+    t.int128 = false
+    assert_eq(target_problem(t), Some("the target has no __int128, and Linux arm64 has it"))
+    t = linux_arm64()
+    t.char_signed = true
+    assert_eq(target_problem(t), None)
+end linux_a_target_that_is_not_linuxs_is_refused
+
+@test
+linux_an_alignment_past_the_limit()
+    assert(hosted("_Alignas(536870912) int x;\n").contains("requested alignment must be 268435456 bytes or smaller"))
+    assert_eq(hosted("struct s { char c __attribute__((aligned)); };\n_Static_assert(_Alignof(struct s) == 16, \"\");\n"), "")

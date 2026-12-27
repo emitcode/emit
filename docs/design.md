@@ -286,4 +286,4 @@ Tools worth building, in roughly this order:
 4. Pass manager, dominators, liveness; `mem2reg`, constant folding, DCE, CFG simplification, SCCP,
    GVN — each checked against the interpreter (`interpreter.md § What a comparison checks`).
 5. The second, very different target.
-6. Better allocation, scheduling, inlining, loop passes; ELF; debug information; LTO.
+6. Better allocation, scheduling, inlining, loop passes; ELF (ARM64 Linux objects written, D2800); debug information; LTO.

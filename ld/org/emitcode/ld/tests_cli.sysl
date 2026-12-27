@@ -66,6 +66,7 @@ private dir_with_objects() -> string
     write_bytes(d + "/main.o", emit_object(parse_module(MAIN7, 64).unwrap()).unwrap().view()).unwrap()
     write_bytes(d + "/macho.o", macho_object(parse_module(MAIN7, 64).unwrap()).unwrap().view()).unwrap()
     write_text(d + "/text.o", "not an object\n").unwrap()
+    write_bytes(d + "/elf.o", [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).unwrap()
     d
 
 @test
@@ -105,14 +106,14 @@ ld_cli_an_explicit_sdk()
 ld_cli_refusals()
     val d = dir_with_objects()
     val none = run_ld(d, [])
-    val macho = run_ld(d, ["macho.o", "text.o", "missing.o"])
+    val macho = run_ld(d, ["macho.o", "elf.o", "text.o", "missing.o"])
     val opt = run_ld(d, ["--frobnicate", "main.o"])
     val entry = run_ld(d, ["-e", "nowhere", "main.o"])
 
     remove_dir_all(d).unwrap()
     assert_eq(none.err, "emit-ld: error: no input files\n")
     assert_eq(none.code, 1)
-    assert_eq(macho.err, "emit-ld: error: macho.o: a Mach-O object, which the EMIT linker does not read; link it with the system's linker\nemit-ld: error: text.o: not an EMIT object\nemit-ld: error: cannot read 'missing.o': no such file or directory\n")
+    assert_eq(macho.err, "emit-ld: error: macho.o: a Mach-O object, which the EMIT linker does not read; link it with the system's linker\nemit-ld: error: elf.o: an ELF object, which the EMIT linker does not read; link it with a linker for its system\nemit-ld: error: text.o: not an EMIT object\nemit-ld: error: cannot read 'missing.o': no such file or directory\n")
     assert_eq(macho.code, 1)
     assert(opt.err.starts_with("emit-ld: error: "))
     assert(opt.err.contains("--frobnicate"))

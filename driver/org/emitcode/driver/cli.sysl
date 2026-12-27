@@ -10,10 +10,10 @@ import org.emitcode.ir.{Module, print_module, verify_text}
 import org.emitcode.backend.{Backend, CodegenOptions, ObjFormat, OfSystem, OfEmit}
 import org.emitcode.ld.{find_sdk, link_files, link_flat_files, SpDefault}
 import org.emitcode.opt.{OptLevel, O0, O1, O2, optimise_for, module_phase, rule_table, Validation, validation_on, validation_off, Costs}
-import org.emitcode.a64.{A64Darwin, address_costs}
+import org.emitcode.a64.{A64Darwin, A64Linux, address_costs}
 import org.emitcode.b8.{B8Backend, b8_costs}
 import sysl.env
-import org.emitcode.cmit.{FileReader, MemoryFiles, Target, Kind, Token, embed_text,LowerOptions, Lowered, darwin_arm64, darwin_headers,
+import org.emitcode.cmit.{FileReader, MemoryFiles, Target, Kind, Token, embed_text,LowerOptions, Lowered, darwin_arm64, darwin_headers, linux_arm64, linux_headers, no_libc,
                           include_dir, preprocess, check_file, lower, Libc, libsystem, find_sysroot, hosted_dirs, HostedReader, bitty8, bitty8_libc,
                           BITTY8_START, CStd, std_of, with_std, freestanding, STD_VALUES, pedantic_errors, macro_definitions, shown_text, source_bytes}
 
@@ -115,6 +115,8 @@ struct Registered
     // Whether a link is a flat image EMIT's linker makes, the sysroot's start file first and its libraries
     // last (D1578), rather than an executable of the platform's.
     flat: bool = false
+    // Whether cmit links for it; for one it does not, it makes objects and text alone (D2815).
+    links: bool = true
 
 // The targets this driver links: an explicit list, the first the default. Bitty8's C is its ABI's
 // (`bitty8()`), its headers and libraries a Bitty8 sysroot's (D1578).
@@ -123,6 +125,7 @@ registered() -> Buf[Registered]
 
     r.push(Registered(A64Darwin(), darwin_arm64(), darwin_headers(), libsystem(), () -> address_costs()))
     r.push(Registered(B8Backend(), bitty8(), darwin_headers(), bitty8_libc(), () -> b8_costs(), true))
+    r.push(Registered(A64Linux(), linux_arm64(), linux_headers(), no_libc(), () -> address_costs(), links = false))
     r
 end registered
 
@@ -164,7 +167,8 @@ val help_text = raw"""
       -fcheck             every arithmetic undefined behaviour traps where the C has it
       -march=native       code for this machine (the only -march cmit takes)
       -fPIC, -fpic, -fPIE, -fpie and their -fno- forms
-                          accepted: aarch64-darwin code is always position independent
+                          accepted: aarch64-darwin code is always position independent, and
+                          aarch64-linux-gnu code is -fPIE's (-fPIC is refused there)
 
     warnings:
       -Werror             make every warning an error (-Wno-error undoes it)
@@ -193,7 +197,8 @@ val help_text = raw"""
       --ld=<linker>       the linker: system (through clang, the default) or emit (EMIT's own, which
                           links EMIT objects with libSystem; it implies --obj=emit)
 
-      --target <name>     the target to compile for (the default is the first of --version's list)
+      --target <name>     the target to compile for (the default is the first of --version's list);
+                          aarch64-linux-gnu makes ELF objects, and links nothing
       --no-verify         skip the checks of EMIT's own work after each stage of compilation
       --validate          also run each function before and after each optimiser pass, on sampled
                           arguments, and refuse a pass that changed what it does (slow; a check of EMIT)
@@ -583,7 +588,12 @@ cmit_main(args: []const string) -> int
             Some(e) -> return fail(e)
             None -> ()
 
-    if o.pic.is_some() && targets[chosen].backend.id().name() != "aarch64-darwin" then
+    if !targets[chosen].links then
+        unlinked_problem(o, targets[chosen]) match
+            Some(e) -> return fail(e)
+            None -> ()
+
+    if o.pic.is_some() && targets[chosen].flat then
         return fail(s"'${o.pic.unwrap()}' asks for position-independent code, and cmit makes none for ${targets[chosen].backend.id().name()}")
 
     if o.dylib.is_some() then
@@ -623,6 +633,25 @@ cmit_main(args: []const string) -> int
 
     run(o, targets[chosen])
 end cmit_main
+
+// Why command line `o` cannot be honoured for target `t`, which cmit makes objects for and links nothing for, or
+// none where it can (D2815).
+unlinked_problem(o: Options, t: Registered) -> Option[string]
+    val name = t.backend.id().name()
+
+    if o.format == OfEmit then return Some(s"'--obj=emit' and '--ld=emit' are not supported for ${name}: its objects are ELF")
+
+    if o.sysroot.is_some() then return Some(s"'--sysroot' is not supported for ${name}: cmit reads no C library's headers for it, only its own")
+
+    if o.dylib.is_some() || o.stop == Link then
+        return Some(s"cmit does not link for ${name}: make objects with -c and link them with a linker for it, such as ld.lld")
+
+    // What the code reaches directly is what an executable, position independent or not, may: a library's own
+    // exported names may be another image's.
+    o.pic match
+        Some(f) if f == "-fPIC" || f == "-fpic" -> Some(s"'${f}' is not supported for ${name}: cmit's code there is for an executable (-fPIE)")
+        _ -> None
+end unlinked_problem
 
 // Why the dynamic library command line `o` asks for cannot be made on target `t`, or none where it can
 // (D2136). Only the system's linker makes one.

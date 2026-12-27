@@ -2,6 +2,7 @@ module org.emitcode.obj
 
 import sysl.buf.{Buf, buf}
 import sysl.text.Text
+import org.emitcode.ir.HOOK_LAST
 
 // The object model every format writer reads (D36, D179): sections by what they hold, symbols by their C
 // names, and relocations already in the format's numbers, which the target's table gave (D161). Nothing
@@ -34,6 +35,9 @@ enum SecKind derives Hash
     // The addresses of the functions run before the program, each one pointer, called in their order
     // (D2519): Mach-O's `__mod_init_func`, ELF's `.init_array`. Its symbols are none.
     SkInit
+    // The addresses of the functions run after the program, each one pointer, called from the last to the first: ELF's
+    // `.fini_array` (D2802). A format without one has the `init`s register them.
+    SkFini
 
 sec_kind_name(k: SecKind) -> string = k match
     SkText -> "text"
@@ -46,6 +50,7 @@ sec_kind_name(k: SecKind) -> string = k match
     SkTZero -> "tzero"
     SkTlv -> "tlv"
     SkInit -> "init"
+    SkFini -> "fini"
 
 // Whether a section of kind `k` has a size and no bytes.
 sec_is_zero(k: SecKind) -> bool = k == SkZero || k == SkTZero
@@ -61,7 +66,7 @@ enum AddendMode derives Eq, Hash
     AmPaired(pair: u32)
     // It is written into the relocated bytes, `1 << log_size` of them, little-endian.
     AmInPlace
-    // It is in the relocation's own record, and the relocated field holds zeros (EMIT's format, D563).
+    // It is in the relocation's own record, and the relocated field holds zeros (EMIT's format, D563, and ELF's RELA).
     AmRecord
 
 // A relocation as a format numbers it: its type, whether it is PC-relative, the log₂ of the bytes it
@@ -94,6 +99,9 @@ struct Section
     // The section its producer named (D834), `segment,section[,type]` as `section_name` reads it; `""`
     // for the one its kind is. A named section is of kind `SkCString` or `SkData`, as its type says.
     name: string = ""
+    // For a section of functions run around the program, the priority all of them have where the format keeps a section
+    // for each (D2802), else the last.
+    priority: u32 = HOOK_LAST
 
 // A named section's parts (D834): its segment, its section, and its type, `regular` where none is
 // written. The spelling is Mach-O's, the one format EMIT's targets have; another format would map it.

@@ -1,0 +1,401 @@
+module org.emitcode.obj
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.encoding.{push_u16_le, push_u32_le, push_u64_le}
+import sysl.math.is_power_of_two
+import sysl.slices.{align_up, sort_by}
+import org.emitcode.ir.HOOK_LAST
+
+// The ELF writer (`docs/aarch64.md § ELF`, D2800, D2808–D2811): a little-endian ELF64 relocatable object, `ET_REL`, as
+// the System V ABI's generic part describes it. It reads an `Object` and a target's few ELF facts and knows no
+// instruction: each relocation arrives with its type number, its addend beside it, and is written to a RELA section.
+
+val EHDR_SIZE: u64 = 64
+val SHDR_SIZE: u64 = 64
+val SYM_SIZE: u64 = 24
+val RELA_SIZE: u64 = 24
+
+val ET_REL: u16 = 1
+val SHT_PROGBITS: u32 = 1
+val SHT_SYMTAB: u32 = 2
+val SHT_STRTAB: u32 = 3
+val SHT_RELA: u32 = 4
+val SHT_NOBITS: u32 = 8
+val SHT_INIT_ARRAY: u32 = 14
+val SHT_FINI_ARRAY: u32 = 15
+val SHF_WRITE: u64 = 0x1
+val SHF_ALLOC: u64 = 0x2
+val SHF_EXECINSTR: u64 = 0x4
+val SHF_MERGE: u64 = 0x10
+val SHF_STRINGS: u64 = 0x20
+val SHF_INFO_LINK: u64 = 0x40
+val SHF_TLS: u64 = 0x400
+val SHN_LORESERVE: u64 = 0xff00
+val SHN_ABS: u64 = 0xfff1
+val SHN_COMMON: u64 = 0xfff2
+val STB_LOCAL: u64 = 0
+val STB_GLOBAL: u64 = 1
+val STB_WEAK: u64 = 2
+val STT_NOTYPE: u64 = 0
+val STT_OBJECT: u64 = 1
+val STT_FUNC: u64 = 2
+val STT_TLS: u64 = 6
+val STV_DEFAULT: u64 = 0
+val STV_HIDDEN: u64 = 2
+
+// What a target says about its ELF objects: the machine the header names, its flags, and the name of the local
+// symbol that marks where code begins in a section, or "" where the processor's supplement asks for none.
+struct ElfTarget derives Eq
+    machine: u16
+    flags: u32 = 0
+    code_mark: string = ""
+
+// A section as its header names it: its name, its type, its flags, and the size of the entries it is a table of.
+struct ElfSection derives Eq
+    name: string
+    kind: u32
+    flags: u64
+    entry: u64 = 0
+
+// Section `x`'s header (D2808), or why it has none.
+elf_section(x: Section) -> Result[ElfSection, string]
+    if x.name != "" then return Err(s"section ${x.name}: a section named by the program is not supported in an ELF object")
+
+    Ok(x.kind match
+        SkText -> ElfSection(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR)
+        SkConst -> ElfSection(".rodata", SHT_PROGBITS, SHF_ALLOC)
+        // Written by the loader and by nothing after it: the linker has it made read-only then.
+        SkConstRel -> ElfSection(".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE)
+        // Strings of one-byte characters, named by their alignment as well, since only alike sections are merged.
+        SkCString -> ElfSection(s".rodata.str1.${x.align}", SHT_PROGBITS, SHF_ALLOC | SHF_MERGE | SHF_STRINGS, 1)
+        SkData -> ElfSection(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE)
+        SkZero -> ElfSection(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE)
+        SkTData -> ElfSection(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS)
+        SkTZero -> ElfSection(".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS)
+        SkTlv -> return Err("a section of thread-local descriptors, which ELF has no use for: a linker makes what reaches a thread-local")
+        SkInit -> ElfSection(".init_array" + priority_suffix(x.priority), SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE)
+        SkFini -> ElfSection(".fini_array" + priority_suffix(x.priority), SHT_FINI_ARRAY, SHF_ALLOC | SHF_WRITE))
+end elf_section
+
+// How the name of a section of functions says their priority (D2802): five digits, which a linker script that sorts by
+// name and one that sorts by number put in the same order; nothing for the last priority.
+private priority_suffix(p: u32) -> string = if p == HOOK_LAST then "" else f".${p}%05d"
+
+// Whether `b` begins as an ELF file does.
+is_elf(b: []const u8) -> bool = b.len >= 4 && b[0] == 0x7f && b[1] == 0x45 && b[2] == 0x4c && b[3] == 0x46
+
+// -- the string tables --------------------------------------------------------------------------------
+
+// Names, each ended by a NUL, the empty one first.
+private struct Names
+    bytes: Buf[u8]
+
+    // Where name `s` is, added.
+    add(self, s: string) -> u32
+        val at = u32(self.bytes.len())
+
+        self.bytes.extend(s.bytes)
+        self.bytes.push(0)
+        at
+    end add
+end Names
+
+private names() -> Names
+    val n = Names(buf())
+
+    n.bytes.push(0)
+    n
+end names
+
+// -- checking -----------------------------------------------------------------------------------------
+
+// What is wrong with section `x`, called `t`, or "".
+private check_elf_section(x: Section, t: string) -> string
+    if !is_power_of_two(x.align) then return s"section ${t}: alignment ${x.align} is not a power of two"
+
+    if sec_is_zero(x.kind)
+        if x.bytes.len() != 0 then return s"section ${t}: a zero section holds no bytes, and it has ${x.bytes.len()}"
+
+        if x.relocs.len() != 0 then return s"section ${t}: a zero section has no bytes to relocate"
+    elif x.size != u64(x.bytes.len())
+        return s"section ${t}: its size is ${x.size}, and it holds ${x.bytes.len()} bytes"
+
+    ""
+end check_elf_section
+
+// What is wrong with symbol `y` of `o`, whose sections are called `titles`, or "".
+private check_elf_symbol(o: Object, titles: Buf[ElfSection], y: Symbol) -> string
+    if y.name == "" then return "a symbol has no name"
+
+    if y.name.bytes.contains(0) then return s"symbol ${y.name}: its name holds a NUL"
+
+    y.def match
+        DfSection(sec, off, size) ->
+            if usize(sec) >= o.sections.len() then return s"symbol ${y.name} names section ${sec}, and there are ${o.sections.len()}"
+
+            val x = o.sections[usize(sec)]
+            val t = titles[usize(sec)].name
+
+            if off > x.size || size > x.size - off then return s"symbol ${y.name} at ${off}, ${size} bytes, lies outside ${t}'s ${x.size} bytes"
+
+            if y.tls && !sec_is_tls(x.kind) then return s"symbol ${y.name} is thread-local, and ${t} holds no thread-local image"
+
+            if !y.tls && sec_is_tls(x.kind) then return s"symbol ${y.name} lies in ${t}, and is not thread-local"
+        DfUndefined ->
+            if y.bind == BdLocal then return s"symbol ${y.name} is undefined and local"
+        DfCommon(size, align) ->
+            if y.bind != BdGlobal then return s"symbol ${y.name} is common, and a common symbol is global"
+            if y.tls then return s"symbol ${y.name} is thread-local and common, which no linker allocates"
+            if size == 0 then return s"symbol ${y.name} is common with no bytes"
+            if !is_power_of_two(align) then return s"symbol ${y.name}: common alignment ${align} is not a power of two"
+        DfAbs(_) ->
+            if y.tls then return s"symbol ${y.name} is thread-local and absolute"
+
+    ""
+end check_elf_symbol
+
+// -- the tables ---------------------------------------------------------------------------------------
+
+private put_symbol(out: Buf[u8], name: u32, bind: u64, kind: u64, vis: u64, shndx: u64, value: u64, size: u64)
+    push_u32_le(out, name)
+    out.push(u8((bind << 4) | kind))
+    out.push(u8(vis))
+    push_u16_le(out, u16(shndx))
+    push_u64_le(out, value)
+    push_u64_le(out, size)
+end put_symbol
+
+// Symbol `y` of `o` as its entry in the table, its name at `name`. Section `k` of the object is section `k + 1` of the
+// file, whose first is none.
+private put_entry(out: Buf[u8], o: Object, y: Symbol, name: u32)
+    val bind = y.bind match
+        BdLocal -> STB_LOCAL
+        BdGlobal -> STB_GLOBAL
+        BdWeak -> STB_WEAK
+    val vis = if y.vis == VsHidden then STV_HIDDEN else STV_DEFAULT
+
+    y.def match
+        DfSection(sec, off, size) ->
+            val kind = if y.tls then STT_TLS elif o.sections[usize(sec)].kind == SkText then STT_FUNC else STT_OBJECT
+
+            put_symbol(out, name, bind, kind, vis, u64(sec) + 1, off, size)
+        DfUndefined -> put_symbol(out, name, bind, if y.tls then STT_TLS else STT_NOTYPE, vis, 0, 0, 0)
+        // A common symbol's value is its alignment.
+        DfCommon(size, align) -> put_symbol(out, name, bind, STT_OBJECT, vis, SHN_COMMON, align, size)
+        DfAbs(v) -> put_symbol(out, name, bind, STT_NOTYPE, vis, SHN_ABS, v, 0)
+end put_entry
+
+// Section `x`'s relocations, `t` its name, as RELA entries by ascending offset; `index` maps a symbol to its place in
+// the table.
+private rela_of(o: Object, x: Section, t: string, index: Buf[u32]) -> Result[Buf[u8], string]
+    var order: Buf[u32] = buf()
+
+    for k in 0..<x.relocs.len()
+        order.push(u32(k))
+
+    sort_by(order.view_mut(), (a, b) -> x.relocs[usize(a)].at < x.relocs[usize(b)].at || (x.relocs[usize(a)].at == x.relocs[usize(b)].at && a < b))
+
+    var out: Buf[u8] = buf()
+
+    for k in order
+        val r = x.relocs[usize(k)]
+
+        if usize(r.sym) >= o.symbols.len() then return Err(s"section ${t}: ${r.rel.name} at ${r.at} names symbol ${r.sym}, and there are ${o.symbols.len()}")
+
+        val what = s"section ${t}: ${r.rel.name} at ${r.at} to ${o.symbols[usize(r.sym)].name}"
+
+        if r.rel.addend != AmRecord then return Err(s"${what}: its addend is not in its record, which is where RELA has it")
+
+        if r.rel.log_size > 3 then return Err(s"${what}: it writes ${u64(1) << u64(r.rel.log_size)} bytes, more than 8")
+
+        val width = u64(1) << u64(r.rel.log_size)
+
+        if width > x.size || r.at > x.size - width then return Err(s"${what} writes past its ${x.size} bytes")
+
+        push_u64_le(out, r.at)
+        push_u64_le(out, (u64(index[usize(r.sym)]) << 32) | u64(r.rel.kind))
+        push_u64_le(out, u64.wrap(r.addend))
+
+    Ok(out)
+end rela_of
+
+// -- the object ---------------------------------------------------------------------------------------
+
+// One section of the file as it is laid out: its header, and its bytes, none for a section of zeros.
+private struct Placed
+    head: ElfSection
+    bytes: Buf[u8]
+    size: u64
+    align: u64
+    link: u64 = 0
+    info: u64 = 0
+
+private table(head: ElfSection, bytes: Buf[u8], align: u64, link: u64 = 0, info: u64 = 0) -> Placed =
+    Placed(head, bytes, u64(bytes.len()), align, link, info)
+
+private pad_file(out: Buf[u8], n: u64) = out.resize(usize(align_up(u64(out.len()), n)), 0)
+
+// `o` as an ELF64 relocatable object for target `et`, or why it cannot be one.
+write_elf(o: Object, et: ElfTarget) -> Result[Buf[u8], string]
+    var heads: Buf[ElfSection] = buf()
+
+    for x in o.sections
+        val h = elf_section(x)?
+        val bad = check_elf_section(x, h.name)
+
+        if bad != "" then return Err(bad)
+
+        if heads.any((g) -> g.name == h.name) then return Err(s"section ${h.name} is given twice")
+
+        heads.push(h)
+
+    var seen: Map[string, bool] = map()
+
+    for y in o.symbols
+        val bad = check_elf_symbol(o, heads, y)
+
+        if bad != "" then return Err(bad)
+
+        if seen.get(y.name).is_some() then return Err(s"two symbols are named ${y.name}")
+
+        seen.put(y.name, true)
+
+    // The symbols: none, the marks of code, every local one, then the others (the System V ABI's order), each in the
+    // object's.
+    val strings = names()
+    var syms: Buf[u8] = buf()
+    var index: Buf[u32] = buf()
+    var count: u32 = 1
+
+    put_symbol(syms, 0, 0, 0, 0, 0, 0, 0)
+
+    if et.code_mark != ""
+        for k in 0..<o.sections.len()
+            if o.sections[k].kind != SkText || o.sections[k].size == 0 then continue
+
+            put_symbol(syms, strings.add(et.code_mark), STB_LOCAL, STT_NOTYPE, STV_DEFAULT, u64(k) + 1, 0, 0)
+            count += 1
+
+    for _ in o.symbols
+        index.push(0)
+
+    var locals = count
+
+    for local in [true, false]
+        if !local then locals = count
+
+        for k in 0..<o.symbols.len()
+            val y = o.symbols[k]
+
+            if (y.bind == BdLocal) != local then continue
+
+            put_entry(syms, o, y, strings.add(y.name))
+            index[k] = count
+            count += 1
+
+    // The sections of the file after its first, which is none.
+    var placed: Buf[Placed] = buf()
+
+    for k in 0..<o.sections.len()
+        val x = o.sections[k]
+
+        placed.push(Placed(heads[k], x.bytes, x.size, x.align))
+
+    // Its presence says that the code needs no executable stack.
+    placed.push(table(ElfSection(".note.GNU-stack", SHT_PROGBITS, 0), buf(), 1))
+
+    var relas: u64 = 0
+
+    for x in o.sections
+        if x.relocs.len() > 0 then relas += 1
+
+    val symtab = u64(placed.len()) + relas + 1
+
+    for k in 0..<o.sections.len()
+        val x = o.sections[k]
+
+        if x.relocs.len() == 0 then continue
+
+        placed.push(table(ElfSection(".rela" + heads[k].name, SHT_RELA, SHF_INFO_LINK, RELA_SIZE), rela_of(o, x, heads[k].name, index)?, 8, symtab,
+            u64(k) + 1))
+
+    placed.push(table(ElfSection(".symtab", SHT_SYMTAB, 0, SYM_SIZE), syms, 8, symtab + 1, u64(locals)))
+    placed.push(table(ElfSection(".strtab", SHT_STRTAB, 0), strings.bytes, 1))
+
+    val titles = names()
+    var name_at: Buf[u32] = buf()
+
+    for p in placed
+        name_at.push(titles.add(p.head.name))
+
+    name_at.push(titles.add(".shstrtab"))
+    placed.push(table(ElfSection(".shstrtab", SHT_STRTAB, 0), titles.bytes, 1))
+
+    val sections = u64(placed.len()) + 1
+
+    if sections >= SHN_LORESERVE then return Err(s"${sections} sections are more than an ELF header counts")
+
+    // The header is written last, when the place of the section headers is known.
+    var out: Buf[u8] = buf()
+    var at: Buf[u64] = buf()
+
+    out.resize(usize(EHDR_SIZE), 0)
+
+    for p in placed
+        if p.head.kind != SHT_NOBITS then pad_file(out, p.align)
+
+        at.push(u64(out.len()))
+        out.extend(p.bytes.view())
+
+    pad_file(out, 8)
+
+    val shoff = u64(out.len())
+
+    // The first header, all zeros.
+    out.resize(usize(shoff + SHDR_SIZE), 0)
+
+    for k in 0..<placed.len()
+        val p = placed[k]
+
+        push_u32_le(out, name_at[k])
+        push_u32_le(out, p.head.kind)
+        push_u64_le(out, p.head.flags)
+        push_u64_le(out, 0)
+        push_u64_le(out, at[k])
+        push_u64_le(out, p.size)
+        push_u32_le(out, u32(p.link))
+        push_u32_le(out, u32(p.info))
+        push_u64_le(out, p.align)
+        push_u64_le(out, p.head.entry)
+
+    val head = elf_header(et, shoff, sections)
+
+    for k in 0..<head.len()
+        out[k] = head[k]
+
+    Ok(out)
+end write_elf
+
+// The file's header: ELF64, little-endian, version 1, the System V ABI, with `sections` section headers at `shoff`,
+// the last of them that of their names.
+private elf_header(et: ElfTarget, shoff: u64, sections: u64) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    b.extend([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])
+    push_u64_le(b, 0)
+    push_u16_le(b, ET_REL)
+    push_u16_le(b, et.machine)
+    push_u32_le(b, 1)
+    push_u64_le(b, 0)
+    push_u64_le(b, 0)
+    push_u64_le(b, shoff)
+    push_u32_le(b, et.flags)
+    push_u16_le(b, u16(EHDR_SIZE))
+    push_u16_le(b, 0)
+    push_u16_le(b, 0)
+    push_u16_le(b, u16(SHDR_SIZE))
+    push_u16_le(b, u16(sections))
+    push_u16_le(b, u16(sections - 1))
+    b
+end elf_header

@@ -5,7 +5,7 @@ import sysl.encoding.push_u32_le
 import sysl.math.max
 import sysl.slices.align_up
 import org.emitcode.ir.{Module, Sym, SymGlobal, SymFunc, SymLabel, BlockId}
-import org.emitcode.backend.{NOREG, Field, fl, encode_pattern, signed_field}
+import org.emitcode.backend.{Os, Darwin, Linux, NOREG, Field, fl, encode_pattern, signed_field}
 
 // AArch64's machine-code encoder (`docs/aarch64.md § Encoding`, D171–D178): final MIR in, a text
 // section out — little-endian 32-bit words, the fixups the encoder cannot resolve, and where each
@@ -154,7 +154,8 @@ enum FixKind derives Hash
     FkGotPage21
     // `ldr x`: the low 12 bits of the GOT entry's address, scaled by 8.
     FkGotPageOff12
-    // `adrp`: the page of the slot holding a thread-local's descriptor address (D617).
+    // `adrp`: the page of the GOT slot a thread-local is reached through (D617, D2803): its descriptor's address on
+    // Darwin, its distance from the thread pointer on Linux.
     FkTlvPage21
     // `ldr x`: the low 12 bits of that slot's address, scaled by 8.
     FkTlvPageOff12
@@ -829,10 +830,7 @@ encode_op(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, out:
         MLoadRegs(a, b, off, wb) -> save_regs(out, a, b, off, wb, true)
         MSetFp(off) -> add_imm(out, SzX, false, 29, 31, u64(off))
         MProbe(bytes) ->
-            word(out, P_MOVW, [fl("s", 0), fl("x", 2), fl("h", 0), fl("i", u64(bytes & 0xffff)), fl("d", 9)])?
-
-            if bytes > 0xffff then word(out, P_MOVW, [fl("s", 0), fl("x", 3), fl("h", 1), fl("i", u64(bytes >> 16)), fl("d", 9)])?
-
+            frame_bytes(out, bytes)?
             out.push(PcFix(0x94000000, FkCall26, FtName("__chkstk_darwin"), 0))
             Ok(())
         MSpFromFp(off) -> add_imm(out, SzX, true, 31, 29, u64(off))
@@ -1127,33 +1125,96 @@ private tlv_address(out: Buf[Piece], sym: Sym, off: i64, d: []const PReg) -> Res
     word(out, P_LDSTU, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", 0), fl("n", 0), fl("t", 16)])?
     word(out, P_BLR, [fl("n", 16)])?
 
-    val w = u64.wrap(off)
-    val mag = if off < 0 then ~w + 1 else w
-
-    if off == 0
-        // `mov r, x0`.
-        if keep then word(out, P_LOGS, [fl("s", 1), fl("x", 1), fl("h", 0), fl("N", 0), fl("m", 0), fl("i", 0), fl("n", 31), fl("d", r)])?
-    else if is_arith_imm(mag)
-        add_imm(out, SzX, off < 0, r, 0, mag)?
-    else
-        // `movz`/`movk x16` of the offset's bits, then `add r, x0, x16`.
-        var first = true
-
-        for k in 0..<4
-            val chunk = (w >> u64(16 * k)) & 0xffff
-
-            if chunk == 0 then continue
-
-            word(out, P_MOVW, [fl("s", 1), fl("x", if first then 2 else 3), fl("h", u64(k)), fl("i", chunk), fl("d", 16)])?
-            first = false
-
-        word(out, P_ADDS, [fl("s", 1), fl("x", 0), fl("y", 0), fl("h", 0), fl("m", 16), fl("i", 0), fl("n", 0), fl("d", r)])?
+    add_offset(out, r, 0, off)?
 
     // `ldr x0, [sp], #16`.
     if keep then word(out, P_LDSTI, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", signed_field(16, 9)?), fl("p", 1), fl("n", 31), fl("t", 0)])?
 
     Ok(())
 end tlv_address
+
+// `x<r>` = `x<n>` + `off`: nothing where both are one register and the offset is 0, `mov`, an `add` or `sub` of an
+// immediate that encodes as one, or `movz`/`movk x16` of the offset's bits and an `add`.
+private add_offset(out: Buf[Piece], r: u64, n: u64, off: i64) -> Result[unit, string]
+    val w = u64.wrap(off)
+    val mag = if off < 0 then ~w + 1 else w
+
+    if off == 0
+        if r == n then return Ok(())
+
+        return word(out, P_LOGS, [fl("s", 1), fl("x", 1), fl("h", 0), fl("N", 0), fl("m", n), fl("i", 0), fl("n", 31), fl("d", r)])
+
+    if is_arith_imm(mag) then return add_imm(out, SzX, off < 0, r, n, mag)
+
+    var first = true
+
+    for k in 0..<4
+        val chunk = (w >> u64(16 * k)) & 0xffff
+
+        if chunk == 0 then continue
+
+        word(out, P_MOVW, [fl("s", 1), fl("x", if first then 2 else 3), fl("h", u64(k)), fl("i", chunk), fl("d", 16)])?
+        first = false
+
+    word(out, P_ADDS, [fl("s", 1), fl("x", 0), fl("y", 0), fl("h", 0), fl("m", 16), fl("i", 0), fl("n", n), fl("d", r)])
+end add_offset
+
+// -- what Linux writes otherwise ------------------------------------------------------------------------
+
+// `mrs x16, tpidr_el0`: the thread pointer.
+private val W_MRS_TP: u32 = 0xd53bd050
+
+// The running thread's copy of thread-local `sym`, plus `off`, in the result, on Linux (D2803): the initial-exec
+// model. The GOT slot `adrp`/`ldr` read holds the variable's distance from the thread pointer, which the loader
+// wrote once; no code is called, so `x16` alone is destroyed. The linker rewrites the pair to `movz`/`movk` of
+// the distance where the variable is the executable's own, which it may since both name one register.
+private tls_address(out: Buf[Piece], sym: Sym, off: i64, d: []const PReg) -> Result[unit, string]
+    val r = d0z(d)?
+
+    if r == 31 then return Err("the result cannot be xzr")
+
+    if r == 16 then return Err("the result cannot be x16, which holds the thread pointer")
+
+    out.push(PcFix(encode_pattern(P_ADRP, [fl("l", 0), fl("h", 0), fl("d", r)])?, FkTlvPage21, FtSym(sym), 0))
+    out.push(PcFix(encode_pattern(P_LDSTU, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", 0), fl("n", r), fl("t", r)])?, FkTlvPageOff12, FtSym(sym), 0))
+    out.push(PcWord(W_MRS_TP))
+    // `add r, x16, r`.
+    word(out, P_ADDS, [fl("s", 1), fl("x", 0), fl("y", 0), fl("h", 0), fl("m", r), fl("i", 0), fl("n", 16), fl("d", r)])?
+    add_offset(out, r, r, off)
+end tls_address
+
+// `x9` = the `bytes` bytes of a frame about to be taken.
+private frame_bytes(out: Buf[Piece], bytes: u32) -> Result[unit, string]
+    word(out, P_MOVW, [fl("s", 0), fl("x", 2), fl("h", 0), fl("i", u64(bytes & 0xffff)), fl("d", 9)])?
+
+    if bytes > 0xffff then word(out, P_MOVW, [fl("s", 0), fl("x", 3), fl("h", 1), fl("i", u64(bytes >> 16)), fl("d", 9)])?
+
+    Ok(())
+end frame_bytes
+
+// The probe of a frame of `bytes` bytes, more than a page, on Linux, whose C library has no routine for it (D2804): each
+// page from `sp` down is touched before the next, and the last byte the frame takes, so a stack that has run out faults
+// in its guard page and not past it. `x9` counts the bytes left and `x17` goes down; the flags are destroyed.
+private probe_pages(out: Buf[Piece], bytes: u32) -> Result[unit, string]
+    frame_bytes(out, bytes)?
+    add_imm(out, SzX, false, 17, 31, 0)?
+    // The loop: `sub x17, x17, #4096`; `ldr xzr, [x17]`; `sub x9, x9, #4096`; `cmp x9, #4096`; `b.hi` to its start.
+    add_imm(out, SzX, true, 17, 17, 4096)?
+
+    for w in [u32(0xf940023f), 0xd1400529, 0xf140053f, 0x54ffff88, 0xcb090231, 0xf940023f]
+        // Then `sub x17, x17, x9`; `ldr xzr, [x17]`.
+        out.push(PcWord(w))
+
+    Ok(())
+end probe_pages
+
+// The pieces of `op` where Linux's code for it is not Darwin's, or none where it is: a thread-local's address, a
+// frame's probe, and an acquiring load, which is `ldar` since Armv8.0-A has no `ldapr` (D2807).
+linux_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, out: Buf[Piece]) -> Option[Result[unit, string]] = op match
+    MTlv(sym, off) -> Some(tls_address(out, sym, off, d))
+    MProbe(bytes) -> Some(probe_pages(out, bytes))
+    MLdar(a, true) -> Some(encode_op(MLdar(a, false), d, u, wide, false, out))
+    _ -> None
 
 // -- a function -----------------------------------------------------------------------------------------
 
@@ -1184,8 +1245,8 @@ private is_dispatch(f: &MFunc, b: BlockId) -> bool = f.last(b) match
     Some(i) -> f.inst_at(i).op == MBrLabel
     None -> false
 
-// Function `f`'s code in pieces, its blocks in the order of its body, `reg` the register of each value.
-body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
+// Function `f`'s code for `os` in pieces, its blocks in the order of its body, `reg` the register of each value.
+body_of(m: &Module, f: &MFunc, reg: Buf[PReg], os: Os = Darwin) -> Result[Body, string]
     val order = f.regions[0].blocks
     var place: Buf[u32] = buf()
 
@@ -1196,7 +1257,7 @@ body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
         place[order[p].ix()] = u32(p)
 
     var body = Body(f.name, buf(), buf(), buf())
-    val dispatch = dispatch_of(m, f, reg, place)?
+    val dispatch = dispatch_of(m, f, reg, place, os)?
     // The piece the last label written is at.
     var last: Option[u32] = None
 
@@ -1230,7 +1291,7 @@ body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
         // Every jump to it has its copy.
         if dispatch.is_some() && dispatch.unwrap().at == u32(p) && dispatch.unwrap().dropped then continue
 
-        block_pieces(m, f, reg, order[p], place, u32(p), dispatch, body.pieces)?
+        block_pieces(m, f, reg, order[p], place, u32(p), dispatch, os, body.pieces)?
 
     Ok(body)
 end body_of
@@ -1247,7 +1308,7 @@ private struct Dispatch
 // `f`'s dispatch, or none. A front end writes one, which every computed jump of the program goes to, so
 // that the graph has an edge a jump and one a label and not their product; and here each jump gets its
 // `br` back (D2456), at every level, because a processor predicts each from what followed it before.
-private dispatch_of(m: &Module, f: &MFunc, reg: Buf[PReg], place: Buf[u32]) -> Result[Option[Dispatch], string]
+private dispatch_of(m: &Module, f: &MFunc, reg: Buf[PReg], place: Buf[u32], os: Os) -> Result[Option[Dispatch], string]
     val order = f.regions[0].blocks
 
     for p in 0..<order.len()
@@ -1259,7 +1320,7 @@ private dispatch_of(m: &Module, f: &MFunc, reg: Buf[PReg], place: Buf[u32]) -> R
         for k in 0..<f.inst_at(i).succ_len
             d.labels.push(place[f.succ(i, k).block.ix()])
 
-        block_pieces(m, f, reg, order[p], place, u32(p), None, d.pieces)?
+        block_pieces(m, f, reg, order[p], place, u32(p), None, os, d.pieces)?
         d.copied = d.pieces.len() <= DISPATCH_PIECES
         // The entry is where the function starts, and a label that is the dispatch itself is a place.
         d.dropped = d.copied && p > 0 && !d.labels.contains(u32(p))
@@ -1270,7 +1331,7 @@ private dispatch_of(m: &Module, f: &MFunc, reg: Buf[PReg], place: Buf[u32]) -> R
 end dispatch_of
 
 // The pieces of block `b` of `f`, at layout place `p`, a jump to `dispatch` given its code.
-private block_pieces(m: &Module, f: &MFunc, reg: Buf[PReg], b: BlockId, place: Buf[u32], p: u32, dispatch: Option[Dispatch], out: Buf[Piece]) -> Result[unit, string]
+private block_pieces(m: &Module, f: &MFunc, reg: Buf[PReg], b: BlockId, place: Buf[u32], p: u32, dispatch: Option[Dispatch], os: Os, out: Buf[Piece]) -> Result[unit, string]
     for i in f.block_at(b).insts
         val n = f.inst_at(i)
         var d: Buf[PReg] = buf()
@@ -1292,7 +1353,7 @@ private block_pieces(m: &Module, f: &MFunc, reg: Buf[PReg], b: BlockId, place: B
             MAdr(sym, _) -> is_ext(m, sym)
             _ -> false
 
-        inst_pieces(n.op, d.view(), u.view(), wide, ext, p, succs, dispatch, out) match
+        inst_pieces(n.op, d.view(), u.view(), wide, ext, p, succs, dispatch, os, out) match
             Err(e) -> return Err("@" + f.name + ": " + mword(n.op) + ": " + e)
             Ok(_) -> ()
     end for
@@ -1308,7 +1369,12 @@ bit_word(nz: bool, sz: Sz, bit: u8, t: u64) -> Result[u32, string]
     encode_pattern(P_TB, [fl("b", u64(bit >> 5)), fl("x", if nz then 1 else 0), fl("j", u64(bit & 31)), fl("i", 0), fl("t", t)])
 
 // The pieces of operation `op` at layout place `p`, its successors at the places `succs` holds.
-private inst_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, p: u32, succs: Buf[u32], dispatch: Option[Dispatch], out: Buf[Piece]) -> Result[unit, string]
+private inst_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, p: u32, succs: Buf[u32], dispatch: Option[Dispatch], os: Os, out: Buf[Piece]) -> Result[unit, string]
+    if os == Linux
+        linux_pieces(op, d, u, wide, out) match
+            Some(r) -> return r
+            None -> ()
+
     op match
         MB ->
             jump_pieces(out, p, succs[0], dispatch)
@@ -1355,9 +1421,9 @@ private cond_pieces(out: Buf[Piece], k: BrKind, w: u32, p: u32, taken: u32, fall
         cond_branch(out, k, w, falls_to(p, dispatch) - 1, taken, fall)
 end cond_pieces
 
-// The module's text section: each defined function's code, one after the other, each at the alignment its body has and
+// The module's text section, for `os`: each defined function's code, one after the other, each at the alignment its body has and
 // `nop`s of no function between them.
-encode_module(fm: FinalModule) -> Result[TextSection, string]
+encode_module(fm: FinalModule, os: Os = Darwin) -> Result[TextSection, string]
     var bytes: Buf[u8] = buf()
     var fixups: Buf[Fixup] = buf()
     var funcs: Buf[FuncCode] = buf()
@@ -1368,7 +1434,7 @@ encode_module(fm: FinalModule) -> Result[TextSection, string]
 
         if !f.is_defined() then continue
 
-        val body = body_of(fm.mm.m, f, fm.regs[k])?
+        val body = body_of(fm.mm.m, f, fm.regs[k], os)?
 
         while u32(bytes.len()) % body.align != 0
             push_u32_le(bytes, W_NOP)

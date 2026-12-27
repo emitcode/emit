@@ -617,7 +617,7 @@ Ordered by what blocks most. The first group blocks the first stage.
 | 7 | no alias classes | not needed: this layer states independence directly |
 | 8 | calls keep a loop scalar | vector versions of `sin`, `exp` and the like, if a client supplies them. nex requires its scalar library's bits, so not for nex |
 | 9 | no loop interchange, no parallel support | not needed in EMIT: both are done here |
-| 10 | arm64 macOS objects only | ELF and x86-64, before nex can leave MLIR on Linux. ARM64 Linux objects are being built now, ahead of § 9's order, for the reason in § 10; x86-64 waits |
+| 10 | arm64 Linux objects are written (D2800) but nothing links or runs them yet, and there is no x86-64 | a link and a run on ARM64 Linux, LSE atomics, AAPCS64's stack arguments, then x86-64, before nex can leave MLIR on Linux. ARM64 comes ahead of § 9's order, for the reason in § 10 |
 | 11 | `f16` is not interpreted | needed to check `real16` |
 
 ## 6. The hooks

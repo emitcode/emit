@@ -468,19 +468,29 @@ impl Lowerer
     // where a `char` or `short` is packed at its own size (D170).
     crosses_as_int(self, t: CType) -> bool = is_bitint(t) && self.t.bits(self.tables.int_kind(t)) < self.t.int_size * 8
 
+    // The width of the integer a value of C type `t` crosses a call as, where it is not the type's own: an `int`
+    // (`crosses_as_int`), and for a `_Bool` on Linux a byte, 0 or 1, the bits above it unspecified (AAPCS64,
+    // D2814).
+    wire_bits(self, t: CType) -> Option[u32] =
+        if self.crosses_as_int(t) then Some(u32(self.t.int_size * 8))
+        elif self.t.platform == Platform.LinuxArm64 && self.tables.is_bool(t) then Some(8)
+        else None
+
     // The IR type a value of C type `t` crosses a call as.
-    wire_type(*self, t: CType, at: Span) -> ir.TypeId =
-        if self.crosses_as_int(t) then self.m.int(u32(self.t.int_size * 8)) else self.value_type(t, at)
+    wire_type(*self, t: CType, at: Span) -> ir.TypeId = self.wire_bits(t) match
+        Some(n) -> self.m.int(n)
+        None -> self.value_type(t, at)
 
-    // The value `v`, of C type `t`, as it crosses a call: extended to an `int` by its sign where it
-    // crosses as one; any other as it is.
-    to_wire(*self, t: CType, v: ir.ValueId) -> ir.ValueId =
-        if self.crosses_as_int(t) then self.resize(v, self.signed(t), u32(self.t.int_size * 8)) else v
+    // The value `v`, of C type `t`, as it crosses a call: extended by its sign where it crosses wider; any other
+    // as it is.
+    to_wire(*self, t: CType, v: ir.ValueId) -> ir.ValueId = self.wire_bits(t) match
+        Some(n) -> self.resize(v, self.signed(t), n)
+        None -> v
 
-    // The value `v` that crossed a call as C type `t`, back at `t`'s width: an `int` wrapped to it, the
+    // The value `v` that crossed a call as C type `t`, back at `t`'s width: a wider one wrapped to it, the
     // bits above never trusted (D1628); any other as it is.
     from_wire(*self, t: CType, v: ir.ValueId, at: Span) -> ir.ValueId =
-        if self.crosses_as_int(t) then self.b.trunc(ir.TrWrap, self.value_type(t, at), v) else v
+        if self.wire_bits(t).is_some() then self.b.trunc(ir.TrWrap, self.value_type(t, at), v) else v
 
     // Whether an argument of the struct or union type `t` has bytes, all of them padding (GNU's struct of
     // unnamed bit-fields alone): Darwin arm64 passes nothing of it, as of one with no bytes (D2496).
@@ -528,9 +538,12 @@ impl Lowerer
 
         // A bit-precise integer narrower than `int` travels as an `int` (`crosses_as_int`); a wider one
         // unmarked, the bits above its width unspecified, its receiver assuming nothing of them (D1628).
-        if self.crosses_as_int(t) then return (self.m.int(u32(self.t.int_size * 8)), ir.PaNone)
+        self.wire_bits(t) match
+            Some(n) -> return (self.m.int(n), ir.PaNone)
+            None -> ()
 
-        if is_integer(t)
+        // Linux's caller extends nothing, so its callee assumes nothing (AAPCS64, D2814).
+        if is_integer(t) && self.t.platform != Platform.LinuxArm64
             val bits = self.m.int_bits(ty)
 
             if u64(bits) < self.t.int_size * 8 then return (ty, if self.signed(t) then ir.PaSext else ir.PaZext)

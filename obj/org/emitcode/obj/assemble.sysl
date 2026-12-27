@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf, buf_filled}
 import sysl.math.max
 import sysl.slices.align_up
 import org.emitcode.ir.{Module, Global, Sym, SymGlobal, SymFunc, SymLabel, FuncId, Const, CInt, CFloat, CNull, CPoison, CAddr, CLabelDiff,
-                        PvBytes, PvConst, Linkage, LkInternal, LkExport, LkWeak, LkCommon, HkInit, HkFini}
+                        PvBytes, PvConst, Linkage, LkInternal, LkExport, LkWeak, LkCommon, Hook, HkInit, HkFini}
 
 // A module's object (D179, D184): the code a target encoded, its functions' places and its references,
 // with the module's globals laid out as data. Written once for every target and format: the target gives
@@ -189,8 +189,18 @@ private tls_kind(d: GlobalData) -> SecKind = if d.is_zero() then SkTZero else Sk
 // The order sections are made in: code, then read-only data, then writable, then the thread-local images.
 private val KINDS: [9]SecKind = [SkText, SkCString, SkConst, SkConstRel, SkInit, SkData, SkZero, SkTData, SkTZero]
 
-// The object of module `m` with code `code`, a pointer in data relocated by `pointer` (D184).
-assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
+// How a format lists the functions run around the program.
+enum HookLists derives Hash
+    // One section of those run before it, in the order they are called; none for those run after, which an `init`
+    // registers (D2519): Mach-O.
+    HlInits
+    // A section for each priority of those run before it, and one for each of those run after, which a linker puts in
+    // the order of the priorities whichever objects they come from (D2802): ELF.
+    HlArrays
+
+// The object of module `m` with code `code`, a pointer in data relocated by `pointer` (D184), and the functions run
+// around the program listed as `lists` says.
+assemble(m: &Module, code: Code, pointer: RelocType, lists: HookLists = HlInits) -> Result[Object, string]
     var o = new_object()
     // Each kind's section index, or the number of kinds where it has none.
     var sec: Buf[u32] = buf()
@@ -207,10 +217,10 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
     val inits = m.hooks_at(HkInit)
 
     for h in m.hooks
-        if h.time == HkFini then return Err(s"@${m.func_at(h.f).name} runs after the program, which no object format lists")
+        if lists == HlInits && h.time == HkFini then return Err(s"@${m.func_at(h.f).name} runs after the program, which no object format lists")
 
     for kind in KINDS
-        var used = kind == SkText || (kind == SkInit && !inits.is_empty())
+        var used = kind == SkText || (kind == SkInit && lists == HlInits && !inits.is_empty())
 
         for k in 0..<m.globals.len()
             if placed(m.globals[k]) && m.globals[k].section == "" && datas[k].kind == kind then used = true
@@ -299,18 +309,11 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
 
     define_aliases(m, o)?
 
-    if !inits.is_empty()
-        val s = usize(sec[kind_index(SkInit)])
-        val width = u64(1) << u64(pointer.log_size)
-        var x = o.sections[s]
-
-        x.align = width
-        x.size = width * u64(inits.len())
-        pad_to_size(x.bytes, x.size)
-        o.sections[s] = x
-
-        for k in 0..<inits.len()
-            o.sections[s].relocs.push(Reloc(width * u64(k), symbol_for(m, o, RtSym(SymFunc(inits[k].f))), pointer, 0))
+    if lists == HlArrays
+        hook_arrays(m, o, SkInit, inits, pointer)
+        hook_arrays(m, o, SkFini, m.hooks_at(HkFini), pointer)
+    elif !inits.is_empty()
+        list_hooks(m, o, usize(sec[kind_index(SkInit)]), inits, pointer)
 
     for r in code.refs
         o.sections[text].relocs.push(Reloc(r.at, symbol_for(m, o, r.to), r.rel, r.addend + into_symbol(m, code, r.to)))
@@ -327,6 +330,39 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
 
     Ok(o)
 end assemble
+
+// Section `s` of `o` made the pointers to the functions of `hooks`, in their order.
+private list_hooks(m: &Module, o: Object, s: usize, hooks: Buf[Hook], pointer: RelocType)
+    val width = u64(1) << u64(pointer.log_size)
+    var x = o.sections[s]
+
+    x.align = width
+    x.size = width * u64(hooks.len())
+    pad_to_size(x.bytes, x.size)
+    o.sections[s] = x
+
+    for k in 0..<hooks.len()
+        o.sections[s].relocs.push(Reloc(width * u64(k), symbol_for(m, o, RtSym(SymFunc(hooks[k].f))), pointer, 0))
+end list_hooks
+
+// A section of kind `kind` added to `o` for each priority of `hooks`, which are in the order of their priorities.
+private hook_arrays(m: &Module, o: Object, kind: SecKind, hooks: Buf[Hook], pointer: RelocType)
+    var k: usize = 0
+
+    while k < hooks.len()
+        var same: Buf[Hook] = buf()
+        val priority = hooks[k].priority
+
+        while k < hooks.len() && hooks[k].priority == priority
+            same.push(hooks[k])
+            k += 1
+
+        var x = new_section(kind, 1)
+
+        x.priority = priority
+        o.sections.push(x)
+        list_hooks(m, o, o.sections.len() - 1, same, pointer)
+end hook_arrays
 
 // Each alias as a second symbol where its target's is, with its own binding (D2520).
 private define_aliases(m: &Module, o: Object) -> Result[unit, string]

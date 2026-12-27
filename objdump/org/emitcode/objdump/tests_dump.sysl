@@ -276,6 +276,23 @@ dump_objdump_command()
         assert_eq(none.err, "emit-objdump: error: no input files\n")
         assert_eq(none.code, 1))
 
+// Each tool names an ELF object as one, and says what reads it.
+@test
+dump_an_elf_object_is_named()
+    val d = temp_dir("emit-objdump-").unwrap()
+
+    write_bytes(d + "/x.o", [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).unwrap()
+
+    val refuses = (tool: string, r: Ran) ->
+        assert_eq(r.err, s"${tool}: error: x.o: an ELF object, and ${tool} reads EMIT objects; llvm-readelf and llvm-objdump read this one\n")
+        assert_eq(r.code, 1)
+
+    refuses("emit-objdump", run_in(d, objdump_main, ["x.o"]))
+    refuses("emit-nm", run_in(d, nm_main, ["x.o"]))
+    refuses("emit-size", run_in(d, size_main, ["x.o"]))
+    remove_dir_all(d).unwrap()
+end dump_an_elf_object_is_named
+
 @test
 dump_nm_command()
     with_objects((d) ->

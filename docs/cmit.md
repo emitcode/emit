@@ -50,7 +50,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `--sysroot <dir>` | the C library's headers and libraries are under `<dir>`; else `$SDKROOT`, else the SDK `xcrun` names (D778) |
 | `-D <name>[=<value>]`, `-U <name>` | define (to 1 when no value is given) or undefine, in order |
 | `-L <dir>`, `-l <name>` | passed to the linker in place |
-| `--target <name>` | `aarch64-darwin`, the one target (`--version` lists them) |
+| `--target <name>`, `--target=<name>` | `aarch64-darwin`, the default; `bitty8`; `aarch64-linux-gnu`, which makes ELF objects and links nothing (D2815): `long double`, `va_list`, an argument after a `...`, a C library's header, `-fPIC` and `-march` are refused there by name (D2813) |
 | `--no-verify` | skip the checks EMIT runs on its own work after each stage (D194, D195); the same bytes for a program that passes them |
 | `--version`, `--help` | print and exit 0 |
 

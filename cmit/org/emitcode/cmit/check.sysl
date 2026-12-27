@@ -711,6 +711,9 @@ impl Checker
     end atomic_refused
 
     private builtin(*self, words: string, at: Span) -> CType = words match
+        _ if words.starts_with("long double") && self.tables.target.platform == Platform.LinuxArm64 ->
+            self.err(at, linux_gap("'long double'", LONG_DOUBLE_WHY))
+            t_error()
         "void" -> t_void()
         "_Bool" -> t_int_of(Bool)
         "char" -> t_int_of(Char)
@@ -854,7 +857,7 @@ impl Checker
         val rec = self.tables.records[id]
         val anonymous = self.anonymous
         val bitty8 = self.tables.target.platform == Platform.Bitty8
-        var at_bit = Layout(rec.is_union, bitty8, rules)
+        var at_bit = Layout(rec.is_union, bitty8, rules, self.tables.target.platform == Platform.LinuxArm64)
         var named = 0
         var members: Buf[Member] = buf()
         // Every name declared so far, an anonymous member's taken in its place.
@@ -2211,7 +2214,7 @@ impl Checker
     // The refusal of an alignment of `n` bytes, stricter than the target honours: clang's words with
     // cmit's limit on Darwin (D79); Bitty8 aligns nothing.
     too_strict(self, n: u64) -> string = self.tables.target.platform match
-        DarwinArm64 -> s"requested alignment must be ${self.tables.target.align_limit} bytes or smaller"
+        DarwinArm64 | LinuxArm64 -> s"requested alignment must be ${self.tables.target.align_limit} bytes or smaller"
         Bitty8 -> s"an alignment of ${n} bytes is not supported: every alignment is 1"
 
     // The alignment an object or a member of type `t` declared with specifiers that asked for `req`
