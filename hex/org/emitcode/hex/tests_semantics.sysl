@@ -340,3 +340,9 @@ hex_sem_the_jumps()
     assert_eq(run(HJumpZ(ZLe), ["s"], [0x1]), "")
     assert_eq(run(HJumpReg, ["s"], [0x2000]), "to 2000")
     assert_eq(run(HCallReg, ["s"], [0x2000]), "model")
+
+// The two halves of a pair, as the part role reads them.
+@test
+hex_sem_the_halves()
+    assert_eq(run(HHalf(true), ["s"], [0x500000006]), "d = 5")
+    assert_eq(run(HHalf(false), ["s"], [0x500000006]), "d = 6")

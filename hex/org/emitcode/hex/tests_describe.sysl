@@ -27,6 +27,12 @@ hex_the_register_file()
     assert_eq((reg_name_of(t, HPred, PRED0), reg_name_of(t, HPred, PRED0 + 3)), ("p0", "p3"))
     assert_eq((slot_bytes_of(t, HGpr), slot_bytes_of(t, HPair)), (4, 8))
 
+    // A call keeps r16 to r27 and the pairs of them, and no predicate; sp, fp and the link register, with
+    // the pairs they are in, are never allocated.
+    assert_eq(t.banks[0].callee_saved.join(" "), "16 17 18 19 20 21 22 23 24 25 26 27 48 50 52 54 56 58")
+    assert_eq(t.banks[0].reserved.join(" "), "29 30 31 60 62")
+    assert_eq(t.banks[1].callee_saved.len(), 0)
+
 // The registers the assembler's text names, at each class's ends.
 @test
 hex_a_registers_text()
@@ -46,6 +52,9 @@ hex_the_roles()
     assert(reload_of(t, HPair, SlotId(1)) == Some(HLoadF(LD, SlotId(1), 0)))
     assert(spill_of(t, HPred, SlotId(0)).is_none())
     assert(t.roles.join == Some(HCombine))
+    // The machine's own return, and the selector's.
+    assert_eq(t.roles.returns.len(), 2)
+    assert(t.roles.returns[0] == HJumpReg)
     assert_eq(t.frame.stack_align, 8)
     assert_eq((preg_or_none(t.frame.stack_pointer), preg_or_none(t.frame.frame_pointer), preg_or_none(t.frame.link_register)), (29, 30, 31))
     assert_eq(preg_or_none(t.frame.scratch), NOREG)

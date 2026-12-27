@@ -133,3 +133,9 @@ hex_every_instruction_is_a_packet_of_its_own()
         if e.width == 64
             assert_eq((e.bits >> 14) & 3, 1)
             assert_eq((e.bits >> 28) & 15, 0)
+
+// A load that moves its base writes two registers, so its result is neither the base nor a pair with it.
+@test
+hex_a_load_that_moves_its_base_writes_two_registers()
+    assert(!hex_legal(HLoadI(LW, 4), [2, 2, 4]) && hex_legal(HLoadI(LW, 4), [3, 2, 4]))
+    assert(!hex_legal(HLoadI(LD, 8), [34, 2, 8]) && !hex_legal(HLoadI(LD, 8), [34, 3, 8]) && hex_legal(HLoadI(LD, 8), [34, 4, 8]))
