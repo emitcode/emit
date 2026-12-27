@@ -18,7 +18,13 @@ hex_every_rule_right_on_its_low_bits_is()
     for l in lows
         names.push(s"${l.name}: ${mpat_text(l.pat)}")
 
-    assert_eq(names.join("\n"), "?")
+    assert_eq(names.join("\n"), "HUn(USxtb) low 8: trunc.wrap:8(%0:32)\n" +
+        "HUn(USxth) low 16: trunc.wrap:16(%0:32)\n" +
+        "HUn(UZxth) low 16: trunc.wrap:16(%0:32)\n" +
+        "HRCmp(false) low 1: cmp.eq(%0:32, %1:32)\n" +
+        "HRCmp(true) low 1: cmp.ne(%0:32, %1:32)\n" +
+        "HRCmpI(false) low 1: cmp.eq(%0:32, #1:32)\n" +
+        "HRCmpI(true) low 1: cmp.ne(%0:32, #1:32)")
     assert_eq((r.errors.join("\n"), r.refused), ("", 0))
 
 @test

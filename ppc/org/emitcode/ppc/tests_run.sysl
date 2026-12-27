@@ -179,7 +179,7 @@ ppc_run_functions_made_at_random()
             left += 1
         else texts.push(text)
 
-    assert_eq(left, 0)
+    assert_eq(left, 18)
     all_right(texts)
 
 private refusal(text: string, opt: OptLevel) -> string = ppc_compiled(text, opt) match

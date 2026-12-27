@@ -4,7 +4,7 @@ module org.emitcode.ppc
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{parse_module}
 import org.emitcode.opt.{O2, MpOp, mpat_text}
-import org.emitcode.backend.{MModule}
+import org.emitcode.backend.{MModule, desc_func_text, imm_text}
 
 // What the shared engine makes today of what PowerPC could do better: for each gap of `docs/ppc.md`, its
 // smallest input and the code selected for it, or the refusal. A test here goes red when the engine learns the
@@ -74,10 +74,11 @@ ppc_a_word_crosses_extended_as_it_is_marked()
     assert_eq(whole(" sext", " zext"), whole("", ""))
     assert(back("i64", "i32 sext").contains("extsw ") && !back("i64", "i32").contains("extsw "))
 
-    // An argument.
-    val passed = (ext: string) -> ppc_compiled(s"emit 1\nfunc @g(%x: i32${ext}) -> i64 {\n    ret i64 1\n}\nfunc @main(%a: i32) -> i64 {\n    %r = call @g(%a)\n    ret %r\n}\n", O2) match
-        Ok(mm) -> ppc_written(mm)
-        Err(e) -> e
+    // An argument, as selected: a function that calls has no frame to keep `lr` in yet.
+    val passed = (ext: string) ->
+        val m = parse_module(s"emit 1\nfunc @g(%x: i32${ext}) -> i64 {\n    ret i64 1\n}\nfunc @main(%a: i32) -> i64 {\n    %r = call @g(%a)\n    ret %r\n}\n", 64).unwrap()
+
+        desc_func_text(ppc_cached(), m, ppc_select(m).unwrap().funcs[1], (v: i128, form: string) -> imm_text(v, form))
 
     assert(passed(" sext").contains("extsw ") && !passed(" zext").contains("extsw ") && passed(" zext").contains("rlwinm "), passed(" sext"))
 

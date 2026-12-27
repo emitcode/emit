@@ -18,7 +18,8 @@ b8_every_rule_right_on_its_low_bits_is()
     for l in lows
         names.push(s"${l.name}: ${mpat_text(l.pat)}")
 
-    assert_eq(names.join("\n"), "?")
+    // Bitty8 has none: each of its rules works at the width of its registers.
+    assert_eq(names.join("\n"), "")
     assert_eq((r.errors.join("\n"), r.refused), ("", 0))
 
 @test

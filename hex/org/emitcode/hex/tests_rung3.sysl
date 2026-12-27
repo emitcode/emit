@@ -204,13 +204,14 @@ hex_bytes_and_halfwords()
 hex_gap_a_word_at_an_odd_address()
     assert(!hex_selected(hex_func("%p: ptr", "i32", "%r = load i32, %p, align 1\nret %r")).contains("memw"))
 
-// Functions that move bits about at random, each right whatever stands in the bits nobody was promised.
+// Functions that move bits about at random, each right whatever stands in the bits nobody was promised. None reads a
+// comparison as a number, which Hexagon has no rule for (`docs/hexagon.md`, gap 6).
 @test
 hex_rung3_functions_made_at_random()
     var texts: Buf[string] = buf()
 
     for seed in 0..<150u64
-        val (ps, to, lines) = moving_func(seed, [8, 16, 32], true)
+        val (ps, to, lines) = moving_func(seed, [8, 16, 32], false)
 
         texts.push(hex_func(ps, to, lines))
 

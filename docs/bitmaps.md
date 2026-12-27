@@ -156,9 +156,9 @@ them, and no description was changed for them.
 
 | target | movers found | maps checked against the semantics | maps asked back |
 |---|---|---|---|
-| RISC-V, every extension | MOVERS_RV |
-| PowerPC | MOVERS_PPC |
-| Hexagon | MOVERS_HEX |
+| RISC-V, every extension | 22 | 728 | 726 |
+| PowerPC | 34 | 83,030 | 81,974 |
+| Hexagon | 35 | 4,219 | HEXASKED |
 
 Every map asked for was read back, but for one kind: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
 register holding a word twice, and the low half of that map, which is a rotate of a word, is found.
@@ -191,7 +191,8 @@ register holding a word twice, and the low half of that map, which is a rotate o
 ## AArch64
 
 It has its own selector, which asks none of this, so `a64/extend.sysl` stands as it was (D3042). The parts below the selector need nothing new: its forms carry semantics, so
-A64MOVERS. What is missing is the selector that asks. By what the file does:
+17 movers are found (`movk`, `mvn`, the shifts by a constant, `ubfx`, `sbfx` and `rev`), their 10,638 maps are the ones their semantics makes, and all but four are read back. `bfi` and `extr` are not
+described. What is missing is the selector that asks. By what the file does:
 
 | `extend.sysl` | what takes it over |
 |---|---|
@@ -203,5 +204,5 @@ A64MOVERS. What is missing is the selector that asks. By what the file does:
 | a shifted operand (`shifted_operand`) | derived rules |
 | the source locations of what was folded (`loaded_as`) | the shared selector joins them already |
 
-The field rules of `rules.sysl` (`ubfx`, `sbfx`, `bfi`, `bfxil`) are movers of one and two sources. All of this is asked by `DSel`, so it comes to A64 when its integers are selected by it, which is
+The field rules of `rules.sysl` (`ubfx`, `sbfx`) are movers of one source. All of this is asked by `DSel`, so it comes to A64 when its integers are selected by it, which is
 step 7, with step 5 before it for the addresses. Asking for it from the present selector would take an adapter inside the target.

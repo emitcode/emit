@@ -50,13 +50,13 @@ Three things follow.
 ## The corpus
 
 Both compilers at `-O1`, one instruction a packet, with the return counted and the arguments' pseudo-operations not. clang is LLVM's own, for `-mcpu=hexagonv68` with
-`-fno-vectorize -fno-unroll-loops -fomit-frame-pointer`. EMIT's optimiser changes only `not_bool`, `mulhi` and `byte` here (at `-O0` one is refused, one 24, one 3), so the
+`-fno-vectorize -fno-unroll-loops -fomit-frame-pointer`. EMIT's optimiser changes only `mulhi` here (21 at `-O0`), so the
 differences are selection's. The IR, each function's code and the counts are in `tests_corpus.sysl`.
 
 | what is missing (gap) | function: EMIT / clang | the best code |
 |---|---|---|
 | fused operations, once left apart (1) | `add_shl` 2 / 2; `mla` 2 / 2; `logic` 2 / 2; `maclast` 2 / 2; `joined3` 6 / 9 | `+= asl`, `+= mpyi`, `^= and(,~)`, `add(#10,mpyi)`, `and(p,or(p,p))`. clang branches for `joined3` |
-| immediates computed (4, 5) | `field` 2 / 2; `sfield` 3 / 2; `insert` 4 / 2; `minus` 3 / 2; `in_range` 4 / 3 | `extractu`, `extract`, `insert`, `add #-5`, `cmp.gtu(x,#9)` with the `mux` turned |
+| immediates computed (5; 4 is closed) | `field` 2 / 2; `sfield` 2 / 2; `insert` 2 / 2; `minus` 3 / 2; `in_range` 4 / 3 | `extractu`, `extract`, `insert`, `add #-5`, `cmp.gtu(x,#9)` with the `mux` turned |
 | a bit as a condition (17) | `bit_test` 4 / 3 | `tstbit` or `bitsclr`, then `mux` |
 | addresses and memory (8, 9, 16) | `element` 3 / 2; `store_k` 3 / 2; `add_to` 4 / 2; `byte` 2 / 2; `global_load` 3 / 2 | `memw(a+i<<#2)`, `memw=#5`, `memw+=`, `memub`, one load at the symbol |
 | conditions where they are (2, 6, 7, 15) | `br_joined` — / 8; `is_less` — / 3; `is_equal` — / 2; `param_bool` 3 / 3; `br_param` — / 3; `not_bool` 4 / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument; the `mux` turned instead of a `not` |
@@ -67,12 +67,13 @@ differences are selection's. The IR, each function's code and the counts are in 
 | nothing missing | `choose` 3 / 3; `smin` 2 / 2; `absolute` 2 / 2; `cond_mov` 3 / 3; `two_ways` 6 / 5; `big` 2 / 2; `mask` 2 / 2; `neg_const` 2 / 2; `var_shift` 3 / 3; `sel_const` 3 / 3; `sel_and` 3 / 3; `joined` 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
 | not compared | `call_it` 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
 
-— is a refusal: 5 of the 43. Over the 35 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 117 instructions and
+— is a refusal: 5 of the 43. Over the 35 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 114 instructions and
 clang 101. `misaligned` is wrong code (13).
 
-**What another target did for this one.** The first measurement refused 8, and wrote 121 instructions where clang writes 95 over the 32 others. Those 32 are now 111. The work
+**What another target did for this one.** The first measurement refused 8, and wrote 121 instructions where clang writes 95 over the 32 others. Those 32 were then 111. The work
 was done in shared code for RISC-V, by somebody who had not seen Hexagon: a match priced by its whole tree (D2935), memory forms chosen by the bits moved (D2928), and
-constants read as the immediate reads them (D2929). Nothing in `hex/` changed but the text its tests expect.
+constants read as the immediate reads them (D2929). Nothing in `hex/` changed but the text its tests expect. Bit maps
+([`bitmaps.md`](bitmaps.md)) did it again: `insert` and `extract` are one instruction each, a byte loaded is not masked at `-O0`, and `not_bool` compiles there. They took 117 to 114 over the 35.
 
 ## The gap table
 
