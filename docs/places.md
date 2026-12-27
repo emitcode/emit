@@ -212,6 +212,10 @@ whatever the engine does well on both, it does from the idea and not from the fo
 Several rows ask more than AArch64 does: predicates are a small class of registers that must be allocated, and neighbouring registers and a result over an
 operand bind the allocator. clang compiles for it, so the code can be compared. Instructions are written one to a packet, and counted, since filling packets is a scheduler's work.
 
+**PowerPC, now.** Eight condition fields where AArch64 has one set of flags. A comparison writes less, greater and equal at once into the field it names, so one
+answers several questions, and conditions are allocated. There are instructions that combine single conditions, `rlwinm` (a rotate and a mask in one), accesses that move their
+base, and big-endian memory. clang compiles for it and QEMU runs it.
+
 **The Motorola 88000, now.** For its conditions (§ Places), its bit fields, and big-endian memory. It has no compiler here to compare with, so its code is judged against
 the best that can be written by hand.
 
@@ -220,7 +224,7 @@ them and a compiler to compare with. What only an invented one gives is properti
 operands. The engine is then tested over machines nobody has thought of, as the fuzzer tests it over programs. It needs no assembler, since the simulator
 comes from its semantics.
 
-**The result to publish** for RISC-V and Hexagon: the size of the description, the number of authored rules and hooks, and its code beside clang's
+**The result to publish** for RISC-V, Hexagon and PowerPC: the size of the description, the number of authored rules and hooks, and its code beside clang's
 on the first day.
 
 ## What would show this to be wrong
