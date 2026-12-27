@@ -384,7 +384,8 @@ impl[L: Level] DSel[L]
 
         if !moves(n.op) || w == 0 || w > 64 then return out
 
-        if !root && !(self.covered[i.ix()] && self.uses[v.ix()] == 1 && n.block == self.at && self.vals[v.ix()] == NO_VAL) then return out
+        // One that waits is read in this block only, and is made there by whoever still wants its register.
+        if !root && !(self.covered[i.ix()] && self.vals[v.ix()] == NO_VAL) then return out
 
         val xs = self.src.args(i)
 
@@ -683,7 +684,7 @@ impl[L: Level] DSel[L]
         self.run_plan(p, rs)
 
     // Comparison `j` of two values extended alike asks only that they were: an equality of any extension, and an unsigned
-    // order of zeros' too, since extending by the sign keeps it. Where the registers under both extensions hold them
+    // order as well, since extending by the sign keeps it. Where the registers under both extensions hold them
     // extended alike already, the comparison reads those.
     align(*self, j: InstId) -> Result[(), string]
         val cc = self.src.inst_at(j).op match
@@ -702,8 +703,6 @@ impl[L: Level] DSel[L]
         if n == 0 || (na != 0 && nb != 0 && (na != nb || sa != sb)) then return Ok(())
 
         val signed = if na != 0 then sa else sb
-
-        if order && signed then return Ok(())
 
         // A number is extended alike by the sign and by zeros where its top bit is 0.
         for (x, m) in [(xs[0], na), (xs[1], nb)]

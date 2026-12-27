@@ -88,6 +88,11 @@ facts_a_block_parameter_extended_on_one_edge_only_is_extended_after()
 
     assert(both.ends_with("ret a0: %p"), both)
 
+    // Two of the function's own parameters, extended as they are marked, cost their edges nothing.
+    val own = says("%a: i32, %b: i32, %k: i64", "i64", "%c = cmp.eq %k, i64 0\nbr.if %c, ^yes, ^no\n^yes:\nbr ^on(%a)\n^no:\nbr ^on(%b)\n^on(%p: i32):\n%r = ext.s i64, %p\nret %r")
+
+    assert(own.ends_with("ret a0: %p") && !own.contains("addiw"), own)
+
     // Two readers and one edge that pays: that edge extends.
     val two = says("%a: i64, %b: i64", "i64", JOIN +
         "br ^on(%b)\n^on(%p: i64):\n%t = trunc.wrap i32, %p\n%r = ext.s i64, %t\n%q = cmp.ult %r, %a\nbr.if %q, ^l, ^m\n^l:\nret %r\n^m:\n%w = ext.s i64, %t\nret %w")
@@ -108,6 +113,8 @@ facts_a_comparison_reads_words_extended_alike()
     // Both under zeros, both registers holding the sign's: the order is the same.
     assert_eq(says("%a: i32, %b: i32", "i64", "%c = cmp.ult %a, %b\n%r = ext.u i64, %c\nret %r"), "%c:x = sltu %c, %a, %b; ret a0: %c")
     assert_eq(says("%a: i32", "i64", "%c = cmp.ult %a, i32 9\n%r = ext.u i64, %c\nret %r"), "%c:x = sltiu %c, %a, 9; ret a0: %c")
+    // And the other way: bytes under zeros, their signs asked for.
+    assert_eq(says("%a: i8 zext, %b: i8 zext", "i64", "%x = ext.s i64, %a\n%y = ext.s i64, %b\n%c = cmp.ult %x, %y\n%r = ext.u i64, %c\nret %r"), "%c:x = sltu %c, %a, %b; ret a0: %c")
     // One whose upper bits nobody promised is extended, and so is the other.
     val one = says("%a: i64, %b: i32", "i64", "%x = trunc.wrap i32, %a\n%c = cmp.ult %x, %b\n%r = ext.u i64, %c\nret %r")
 
@@ -298,3 +305,13 @@ facts_two_movers_in_a_row()
     // The sign of a field the same way, a mask no pair makes, and a constant, which is no map of a register.
     assert_eq(planned(map_ashr(map_shl(x, 40), 48), all), "RShI(HSlli)[amount=40] ; RShI(HSrai)[amount=48] => %0<<56 & 0xffff | %0[23] & 0xffffffffffff0000 :64")
     assert_eq((planned(map_and(x, map_const(0xff0ff0ff00, 64)).unwrap(), all), planned(map_const(5, 64), all)), ("none", "none"))
+
+// Where nobody reads above a mask, an immediate that is 1s all the way up makes it.
+@test
+facts_a_mask_reaches_over_bits_nobody_reads()
+    rv_use(["rv64"]).unwrap()
+
+    val m = map_and(map_source(0, 64), map_const(0xffff0, 64)).unwrap()
+
+    assert_eq(planned(m, 0xfffff), "RAluI(IAndi)[imm=-16] => %0<<0 & 0xfffffffffffffff0 :64")
+    assert(planned(m, ~u64(0)).split(" ; ").len == 2 || planned(m, ~u64(0)) == "none")

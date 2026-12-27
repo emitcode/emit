@@ -210,6 +210,8 @@ a_map_that_changes_nothing_of_a_known_register()
 
     assert(map_changes_nothing(map_or(x, map_const(5, 64)).unwrap(), seven, all) && !map_changes_nothing(map_or(x, map_const(8, 64)).unwrap(), seven, all))
     assert(!map_changes_nothing(map_not(x), seven, 1) && !map_changes_nothing(map_const(6, 64), seven, all) && map_changes_nothing(map_const(7, 64), seven, all))
+    // Moved and turned over, from a bit known to be the other of what is there.
+    assert(map_changes_nothing(map_not(map_shl(x, 1)), known_const(1, 64), 2) && !map_changes_nothing(map_not(map_shl(x, 1)), known_const(3, 64), 2))
     // A shift among copies of the sign.
     assert(map_changes_nothing(map_ashr(x, 1), s, all & ~umax_of(31)) && !map_changes_nothing(map_ashr(x, 1), s, all & ~umax_of(30)))
 
@@ -220,4 +222,11 @@ what_a_map_leaves_known()
     assert(known_extended(known_map(map_ext(map_low(x, 32), 64, true)), 32, true) && !known_extended(known_map(map_ext(map_low(x, 32), 64, true)), 31, true))
     assert(known_extended(known_map(map_lshr(x, 40)), 24, false) && !known_extended(known_map(map_lshr(x, 40)), 23, false))
     assert(known_run(known_map(x)) == 63)
+
+    var five: Buf[Known] = buf()
+
+    // Bits known of the source, where they went, and turned over.
+    five.push(known_const(5, 64))
+    assert_eq(known_map(map_shl(x, 4), five).bits.one, 0x50)
+    assert_eq((known_map(map_not(x), five).bits.one, known_map(map_not(x), five).bits.zero), (~u64(5), 5u64))
     assert_eq(known_map(map_or(map_and(x, map_const(0xf0, 64)).unwrap(), map_const(3, 64)).unwrap()).bits.one, 3)

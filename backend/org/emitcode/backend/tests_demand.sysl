@@ -108,6 +108,10 @@ what_each_reader_asks()
     assert_eq(of_x("%a = shr.u.mod %x, i64 8\n%b = trunc.wrap i8, %a\nstore %b, %p, align 1\nret %y"), "65280 0")
     assert_eq(of_x("%a = shr.u.mod %y, %x\nret %a"), "63 0")
     assert_eq(of_x("%a = shr.u.poison %y, %x\nret %a"), "63 0")
+    // A bit set whatever it was is not asked for, and the rest are.
+    assert_eq(of_x("%o = or %x, i64 15\n%b = trunc.wrap i8, %o\nstore %b, %p, align 1\nret %y"), "240 0")
+    // An amount of a width that is no power of two is taken modulo that, which every bit has a part in.
+    assert_eq(of_x("%n = trunc.wrap i24, %x\n%m = trunc.wrap i24, %y\n%a = shr.u.mod %m, %n\n%r = ext.u i64, %a\nret %r"), "16777215 0")
     // Read whole by a comparison, a division, an address, a return.
     assert_eq(of_x("%c = cmp.ult %x, i64 9\n%r = ext.u i64, %c\nret %r"), s"${all} 0")
     assert_eq(of_x("%r = div.u.poison %x, i64 9\n%b = and %r, i64 1\nret %b"), s"${all} 0")
