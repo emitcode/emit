@@ -1,0 +1,643 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.Buf
+import sysl.text.replace_all
+import org.emitcode.ir.*
+
+// The loops of the fast lowering, word for word: one of each shape. Each innermost loop that goes one element at a time
+// is as EMIT's vectoriser takes them.
+
+// The function `func` as the fast lowering writes it, for a client that gives no memory: so it asks for none.
+private lowered(func: string) -> string
+    val env = read_array(s"emit 1\n\narray func @f${func}\n").unwrap()
+
+    assert_eq(verify_array_text(env), "")
+
+    val errors = lower_fast(env, env.m, BareHost(), a64_machine())
+
+    assert_eq(errors.len(), 0)
+    assert_eq(verify_text(env.m), "")
+    replace_all(print_module(env.m), "emit 1\n\n", "")
+end lowered
+
+// `text` as far as `mark`, which is in it.
+private before(text: string, mark: string) -> string = text.index_of(mark) match
+    Some(k) -> text[0..<k]
+    None -> panic(s"no ${mark} in ${text}")
+
+// `y = a*x + y` over places: nothing is allocated, one test chooses the loop, and the arrays may both go backwards.
+@test
+nests_axpy()
+    assert_eq(lowered(raw"""
+        (%a: f64, %x: [f64; %n], %y: inout [f64; %n] noalias) order first {
+            %v = read %y
+            %r = map (%e = %x, %g = %v) -> f64 {
+                %p = fmul %a, %e
+                %s = fadd %p, %g
+                yield %s
+            }
+            write %y, %r
+            ret
+        }
+        """), raw"""
+        func @f(%a: f64, %x: ptr noalias, %n: i64, %x.s0: i64, %y: ptr noalias, %y.s0: i64) {
+            %0 = cmp.sgt %n, i64 0
+            if %0 {
+                %1 = cmp.eq %x.s0, i64 -8
+                %2 = cmp.eq %y.s0, i64 -8
+                %3 = and %1, %2
+                %4 = cmp.eq %x.s0, i64 8
+                %5 = cmp.eq %y.s0, i64 8
+                %6 = and %4, %5
+                %7 = or %6, %3
+                if %7 {
+                    %8 = sub.wrap %n, i64 1
+                    %9 = mul.wrap %8, %x.s0
+                    %10 = ptr.add %x, %9
+                    %11 = select %3, %10, %x
+                    %12 = mul.wrap %8, %y.s0
+                    %13 = ptr.add %y, %12
+                    %14 = select %3, %13, %y
+                    %15 = mul.wrap %8, %y.s0
+                    %16 = ptr.add %y, %15
+                    %17 = select %3, %16, %y
+                    loop (%18 = i64 0) {
+                        %19 = mul.wrap %18, i64 8
+                        %20 = ptr.add.inbounds %11, %19
+                        %e = load f64, %20, align 1
+                        %21 = mul.wrap %18, i64 8
+                        %22 = ptr.add.inbounds %14, %21
+                        %g = load f64, %22, align 1
+                        %23 = mul.wrap %18, i64 8
+                        %24 = ptr.add.inbounds %17, %23
+                        %p = fmul %a, %e
+                        %s = fadd %p, %g
+                        store %s, %24, align 1
+                        %25 = add.poison.su %18, i64 1
+                        %26 = cmp.eq %25, %n
+                        if %26 {
+                            break
+                        }
+                        continue %25
+                    }
+                    yield
+                } else {
+                    loop (%27 = i64 0, %28 = %x, %29 = %y, %30 = %y) {
+                        %e.1 = load f64, %28, align 1
+                        %g.1 = load f64, %29, align 1
+                        %p.1 = fmul %a, %e.1
+                        %s.1 = fadd %p.1, %g.1
+                        store %s.1, %30, align 1
+                        %31 = add.poison.su %27, i64 1
+                        %32 = ptr.add %28, %x.s0
+                        %33 = ptr.add %29, %y.s0
+                        %34 = ptr.add %30, %y.s0
+                        %35 = cmp.eq %31, %n
+                        if %35 {
+                            break
+                        }
+                        continue %31, %32, %33, %34
+                    }
+                    yield
+                }
+                yield
+            } else {
+                yield
+            }
+            ret
+        }
+        """)
+end nests_axpy
+
+// Strides that are known to go backwards need no test: from the last element, forwards, with the index worked back.
+@test
+nests_backwards()
+    assert_eq(lowered(raw"""
+        (%a: ptr, %n: i64) -> i64 order first {
+            %p = place %a, [i64; %n], strides [-8]
+            %x = read %p
+            %r = fold at (%i) (%e = %x) -> i64 over(all) order(any) init i64 0 {
+                %u = xor %e, %i
+                yield %u
+            } with (%s, %t) {
+                %v = add.wrap %s, %t
+                yield %v
+            }
+            ret %r
+        }
+        """), raw"""
+        func @f(%a: ptr, %n: i64) -> i64 {
+            %0 = cmp.sge %n, i64 0
+            %1 = cmp.sgt %n, i64 0
+            %r = if %1 -> i64 {
+                %2 = sub.wrap %n, i64 1
+                %3 = mul.wrap %2, i64 -8
+                %4 = ptr.add %a, %3
+                %5 = select i1 1, %4, %a
+                %6 = select i1 1, %2, i64 0
+                %7 = select i1 1, i64 -1, i64 1
+                %8 = loop (%9 = i64 0, %s = i64 0) -> i64 {
+                    %10 = mul.wrap %9, i64 8
+                    %11 = ptr.add.inbounds %5, %10
+                    %e = load i64, %11, align 1
+                    %12 = mul.wrap %9, %7
+                    %i = add.wrap %6, %12
+                    %u = xor %e, %i
+                    %v = add.wrap %s, %u
+                    %13 = add.poison.su %9, i64 1
+                    %14 = cmp.eq %13, %n
+                    if %14 {
+                        break %v
+                    }
+                    continue %13, %v
+                }
+                yield %8
+            } else {
+                yield i64 0
+            }
+            ret %r
+        }
+        """)
+end nests_backwards
+
+// A float fold in turn gains nothing by elements side by side, so there is only the loop for any strides.
+@test
+nests_in_turn()
+    assert_eq(lowered(raw"""
+        (%x: [f64; %n]) -> f64 order first {
+            %r = fold (%e = %x) -> f64 over(all) order(seq) init f64 0 {
+                yield %e
+            } with (%s, %t) {
+                %v = fadd %s, %t
+                yield %v
+            }
+            ret %r
+        }
+        """), raw"""
+        func @f(%x: ptr noalias, %n: i64, %x.s0: i64) -> f64 {
+            %0 = cmp.sgt %n, i64 0
+            %r = if %0 -> f64 {
+                %1 = loop (%2 = i64 0, %3 = %x, %s = f64 0) -> f64 {
+                    %e = load f64, %3, align 1
+                    %v = fadd %s, %e
+                    %4 = add.poison.su %2, i64 1
+                    %5 = ptr.add %3, %x.s0
+                    %6 = cmp.eq %4, %n
+                    if %6 {
+                        break %v
+                    }
+                    continue %4, %5, %v
+                }
+                yield %1
+            } else {
+                yield f64 0
+            }
+            ret %r
+        }
+        """)
+end nests_in_turn
+
+// What stays where it is is loaded once, and a sum in any order says so to EMIT.
+@test
+nests_loaded_once()
+    assert_eq(lowered(raw"""
+        (%a: ptr, %c: ptr, %n: i64) -> f64 order first {
+            %p = place %a, [f64; %n], strides [8]
+            %q = place %c, [f64; %n], strides [0]
+            %x = read %p
+            %y = read %q
+            %r = fold (%e = %x, %g = %y) -> f64 over(all) order(any) init f64 0 {
+                %u = fmul %e, %g
+                yield %u
+            } with (%s, %t) {
+                %v = fadd %s, %t
+                yield %v
+            }
+            ret %r
+        }
+        """), raw"""
+        func @f(%a: ptr, %c: ptr, %n: i64) -> f64 {
+            %0 = cmp.sge %n, i64 0
+            %1 = cmp.sge %n, i64 0
+            %2 = cmp.sgt %n, i64 0
+            %r = if %2 -> f64 {
+                %3 = sub.wrap %n, i64 1
+                %g = load f64, %c, align 1
+                %4 = loop (%5 = i64 0, %s = f64 0) -> f64 {
+                    %6 = mul.wrap %5, i64 8
+                    %7 = ptr.add.inbounds %a, %6
+                    %e = load f64, %7, align 1
+                    %u = fmul %e, %g
+                    %v = fadd.reassoc %s, %u
+                    %8 = add.poison.su %5, i64 1
+                    %9 = cmp.eq %8, %n
+                    if %9 {
+                        break %v
+                    }
+                    continue %8, %v
+                }
+                yield %4
+            } else {
+                yield f64 0
+            }
+            ret %r
+        }
+        """)
+end nests_loaded_once
+
+// The flags go round the loop in an integer as wide as the elements, each frozen unless it is known to be no poison, and
+// are looked at once, where the branch is said to be rare.
+@test
+nests_flags()
+    val text = lowered(raw"""
+        (%a: ptr, %n: i64, %k: i32) -> i32 order first {
+            %p = place %a, [i32; %n], strides [4]
+            %x = read %p
+            %r = fold at (%i) (%e = %x) -> i32 over(all) order(any) init i32 0 {
+                %c = cmp.slt %e, %k
+                fail.if %c, 1 (%e)
+                %d = cmp.eq %i, i64 5
+                fail.if %d, 2
+                yield %e
+            } with (%s, %t) {
+                %v = add.wrap %s, %t
+                yield %v
+            }
+            ret %r
+        }
+        """)
+
+    assert_eq(before(text, "        %16 ="), raw"""
+        func @f(%a: ptr, %n: i64, %k: i32) -> i32 {
+            slot $0 : 4 align 4
+            slot $1 : 8 align 8
+
+            %0 = cmp.sge %n, i64 0
+            %1 = cmp.sgt %n, i64 0
+            %r, %2 = if %1 -> (i32, i32) {
+                %3 = sub.wrap %n, i64 1
+                %4, %5 = loop (%i = i64 0, %s = i32 0, %6 = i32 0) -> (i32, i32) {
+                    %7 = mul.wrap %i, i64 4
+                    %8 = ptr.add.inbounds %a, %7
+                    %e = load i32, %8, align 1
+                    %c = cmp.slt %e, %k
+                    %9 = freeze %c
+                    %d = cmp.eq %i, i64 5
+                    %v = add.wrap %s, %e
+                    %10 = or %9, %d
+                    %11 = ext.u i32, %10
+                    %12 = or %6, %11
+                    %13 = add.poison.su %i, i64 1
+                    %14 = cmp.eq %13, %n
+                    if %14 {
+                        break %v, %12
+                    }
+                    continue %13, %v, %12
+                }
+                yield %4, %5
+            } else {
+                yield i32 0, i32 0
+            }
+            %15 = cmp.ne %2, i32 0
+            if %15 weights(1, 2000) {
+        """)
+end nests_flags
+
+// A matrix whose elements lie side by side along the axis that is slow in element order has that one innermost, where the
+// order is free; else the loops go in element order.
+@test
+nests_close_axis_innermost()
+    val text = (order: string) -> replace_all(raw"""
+        (%a: ptr, %n: i64, %m: i64) -> f64 order last {
+            %p = place %a, [f64; %n, %m], strides [8, 4096]
+            %x = read %p
+            %r = fold (%e = %x) -> f64 over(all) order(ORDER) init f64 0 {
+                yield %e
+            } with (%s, %t) {
+                %v = fadd %s, %t
+                yield %v
+            }
+            ret %r
+        }
+        """, "ORDER", order)
+
+    assert_eq(lowered(text("any")), raw"""
+        func @f(%a: ptr, %n: i64, %m: i64) -> f64 {
+            %0 = cmp.sge %n, i64 0
+            %1 = cmp.sge %m, i64 0
+            %2 = cmp.sgt %m, i64 0
+            %3 = cmp.sgt %n, i64 0
+            %4 = and %2, %3
+            %r = if %4 -> f64 {
+                %5 = loop (%6 = i64 0, %7 = f64 0) -> f64 {
+                    %8 = mul.wrap %6, i64 4096
+                    %9 = ptr.add %a, %8
+                    %10 = sub.wrap %n, i64 1
+                    %11 = loop (%12 = i64 0, %s = %7) -> f64 {
+                        %13 = mul.wrap %12, i64 8
+                        %14 = ptr.add.inbounds %9, %13
+                        %e = load f64, %14, align 1
+                        %v = fadd.reassoc %s, %e
+                        %15 = add.poison.su %12, i64 1
+                        %16 = cmp.eq %15, %n
+                        if %16 {
+                            break %v
+                        }
+                        continue %15, %v
+                    }
+                    %17 = add.poison.su %6, i64 1
+                    %18 = cmp.eq %17, %m
+                    if %18 {
+                        break %11
+                    }
+                    continue %17, %11
+                }
+                yield %5
+            } else {
+                yield f64 0
+            }
+            ret %r
+        }
+        """)
+    assert_eq(lowered(text("seq")), raw"""
+        func @f(%a: ptr, %n: i64, %m: i64) -> f64 {
+            %0 = cmp.sge %n, i64 0
+            %1 = cmp.sge %m, i64 0
+            %2 = cmp.sgt %n, i64 0
+            %3 = cmp.sgt %m, i64 0
+            %4 = and %2, %3
+            %r = if %4 -> f64 {
+                %5 = loop (%6 = i64 0, %7 = f64 0) -> f64 {
+                    %8 = mul.wrap %6, i64 8
+                    %9 = ptr.add %a, %8
+                    %10 = loop (%11 = i64 0, %12 = %9, %s = %7) -> f64 {
+                        %e = load f64, %12, align 1
+                        %v = fadd %s, %e
+                        %13 = add.poison.su %11, i64 1
+                        %14 = ptr.add %12, i64 4096
+                        %15 = cmp.eq %13, %m
+                        if %15 {
+                            break %v
+                        }
+                        continue %13, %14, %v
+                    }
+                    %16 = add.poison.su %6, i64 1
+                    %17 = cmp.eq %16, %n
+                    if %17 {
+                        break %10
+                    }
+                    continue %16, %10
+                }
+                yield %5
+            } else {
+                yield f64 0
+            }
+            ret %r
+        }
+        """)
+end nests_close_axis_innermost
+
+// The sums of a matrix's columns, whose rows are the close axis: a row of `init` in the frame, then one row after another
+// taken in. And of its rows: one sum after another.
+@test
+nests_along_one_axis()
+    val text = (over: string) -> replace_all(raw"""
+        (%a: ptr) -> f64 order last {
+            %p = place %a, [f64; 9, 9], strides [4096, 8]
+            %x = read %p
+            %r = fold (%e = %x) -> f64 over(OVER) order(seq) init f64 0 {
+                yield %e
+            } with (%s, %t) {
+                %v = fadd %s, %t
+                yield %v
+            }
+            %o = get %r[i64 2]
+            ret %o
+        }
+        """, "OVER", over)
+
+    assert_eq(lowered(text("0")), raw"""
+        func @f(%a: ptr) -> f64 {
+            slot $0 : 72 align 8
+
+            %0 = cmp.sge i64 9, i64 0
+            %1 = cmp.sge i64 9, i64 0
+            %r = addr $0
+            %2 = cmp.sgt i64 9, i64 0
+            if %2 {
+                %3 = sub.wrap i64 9, i64 1
+                loop (%4 = i64 0) {
+                    %5 = mul.wrap %4, i64 8
+                    %6 = ptr.add.inbounds %r, %5
+                    store f64 0, %6, align 1
+                    %7 = add.poison.su %4, i64 1
+                    %8 = cmp.eq %7, i64 9
+                    if %8 {
+                        break
+                    }
+                    continue %7
+                }
+                yield
+            } else {
+                yield
+            }
+            %9 = cmp.sgt i64 9, i64 0
+            %10 = cmp.sgt i64 9, i64 0
+            %11 = and %9, %10
+            if %11 {
+                loop (%12 = i64 0) {
+                    %13 = mul.wrap %12, i64 4096
+                    %14 = ptr.add %a, %13
+                    %15 = sub.wrap i64 9, i64 1
+                    loop (%16 = i64 0) {
+                        %17 = mul.wrap %16, i64 8
+                        %18 = ptr.add.inbounds %14, %17
+                        %e = load f64, %18, align 1
+                        %19 = mul.wrap %16, i64 8
+                        %20 = ptr.add.inbounds %r, %19
+                        %s = load f64, %20, align 1
+                        %v = fadd %s, %e
+                        store %v, %20, align 1
+                        %21 = add.poison.su %16, i64 1
+                        %22 = cmp.eq %21, i64 9
+                        if %22 {
+                            break
+                        }
+                        continue %21
+                    }
+                    %23 = add.poison.su %12, i64 1
+                    %24 = cmp.eq %23, i64 9
+                    if %24 {
+                        break
+                    }
+                    continue %23
+                }
+                yield
+            } else {
+                yield
+            }
+            %25 = cmp.ult i64 2, i64 9
+            %26 = mul.wrap i64 2, i64 8
+            %27 = ptr.add %r, %26
+            %o = load f64, %27, align 1
+            ret %o
+        }
+        """)
+    assert_eq(lowered(text("1")), raw"""
+        func @f(%a: ptr) -> f64 {
+            slot $0 : 72 align 8
+
+            %0 = cmp.sge i64 9, i64 0
+            %1 = cmp.sge i64 9, i64 0
+            %r = addr $0
+            %2 = cmp.sgt i64 9, i64 0
+            if %2 {
+                loop (%3 = i64 0, %4 = %a, %5 = %r) {
+                    %6 = cmp.sgt i64 9, i64 0
+                    %7 = if %6 -> f64 {
+                        %8 = sub.wrap i64 9, i64 1
+                        %9 = loop (%10 = i64 0, %s = f64 0) -> f64 {
+                            %11 = mul.wrap %10, i64 8
+                            %12 = ptr.add.inbounds %4, %11
+                            %e = load f64, %12, align 1
+                            %v = fadd %s, %e
+                            %13 = add.poison.su %10, i64 1
+                            %14 = cmp.eq %13, i64 9
+                            if %14 {
+                                break %v
+                            }
+                            continue %13, %v
+                        }
+                        yield %9
+                    } else {
+                        yield f64 0
+                    }
+                    store %7, %5, align 1
+                    %15 = add.poison.su %3, i64 1
+                    %16 = ptr.add %4, i64 4096
+                    %17 = ptr.add %5, i64 8
+                    %18 = cmp.eq %15, i64 9
+                    if %18 {
+                        break
+                    }
+                    continue %15, %16, %17
+                }
+                yield
+            } else {
+                yield
+            }
+            %19 = cmp.ult i64 2, i64 9
+            %20 = mul.wrap i64 2, i64 8
+            %21 = ptr.add %r, %20
+            %o = load f64, %21, align 1
+            ret %o
+        }
+        """)
+end nests_along_one_axis
+
+// Blocks of 4, whose sums wait in the frame until there is one of as many blocks to join.
+@test
+nests_tree()
+    assert_eq(lowered(raw"""
+        (%a: ptr, %n: i64, %z: f64) -> f64 order first {
+            %p = place %a, [f64; %n], strides [8]
+            %x = read %p
+            %r = fold (%e = %x) -> f64 over(all) order(tree 4 %z) init f64 0 {
+                yield %e
+            } with (%s, %t) {
+                %u = fadd %s, %t
+                yield %u
+            }
+            ret %r
+        }
+        """), raw"""
+        func @f(%a: ptr, %n: i64, %z: f64) -> f64 {
+            slot $0 : 512 align 8
+
+            %0 = cmp.sge %n, i64 0
+            %1 = addr $0
+            %2 = cmp.sgt %n, i64 0
+            %r = if %2 -> f64 {
+                %3 = sub.wrap %n, i64 1
+                %4 = div.u.poison %3, i64 4
+                %5 = add.wrap %4, i64 1
+                loop (%6 = i64 0) {
+                    %7 = mul.wrap %6, i64 4
+                    %8 = sub.wrap %n, %7
+                    %9 = min.s %8, i64 4
+                    %10 = mul.wrap %7, i64 8
+                    %11 = ptr.add %a, %10
+                    %12 = cmp.sgt %9, i64 0
+                    %13 = if %12 -> f64 {
+                        %14 = sub.wrap %9, i64 1
+                        %15 = loop (%16 = i64 0, %s = %z) -> f64 {
+                            %17 = mul.wrap %16, i64 8
+                            %18 = ptr.add.inbounds %11, %17
+                            %e = load f64, %18, align 1
+                            %19 = add.wrap %7, %16
+                            %u = fadd %s, %e
+                            %20 = add.poison.su %16, i64 1
+                            %21 = cmp.eq %20, %9
+                            if %21 {
+                                break %u
+                            }
+                            continue %20, %u
+                        }
+                        yield %15
+                    } else {
+                        yield %z
+                    }
+                    loop (%22 = %6, %23 = %1, %t = %13) {
+                        %24 = and %22, i64 1
+                        %25 = cmp.eq %24, i64 0
+                        if %25 {
+                            store %t, %23, align 1
+                            break
+                        }
+                        %26 = shr.u.mod %22, i64 1
+                        %27 = ptr.add %23, i64 8
+                        %s.1 = load f64, %23, align 1
+                        %u.1 = fadd %s.1, %t
+                        continue %26, %27, %u.1
+                    }
+                    %28 = add.poison.su %6, i64 1
+                    %29 = cmp.eq %28, %5
+                    if %29 {
+                        break
+                    }
+                    continue %28
+                }
+                %30 = ctz %5
+                %31 = mul.wrap %30, i64 8
+                %32 = ptr.add %1, %31
+                %33 = shr.u.mod %5, %30
+                %34 = load f64, %32, align 1
+                %t.1 = loop (%35 = %33, %36 = %32, %t.2 = %34) -> f64 {
+                    %37 = shr.u.mod %35, i64 1
+                    %38 = ptr.add %36, i64 8
+                    %39 = cmp.eq %37, i64 0
+                    if %39 {
+                        break %t.2
+                    }
+                    %40 = and %37, i64 1
+                    %41 = cmp.eq %40, i64 0
+                    %42 = if %41 -> f64 {
+                        yield %t.2
+                    } else {
+                        %s.2 = load f64, %38, align 1
+                        %u.2 = fadd %s.2, %t.2
+                        yield %u.2
+                    }
+                    continue %37, %38, %42
+                }
+                %u.3 = fadd f64 0, %t.1
+                yield %u.3
+            } else {
+                yield f64 0
+            }
+            ret %r
+        }
+        """)
+end nests_tree

@@ -641,35 +641,52 @@ stays where it is, and one already passed is not passed again. `passing` gives t
 The plain lowering is written to be read. The fast one, `lower_fast`, is the plain one with maps, folds and copies done otherwise (**D2876**). Of axpy it makes:
 
 ```
-func @axpy(%a: f64, %x: ptr noalias, %n: i64, %x.s0: i64, %y: ptr noalias, %y.s0: i64) effects(reads, writes) {
-    %c0 = cmp.eq %x.s0, i64 8
-    %c1 = cmp.eq %y.s0, i64 8
-    %unit = and %c0, %c1
-    if %unit {
-        loop 'l (%i = i64 0) {
-            %done = cmp.uge %i, %n
-            if %done { break 'l }
-            %off = mul.wrap %i, i64 8
-            %px = ptr.add.inbounds %x, %off
-            %py = ptr.add.inbounds %y, %off
-            %xe = load f64, %px, align 8
-            %ye = load f64, %py, align 8
-            %p = fmul %a, %xe
-            %s = fadd %p, %ye
-            store %s, %py, align 8
-            %i2 = add.wrap %i, i64 1
-            continue 'l %i2
+func @axpy(%a: f64, %x: ptr noalias, %n: i64, %x.s0: i64, %y: ptr noalias, %y.s0: i64) {
+    %some = cmp.sgt %n, i64 0
+    if %some {
+        // %fore: both strides are 8. %back: both are -8. %x1 and %y1 are the lowest elements, whichever it is.
+        %unit = or %fore, %back
+        if %unit {
+            loop (%i = i64 0) {
+                %off = mul.wrap %i, i64 8
+                %px = ptr.add.inbounds %x1, %off
+                %xe = load f64, %px, align 1
+                %py = ptr.add.inbounds %y1, %off
+                %ye = load f64, %py, align 1
+                %p = fmul %a, %xe
+                %s = fadd %p, %ye
+                store %s, %py, align 1
+                %i2 = add.poison.su %i, i64 1
+                %done = cmp.eq %i2, %n
+                if %done { break }
+                continue %i2
+            }
+            yield
+        } else {
+            // the same loop, with addresses that go up by %x.s0 and %y.s0
         }
+        yield
     } else {
-        // the same loop, stepping by %x.s0 and %y.s0
+        yield
     }
     ret
 }
 ```
 
+That is shortened. `tests_nests.sysl` has it to the letter, and one of each other shape.
+
 - **Aliasing.** `noalias` passes down. New buffers are separate allocations.
 - **Shape.** One innermost loop of one block, unit stride, accesses before the exit test: what `vectorise` takes.
-- **Locations.** Each operation keeps its own. The loop's own operations carry the fused location of the maps they came from.
+- **Unit strides or any** (D2867). Strides that are known decide while lowering. Those that are not are looked at once, before the nest, and the nest is there twice: with
+  addresses one element apart, and with any strides.
+- **Order** (D2866). Where elements may be done in any order, arrays that all go backwards are gone along from their other end, and of two axes the innermost loop takes the one the
+  arrays are closest along. A map that can fail may do so too, since which element failed first is found afterwards.
+- **Failures** (D2868, D2869, D2870). The loop does every element, freezes each failure's condition by itself, and gathers them with `or`. After the loop one test looks at what was
+  gathered. Where something failed, the plain loops run again from the first element, and report the first that fails.
+- **Folds** (D2871, D2872, D2873). A fold of any order whose combining is one operation is given to EMIT to reorder: integer ones as they are, float ones with `reassoc` on that
+  operation and no other. A `seq` fold is done in turn. A `tree(B)` one keeps its partial sums as a binary counter does. A fold along the far axis makes all its results side by
+  side, and goes along memory.
+- **What the plain lowering keeps:** a body that may do something undefined, or run for ever, when elements after a failure are done; blocks; `matmul`; and arrays made inside a region.
 
 ### What EMIT must gain
 
