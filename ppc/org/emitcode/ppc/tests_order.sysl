@@ -169,17 +169,23 @@ private call_text(decl: string, args: []const string, results: []const string) -
         Ok(c) -> call_code_text(ppc_cached(), c, (op, vs) -> ppc_text(ppc_cached().forms[form_index(op)], vs.view()))
         Err(e) -> e
 
-// The limbs of an argument and of a result go to the registers high first, and to the stack by their bytes: an `i96`'s twelve
-// are the last of its two doublewords, its high word below its low doubleword.
+// The limbs of an argument and of a result go to the registers high first, and to the stack by their bytes; an `i96` takes two
+// doublewords as an `i128` does.
 @test
 ppc_order_limbs_at_a_call()
     val eight = ["%a", "%b", "%c", "%d", "%e", "%f", "%g", "%h"]
     val at = (x: string) -> [eight[0], eight[1], eight[2], eight[3], eight[4], eight[5], eight[6], eight[7], x]
     val seven = "i64, i64, i64, i64, i64, i64, i64, i64"
 
-    assert_eq(call_text("(i128) -> i128", ["%lo %hi"], ["%rl %rh"]), "")
-    assert_eq(call_text(s"(${seven}, i128)", at("%lo %hi"), []), "")
-    assert_eq(call_text(s"(${seven}, i96)", at("%lo %hi"), []), "")
+    // What the call destroys is not in question.
+    val shown = (t: string) -> t.split("; destroys")[0]
+
+    assert_eq(shown(call_text("(i128) -> i128", ["%lo %hi"], ["%rl %rh"])), "bl g  ; in r3=%hi r4=%lo; out %rh=r3 %rl=r4")
+
+    // The ninth value is named 1008, its low limb, and 1009.
+    for ty in ["i128", "i96"]
+        assert_eq(shown(call_text(s"(${seven}, ${ty})", at("%lo %hi"), [])),
+            "std 1008, 8(1)\nstd 1009, 0(1)\nbl g  ; in r3=%a r4=%b r5=%c r6=%d r7=%e r8=%f r9=%g r10=%h; out -")
 
 // -- accesses that swap ----------------------------------------------------------------------------------
 
