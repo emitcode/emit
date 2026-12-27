@@ -21410,3 +21410,45 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
 **Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
 **Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
+
+## D2950. Hexagon is written one instruction a packet, and counted so
+*2026-12-27 · `hex/…/describe.sysl` · Decided (Claude, 2026-12-27, D2950)*
+
+**Question:** Hexagon runs packets of up to four instructions. What does its description describe?
+**Choice:** single instructions, each a packet of its own: the parse bits say "end of packet" in every pattern. A constant extender is no instruction. It is a second encoding of the form it extends, 64 bits long, taken where the constant does not fit the first. Forms that mean something only within a packet (`.new`), and the hardware loops, are left out. Code is compared with clang's by instructions, never by packets or cycles.
+**Alternatives:** *Describe packets* — filling them is a scheduler's work, over selected code, and says nothing about selection. *The extender as an instruction* — it would have to be kept beside its user by every pass.
+
+## D2951. A predicate is a class of one bit
+*2026-12-27 · `hex/…/describe.sysl` · Decided (Claude, 2026-12-27, D2951)*
+
+**Question:** a predicate register holds 8 bits. A comparison writes all ones or all zeros, and a branch or a `mux` reads bit 0. What is the class?
+**Choice:** one bit, bit 0. Every scalar form reads and writes a predicate by it, so an `i1` is a value of the class, and a comparison, a `mux` and the logic on predicates derive as rules with nothing said. `r = p` then answers one known bit and seven unspecified ones, which is true of a predicate that logic may have left other bits in.
+**Alternatives:** *8 bits, as the manual draws it* — a comparison's result is then `ext.s i8`, no rule matches an `i1`, and the class would be the home of every `i8`. The byte-wise vector comparisons need it; they are not described.
+
+## D2952. Hexagon's legal table has 32-bit values alone
+*2026-12-27 · `hex/…/table.sysl` · Decided (Claude, 2026-12-27, D2952)*
+
+**Question:** pairs of registers add, shift, compare and multiply at 64 bits. Is `i64` legal?
+**Choice:** not yet. The table's widest register is the width the shared selector gives every register argument and result, so listing 64 would have an `i32` arrive in a pair. The pairs' forms are described and checked, and derive 20 rules that wait. The gap is recorded in `hexagon.md`.
+**Alternatives:** *List 64 and state the arguments some other way* — a workaround in the target for a limit of the engine.
+
+## D2953. An access's alignment is not said in its semantics
+*2026-12-27 · `hex/…/semantics.sysl` · Decided (Claude, 2026-12-27, D2953)*
+
+**Question:** `memw` of an address that is no multiple of 4 traps. The vocabulary can require it (`SeRequire`), and `mem_form` then reads no memory form from the semantics, so nothing would load. Which?
+**Choice:** leave the requirement out, and say so. A `load i32 … align 1` selects `memw` today, which is wrong on the machine; an ignored test holds the right answer (a refusal, or bytes joined), and the gap table asks for a memory form that carries its alignment.
+**Alternatives:** *State it* — every load and store is refused, and with them every finding about addresses.
+
+## D2954. Three authored rules, the shifts by a register
+*2026-12-27 · `hex/…/authored.sysl` · Decided (Claude, 2026-12-27, D2954)*
+
+**Question:** which keys of the legal table do derivation and the level-1 search leave open?
+**Choice:** `shl`, `shr.u` and `shr.s` by a register. The machine takes a signed amount of seven bits, and the IR's `mod` shift takes it modulo 32, so the rule is `and #31` and the shift, as clang writes it. Derivation refuses the form because its semantics is computed at 128 bits, so the search never sees it.
+**Alternatives:** *Semantics of the low 5 bits* — false of the machine.
+
+## D2955. Hexagon's C convention, as far as the actions can say it
+*2026-12-27 · `hex/…/abi.sysl` · Decided (Claude, 2026-12-27, D2955)*
+
+**Question:** the convention was read off clang's code. Its rule that an 8-byte argument starts at an even register, skipping one and leaving it empty, is no action of `call_conv`. What is stated?
+**Choice:** everything else, and the gap: an `i64` after an odd number of words is placed one register low. An ignored test holds the right places.
+**Alternatives:** *Refuse 8-byte arguments* — a function `(i64, i64)` is right today.

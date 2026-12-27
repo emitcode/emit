@@ -239,8 +239,9 @@ private shape(op: HxOp) -> Desc[HxCls] = op match
     HAluR(o) -> form([rd(), r("a"), r("b")], alu_syntax(o), alu_pattern(o))
     HUn(o) -> unary(o)
     HAluImm(o, _) -> alu_imm(o)
-    HMpyI(neg, _) ->
-        ext([rd(), r("s"), u32_of("imm")], s"set ${sign(neg)}mpyi({s},#{imm})", s"11100000${bit(neg)}00sssss110iiiiiiiiddddd", "imm", 0, 255)
+    HMpyI(false, _) -> ext([rd(), r("s"), u32_of("imm")], "set +mpyi({s},#{imm})", "11100000000sssss110iiiiiiiiddddd", "imm", 0, 255)
+    // The negated product's constant takes no extender.
+    HMpyI(true, _) -> form([rd(), r("s"), imm("imm", 0, 255)], "set -mpyi({s},#{imm})", "11100000100sssss110iiiiiiiiddddd")
     HShI(k, _) -> form([rd(), r("s"), n5("n")], shift_word(k) + " ({s},#{n})", s"10001100000sssss110nnnnn0${bin(shift_code(k), 2)}ddddd")
     HShR(k) ->
         val (word, code) = k match

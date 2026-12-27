@@ -55,8 +55,8 @@ class_text(k: HxCls) -> string
     "?"
 
 // Every error of `f` at Hexagon's level, one a line, or "": the skeleton's and the level's, then, where they
-// hold, every use of the flags finding a value (D1180, D1182).
-verify_b8(m: &Module, f: &HexFunc) -> string
+// hold, what the state verifier finds: Hexagon has no state its forms read, so nothing (D2951).
+verify_hex(m: &Module, f: &HexFunc) -> string
     var errs: Buf[VerifyError] = buf()
 
     verify_func(m, f, errs)
@@ -119,7 +119,7 @@ impl Stages for HexT
     // The shared selector, which reads no picks: the back session's choices are the same rules' (D1516).
     select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&HexFunc], string] = Ok(hex_select(m)?.funcs)
 
-    verify_func(m: &Module, f: &HexFunc) -> string = verify_b8(m, f)
+    verify_func(m: &Module, f: &HexFunc) -> string = verify_hex(m, f)
 
     final_check(f: &HexFunc, regs: Buf[PReg]) -> string = ""
 end Stages

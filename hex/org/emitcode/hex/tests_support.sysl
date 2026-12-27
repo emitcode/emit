@@ -3,7 +3,8 @@ module org.emitcode.hex
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{parse_module}
-import org.emitcode.backend.{pipeline_compile, checked, desc_func_text, imm_text}
+import org.emitcode.opt.{MPat, MpOp}
+import org.emitcode.backend.{pipeline_compile, checked, desc_func_text, imm_text, select_desc, SelectBy, Derived}
 
 // `text` compiled to selected MIR and printed, or why not.
 hex_selected(text: string) -> string
@@ -17,6 +18,46 @@ hex_selected(text: string) -> string
 
             for f in mm.funcs
                 out.push(desc_func_text(hex_cached(), mm.m, f, (v: i128, f: string) -> imm_text(v, f)))
+
+            out.join("\n")
+        Err(e) -> "refused: " + e
+
+// How many operations pattern `p` covers.
+private covers(p: MPat) -> usize = p match
+    MpOp(_, _, args) ->
+        var n: usize = 1
+
+        for a in args
+            n += covers(a)
+
+        n
+    _ -> 0
+
+// What `hex_selected` answers where, of two rules of one cost, the one covering more operations is taken:
+// the same rules, handed to the selector those covering most first, since it keeps the first of equals. A
+// measure of what the selector's price leaves out (`docs/hexagon.md`), not how Hexagon is selected.
+hex_selected_larger_first(text: string) -> string
+    val m = parse_module(text, 32) match
+        Ok(m) -> m
+        Err(d) -> return "parse: " + d.message
+    val legal = pipeline_compile[HexT](m, checked[HexT]()) match
+        Ok(mm) -> mm.m
+        Err(e) -> return "refused: " + e
+    val by = hex_select_by()
+    var rules: Buf[Derived[HxOp]] = buf()
+
+    for back in 0..<8
+        for r in by.rules
+            if covers(r.pat) == 7 - back then rules.push(r)
+
+    assert_eq(rules.len(), by.rules.len())
+
+    select_desc[HexL](hex_cached(), SelectBy(rules, by.mem, by.consts, by.table), legal) match
+        Ok(s) ->
+            var out: Buf[string] = buf()
+
+            for f in s.funcs
+                out.push(desc_func_text(hex_cached(), legal, f, (v: i128, f: string) -> imm_text(v, f)))
 
             out.join("\n")
         Err(e) -> "refused: " + e

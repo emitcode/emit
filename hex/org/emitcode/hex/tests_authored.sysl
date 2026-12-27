@@ -42,4 +42,13 @@ hex_what_covers_each_key()
 
         out = out + "\n"
 
-    assert_eq(out, "")
+    assert_eq(out, "derived: add.wrap(%0:32, %1:32) sub.wrap(%0:32, %1:32) and(%0:32, %1:32) or(%0:32, %1:32) xor(%0:32, %1:32) neg.wrap(%0:32) " +
+        "mul.wrap(%0:32, %1:32) shl.mod(%0:32, #1:32) shr.u.mod(%0:32, #1:32) shr.s.mod(%0:32, #1:32) clz(%0:32) ctz(%0:32) " +
+        "cmp.eq(%0:32, %1:32) cmp.ne(%0:32, %1:32) cmp.sle(%0:32, %1:32) cmp.sgt(%0:32, %1:32) cmp.ule(%0:32, %1:32) cmp.ugt(%0:32, %1:32) " +
+        "select(%0:1, %1:32, %2:32)\n" +
+        "level 1: not(%0:32) br cmp.eq(%0:32, %1:32) br cmp.ne(%0:32, %1:32) cmp.slt(%0:32, %1:32) br cmp.slt(%0:32, %1:32) " +
+        "br cmp.sle(%0:32, %1:32) br cmp.sgt(%0:32, %1:32) cmp.sge(%0:32, %1:32) br cmp.sge(%0:32, %1:32) cmp.ult(%0:32, %1:32) " +
+        "br cmp.ult(%0:32, %1:32) br cmp.ule(%0:32, %1:32) br cmp.ugt(%0:32, %1:32) cmp.uge(%0:32, %1:32) br cmp.uge(%0:32, %1:32)\n" +
+        "authored: shl.mod(%0:32, %1:32) shr.u.mod(%0:32, %1:32) shr.s.mod(%0:32, %1:32)\n" +
+        "shared: load i32 store i32\n" +
+        "none: load i8 store i8 load i16 store i16\n")

@@ -1,0 +1,586 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The corpus of `docs/hexagon.md`: small functions that each show something Hexagon does in one instruction,
+// and the code selected for each today, word for word. A change here is a change in that page's table, which
+// `hex_corpus_counts` holds.
+
+private count(text: string) -> string
+    if text.starts_with("refused: ") then return "refused"
+
+    var n = 0
+
+    for l in text.split("\n")
+        if l.starts_with("    ") && !l.contains(" = arg ") then n += 1
+
+    s"${n}"
+
+private add_shl() -> string = hex_func("%a: i32, %b: i32", "i32", "%s = shl.mod %b, i32 2\n%r = add.wrap %a, %s\nret %r")
+
+private mla() -> string = hex_func("%d: i32, %a: i32, %b: i32", "i32", "%m = mul.wrap %a, %b\n%r = add.wrap %d, %m\nret %r")
+
+private logic() -> string = hex_func("%d: i32, %a: i32, %b: i32", "i32", "%n = not %b\n%m = and %a, %n\n%r = xor %d, %m\nret %r")
+
+private choose() -> string = hex_func("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%k = cmp.slt %a, %b\n%r = select %k, %c, %d\nret %r")
+
+private smin() -> string = hex_func("%a: i32, %b: i32", "i32", "%k = cmp.slt %a, %b\n%r = select %k, %a, %b\nret %r")
+
+private joined() -> string = hex_func("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%k = cmp.slt %a, %b\n%l = cmp.eq %c, %d\n%m = and %k, %l\n%r = select %m, %a, %d\nret %r")
+
+private joined3() -> string = hex_func("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%k = cmp.slt %a, %b\n%l = cmp.eq %c, %d\n%n = cmp.eq %a, %c\n%o = or %l, %n\n%m = and %k, %o\n%r = select %m, %a, %d\nret %r")
+
+private cond_add() -> string = hex_func("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%k = cmp.slt %a, %b\n%s = add.wrap %d, %c\n%r = select %k, %s, %d\nret %r")
+
+private cond_mov() -> string = hex_func("%a: i32, %d: i32", "i32", "%k = cmp.eq %a, i32 0\n%r = select %k, %d, i32 7\nret %r")
+
+private two_ways() -> string = hex_func("%a: i32, %b: i32", "i32", "%k = cmp.slt %a, %b\nbr.if %k, ^yes, ^no\n^yes:\n%x = add.wrap %a, i32 1\nret %x\n^no:\n%y = mul.wrap %b, i32 3\nret %y")
+
+private br_joined() -> string = hex_func("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%k = cmp.slt %a, %b\n%l = cmp.eq %c, %d\n%m = and %k, %l\nbr.if %m, ^yes, ^no\n^yes:\n%x = add.wrap %a, i32 1\nret %x\n^no:\n%y = mul.wrap %b, i32 3\nret %y")
+
+private is_less() -> string = hex_func("%a: i32, %b: i32", "i32", "%k = cmp.slt %a, %b\n%r = ext.u i32, %k\nret %r")
+
+private is_equal() -> string = hex_func("%a: i32, %b: i32", "i32", "%k = cmp.eq %a, %b\n%r = ext.u i32, %k\nret %r")
+
+private bit_test() -> string = hex_func("%x: i32, %a: i32, %b: i32", "i32", "%s = shr.u.mod %x, i32 5\n%k = trunc.wrap i1, %s\n%r = select %k, %a, %b\nret %r")
+
+private field() -> string = hex_func("%x: i32", "i32", "%s = shr.u.mod %x, i32 5\n%r = and %s, i32 63\nret %r")
+
+private sfield() -> string = hex_func("%x: i32", "i32", "%s = shl.mod %x, i32 21\n%r = shr.s.mod %s, i32 26\nret %r")
+
+private insert() -> string = hex_func("%d: i32, %x: i32", "i32", "%h = and %d, i32 -2017\n%l = and %x, i32 63\n%s = shl.mod %l, i32 5\n%r = or %h, %s\nret %r")
+
+private absolute() -> string = hex_func("%x: i32", "i32", "%k = cmp.slt %x, i32 0\n%n = neg.wrap %x\n%r = select %k, %n, %x\nret %r")
+
+private element() -> string = hex_func("%a: ptr, %i: i32", "i32", "%o = shl.mod %i, i32 2\n%p = ptr.add %a, %o\n%r = load i32, %p, align 4\nret %r")
+
+private sum() -> string = hex_func("%p: ptr, %n: i32", "i32", "br ^loop(%p, %n, i32 0)\n^loop(%q: ptr, %m: i32, %s: i32):\n%x = load i32, %q, align 4\n%t = add.wrap %s, %x\n%u = ptr.add %q, i32 4\n%k = add.wrap %m, i32 -1\n%c = cmp.ne %k, i32 0\nbr.if %c, ^loop(%u, %k, %t), ^done\n^done:\nret %t")
+
+private add_to() -> string = hex_func("%p: ptr, %x: i32", "()", "%q = ptr.add %p, i32 8\n%o = load i32, %q, align 4\n%s = add.wrap %o, %x\nstore %s, %q, align 4\nret")
+
+private store_k() -> string = hex_func("%p: ptr", "()", "%q = ptr.add %p, i32 4\nstore i32 5, %q, align 4\nret")
+
+private byte() -> string = hex_func("%p: ptr", "i32", "%q = ptr.add %p, i32 3\n%b = load i8, %q, align 1\n%r = ext.u i32, %b\nret %r")
+
+private add64() -> string = hex_func("%a: i64, %b: i64", "i64", "%r = add.wrap %a, %b\nret %r")
+
+private mulhi() -> string = hex_func("%a: i32, %b: i32", "i32", "%x = ext.s i64, %a\n%y = ext.s i64, %b\n%m = mul.wrap %x, %y\n%h = shr.s.mod %m, i64 32\n%r = trunc.wrap i32, %h\nret %r")
+
+private big() -> string = hex_func("%a: i32", "i32", "%r = add.wrap %a, i32 100000\nret %r")
+
+private mask() -> string = hex_func("%a: i32", "i32", "%r = and %a, i32 -8\nret %r")
+
+private minus() -> string = hex_func("%a: i32", "i32", "%r = sub.wrap %a, i32 5\nret %r")
+
+private var_shift() -> string = hex_func("%a: i32, %n: i32", "i32", "%r = shl.mod %a, %n\nret %r")
+
+private leading() -> string = hex_func("%a: i32", "i32", "%r = clz %a\nret %r")
+
+private in_range() -> string = hex_func("%x: i32, %a: i32, %b: i32", "i32", "%k = cmp.ult %x, i32 10\n%r = select %k, %a, %b\nret %r")
+
+private cond_store() -> string = hex_func("%a: i32, %p: ptr, %v: i32", "()", "%k = cmp.eq %a, i32 0\nbr.if %k, ^yes, ^no\n^yes:\nstore %v, %p, align 4\nbr ^no\n^no:\nret")
+
+private global_load() -> string = "emit 1\nglobal @g : i32 = i32 5, align 4\nfunc @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n"
+
+private call_it() -> string = "emit 1\ndecl @f(i32, i32) -> i32\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %x = call @f(%b, %a)\n    %r = add.wrap %x, i32 1\n    ret %r\n}\n"
+
+private maclast() -> string = hex_func("%a: i32, %b: i32", "i32", "%m = mul.wrap %a, %b\n%r = add.wrap %m, i32 10\nret %r")
+
+private neg_const() -> string = hex_func("%a: i32", "i32", "%m = mul.wrap %a, i32 -7\nret %m")
+
+private ret_neg() -> string = hex_func("", "i32", "ret i32 -7")
+
+private param_bool() -> string = hex_func("%c: i1, %a: i32, %b: i32", "i32", "%r = select %c, %a, %b\nret %r")
+
+private br_param() -> string = hex_func("%c: i1", "i32", "br.if %c, ^yes, ^no\n^yes:\nret i32 1\n^no:\nret i32 2")
+
+private not_bool() -> string = hex_func("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%k = cmp.slt %a, %b\n%n = xor %k, i1 1\n%r = select %n, %c, %d\nret %r")
+
+private misaligned() -> string = hex_func("%p: ptr", "i32", "%r = load i32, %p, align 1\nret %r")
+
+private sel_const() -> string = hex_func("%a: i32, %b: i32", "i32", "%k = cmp.slt %a, %b\n%r = select %k, i32 1, i32 0\nret %r")
+
+private sel_and() -> string = hex_func("%a: i32, %b: i32, %c: i32", "i32", "%k = cmp.slt %a, %b\n%r = select %k, %c, i32 0\nret %r")
+
+// The instructions of each: as selected, and with the larger of two rules of one cost taken.
+@test
+hex_corpus_counts()
+    var out: Buf[string] = buf()
+
+    for (name, text) in [("add_shl", add_shl()), ("mla", mla()), ("logic", logic()), ("choose", choose()),
+            ("smin", smin()), ("joined", joined()), ("joined3", joined3()), ("cond_add", cond_add()),
+            ("cond_mov", cond_mov()), ("two_ways", two_ways()), ("br_joined", br_joined()), ("is_less", is_less()),
+            ("is_equal", is_equal()), ("bit_test", bit_test()), ("field", field()), ("sfield", sfield()),
+            ("insert", insert()), ("absolute", absolute()), ("element", element()), ("sum", sum()),
+            ("add_to", add_to()), ("store_k", store_k()), ("byte", byte()), ("add64", add64()),
+            ("mulhi", mulhi()), ("big", big()), ("mask", mask()), ("minus", minus()),
+            ("var_shift", var_shift()), ("leading", leading()), ("in_range", in_range()), ("cond_store", cond_store()),
+            ("global_load", global_load()), ("call_it", call_it()), ("maclast", maclast()), ("neg_const", neg_const()),
+            ("ret_neg", ret_neg()), ("param_bool", param_bool()), ("br_param", br_param()), ("not_bool", not_bool()),
+            ("misaligned", misaligned()), ("sel_const", sel_const()), ("sel_and", sel_and())]
+        out.push(s"${name} ${count(hex_selected(text))} ${count(hex_selected_larger_first(text))}")
+
+    assert_eq(out.join("; "), "add_shl 3 2; mla 3 2; logic 4 2; choose 3 3; smin 2 2; joined 5 5; joined3 7 6; cond_add 4 4; cond_mov 3 3; two_ways 6 6; " +
+        "br_joined refused refused; is_less refused refused; is_equal refused refused; bit_test 5 4; field 3 2; sfield 3 3; " +
+        "insert 5 4; absolute 2 2; element 4 3; sum 11 11; add_to 4 4; store_k 3 3; byte refused refused; add64 refused refused; " +
+        "mulhi 47 42; big 2 2; mask 2 2; minus 3 3; var_shift 3 3; leading refused refused; in_range 4 4; cond_store 6 6; " +
+        "global_load 3 3; call_it 3 3; maclast 3 2; neg_const 2 2; ret_neg refused refused; param_bool refused refused; " +
+        "br_param refused refused; not_bool refused refused; misaligned 2 2; sel_const 3 3; sel_and 3 3")
+
+@test
+hex_corpus_add_shl()
+    assert_eq(hex_selected(add_shl()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %s:gpr = asl (%b,#2)
+            %r:gpr = add (%a,%s)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_mla()
+    assert_eq(hex_selected(mla()), raw"""
+        func @main {
+            %d:gpr = arg r0
+            %a:gpr = arg r1
+            %b:gpr = arg r2
+            %m:gpr = mpyi (%a,%b)
+            %r:gpr = add (%d,%m)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_logic()
+    assert_eq(hex_selected(logic()), raw"""
+        func @main {
+            %d:gpr = arg r0
+            %a:gpr = arg r1
+            %b:gpr = arg r2
+            %n:gpr = sub (#-1,%b)
+            %m:gpr = and (%a,%n)
+            %r:gpr = xor (%d,%m)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_choose()
+    assert_eq(hex_selected(choose()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %c:gpr = arg r2
+            %d:gpr = arg r3
+            %k:pred = set cmp.gt(%b,%a)
+            %r:gpr = mux (%k,%c,%d)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_smin()
+    assert_eq(hex_selected(smin()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %r:gpr = min (%a,%b)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_joined()
+    assert_eq(hex_selected(joined()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %c:gpr = arg r2
+            %d:gpr = arg r3
+            %k:pred = set cmp.gt(%b,%a)
+            %l:pred = set cmp.eq(%c,%d)
+            %m:pred = and (%k,%l)
+            %r:gpr = mux (%m,%a,%d)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_joined3()
+    assert_eq(hex_selected(joined3()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %c:gpr = arg r2
+            %d:gpr = arg r3
+            %k:pred = set cmp.gt(%b,%a)
+            %l:pred = set cmp.eq(%c,%d)
+            %n:pred = set cmp.eq(%a,%c)
+            %o:pred = or (%l,%n)
+            %m:pred = and (%k,%o)
+            %r:gpr = mux (%m,%a,%d)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_cond_add()
+    assert_eq(hex_selected(cond_add()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %c:gpr = arg r2
+            %d:gpr = arg r3
+            %k:pred = set cmp.gt(%b,%a)
+            %s:gpr = add (%d,%c)
+            %r:gpr = mux (%k,%s,%d)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_cond_mov()
+    assert_eq(hex_selected(cond_mov()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %d:gpr = arg r1
+            %k:pred = set cmp.eq(%a,#0)
+            %r:gpr = mux (%k,%d,#7)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_two_ways()
+    assert_eq(hex_selected(two_ways()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %0:pred = set cmp.gt(%b,%a)
+            if (%0) jump:nt ^yes, else ^no
+        ^no:
+            %y:gpr = set +mpyi(%b,#3)
+            ret r0: %y
+        ^yes:
+            %x:gpr = add (%a,#1)
+            ret r0: %x
+        }
+        """)
+
+@test
+hex_corpus_br_joined()
+    assert_eq(hex_selected(br_joined()), "refused: @main: no rule branches on a value of 1 bits")
+
+@test
+hex_corpus_is_less()
+    assert_eq(hex_selected(is_less()), "refused: @main: no rule widens 1 bits to 32")
+
+@test
+hex_corpus_is_equal()
+    assert_eq(hex_selected(is_equal()), "refused: @main: no rule widens 1 bits to 32")
+
+@test
+hex_corpus_bit_test()
+    assert_eq(hex_selected(bit_test()), raw"""
+        func @main {
+            %x:gpr = arg r0
+            %a:gpr = arg r1
+            %b:gpr = arg r2
+            %s:gpr = lsr (%x,#5)
+            %0:gpr = and (%s,#1)
+            %k:pred = set !cmp.eq(%0,#0)
+            %r:gpr = mux (%k,%a,%b)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_field()
+    assert_eq(hex_selected(field()), raw"""
+        func @main {
+            %x:gpr = arg r0
+            %s:gpr = lsr (%x,#5)
+            %r:gpr = and (%s,#63)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_sfield()
+    assert_eq(hex_selected(sfield()), raw"""
+        func @main {
+            %x:gpr = arg r0
+            %s:gpr = asl (%x,#21)
+            %r:gpr = asr (%s,#26)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_insert()
+    assert_eq(hex_selected(insert()), raw"""
+        func @main {
+            %d:gpr = arg r0
+            %x:gpr = arg r1
+            %h:gpr = and (%d,#-2017)
+            %l:gpr = and (%x,#63)
+            %s:gpr = asl (%l,#5)
+            %r:gpr = or (%h,%s)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_absolute()
+    assert_eq(hex_selected(absolute()), raw"""
+        func @main {
+            %x:gpr = arg r0
+            %r:gpr = abs (%x)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_element()
+    assert_eq(hex_selected(element()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %i:gpr = arg r1
+            %o:gpr = asl (%i,#2)
+            %p:gpr = add (%a,%o)
+            %r:gpr = memw (%p+#0)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_sum()
+    assert_eq(hex_selected(sum()), raw"""
+        func @main {
+            %p:gpr = arg r0
+            %n:gpr = arg r1
+            %0:gpr = set #0
+            jump ^loop(%p, %n, %0)
+        ^loop(%q:gpr, %m:gpr, %s:gpr):
+            %x:gpr = memw (%q+#0)
+            %t:gpr = add (%s,%x)
+            %u:gpr = add (%q,#4)
+            %k:gpr = add (%m,#-1)
+            %1:gpr = set #0
+            %2:pred = set cmp.eq(%1,%k)
+            if (%2) jump:nt ^done, else ^0
+        ^done:
+            ret r0: %t
+        ^0:
+            jump ^loop(%u, %k, %t)
+        }
+        """)
+
+@test
+hex_corpus_add_to()
+    assert_eq(hex_selected(add_to()), raw"""
+        func @main {
+            %p:gpr = arg r0
+            %x:gpr = arg r1
+            %o:gpr = memw (%p+#8)
+            %s:gpr = add (%o,%x)
+            memw (%p+#8) = %s
+            ret
+        }
+        """)
+
+@test
+hex_corpus_store_k()
+    assert_eq(hex_selected(store_k()), raw"""
+        func @main {
+            %p:gpr = arg r0
+            %0:gpr = set #5
+            memw (%p+#4) = %0
+            ret
+        }
+        """)
+
+@test
+hex_corpus_byte()
+    assert_eq(hex_selected(byte()), "refused: @main: ext: selection has no rule for it on i8")
+
+@test
+hex_corpus_add64()
+    assert_eq(hex_selected(add64()), "refused: @main: add: selection has no rule for it on i32")
+
+@test
+hex_corpus_big()
+    assert_eq(hex_selected(big()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %r:gpr = add (%a,#100000)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_mask()
+    assert_eq(hex_selected(mask()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %r:gpr = and (%a,#-8)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_minus()
+    assert_eq(hex_selected(minus()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %0:gpr = set #5
+            %r:gpr = sub (%a,%0)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_var_shift()
+    assert_eq(hex_selected(var_shift()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %n:gpr = arg r1
+            %0:gpr = and (%n,#31)
+            %r:gpr = asl (%a,%0)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_leading()
+    assert_eq(hex_selected(leading()), "refused: @main: clz: the shared selector does not select it")
+
+@test
+hex_corpus_in_range()
+    assert_eq(hex_selected(in_range()), raw"""
+        func @main {
+            %x:gpr = arg r0
+            %a:gpr = arg r1
+            %b:gpr = arg r2
+            %0:gpr = set #10
+            %k:pred = set cmp.gtu(%0,%x)
+            %r:gpr = mux (%k,%a,%b)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_cond_store()
+    assert_eq(hex_selected(cond_store()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %p:gpr = arg r1
+            %v:gpr = arg r2
+            %0:gpr = set #0
+            %1:pred = set cmp.eq(%0,%a)
+            if (%1) jump:nt ^yes, else ^no
+        ^yes:
+            memw (%p+#0) = %v
+            jump ^no
+        ^no:
+            ret
+        }
+        """)
+
+@test
+hex_corpus_global_load()
+    assert_eq(hex_selected(global_load()), raw"""
+        func @main {
+            %0:gpr = set ##@g+0
+            %x:gpr = memw (%0+#0)
+            ret r0: %x
+        }
+        """)
+
+@test
+hex_corpus_call_it()
+    assert_eq(hex_selected(call_it()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %x:gpr = call @f(r0: %b, r1: %a) -> r0
+            %r:gpr = add (%x,#1)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_maclast()
+    assert_eq(hex_selected(maclast()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %m:gpr = mpyi (%a,%b)
+            %r:gpr = add (%m,#10)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_neg_const()
+    assert_eq(hex_selected(neg_const()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %m:gpr = set +mpyi(%a,#4294967289)
+            ret r0: %m
+        }
+        """)
+
+@test
+hex_corpus_ret_neg()
+    assert_eq(hex_selected(ret_neg()), "refused: @main: no form makes the constant 4294967289 of 32 bits")
+
+@test
+hex_corpus_param_bool()
+    assert_eq(hex_selected(param_bool()), "refused: internal error (a bug in EMIT, not in the program): the MIR verifier refuses the selected MIR:\n@main: arg: follows an operation that is not an argument\n@main: arg: follows an operation that is not an argument")
+
+@test
+hex_corpus_br_param()
+    assert_eq(hex_selected(br_param()), "refused: @main: no rule branches on a value of 1 bits")
+
+@test
+hex_corpus_not_bool()
+    assert_eq(hex_selected(not_bool()), "refused: @main: no form makes the constant 1 of 1 bits")
+
+@test
+hex_corpus_misaligned()
+    assert_eq(hex_selected(misaligned()), raw"""
+        func @main {
+            %p:gpr = arg r0
+            %r:gpr = memw (%p+#0)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_sel_const()
+    assert_eq(hex_selected(sel_const()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %k:pred = set cmp.gt(%b,%a)
+            %r:gpr = mux (%k,#1,#0)
+            ret r0: %r
+        }
+        """)
+
+@test
+hex_corpus_sel_and()
+    assert_eq(hex_selected(sel_and()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %c:gpr = arg r2
+            %k:pred = set cmp.gt(%b,%a)
+            %r:gpr = mux (%k,%c,#0)
+            ret r0: %r
+        }
+        """)

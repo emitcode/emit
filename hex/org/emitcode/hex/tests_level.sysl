@@ -1,0 +1,66 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Module, new_module, new_func, SigId, LkInternal, NOWHERE, ValueId, InstId, Loc}
+
+// Hexagon's level: every fact the verifier holds of an operation read from the description, and a function
+// that breaks one refused by its exact message.
+
+private fresh() -> &HexFunc = new_func[HexL]("t", SigId(0), LkInternal, [])
+
+private put(f: &HexFunc, o: HxOp, args: []const ValueId, rs: []const HxCls) -> InstId = f.inst(f.entry(), o, args, rs, [], 0, "", NOWHERE)
+
+private value(f: &HexFunc, o: HxOp, args: []const ValueId, c: HxCls) -> ValueId = f.inst_at(put(f, o, args, [c])).result(0)
+
+private ended(f: &HexFunc) -> string
+    put(f, HRetV(buf()), [], [])
+    verify_hex(new_module(32), f)
+
+@test
+hex_level_a_function_that_holds()
+    val f = fresh()
+    val a = value(f, HArg(0), [], HGpr)
+    val p = value(f, HCmpI(false, CEq, 0), [a], HPred)
+
+    put(f, HMux, [p, a, a], [HGpr])
+    assert_eq(ended(f), "")
+
+// A predicate is no register, and a register no predicate.
+@test
+hex_level_an_operand_of_the_wrong_class()
+    val f = fresh()
+    val a = value(f, HArg(0), [], HGpr)
+
+    put(f, HMux, [a, a, a], [HGpr])
+    assert_eq(ended(f), "@t: mux: operand 0 is `gpr` where `mux` reads `pred`")
+
+@test
+hex_level_a_result_of_the_wrong_class()
+    val f = fresh()
+    val a = value(f, HArg(0), [], HGpr)
+
+    put(f, HCmpI(false, CEq, 0), [a], [HGpr])
+    assert_eq(ended(f), "@t: set: result 0 is `gpr` where `set` writes `pred`")
+
+@test
+hex_level_an_immediate_out_of_range()
+    val f = fresh()
+    val a = value(f, HArg(0), [], HGpr)
+
+    put(f, HMpyI(true, 256), [a], [HGpr])
+    put(f, HShI(SAsl, 32), [a], [HGpr])
+    assert_eq(ended(f), "@t: set: its operand 'imm' 256 is not within 0 to 255\n" +
+        "@t: asl: its operand 'n' 32 is not within 0 to 31")
+
+@test
+hex_level_an_offset_that_is_no_multiple_of_the_access()
+    val f = fresh()
+    val a = value(f, HArg(0), [], HGpr)
+
+    put(f, HMemOp(MW, OAdd, 2), [a, a], [])
+    assert_eq(ended(f), "@t: memw: its operand 'off' 2 is not a multiple of 4")
+
+@test
+hex_level_the_classes_names()
+    assert_eq((class_text(HGpr), class_text(HPair), class_text(HPred)), ("gpr", "pair", "pred"))

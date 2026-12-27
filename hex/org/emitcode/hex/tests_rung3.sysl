@@ -80,7 +80,7 @@ hex_rung3_joined_comparisons()
     for o in ["and", "or", "xor"]
         texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.slt %a, %b\n%l = cmp.ugt %a, i32 5\n%m = ${o} %k, %l\n%r = select %m, %a, %b\nret %r"))
         texts.push(hex_func("%a: i32, %b: i32", "i32",
-            s"%k = cmp.slt %a, %b\n%l = cmp.ugt %a, i32 5\n%j = cmp.eq %b, i32 0\n%n = xor %j, i1 true\n%o = or %l, %n\n%m = ${o} %k, %o\n%r = select %m, %a, %b\nret %r"))
+            s"%k = cmp.slt %a, %b\n%l = cmp.ugt %a, i32 5\n%j = cmp.eq %b, i32 0\n%n = not %j\n%o = or %l, %n\n%m = ${o} %k, %o\n%r = select %m, %a, %b\nret %r"))
 
     all_hold(texts)
 
@@ -109,3 +109,96 @@ hex_rung3_memory()
         "slot $s : 8 align 4\n%p = addr $s\n%q = ptr.add %p, i32 4\nstore %a, %p, align 4\nstore %b, %q, align 4\n%x = load i32, %q, align 4\n" +
             "%y = load i32, %p, align 4\n%r = sub.wrap %x, %y\nret %r"))
     all_hold(texts)
+
+// A loop: its counter and its sum in block parameters, over an edge that needs a block of its own.
+@test
+hex_rung3_a_loop()
+    var texts: Buf[string] = buf()
+
+    texts.push(hex_func("%a: i32, %b: i32", "i32", "%n = and %a, i32 7\nbr ^loop(%n, i32 0)\n^loop(%m: i32, %s: i32):\n%t = add.wrap %s, %b\n" +
+        "%k = add.wrap %m, i32 -1\n%c = cmp.sgt %k, i32 0\nbr.if %c, ^loop(%k, %t), ^done\n^done:\nret %t"))
+    all_hold(texts)
+
+// What the shared selector cannot select from Hexagon's description, or selects wrongly, each with the
+// answer that is right (`docs/hexagon.md`, the gap table).
+
+// TODO: un-ignore when a condition in a predicate can be put in a register
+@test(ignore: "the shared selector widens an `i1` by an `ext.u` form alone, and Hexagon's is `mux(p,#1,#0)`")
+hex_gap_a_comparison_as_a_number()
+    var texts: Buf[string] = buf()
+
+    for cc in CCS
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.${cc} %a, %b\n%r = ext.u i32, %k\nret %r"))
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%k = cmp.${cc} %a, %b\n%r = ext.s i32, %k\nret %r"))
+
+    all_hold(texts)
+
+// TODO: un-ignore when a branch can read a value of one bit in the register it is in
+@test(ignore: "the shared selector branches on a value by a comparison with 0, and none compares a predicate")
+hex_gap_a_branch_on_joined_comparisons()
+    var texts: Buf[string] = buf()
+
+    for o in ["and", "or", "xor"]
+        texts.push(hex_func("%a: i32, %b: i32", "i32",
+            s"%k = cmp.slt %a, %b\n%l = cmp.eq %a, i32 5\n%m = ${o} %k, %l\nbr.if %m, ^yes, ^no\n^yes:\nret i32 7\n^no:\nret i32 9"))
+
+    all_hold(texts)
+
+// TODO: un-ignore when the shared selector narrows an argument after the last of them
+@test(ignore: "an `i1` argument is narrowed before the next argument's operation, which the MIR verifier refuses")
+hex_gap_an_i1_argument()
+    var texts: Buf[string] = buf()
+
+    texts.push(hex_func("%c: i1, %a: i32, %b: i32", "i32", "%r = select %c, %a, %b\nret %r"))
+    all_hold(texts)
+
+// TODO: un-ignore when a constant `i1` can be made in a predicate
+@test(ignore: "a constant is made by a form answering its immediate, and Hexagon has none for a predicate")
+hex_gap_a_constant_i1()
+    var texts: Buf[string] = buf()
+
+    texts.push(hex_func("%a: i32, %b: i32", "i32", "%k = cmp.slt %a, %b\n%n = xor %k, i1 1\n%r = select %n, %a, %b\nret %r"))
+    all_hold(texts)
+
+// TODO: un-ignore when a negative constant finds a signed immediate
+@test(ignore: "the shared selector asks a form for a constant's unsigned value, which no signed immediate holds")
+hex_gap_a_negative_constant()
+    var texts: Buf[string] = buf()
+
+    texts.push(hex_func("%a: i32", "i32", "ret i32 -7"))
+    all_hold(texts)
+
+// TODO: un-ignore when `add` and `sub` of two registers' width are selected
+@test(ignore: "the shared selector takes no operation with a carry")
+hex_gap_a_64_bit_sum()
+    var texts: Buf[string] = buf()
+
+    texts.push(hex_func("%a: i64, %b: i64", "i64", "%r = add.wrap %a, %b\nret %r"))
+    all_hold(texts)
+
+// TODO: un-ignore when the shared selector selects `clz` and `ctz` by their rules
+@test(ignore: "the shared selector has no case for `clz` and `ctz`, though each is a derived rule")
+hex_gap_leading_and_trailing_zeros()
+    var texts: Buf[string] = buf()
+
+    for o in ["clz", "ctz"]
+        texts.push(hex_func("%a: i32", "i32", s"%r = ${o} %a\nret %r"))
+
+    all_hold(texts)
+
+// TODO: un-ignore when a memory form reads and writes a part of its register
+@test(ignore: "a memory form moves a register's whole width alone")
+hex_gap_bytes_and_halfwords()
+    var texts: Buf[string] = buf()
+
+    for w in ["i8", "i16"]
+        for x in ["ext.u", "ext.s"]
+            texts.push(hex_func("%a: i32", "i32",
+                s"slot $$s : 4 align 4\n%p = addr $$s\n%t = trunc.wrap ${w}, %a\nstore %t, %p, align 2\n%b = load ${w}, %p, align 2\n%r = ${x} i32, %b\nret %r"))
+
+    all_hold(texts)
+
+// TODO: un-ignore when a memory form states the alignment it needs
+@test(ignore: "a memory form cannot state its alignment, so `memw` is selected where it traps")
+hex_gap_a_word_at_an_odd_address()
+    assert(!hex_selected(hex_func("%p: ptr", "i32", "%r = load i32, %p, align 1\nret %r")).contains("memw"))
