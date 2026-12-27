@@ -22101,7 +22101,7 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 *2026-12-27 · `backend/…/select_run.sysl`, `verify_rules.sysl` · Decided (Claude, 2026-12-27, D3044)*
 
 **Question:** A fact claimed without cause gives a wrong answer only if the bits are wrong, and an interpreter's registers are tidy. How is it seen?
-**Choice:** Selection says, for each register, which bits no reader asked for and nothing relied on; the check fills them with noise, as it does what is above an unmarked parameter and an unmarked call result, and holds the bits above a result to its mark, zeros where it has none. Functions made at random of masks, shifts, extensions and joins are held to the interpreter this way on each target.
+**Choice:** Selection says, for each register, which bits no reader asked for and nothing relied on; the check fills them with noise, as it does what is above an unmarked parameter, and holds the bits above a result to its mark, zeros where it has none. Functions made at random of masks, shifts, extensions and joins are held to the interpreter this way on each target. A function that calls cannot be run by the check.
 **Alternatives:** *Run with zeros above* — every wrong zero extension would pass.
 
 ## D3045. Whoever sends a narrow value extends it as the signature marks it

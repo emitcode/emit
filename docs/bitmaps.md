@@ -179,9 +179,10 @@ register holding a word twice, and the low half of that map, which is a rotate o
    Bitty8 is the one target of this selector that allocates: a value whose extension was left out is kept across a call there, and is spilled and loaded back whole.
    RISC-V with its spills made word stores and its reloads `lwu` is the case where a class loses bits. Selected for that description the extension stays, and code selected
    for the real one is shown wrong by the check, which passes each value of such a class through the moves.
-2. *Would a fact claimed without cause be seen?* The check fills with noise every bit nobody was promised: above an unmarked parameter, above an unmarked call result, and in any
+2. *Would a fact claimed without cause be seen?* The check fills with noise every bit nobody was promised: above an unmarked parameter, and in any
    register the bits that no reader asked for and nothing was left out for (D3044). It also holds the bits above a result to its mark, zeros where it has none. Each target runs functions made at random of masks, shifts, extensions, sums
-   and joins this way.
+   and joins this way. A function that calls is not run by the check, which has no callee to run. A call's result gets its facts from its mark by the same function as a parameter, and the code selected after calls
+   of each mark is held as text.
 3. *Is a rule that is right on its low bits proved so?* By the check of a derived rule, with only those bits compared (D3036). Given words, the wide forms of these are refused by it, each by a
    test: both right shifts, both quotients and remainders, the four minima and maxima, both high products, both rotates, and the counts of leading zeros, trailing zeros and ones.
    Sums, differences, products, the three bitwise operations and the left shift pass.
