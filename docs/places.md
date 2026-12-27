@@ -1,6 +1,6 @@
 # EMIT — places
 
-**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what Hexagon and PowerPC found). Nothing here is built.** The direction is agreed (user, 2026-12-26), and so is
+**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and PowerPC found). Nothing here is built.** The direction is agreed (user, 2026-12-26), and so is
 bringing in RISC-V beside it, early. The details are open to change until each step's decisions are in
 [`decisions.md`](decisions.md) (D2900 on).
 
@@ -158,27 +158,34 @@ pass that asks the description which form makes two neighbouring accesses, with 
 
 ## What the first targets found
 
-Hexagon and PowerPC were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
-(`hexagon.md` and `ppc.md`, on their branches). EMIT wrote 121 instructions to clang's 95 over 32 of Hexagon's 43 functions, and 104 to
-60 over 18 of PowerPC's 27. It refused 8 and 9 more, and got one of Hexagon's wrong (a word at an odd address). RISC-V's list is still to come, and gets a column here before any of this is built.
+RISC-V, Hexagon and PowerPC were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
+([`riscv.md`](riscv.md), [`hexagon.md`](hexagon.md) and [`ppc.md`](ppc.md)). EMIT wrote 121 instructions to clang's 95 over 32 of Hexagon's 43 functions, and 104 to
+60 over 18 of PowerPC's 27. It refused 8 and 9 more, and got one of Hexagon's wrong (a word at an odd address). Of RISC-V's 17 functions four are as short as
+clang's, and none is refused.
 
 A gap found on machines that share no description belongs to the engine. Those found on one are at the end. AArch64's column says who does the
 work there today: a hand-written file is the same gap, paid for by hand.
 
-| ability | Hexagon | PowerPC | AArch64 today | where it goes |
-|---|---|---|---|---|
-| a price that counts the operands still to be made | 1 | 11, 17 | hand-kept orders | the cover (§ Selection) |
-| a branch or a joined condition on a condition where it is | 2 | 3 | `conds` | conditions |
-| one comparison read several ways | — | 1, 2 | `flags` | conditions |
-| a condition as a number | 6, 18 | 4 | `cset`, by hand | conditions |
-| a shift, a rotate, a mask, a field: one instruction | 4, 17 | 5 | `extend`, and rows of `rules` | bit maps |
-| what the upper bits hold | 16 | 9 | `extend` | bit maps |
-| a comparison or sum with a constant, one off or negated | 5 | 7 | `rules` | alternatives, below |
-| constants by search, read with their sign | 15 | 6 | `materialise` | constants |
-| an access as wide as the bits it moves | 16 | 13 | `rules` | addresses |
-| an index in the address, and a base that moves on | 8, 10 | 14 | `address`; the moved base not at all | addresses |
-| a result over one of its operands | 3 | 5 (`rlwimi`) | `movk` and `bfi`, by hand | tied results |
-| a carry between two additions | — | 12 | `carry` | conditions |
+Numbers are the rows of each page's table; RISC-V's are counted from its top.
+
+| ability | RISC-V | Hexagon | PowerPC | AArch64 today | where it goes |
+|---|---|---|---|---|---|
+| what the bits above a value hold, and which bits a reader reads | 1–6 | 16 | 9, 13 | `extend` | bit maps |
+| a comparison, sum or logic with a constant: one off, negated, or a bit's number | 7–9 | 4, 5 | 7 | `rules` | alternatives, bit maps |
+| a shift, a rotate, a mask, a field: one instruction | 14 | 4, 17 | 5 | `extend`, and rows of `rules` | bit maps |
+| constants by search | done (D2929); 11, 12 | 15 | 6 | `materialise` | constants |
+| a price that counts the operands still to be made | done (D2935) | 1 | 11, 17 | hand-kept orders | the cover (§ Selection) |
+| a branch or a joined condition on a condition where it is | done for registers (D2936) | 2 | 3 | `conds` | conditions |
+| one comparison read several ways | — | — | 1, 2 | `flags` | conditions |
+| a condition as a number | — | 6, 18 | 4 | `cset`, by hand | conditions |
+| an access as wide as the bits it moves | done (D2928) | 16 | 13 | `rules` | addresses |
+| an index in the address, and a base that moves on | 10 in part | 8, 10 | 14 | `address`; the moved base not at all | addresses |
+| a result over one of its operands | — | 3 | 5 (`rlwimi`) | `movk` and `bfi`, by hand | tied results |
+| a carry between two additions | — | — | 12 | `carry` | conditions |
+| two values computed apart that meet (`select` from two `czero`, `abs` from `neg` and `max`) | 15, 16 | — | 4 | — | the level-1 search |
+
+**The first three rows are one ability, and the only one every target asks for.** On RV64 it is worth more than the rest of its table together, since
+every `i32` pays. It was step 4 of this page's order, because on AArch64 it looked like a detail of `uxtw`. It is now step 2.
 
 **Four things change in the design.**
 
@@ -193,7 +200,9 @@ and that storage may be **part of a register**, which is one more place.
 all say where each result bit comes from: a bit of an operand, a 0, or a copy of a sign. That is the value's **bit map**. A chain of any length has one map. Each form
 that only moves bits has one too, as a function of its immediates. Selection matches the maps, not the shapes, and reads the immediates back from the wanted map.
 `rlwinm`, `extractu`, `ubfx`, `sbfx`, `uxtw`, `bfi`, `extr` and `slli` are then found by one rule that names none of them.
-And `upper`, in `Reg(class, upper)`, is the part of the map above the value, so upper bits are not a separate notion.
+And `upper`, in `Reg(class, upper)`, is the part of the map above the value, so upper bits are not a separate notion. The same question is asked from the
+other end: a reader **demands** some bits, and a map that is right on those will do. `sb` demands eight, so the `and 255` before it goes; `sllw` demands five of its
+amount; an unsigned comparison of two values extended the same way demands only that they were.
 
 An operand that stands for two fields (a mask by its bounds) needs its codec to run both ways. That is a fact, and goes in the description.
 
@@ -241,9 +250,9 @@ Each step ends with a hand-written file deleted.
 | step | what | goes |
 |---|---|---|
 | 1 | `labels` moves to shared code, unchanged | `labels` |
-| 2 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
-| 3 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
-| 4 | bit maps, with upper bits among them; results over an operand | `extend`, and the field rules |
+| 2 | bit maps: what is known above a value, which bits a reader demands, fields and rotates; results over an operand | `extend`, and the field rules |
+| 3 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
+| 4 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
 | 5 | addresses, with the moved base and the width of the access; constants | `address`, `materialise` |
 | 6 | the pass over neighbouring accesses | `pairs` |
 | 7 | AArch64's integers on the shared selector | most of `rules` and `select` |
@@ -298,7 +307,7 @@ on the first day.
 
 ## What would show this to be wrong
 
-- **Step 2 needs AArch64 facts in shared code.** Then places are the wrong cut, and it is known after the first real step.
+- **Step 2 or 3 needs AArch64 facts in shared code.** Then places are the wrong cut, and it is known after the first real steps.
 - **The search for what setters leave is too slow or finds too little.** Its table is generated ahead of time and checked in, as level 1's is, so slowness
   costs the developer and not the compilation. Too little means authored rules, and their number is the measure.
 - **The cover costs too much compile time.** The bound above stops the step.
