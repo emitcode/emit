@@ -308,8 +308,8 @@ private[array] struct Quick
         (slow, quick) match
             (None, None) -> nest.run(other, inits)
             (None, Some(q)) -> either_way(p, q, inits, () -> nest.run(axes, inits), () -> nest.run(other, inits))
-            (Some(s), None) -> either_way(p, s, inits, () -> nest.run(other, inits), () -> nest.run(axes, inits))
-            (Some(s), Some(q)) -> either_way(p, p.both(s, p.b.bit_not(q)), inits, () -> nest.run(other, inits), () -> nest.run(axes, inits))
+            // Where they lie so along both, an axis is no longer than 1, and either way will do.
+            (Some(s), _) -> either_way(p, s, inits, () -> nest.run(other, inits), () -> nest.run(axes, inits))
     end over_all
 
     // -- bodies
@@ -479,13 +479,11 @@ private[array] struct Quick
     // -- folds
 
     // Whether region `r` only adds: each part it yields is the sum of that part of one side and of the other. Then any order
-    // of a sum is its own.
+    // of a sum is its own. Whatever else the region holds goes nowhere.
     private only_adds(self, r: RegionId, parts: usize) -> bool
         val f = self.f
         val b = f.block_at(f.region_at(r).entry())
         val out = f.args(b.insts[b.insts.len() - 1])
-
-        if b.insts.len() != parts + 1 then return false
 
         for q in 0..<parts
             val i = f.value_at(out[q]).def match

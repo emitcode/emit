@@ -2,7 +2,7 @@ module org.emitcode.array
 
 @tests
 
-import sysl.buf.Buf
+import sysl.buf.{Buf, buf}
 import sysl.text.replace_all
 import org.emitcode.ir.*
 
@@ -198,6 +198,86 @@ nests_in_turn()
         }
         """)
 end nests_in_turn
+
+// The strides the loops ask about, each as the function compares it, in the order of the text.
+private asked(func: string) -> string
+    var out: Buf[string] = buf()
+
+    for line in lowered(func).split("\n")
+        if line.contains("cmp.eq") && line.contains(".s0") then out.push(line.trim().split(" = ")[1])
+
+    out.join("; ")
+
+// An integer fold may be done in vectors whatever its order, but in turn it goes forwards and no other way.
+@test
+nests_integers_in_turn()
+    val text = (order: string) -> replace_all(raw"""
+        (%x: [i32; %n]) -> i32 order first {
+            %r = fold (%e = %x) -> i32 over(all) order(ORDER) init i32 0 {
+                yield %e
+            } with (%s, %t) {
+                %v = sub.wrap %t, %s
+                yield %v
+            }
+            ret %r
+        }
+        """, "ORDER", order)
+
+    assert_eq(asked(text("seq")), "cmp.eq %x.s0, i64 4")
+    assert_eq(asked(text("any")), "cmp.eq %x.s0, i64 -4; cmp.eq %x.s0, i64 4")
+end nests_integers_in_turn
+
+// Beside an array that is known to go backwards the others are asked if they do too, and no more.
+@test
+nests_beside_a_known_stride()
+    val text = (stride: string) -> replace_all(raw"""
+        (%a: ptr, %x: [f64; %n]) -> f64 order first {
+            %p = place %a, [f64; %n], strides [STRIDE]
+            %y = read %p
+            %r = fold (%e = %x, %g = %y) -> f64 over(all) order(any) init f64 0 {
+                %u = fmul %e, %g
+                yield %u
+            } with (%s, %t) {
+                %v = fadd %s, %t
+                yield %v
+            }
+            ret %r
+        }
+        """, "STRIDE", stride)
+
+    assert_eq(asked(text("-8")), "cmp.eq %x.s0, i64 -8")
+    assert_eq(asked(text("8")), "cmp.eq %x.s0, i64 8")
+    assert_eq(asked(text("16")), "")
+    assert_eq(asked(text("0")), "cmp.eq %x.s0, i64 -8; cmp.eq %x.s0, i64 8")
+end nests_beside_a_known_stride
+
+// A place whose elements are all one is written over and over, not one element after another.
+@test
+nests_a_place_of_one_element()
+    val text = lowered(raw"""
+        (%a: ptr, %n: i64, %z: i64) order first {
+            %p = place %a, [i64; %n], strides [0]
+            %v = splat %z, [%n]
+            write %p, %v
+            ret
+        }
+        """)
+
+    assert(text.contains("ptr.add %3, i64 0"), text)
+
+// Only a region that adds, and does nothing else, says that its additions may be done in any order.
+@test
+nests_what_may_be_reordered()
+    val loose = (ops: string) -> lowered(s"(%x: [f64; %n]) -> f64 order first {\n    %r = fold (%e = %x) -> f64 over(all) order(any) init f64 0 {\n        yield %e\n    } with (%s, %t) {\n${ops}    }\n    ret %r\n}").contains("reassoc")
+
+    assert(loose("        %u = fadd %s, %t\n        yield %u\n"), "s + t")
+    assert(loose("        %u = fadd %t, %s\n        yield %u\n"), "t + s")
+    assert(!loose("        %u = fadd %s, %t\n        %v = fmul %u, f64 0.5\n        yield %v\n"), "(s + t) * 0.5")
+    assert(!loose("        %u = fadd %s, %s\n        yield %u\n"), "s + s")
+    assert(!loose("        %u = fadd %t, f64 1\n        yield %u\n"), "t + 1")
+    assert(!loose("        %u = fmul %s, %t\n        yield %u\n"), "s * t")
+    assert(!loose("        yield %t\n"), "t")
+end nests_what_may_be_reordered
 
 // What stays where it is is loaded once, and a sum in any order says so to EMIT.
 @test

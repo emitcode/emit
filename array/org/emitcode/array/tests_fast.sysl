@@ -138,7 +138,24 @@ fast_folds_that_fail()
     // Where joining may fail, or be undefined for what a failing element gives, it is all lowered plainly.
     in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 0", "", "%u, %v = add.flag.s %s, %t\n        fail.if %v, 4 (%s, %t)")}    ret %r\n}")
     in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 9", "        %a = cmp.eq %e, i32 0\n        fail.if %a, 1\n", "%v = cmp.sgt %s, %t\n        %u = if %v -> i32 {\n            yield %s\n        } else {\n            yield %t\n        }")}    ret %r\n}")
+
+    // So it is where the body itself would do something undefined after it has failed: `%p` is poison for just the elements
+    // that fail.
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n    %r = fold (%e = %x) -> i32 over(all) order(seq) init i32 0 {\n        %a = cmp.sgt %e, i32 2\n        fail.if %a, 1 (%e)\n        %p = add.poison.s %e, i32 2147483645\n        %c = cmp.slt %p, i32 0\n        %b = if %c -> i32 {\n            yield %e\n        } else {\n            yield i32 1\n        }\n        yield %b\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}")
 end fast_folds_that_fail
+
+// A point inside an operation of the body is no flag of the loop's.
+@test
+fast_a_point_inside_a_branch()
+    val inside = "        %c = cmp.sgt %i, i64 1\n        if %c {\n            %k = cmp.eq %e, i32 3\n            fail.if %k, 1 (%i)\n            yield\n        }\n        yield %e\n"
+
+    in_each_order(first -> s"(%x: [i32; %n], %o: out [i32; %n] noalias) order ${first} {\n    %r = map at (%i) (%e = %x) -> i32 {\n${inside}    }\n    write %o, %r\n    ret\n}")
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n    %r = fold at (%i) (%e = %x) -> i32 over(all) order(seq) init i32 0 {\n${inside}    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}")
+
+// What an operation made the last time round a loop is released before it makes another.
+@test
+fast_arrays_made_in_a_loop()
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n    %r = loop (%i = i64 0, %w = i32 0) -> i32 {\n        %v = map (%e = %x) -> i32 {\n            %t = trunc.wrap i32, %i\n            %u = mul.wrap %e, %t\n            yield %u\n        }\n        %f = fold (%g = %v) -> i32 over(all) order(any) init %w {\n            yield %g\n        } with (%a, %b) {\n            %c = add.wrap %a, %b\n            yield %c\n        }\n        %j = add.wrap %i, i64 1\n        %d = cmp.eq %j, i64 3\n        if %d {\n            break %f\n        }\n        continue %j, %f\n    }\n    ret %r\n}")
 
 // Several parts, which go round the loop side by side.
 @test
