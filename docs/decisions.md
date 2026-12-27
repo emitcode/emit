@@ -21411,75 +21411,6 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
 **Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
 
-## D2880. A branch on a value some paths settle goes straight to its arm on those paths
-*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2880)*
-
-**Question:** a front end writes `a && b` as an `if` that gives an `i1`, and an `if` or a loop's test that reads it. The second side skipped, the `i1` is made, passed on and tested again. Where is the jump that skips straight to the end made?
-**Choice:** in a skeleton pass, `thread`, on the structured form. An `if` right after a structured operation whose ways out settle its condition is written at those ways. Between the two stand at most six pure operations that nothing else reads. Copies are bounded: sixteen of those operations, and two operations of an arm written more than once; an arm that does anything else is written once. A `switch` that follows is left: its cases are plain blocks, and a region has no jump into another's.
-**Alternatives:** *Thread after flattening, on plain blocks*, as LLVM's JumpThreading does — every pass before it would have worked with the merged `i1`: rotation would refuse the loop, and facts, hoisting and vectorising would not see the second test. It also needs a repair of SSA form, and a check that no loop gains an entry; a `break` outwards can give it none. *In the front end* — each front end again, and it cannot see what inlining puts together. *In block layout* — it orders blocks and moves no values.
-
-## D2881. A second side that is cheap and pure is computed always
-*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2881)*
-
-**Question:** `a < 5 && b > 7`: a jump, or both comparisons?
-**Choice:** both, where the second side has no effect, cannot trap, and costs no more than the target gives for a `select` (`Costs.choose`, the judgement `choice` makes of every other `if`, D2545): the `if` becomes a `select`, of which selection makes `ccmp` (D2599), as it did. As many conditions join as the target's flags take as one, a new price, `Costs.conds`: 8 on AArch64, read from the limit its selection has, and 1 on a target that says nothing, which is then given the jumps. Conditions are counted, not their cost, so a chain of comparisons against constants, each free to compare, is counted too.
-**Alternatives:** *Always jump* — clang -O2 joins too, and a branch guessed wrong costs more than three operations. *Leave it to `choice`* — it runs on legal IR, after rotation has looked at the loop's test.
-
-## D2882. What is known on a way out
-*2026-12-26 · `opt/…/thread.sysl` `known_at` · Decided (Claude, 2026-12-26, D2882)*
-
-**Question:** when is the condition settled?
-**Choice:** where it follows from constants the way passes, folded through the interpreter, or from the branches the way stands under: a value tested, a comparison made again of the same operands, its opposite or its exchange. A way that is reached took no branch on poison, so a branch's side is a fact there. Nothing else is asked; the session's facts come later.
-**Alternatives:** *Ask the session's facts* — it would be a session for each pass, for conditions no program tried here has.
-
-## D2883. The arm fallen to is written after, the other where it is taken
-*2026-12-26 · `opt/…/thread.sysl` `Threads` · Decided (Claude, 2026-12-26, D2883)*
-
-**Question:** threading has two arms and several ways to each. How is that said with regions?
-**Choice:** one arm is written after the operation, and the ways that take it fall there. The other is written at the way that takes it where there is one or it is small, and else once, after a `block` that those ways leave. A `block` round it all is left where one arm must pass the other. An `if` one of whose arms never falls is written with that arm alone, `if (not c) { break }`, the form rotation takes for a test.
-**Alternatives:** *Plain blocks* — the loop passes read regions (D400).
-
-## D2884. A loop's ways out are threaded after rotation
-*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2884)*
-
-**Question:** `for (…) if (hit) { found = 1; break; }  if (found) …`: the loop's own ways out settle the `if`. When is that done?
-**Choice:** by the same pass run again after `rotate`, as `exits`. The way out by the test at the bottom always is the one that falls, so it stays the plain `break` counts and recurrences read; where that way does not know, the loop is left. An `if` is never written into a loop but as a jump and at most three operations.
-**Alternatives:** *Before rotation* — the arm's code at the test would make it no test.
-
-## D2885. A rotated test may take eight operations
-*2026-12-26 · `opt/…/rotate.sysl` `ROTATE_PREFIX` · Decided (Claude, 2026-12-26, D2885, over D400's four)*
-
-**Question:** `while (prime && d * d <= n)` with the two joined is a product, two comparisons, a `select` and a `not`: five. D400 took four.
-**Choice:** eight. The copies stay bounded by sixteen over a loop's `continue`s.
-**Alternatives:** *Count by cost* — what a test costs is computed a trip in either form; only the copies matter, and they are counted.
-
-## D2886. A run of decided `if`s is written at once
-*2026-12-26 · `opt/…/thread.sysl` `Chain` · Decided (Claude, 2026-12-26, D2886)*
-
-**Question:** in `a && b || c`, the first pair's arms are the second's ways out. One pair a round?
-**Choice:** the whole run in one copy of the function, settled from the last back. Four rounds at most follow, for what a round makes known.
-**Alternatives:** *One pair a round* — a copy of the function for each `&&`.
-
-## D2887. No rule for `x mod d` against 0
-*2026-12-26 · `opt/…/rules.sysl` · Decided (Claude, 2026-12-26, D2887)*
-
-**Question:** Pascal's `n mod d <> 0` is `r = n rem d; (r < 0 ? r + d : r) <> 0`. The raise is not needed: a remainder is nearer to 0 than its divisor, so `r + d` is 0 only where `r` is. Does a rule say so?
-**Choice:** no. Four rules did, proved to 64 bits, and were taken out: they knew the one expression a front end writes for `mod`, and nothing followed from them for any other. What is missing is general: a fact that relates two values, `|x rem d| < |d|`, beside the facts of one value the graph has (D693), and a comparison of a `select` decided side by side. Then this falls out, and so does a bounds check of `i mod n` against `n`. It is an item of its own. Until then such a test costs an addition, a comparison and a `csel`.
-**Alternatives:** *Keep the rules* — improves one program and teaches the optimiser nothing.
-
-## D2888. A `select` with the constant poison on a side is the other side
-*2026-12-26 · `opt/…/rules.sysl` `CIll` · Decided (Claude, 2026-12-26, D2888)*
-
-**Question:** reading a `_Bool` back is `trunc.poison.u i1`, which legalisation writes as a `select` of the value or poison. The check then stood in the condition: an `and`, a comparison and a `ccmp` more.
-**Choice:** a rule, under a new condition: a variable is the constant poison. Both tiers assert it, so the proof is of what is left.
-**Alternatives:** *Not writing the check in legalisation* — then every place that writes one must know it is useless.
-
-## D2889. The fuzzer makes conditions that skip
-*2026-12-26 · `fuzz/…/gen_conds.sysl` · Decided (Claude, 2026-12-26, D2889)*
-
-**Question:** did any generated program have an `if` that gives an `i1` with a constant side, read by another?
-**Choice:** none by design. The family `skips` makes them: chains of `and` and `or` with loads and stores in the second sides, read by an `if`, by a loop's test, through `xor`, `not`, an extension and back; loops that say how they ended; and results read later.
-**Alternatives:** *Leave it to C programs* — they make one spelling each.
 ## D2860. A `noalias` place is the function's own from the moment it is called
 *2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2860) · after D2330, D2771*
 
@@ -21607,3 +21538,73 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** a failure flag that is poison is frozen, and may come out either way. How is one lowering compared with another?
 **Choice:** in the interpreter both choose the same, as long as the same is poison; so the fast lowering is there asked to fill `out` places with poison too. A machine has bits where poison was, so a sample whose plain run froze any poison is not given to it.
 **Alternatives:** *Enumerate the choices* — the interpreter can, at the price of many runs, for conditions no program means to have.
+
+## D2880. A branch on a value some paths settle goes straight to its arm on those paths
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2880)*
+
+**Question:** a front end writes `a && b` as an `if` that gives an `i1`, and an `if` or a loop's test that reads it. The second side skipped, the `i1` is made, passed on and tested again. Where is the jump that skips straight to the end made?
+**Choice:** in a skeleton pass, `thread`, on the structured form. An `if` right after a structured operation whose ways out settle its condition is written at those ways. Between the two stand at most six pure operations that nothing else reads. Copies are bounded: sixteen of those operations, and two operations of an arm written more than once; an arm that does anything else is written once. A `switch` that follows is left: its cases are plain blocks, and a region has no jump into another's.
+**Alternatives:** *Thread after flattening, on plain blocks*, as LLVM's JumpThreading does — every pass before it would have worked with the merged `i1`: rotation would refuse the loop, and facts, hoisting and vectorising would not see the second test. It also needs a repair of SSA form, and a check that no loop gains an entry; a `break` outwards can give it none. *In the front end* — each front end again, and it cannot see what inlining puts together. *In block layout* — it orders blocks and moves no values.
+
+## D2881. A second side that is cheap and pure is computed always
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2881)*
+
+**Question:** `a < 5 && b > 7`: a jump, or both comparisons?
+**Choice:** both, where the second side has no effect, cannot trap, and costs no more than the target gives for a `select` (`Costs.choose`, the judgement `choice` makes of every other `if`, D2545): the `if` becomes a `select`, of which selection makes `ccmp` (D2599), as it did. As many conditions join as the target's flags take as one, a new price, `Costs.conds`: 8 on AArch64, read from the limit its selection has, and 1 on a target that says nothing, which is then given the jumps. Conditions are counted, not their cost, so a chain of comparisons against constants, each free to compare, is counted too.
+**Alternatives:** *Always jump* — clang -O2 joins too, and a branch guessed wrong costs more than three operations. *Leave it to `choice`* — it runs on legal IR, after rotation has looked at the loop's test.
+
+## D2882. What is known on a way out
+*2026-12-26 · `opt/…/thread.sysl` `known_at` · Decided (Claude, 2026-12-26, D2882)*
+
+**Question:** when is the condition settled?
+**Choice:** where it follows from constants the way passes, folded through the interpreter, or from the branches the way stands under: a value tested, a comparison made again of the same operands, its opposite or its exchange. A way that is reached took no branch on poison, so a branch's side is a fact there. Nothing else is asked; the session's facts come later.
+**Alternatives:** *Ask the session's facts* — it would be a session for each pass, for conditions no program tried here has.
+
+## D2883. The arm fallen to is written after, the other where it is taken
+*2026-12-26 · `opt/…/thread.sysl` `Threads` · Decided (Claude, 2026-12-26, D2883)*
+
+**Question:** threading has two arms and several ways to each. How is that said with regions?
+**Choice:** one arm is written after the operation, and the ways that take it fall there. The other is written at the way that takes it where there is one or it is small, and else once, after a `block` that those ways leave. A `block` round it all is left where one arm must pass the other. An `if` one of whose arms never falls is written with that arm alone, `if (not c) { break }`, the form rotation takes for a test.
+**Alternatives:** *Plain blocks* — the loop passes read regions (D400).
+
+## D2884. A loop's ways out are threaded after rotation
+*2026-12-26 · `optimizer.md` § Conditions that skip · Decided (Claude, 2026-12-26, D2884)*
+
+**Question:** `for (…) if (hit) { found = 1; break; }  if (found) …`: the loop's own ways out settle the `if`. When is that done?
+**Choice:** by the same pass run again after `rotate`, as `exits`. The way out by the test at the bottom always is the one that falls, so it stays the plain `break` counts and recurrences read; where that way does not know, the loop is left. An `if` is never written into a loop but as a jump and at most three operations.
+**Alternatives:** *Before rotation* — the arm's code at the test would make it no test.
+
+## D2885. A rotated test may take eight operations
+*2026-12-26 · `opt/…/rotate.sysl` `ROTATE_PREFIX` · Decided (Claude, 2026-12-26, D2885, over D400's four)*
+
+**Question:** `while (prime && d * d <= n)` with the two joined is a product, two comparisons, a `select` and a `not`: five. D400 took four.
+**Choice:** eight. The copies stay bounded by sixteen over a loop's `continue`s.
+**Alternatives:** *Count by cost* — what a test costs is computed a trip in either form; only the copies matter, and they are counted.
+
+## D2886. A run of decided `if`s is written at once
+*2026-12-26 · `opt/…/thread.sysl` `Chain` · Decided (Claude, 2026-12-26, D2886)*
+
+**Question:** in `a && b || c`, the first pair's arms are the second's ways out. One pair a round?
+**Choice:** the whole run in one copy of the function, settled from the last back. Four rounds at most follow, for what a round makes known.
+**Alternatives:** *One pair a round* — a copy of the function for each `&&`.
+
+## D2887. No rule for `x mod d` against 0
+*2026-12-26 · `opt/…/rules.sysl` · Decided (Claude, 2026-12-26, D2887)*
+
+**Question:** Pascal's `n mod d <> 0` is `r = n rem d; (r < 0 ? r + d : r) <> 0`. The raise is not needed: a remainder is nearer to 0 than its divisor, so `r + d` is 0 only where `r` is. Does a rule say so?
+**Choice:** no. Four rules did, proved to 64 bits, and were taken out: they knew the one expression a front end writes for `mod`, and nothing followed from them for any other. What is missing is general: a fact that relates two values, `|x rem d| < |d|`, beside the facts of one value the graph has (D693), and a comparison of a `select` decided side by side. Then this falls out, and so does a bounds check of `i mod n` against `n`. It is an item of its own. Until then such a test costs an addition, a comparison and a `csel`.
+**Alternatives:** *Keep the rules* — improves one program and teaches the optimiser nothing.
+
+## D2888. A `select` with the constant poison on a side is the other side
+*2026-12-26 · `opt/…/rules.sysl` `CIll` · Decided (Claude, 2026-12-26, D2888)*
+
+**Question:** reading a `_Bool` back is `trunc.poison.u i1`, which legalisation writes as a `select` of the value or poison. The check then stood in the condition: an `and`, a comparison and a `ccmp` more.
+**Choice:** a rule, under a new condition: a variable is the constant poison. Both tiers assert it, so the proof is of what is left.
+**Alternatives:** *Not writing the check in legalisation* — then every place that writes one must know it is useless.
+
+## D2889. The fuzzer makes conditions that skip
+*2026-12-26 · `fuzz/…/gen_conds.sysl` · Decided (Claude, 2026-12-26, D2889)*
+
+**Question:** did any generated program have an `if` that gives an `i1` with a constant side, read by another?
+**Choice:** none by design. The family `skips` makes them: chains of `and` and `or` with loads and stores in the second sides, read by an `if`, by a loop's test, through `xor`, `not`, an extension and back; loops that say how they ended; and results read later.
+**Alternatives:** *Leave it to C programs* — they make one spelling each.
