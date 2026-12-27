@@ -21,7 +21,8 @@ floating point (not begun), and the HVX vectors.
   extended jump targets, and a memop's extended offset.
 
 The encodings are held to `llvm-mc` (`tools/hex-oracle`): every form and encoding with each operand at its boundaries, written to `tests_table_data.sysl`, so the
-suite needs no tool. The semantics were written from the manual's definitions and are checked by worked values in `tests_semantics.sysl`; no Hexagon ran them.
+suite needs no tool. The semantics were written by hand and are checked by worked values in `tests_semantics.sysl`. No simulator or processor
+has run them, so an error made in both would stand.
 
 ## Predicates, from the semantics alone
 
@@ -48,10 +49,10 @@ Three things follow.
 
 ## The corpus
 
-At one instruction a packet, with the return counted and the arguments' pseudo-operations not. *Ties* is today's selector given the same rules in another
-order, so that of two rules of equal cost the one covering more is taken (gap 1). clang is LLVM's own, at `-O1 -fno-vectorize -fno-unroll-loops
--fomit-frame-pointer -mcpu=hexagonv68`. EMIT ran no optimiser, only its legaliser, so a missing optimisation is said to be one. The IR and each function's code are in
-`tests_corpus.sysl`, which holds the first two columns.
+Both compilers at `-O1`, one instruction a packet, with the return counted and the arguments' pseudo-operations not. *Ties* is today's selector given the same rules
+in another order, so that of two rules of equal cost the one covering more is taken (gap 1). clang is LLVM's own, for `-mcpu=hexagonv68` with
+`-fno-vectorize -fno-unroll-loops -fomit-frame-pointer`. EMIT's optimiser changes only `not_bool` and `mulhi` here (at `-O0` one is refused, the other 47), so the
+differences are selection's. The IR, each function's code and the counts are in `tests_corpus.sysl`.
 
 | what is missing (gap) | function: EMIT / *ties* / clang | the best code |
 |---|---|---|
@@ -59,16 +60,16 @@ order, so that of two rules of equal cost the one covering more is taken (gap 1)
 | immediates computed (4, 5) | `field` 3 / 2 / 2; `sfield` 3 / 3 / 2; `insert` 5 / 4 / 2; `minus` 3 / 3 / 2; `in_range` 4 / 4 / 3 | `extractu`, `extract`, `insert`, `add #-5`, `cmp.gtu(x,#9)` with the `mux` turned |
 | a bit as a condition (17) | `bit_test` 5 / 4 / 3 | `tstbit` or `bitsclr`, then `mux` |
 | addresses and memory (8, 9, 16) | `element` 4 / 3 / 2; `store_k` 3 / 3 / 2; `add_to` 4 / 4 / 2; `byte` — / — / 2; `global_load` 3 / 3 / 2 | `memw(a+i<<#2)`, `memw=#5`, `memw+=`, `memub`, one load at the symbol |
-| conditions where they are (2, 6, 7, 15) | `br_joined` — / — / 8; `is_less` — / — / 3; `is_equal` — / — / 2; `param_bool` — / — / 3; `br_param` — / — / 3; `not_bool` — / — / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument |
+| conditions where they are (2, 6, 7, 15) | `br_joined` — / — / 8; `is_less` — / — / 3; `is_equal` — / — / 2; `param_bool` — / — / 3; `br_param` — / — / 3; `not_bool` 4 / 4 / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument; the `mux` turned instead of a `not` |
 | things done under a predicate (3, 11) | `cond_add` 4 / 4 / 4; `cond_store` 6 / 6 / 3 | clang writes `cmp; mux(p,c,#0); add` for the first; `cmp; if (p) add` with the result tied to `d` is as short, and shorter where `d` is where the result goes. `if (p) memw` |
 | loops (5, 10, 19) | `sum` 11 / 11 / 7 | EMIT's loop is 8 instructions a turn, clang's 4: `memw(p++#4)`, `cmp` with 0, no extra jump |
-| 64 bits (12) | `add64` — / — / 2; `mulhi` 47 / 42 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
+| 64 bits (12) | `add64` — / — / 2; `mulhi` 26 / 21 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
 | constants and counts (14, 15) | `ret_neg` — / — / 2; `leading` — / — / 2 | `r0=#-7`; `cl0` |
 | nothing missing | `choose` 3 / 3 / 3; `smin` 2 / 2 / 2; `absolute` 2 / 2 / 2; `cond_mov` 3 / 3 / 3; `two_ways` 6 / 6 / 5; `big` 2 / 2 / 2; `mask` 2 / 2 / 2; `neg_const` 2 / 2 / 2; `var_shift` 3 / 3 / 3; `sel_const` 3 / 3 / 3; `sel_and` 3 / 3 / 3; `joined` 5 / 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
 | not compared | `call_it` 3 / 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
 
-— is a refusal: 10 of the 43. Over the 30 selected ones (without `call_it`, `misaligned` and `mulhi`) EMIT writes 114 instructions, 104 with ties taken well,
-and clang 89. `misaligned` is wrong code (13).
+— is a refusal: 9 of the 43. Over the 31 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 118 instructions, 108 with ties taken
+well, and clang 92. `misaligned` is wrong code (13).
 
 ## The gap table
 
@@ -99,6 +100,11 @@ and clang 89. `misaligned` is wrong code (13).
 | 21 | `shl.mod a, n` | authored rules | derived | Semantics wider than 64 bits in derivation (the shift's signed 7-bit amount needs 128), then `and #31` found by the level-1 search. | no |
 | 22 | any form | the template starts with a word | `d = add(a,b)` | A syntax whose destination comes first. | not a matter of places |
 | 23 | a counted loop; `cmp` and `jump` | — | `loop0`; `if (cmp.eq(r.new,#0)) jump`; packets | A trip count; and a scheduler. Out of scope here. | no |
+
+Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ends and takes over 20 GB. Which
+function does it was not looked into. A table the legaliser cannot serve should be refused.
+
+The size of it: 1,798 lines without tests, of which 1,350 are the forms, their encodings and their semantics; three authored rules; no hooks.
 
 **What places.md is missing**, in order of what it would give Hexagon: an immediate computed from the pattern's constants (4, 5); a pattern node of more than three
 operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); effects under a

@@ -3,16 +3,23 @@ module org.emitcode.hex
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{parse_module}
-import org.emitcode.opt.{MPat, MpOp}
-import org.emitcode.backend.{pipeline_compile, checked, desc_func_text, imm_text, select_desc, SelectBy, Derived}
+import org.emitcode.opt.{MPat, MpOp, OptLevel, O0}
+import org.emitcode.backend.{pipeline_compile, checked, Checks, desc_func_text, imm_text, select_desc, SelectBy, Derived}
 
-// `text` compiled to selected MIR and printed, or why not.
-hex_selected(text: string) -> string
+// Every checker on, at `level`.
+private checks_at(level: OptLevel) -> Checks[HexT]
+    var c = checked[HexT]()
+
+    c.opt = level
+    c
+
+// `text` compiled at `level` to selected MIR and printed, or why not.
+hex_selected(text: string, level: OptLevel = O0) -> string
     val m = parse_module(text, 32) match
         Ok(m) -> m
         Err(d) -> return "parse: " + d.message
 
-    pipeline_compile[HexT](m, checked[HexT]()) match
+    pipeline_compile[HexT](m, checks_at(level)) match
         Ok(mm) ->
             var out: Buf[string] = buf()
 
@@ -36,11 +43,11 @@ private covers(p: MPat) -> usize = p match
 // What `hex_selected` answers where, of two rules of one cost, the one covering more operations is taken:
 // the same rules, handed to the selector those covering most first, since it keeps the first of equals. A
 // measure of what the selector's price leaves out (`docs/hexagon.md`), not how Hexagon is selected.
-hex_selected_larger_first(text: string) -> string
+hex_selected_larger_first(text: string, level: OptLevel = O0) -> string
     val m = parse_module(text, 32) match
         Ok(m) -> m
         Err(d) -> return "parse: " + d.message
-    val legal = pipeline_compile[HexT](m, checked[HexT]()) match
+    val legal = pipeline_compile[HexT](m, checks_at(level)) match
         Ok(mm) -> mm.m
         Err(e) -> return "refused: " + e
     val by = hex_select_by()

@@ -2,6 +2,7 @@ module org.emitcode.hex
 @tests
 
 import sysl.buf.{Buf, buf}
+import org.emitcode.opt.{O1}
 
 // The corpus of `docs/hexagon.md`: small functions that each show something Hexagon does in one instruction,
 // and the code selected for each today, word for word. A change here is a change in that page's table, which
@@ -103,7 +104,7 @@ private sel_const() -> string = hex_func("%a: i32, %b: i32", "i32", "%k = cmp.sl
 
 private sel_and() -> string = hex_func("%a: i32, %b: i32, %c: i32", "i32", "%k = cmp.slt %a, %b\n%r = select %k, %c, i32 0\nret %r")
 
-// The instructions of each: as selected, and with the larger of two rules of one cost taken.
+// The instructions of each at `-O0`, and at `-O1`; and at `-O1` with the larger of two rules of one cost taken.
 @test
 hex_corpus_counts()
     var out: Buf[string] = buf()
@@ -119,14 +120,16 @@ hex_corpus_counts()
             ("global_load", global_load()), ("call_it", call_it()), ("maclast", maclast()), ("neg_const", neg_const()),
             ("ret_neg", ret_neg()), ("param_bool", param_bool()), ("br_param", br_param()), ("not_bool", not_bool()),
             ("misaligned", misaligned()), ("sel_const", sel_const()), ("sel_and", sel_and())]
-        out.push(s"${name} ${count(hex_selected(text))} ${count(hex_selected_larger_first(text))}")
+        out.push(s"${name} ${count(hex_selected(text))} ${count(hex_selected(text, O1))} ${count(hex_selected_larger_first(text, O1))}")
 
-    assert_eq(out.join("; "), "add_shl 3 2; mla 3 2; logic 4 2; choose 3 3; smin 2 2; joined 5 5; joined3 7 6; cond_add 4 4; cond_mov 3 3; two_ways 6 6; " +
-        "br_joined refused refused; is_less refused refused; is_equal refused refused; bit_test 5 4; field 3 2; sfield 3 3; " +
-        "insert 5 4; absolute 2 2; element 4 3; sum 11 11; add_to 4 4; store_k 3 3; byte refused refused; add64 refused refused; " +
-        "mulhi 47 42; big 2 2; mask 2 2; minus 3 3; var_shift 3 3; leading refused refused; in_range 4 4; cond_store 6 6; " +
-        "global_load 3 3; call_it 3 3; maclast 3 2; neg_const 2 2; ret_neg refused refused; param_bool refused refused; " +
-        "br_param refused refused; not_bool refused refused; misaligned 2 2; sel_const 3 3; sel_and 3 3")
+    assert_eq(out.join("; "), "add_shl 3 3 2; mla 3 3 2; logic 4 4 2; choose 3 3 3; smin 2 2 2; joined 5 5 5; joined3 7 7 6; cond_add 4 4 4; " +
+        "cond_mov 3 3 3; two_ways 6 6 6; br_joined refused refused refused; is_less refused refused refused; " +
+        "is_equal refused refused refused; bit_test 5 5 4; field 3 3 2; sfield 3 3 3; insert 5 5 4; absolute 2 2 2; element 4 4 3; " +
+        "sum 11 11 11; add_to 4 4 4; store_k 3 3 3; byte refused refused refused; add64 refused refused refused; mulhi 47 26 21; " +
+        "big 2 2 2; mask 2 2 2; minus 3 3 3; var_shift 3 3 3; leading refused refused refused; in_range 4 4 4; cond_store 6 6 6; " +
+        "global_load 3 3 3; call_it 3 3 3; maclast 3 3 2; neg_const 2 2 2; ret_neg refused refused refused; " +
+        "param_bool refused refused refused; br_param refused refused refused; not_bool refused 4 4; misaligned 2 2 2; " +
+        "sel_const 3 3 3; sel_and 3 3 3")
 
 @test
 hex_corpus_add_shl()
