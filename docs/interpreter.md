@@ -272,7 +272,7 @@ and every one is built except item 7's reserved promises, `nonnull` and `readonl
 | 4 data race | in a run of several threads, every access against the earlier ones of the same bytes, by a vector clock per thread; both accesses are named (§ Threads) |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee, or a jump to no label | the call's signature against the callee's; the address `br.label` is given against its function's labels |
-| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1; every write against the last write of each byte and the `noalias` parameters in force (§ The noalias promise); what a call does against its function's effects (§ The effects promise). `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
+| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1; every write against the last write of each byte and the `noalias` parameters in force (§ The noalias promise); what a call does against its function's effects (§ The effects promise); each entry of a `once` function, against the ones before it in any thread (`ir.md` § The once promise). `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
 | 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
 A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /

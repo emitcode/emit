@@ -223,7 +223,7 @@ private global_in(m: &Module, c: ConstId) -> u32 = m.const_at(c) match
     _ -> NONE
 
 // By global of `m`: whether something outside the module may reach it — it is not internal, or it is
-// defined elsewhere — or its address escapes in a function of the module or is held by a global's
+// defined elsewhere, or marked `used` (D2895) — or its address escapes in a function of the module or is held by a global's
 // initialiser, or it has an alias, whose address is read as any pointer.
 escaped_globals(m: &Module) -> Buf[bool]
     var out: Buf[bool] = buf_filled(m.globals.len(), false)
@@ -231,7 +231,7 @@ escaped_globals(m: &Module) -> Buf[bool]
     for g in 0..<m.globals.len()
         val x = m.globals[g]
 
-        if !(x.linkage is LkInternal) || x.is_extern() then out[g] = true
+        if !(x.linkage is LkInternal) || x.is_extern() || x.used then out[g] = true
 
         x.alias match
             Some(to) -> out[to.ix()] = true

@@ -12,7 +12,7 @@ import org.emitcode.ir.*
 private val E = "internal error (a bug in EMIT, not in the program): "
 
 // A copy of function `from` of `m`, named `name`.
-private copy_named(m: &Module, from: string, name: string) -> &Function
+copy_named(m: &Module, from: string, name: string) -> &Function
     var j: usize = 0
 
     for k in 0..<m.funcs.len()
@@ -26,7 +26,7 @@ private copy_named(m: &Module, from: string, name: string) -> &Function
     g
 
 // The hand that answers `@wrong` for what pass `pass` made of `@main`, and leaves the rest.
-private plant(m: &Module, pass: string) -> Validation =
+plant(m: &Module, pass: string) -> Validation =
     Validation(true, Some((p: string, g: &Function) -> if p == pass && g.name == "main" then copy_named(m, "wrong", "main") else g))
 
 // Pass `pass` run over `text` with `@wrong` planted for `@main`: the refusal, or the module printed.

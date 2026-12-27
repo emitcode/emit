@@ -1,0 +1,608 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// Internal globals as the variables they are (`docs/optimizer.md § (e) Inlining and the module phase`,
+// D2891–D2894): which of them a call may reach, and those that are one activation's own made slots of it.
+//
+// **What a call may reach** (`GlobalReach`, D2891). A global whose address escapes nowhere (D460) is read and
+// written by the operations of this module that name it and by nothing else. So a call reaches it only where
+// the callee, or something it calls, names it; and one that leaves the module, only where the code outside can
+// come back into a function that does. The ways back in are the module's **entries**: every defined function
+// that is not `internal`, every one marked `used`, run by an `init` or a `fini`, given another name, or whose
+// address is written anywhere; and one none of those leads to, since what starts it is not to be seen. Another thread runs a function of this module only by such a way in too, so
+// what a synchronising operation may let another thread do is what a call out of the module may.
+//
+// A `once` function (`docs/ir.md § The once promise`) is entered one time. Where one such entry is the only
+// way to a global, whoever runs an operation that touches the global is inside that activation, and nothing
+// comes that way again: no call out of the module reaches it. Two such entries may each be the other's way in.
+//
+// **Which become slots** (`localise`, D2892, D2893). A global of at most `LOCAL_BYTES` bytes, every use of
+// which is a plain load or store, a `copy` or a `fill`, of bytes known to be inside it, where no value of
+// it goes from one activation to another:
+//
+// - no load of it, in any function, may read a byte that no store in the same activation wrote before it on
+//   the way there; or one function alone names it and is `once`, and then its slot starts with the global's
+//   initialiser;
+// - between a store and a load that reads it there is no operation that may reach the global another way.
+//
+// Each function that names it then has a slot of its own for it, which `promote` makes values of. The global,
+// which nothing names any more, goes. A global that is only written is one of these: nothing reads it.
+
+// The most bytes of a global that becomes a slot: one bit each in a word.
+val LOCAL_BYTES: u64 = 64
+
+// The most operations looked through for one global in one function.
+private val LOCAL_STEPS: u32 = 8192
+
+// What an operation may do to a global through something other than an address it was given: read it, write it.
+val G_READS: u8 = 1
+val G_WRITES: u8 = 2
+
+// What an operation with effects `e` that this module does not hold the code of may do to a global that
+// what is outside may reach. One that may not return may leave for a function that then reads it.
+private outside_does(e: Effects) -> u8 =
+    if e & (EFF_WRITES | EFF_SYNC) != 0 then G_READS | G_WRITES else if e & (EFF_READS | EFF_CONTROL) != 0 then G_READS else 0
+
+struct GlobalReach
+    // By global: its number among those followed here, or `NONE` for one that escapes or is constant.
+    index: Buf[u32]
+    // How many words of bits one for each of those takes.
+    words: usize
+    // By function, `words` each: the globals it, or what it calls, reads and writes by name.
+    reads: Buf[u64]
+    writes: Buf[u64]
+    // By function: what it, or what it calls, may have code outside the module or another thread do.
+    lets: Buf[u8]
+    // The globals those may read and write.
+    outer_reads: Buf[u64]
+    outer_writes: Buf[u64]
+
+    private has(self, bits: Buf[u64], from: usize, k: u32) -> bool = bits[from + usize(k) / 64] >> (u64(k) % 64) & 1 != 0
+
+    // Whether code outside the module, or another thread, may read or write global `g`.
+    outer(self, g: u32) -> u8
+        val k = self.index[usize(g)]
+
+        if k == NONE then return G_READS | G_WRITES
+
+        (if self.has(self.outer_reads, 0, k) then G_READS else 0) | (if self.has(self.outer_writes, 0, k) then G_WRITES else 0)
+
+    // What a call of function `c` may do to global `g`.
+    call(self, c: FuncId, g: u32) -> u8
+        val k = self.index[usize(g)]
+
+        if k == NONE then return G_READS | G_WRITES
+
+        val from = c.ix() * self.words
+        val named = (if self.has(self.reads, from, k) then G_READS else 0) | (if self.has(self.writes, from, k) then G_WRITES else 0)
+
+        named | (self.lets[c.ix()] & self.outer(g))
+
+    // What operation `i` of `f` may do to global `g` other than through an address it has as an operand.
+    leads(self, m: &Module, f: &Function, i: InstId, g: u32) -> u8 = f.inst_at(i).op match
+        OpCall(c) -> self.call(c, g)
+        OpTailCall(c) -> self.call(c, g)
+        _ ->
+            val e = lets_outside(m, f, i)
+
+            if e == 0 then 0 else e & self.outer(g)
+end GlobalReach
+
+// What operation `i` of `f`, which is no direct call, may have code outside the module or another thread do to
+// the globals those reach.
+private lets_outside(m: &Module, f: &Function, i: InstId) -> u8
+    val op = f.inst_at(i).op
+
+    op match
+        OpLoad(_, _, volatile, _) -> if volatile then G_READS | G_WRITES else 0
+        OpStore(_, volatile) -> if volatile then G_READS | G_WRITES else 0
+        OpCopy(_, _) -> 0
+        OpFill(_) -> 0
+        OpSlotEnd(_) -> 0
+        // They free `alloca`s, and read and write nothing else.
+        OpStackSave -> 0
+        OpStackRestore -> 0
+        OpCallIndirect(_) -> G_READS | G_WRITES
+        _ -> if moves_within(op) then 0 else outside_does(m.inst_effects(f, i))
+
+// By function of `m`, whose calls are `edges`: whether code outside the module may call it.
+private entries_of(m: &Module, edges: Buf[Buf[u32]]) -> Buf[bool]
+    var out: Buf[bool] = buf_filled(m.funcs.len(), false)
+
+    for k in 0..<m.funcs.len()
+        val f = m.funcs[k]
+
+        if f.used || (f.is_defined() && !(f.linkage is LkInternal)) then out[k] = true
+
+        f.alias match
+            Some(to) -> out[to.ix()] = true
+            None -> ()
+
+        for v in f.values
+            v.def match
+                DConst(c) -> address_named(m, c, out)
+                _ -> ()
+
+    for h in m.hooks
+        out[h.f.ix()] = true
+
+    for g in m.globals
+        g.init match
+            Some(c) -> address_named(m, c, out)
+            None -> ()
+
+        g.pieces match
+            Some(ps) ->
+                for p in ps
+                    p.value match
+                        PvConst(c) -> address_named(m, c, out)
+                        _ -> ()
+            None -> ()
+
+    var led: Buf[bool] = out.copy()
+    var work: Buf[u32] = buf()
+
+    for k in 0..<out.len()
+        if out[k] then work.push(u32(k))
+
+    while !work.is_empty()
+        for c in edges[usize(work.pop().unwrap())]
+            if !led[usize(c)]
+                led[usize(c)] = true
+                work.push(c)
+
+    for k in 0..<out.len()
+        if !led[k] && m.funcs[k].is_defined() then out[k] = true
+
+    out
+end entries_of
+
+// Marks in `out` the function whose address constant `c` of `m` is.
+private address_named(m: &Module, c: ConstId, out: Buf[bool]) = m.const_at(c) match
+    CAddr(_, SymFunc(f), _) -> out[f.ix()] = true
+    _ -> ()
+
+// What the calls of `m` may reach of its globals, `escaped` being which of them escape (`escaped_globals`).
+global_reach(m: &Module, escaped: Buf[bool]) -> GlobalReach
+    var index: Buf[u32] = buf_filled(m.globals.len(), NONE)
+    var count: u32 = 0
+
+    for g in 0..<m.globals.len()
+        if !escaped[g] && !m.globals[g].constant
+            index[g] = count
+            count += 1
+
+    val words = usize(count + 63) / 64
+    val n = m.funcs.len()
+    var r = GlobalReach(index, words, buf_filled(n * words, 0), buf_filled(n * words, 0), buf_filled(n, 0), buf_filled(words, 0), buf_filled(words, 0))
+
+    // What each does itself.
+    for k in 0..<n
+        val f = m.funcs[k]
+
+        if !f.is_defined() || f.linkage is LkWeak then r.lets[k] = outside_does(f.effects)
+
+        val base = u32(f.slots.len())
+
+        for j in 0..<f.insts.len()
+            val i = InstId(u32(j))
+            val x = f.inst_at(i)
+
+            r.lets[k] = r.lets[k] | (if x.op is OpCall(_) || x.op is OpTailCall(_) then 0 else lets_outside(m, f, i))
+
+            for a in 0..<x.args_len
+                val at = alloc_key(m, f, f.arg(i, a))
+
+                if at == NONE || at < base || index[usize(at - base)] == NONE then continue
+
+                val does = x.op match
+                    OpLoad(_, _, _, _) -> G_READS
+                    OpStore(_, _) -> G_WRITES
+                    OpFill(_) -> G_WRITES
+                    OpCopy(_, _) -> if a == 0 then G_WRITES else G_READS
+                    _ -> 0
+                val bit = index[usize(at - base)]
+                val w = k * words + usize(bit) / 64
+                val b = u64(1) << (u64(bit) % 64)
+
+                if does & G_READS != 0 then r.reads[w] = r.reads[w] | b
+
+                if does & G_WRITES != 0 then r.writes[w] = r.writes[w] | b
+        end for
+    end for
+
+    // And what those it calls do: callees first, the members of a recursion together.
+    val edges = call_edges(m, true)
+    val (comps, _) = components(edges)
+
+    for members in comps
+        val to = usize(members[0])
+
+        for f in members
+            join(r, to, usize(f))
+
+            for c in edges[usize(f)]
+                join(r, to, usize(c))
+
+        for f in members
+            join(r, usize(f), to)
+
+    // What the ways in lead to: anything a `once` function reaches, only where another way in does too.
+    val entry = entries_of(m, edges)
+    var single: Buf[u64] = buf_filled(words, 0)
+
+    for k in 0..<n
+        if !entry[k] then continue
+
+        for w in 0..<words
+            val rd = r.reads[k * words + w]
+            val wr = r.writes[k * words + w]
+            val both = single[w] & (rd | wr)
+
+            if m.funcs[k].once then single[w] = single[w] | rd | wr
+
+            r.outer_reads[w] = r.outer_reads[w] | (if m.funcs[k].once then both else rd)
+            r.outer_writes[w] = r.outer_writes[w] | (if m.funcs[k].once then both else wr)
+
+    r
+end global_reach
+
+// What function `from` reaches added to what `to` does.
+private join(r: GlobalReach, to: usize, from: usize)
+    if to == from then return
+
+    r.lets[to] = r.lets[to] | r.lets[from]
+
+    for w in 0..<r.words
+        r.reads[to * r.words + w] = r.reads[to * r.words + w] | r.reads[from * r.words + w]
+        r.writes[to * r.words + w] = r.writes[to * r.words + w] | r.writes[from * r.words + w]
+
+// -- the globals that are one activation's own -------------------------------------------------------
+
+// One operation's use of global `g`: the bytes it reads and the bytes it writes, a bit each.
+private struct GlobalUse
+    inst: InstId
+    g: u32
+    reads: u64
+    writes: u64
+
+// The bits of `n` bytes from byte `off` of `size`, or `None` where they are not all inside it.
+private bytes_at(off: i64, n: u64, size: u64) -> Option[u64]
+    if off < 0 || u64(off) > size || n > size - u64(off) then return None
+
+    if n == 0 then return Some(0)
+
+    Some((if n >= 64 then ~u64(0) else (u64(1) << n) - 1) << u64(off))
+
+// The bytes of global `g` operand `j` of operation `i` of `f` reaches, or `None` where which they are is not
+// known or the operation is no plain access.
+private bytes_used(m: &Module, f: &Function, i: InstId, j: u32, g: u32) -> Option[u64]
+    val n = f.inst_at(i).op match
+        OpLoad(t, _, false, _) -> m.store_size(t)
+        OpStore(_, false) -> m.store_size(f.type_of(f.arg(i, 0)))
+        OpCopy(_, _) -> known_length(m, f, f.arg(i, 2))?
+        OpFill(_) -> known_length(m, f, f.arg(i, 2))?
+        _ -> return None
+    val (_, off) = global_address(m, f, f.arg(i, j))?
+
+    bytes_at(off, n, m.elem_size(m.globals[usize(g)].object()))
+
+// The constant number of bytes `v` of `f` is, of at most `LOCAL_BYTES`.
+private known_length(m: &Module, f: &Function, v: ValueId) -> Option[u64]
+    val n = small_int(m, f, v)?
+
+    if n < 0 || u64(n) > LOCAL_BYTES then None else Some(u64(n))
+
+// The search for the globals a function's activations keep to themselves.
+private struct Search
+    m: &Module
+    reach: GlobalReach
+    // By global: whether it may still become a slot, whether some load of it may read what was there when
+    // its function was entered, and how many functions name it.
+    may: Buf[bool]
+    enters: Buf[bool]
+    namers: Buf[u32]
+
+    // Notes what function `k` does with each global that may still become a slot, and strikes out those it
+    // cannot be for.
+    look(*self, k: usize)
+        val m = self.m
+        val f = m.funcs[k]
+        val base = u32(f.slots.len())
+        var uses: Buf[GlobalUse] = buf()
+        var use_of: Buf[u32] = buf()
+        var named: Buf[u32] = buf()
+
+        for j in 0..<f.insts.len()
+            val i = InstId(u32(j))
+            val x = f.inst_at(i)
+
+            for a in 0..<x.args_len
+                val at = alloc_key(m, f, f.arg(i, a))
+
+                if at == NONE || at < base then continue
+
+                val g = at - base
+
+                if !self.may[usize(g)] then continue
+
+                if !named.contains(g)
+                    named.push(g)
+                    self.namers[usize(g)] = self.namers[usize(g)] + 1
+
+                // Its result is followed where it is used.
+                if x.op is OpPtrAdd(_) then continue
+
+                bytes_used(m, f, i, a, g) match
+                    Some(bits) ->
+                        val writes = writes_through(x.op, a)
+
+                        if use_of.is_empty() then use_of = buf_filled(f.insts.len(), NONE)
+
+                        if use_of[j] == NONE then use_of[j] = u32(uses.len())
+
+                        uses.push(GlobalUse(i, g, if writes then 0 else bits, if writes then bits else 0))
+                    None -> self.may[usize(g)] = false
+        end for
+
+        if uses.is_empty() then return
+
+        val flow = flow_of(f)
+        var live: Buf[u64] = buf_filled(flow.len(), 0)
+
+        for g in named
+            if !self.may[usize(g)] then continue
+
+            for n in 0..<flow.len()
+                live[n] = 0
+
+            self.trace(f, flow, g, uses, use_of, live)
+    end look
+
+    // Follows each read of `g` in `f` back to the stores that may have written what it reads: `enters` where some
+    // way back comes to the function's entry, and `may` no more where one passes an operation that may reach
+    // `g` another way. `live` is by node the bytes already followed back from its end, none yet.
+    trace(*self, f: &Function, flow: Flow, g: u32, uses: Buf[GlobalUse], use_of: Buf[u32], live: Buf[u64])
+        var steps: u32 = 0
+        var work: Buf[(u32, u32, u64)] = buf()
+
+        for n in 0..<flow.len()
+            val node = flow.nodes[n]
+            val is = f.block_at(node.block).insts
+
+            for j in node.first..<u32(is.len())
+                if j > node.last then break
+
+                val (reads, _) = used(uses, use_of, is[usize(j)], g)
+
+                if reads != 0 then work.push((u32(n), j, reads))
+
+        while !work.is_empty()
+            val (n, from, asked) = work.pop().unwrap()
+            val node = flow.nodes[usize(n)]
+            val is = f.block_at(node.block).insts
+            var j = from
+            var mask = asked
+
+            while mask != 0 && j > node.first
+                j -= 1
+                steps += 1
+
+                val i = is[usize(j)]
+
+                if steps > LOCAL_STEPS || self.reach.leads(self.m, f, i, g) != 0
+                    self.may[usize(g)] = false
+                    return
+
+                val (reads, writes) = used(uses, use_of, i, g)
+
+                // What an earlier read asks for is followed from there.
+                mask = mask & ~writes & ~reads
+
+            if mask == 0 then continue
+
+            if n == 0 then self.enters[usize(g)] = true
+
+            for p in flow.preds[usize(n)]
+                val more = mask & ~live[usize(p)]
+
+                if more != 0
+                    val at = flow.nodes[usize(p)]
+                    val len = u32(f.block_at(at.block).insts.len())
+
+                    live[usize(p)] = live[usize(p)] | more
+                    work.push((p, if at.last < len then at.last + 1 else len, more))
+        end while
+    end trace
+end Search
+
+// The bytes of `g` operation `i` reads and writes, by `uses`, which `use_of` finds.
+private used(uses: Buf[GlobalUse], use_of: Buf[u32], i: InstId, g: u32) -> (u64, u64)
+    var reads: u64 = 0
+    var writes: u64 = 0
+    var k = usize(use_of[i.ix()])
+
+    while k < uses.len() && uses[k].inst == i
+        if uses[k].g == g
+            reads = reads | uses[k].reads
+            writes = writes | uses[k].writes
+
+        k += 1
+
+    (reads, writes)
+
+// What the slot of global `g` in `f`, the one function that names it, starts with: each place and type a load
+// reads, with the constant the global's initialiser holds there. `None` where one of them is no constant, or a
+// `copy` reads it.
+private starts_of(m: &Module, f: &Function, g: u32) -> Option[Buf[(i64, ConstId)]]
+    var out: Buf[(i64, ConstId)] = buf()
+
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+
+        f.inst_at(i).op match
+            OpLoad(t, _, _, _) ->
+                global_address(m, f, f.arg(i, 0)) match
+                    Some((h, off)) if h == g ->
+                        val c = read_constant(m, m.globals[usize(g)], t, off)?
+
+                        if !out.any((x) -> x.0 == off && x.1 == c) then out.push((off, c))
+                    _ -> ()
+            OpCopy(_, _) -> if alloc_key(m, f, f.arg(i, 1)) == u32(f.slots.len()) + g then return None
+            _ -> ()
+
+    Some(out)
+end starts_of
+
+// Function `f` of `m` with a slot of its own for each global `owned` names, those that `enters` names starting
+// with what their initialisers hold; `None` where it names none of them.
+private with_own(m: &Module, f: &Function, owned: Buf[bool], enters: Buf[bool]) -> Option[&Function]
+    var g = f
+    var slot_of: Buf[u32] = buf()
+    var stands: Buf[u32] = buf()
+    val made: Buf[InstId] = buf()
+    val e = f.entry()
+
+    for v in 0..<f.values.len()
+        val (at, off) = f.values[v].def match
+            DConst(c) -> m.const_at(c) match
+                CAddr(_, SymGlobal(x), o) if owned[x.ix()] -> (x.ix(), o)
+                _ -> continue
+            _ -> continue
+
+        if stands.is_empty()
+            g = copied_function(f)
+            stands = buf_filled(f.values.len(), NONE)
+            slot_of = buf_filled(m.globals.len(), NONE)
+
+        val ptr = f.type_of(ValueId(u32(v)))
+        val pw = m.int(m.ptr_bits)
+        val x = m.globals[at]
+
+        if slot_of[at] == NONE
+            val s = g.slot("", m.elem_size(x.object()), x.align)
+            val here = own_op(g, e, OpAddr(s), [], [ptr], made)
+
+            slot_of[at] = u32(g.inst_at(here).result(0))
+
+            if enters[at]
+                for (o, c) in starts_of(m, f, u32(at)).unwrap()
+                    val t = const_type(m.const_at(c))
+                    val to = if o == 0 then g.inst_at(here).result(0) else g.inst_at(own_op(g, e, OpPtrAdd(false), [g.inst_at(here).result(0), g.constant(m.const_int(pw, o), pw)], [ptr], made)).result(0)
+
+                    own_op(g, e, OpStore(least_align(x.align, u64(o)), false), [g.constant(c, t), to], [], made)
+
+        stands[v] = if off == 0 then slot_of[at]
+            else u32(g.inst_at(own_op(g, e, OpPtrAdd(false), [ValueId(slot_of[at]), g.constant(m.const_int(pw, off), pw)], [ptr], made)).result(0))
+    end for
+
+    if stands.is_empty() then return None
+
+    // The operands `f` had, and none of what was just made.
+    for k in 0..<f.operands.len()
+        val s = stands[f.operands[k].ix()]
+
+        if s != NONE then g.operands[k] = ValueId(s)
+
+    var entry = g.blocks[e.ix()]
+    val was = f.block_at(e).insts
+
+    entry.insts = made
+    entry.insts.extend(was.view())
+    g.blocks[e.ix()] = entry
+
+    // Written again, so that what no operation uses any more, the globals' addresses among it, is gone.
+    Some(copy_without(m, g, buf_filled(g.insts.len(), false)))
+end with_own
+
+// Operation `op` over `args` made in block `b` of `g`, and listed in `made` instead of there.
+private own_op(g: &Function, b: BlockId, op: Op, args: []const ValueId, results: []const TypeId, made: Buf[InstId]) -> InstId
+    val i = g.inst(b, op, args, results, [], 0, "", NOWHERE)
+
+    g.blocks[b.ix()].insts.pop()
+    made.push(i)
+    i
+
+// By global of `m`: whether it becomes a slot of each function that names it, and whether that slot starts
+// with its initialiser (D2892, D2893).
+owned_globals(m: &Module) -> (Buf[bool], Buf[bool])
+    val n = m.globals.len()
+    var may: Buf[bool] = buf_filled(n, false)
+
+    // Most modules hold none.
+    if !m.globals.any((g) -> g.linkage is LkInternal && !g.constant && !g.is_extern()) then return (may, may)
+
+    val escaped = escaped_globals(m)
+    var some = false
+
+    for g in 0..<n
+        val x = m.globals[g]
+
+        may[g] = !escaped[g] && !x.constant && m.elem_size(x.object()) <= LOCAL_BYTES && x.align <= 16
+
+        if may[g] then some = true
+
+    if !some then return (may, may)
+
+    var s = Search(m, global_reach(m, escaped), may, buf_filled(n, false), buf_filled(n, 0))
+
+    for k in 0..<m.funcs.len()
+        if m.funcs[k].is_defined() then s.look(k)
+
+    for g in 0..<n
+        if s.namers[g] == 0 then may[g] = false
+
+    // What was there at the entry is the initialiser where the one function that names it is entered once.
+    for k in 0..<m.funcs.len()
+        val f = m.funcs[k]
+        val base = u32(f.slots.len())
+
+        for v in f.values
+            v.def match
+                DConst(c) -> m.const_at(c) match
+                    CAddr(_, SymGlobal(g), _) if may[g.ix()] && s.enters[g.ix()] ->
+                        if !f.once || s.namers[g.ix()] != 1 || starts_of(m, f, u32(g.ix())).is_none() then may[g.ix()] = false
+                    _ -> ()
+                _ -> ()
+
+    (may, s.enters)
+end owned_globals
+
+// Each global of `m` that is its function's own made a slot there, in place, each function held to what it did
+// before, as `v` says (D1380), but for what those globals hold at its end, which nothing reads: how many there
+// were, and the refusal of the check, or "".
+localise(m: &Module, v: Validation) -> (usize, string)
+    val (owned, enters) = owned_globals(m)
+    var count: usize = 0
+    var gone: Buf[string] = buf()
+
+    for g in 0..<owned.len()
+        if owned[g]
+            count += 1
+            gone.push(s"@${m.globals[g].name}")
+
+    if count == 0 then return (0, "")
+
+    val probes = if v.on then probe_all(m) else buf()
+
+    for k in 0..<m.funcs.len()
+        if !m.funcs[k].is_defined() then continue
+
+        with_own(m, m.funcs[k], owned, enters) match
+            Some(g) ->
+                val held = held_places(m.funcs[k])
+
+                m.funcs[k] = v.tamper match
+                    Some(t) -> t("localise", g)
+                    None -> g
+
+                if v.on
+                    val lost = survival_text(m, held, m.funcs[k], "localise")
+
+                    if lost != "" then return (count, lost)
+            None -> ()
+
+    (count, if v.on then checked_all(m, probes, "localise", gone) else "")
+end localise

@@ -1,0 +1,427 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.text.replace_all
+import org.emitcode.ir.*
+import org.emitcode.interp.{run_func, default_options}
+
+// Internal globals that are one activation's own (`docs/optimizer.md § (e) Inlining and the module phase`,
+// D2891–D2895): what a call may reach, which globals become slots and what those start with, and each way a
+// global stays one. `own` runs the step with every function run before and after it on samples.
+
+private val HEAD = "emit 1\n\ndecl @ext()\n\ndecl @peek() -> i32 effects(reads)\n\ndecl @quit() effects(control)\n\ndecl @done() -> i32 effects()\n\n" +
+    "decl @set() effects(writes)\n\ndecl @both() effects(sync)\n\ndecl @take(ptr)\n\n"
+
+private val G = "global @g : i32 = i32 5, align 4\n\n"
+
+private val PUT = "store i32 1, @g, align 4\n"
+private val GET = "%v = load i32, @g, align 4\n"
+private val RET = "ret i32 0\n"
+
+private func(name: string, body: string, more: string = "export") -> string = s"func @${name}() -> i32 ${more} {\n${body}}\n\n"
+
+// The globals of `m` that become slots, `!` beside each that starts with its initialiser.
+private owned_text(m: &Module) -> string
+    val (owned, enters) = owned_globals(m)
+    var out = ""
+
+    for g in 0..<owned.len()
+        if owned[g] then out = out + (if out == "" then "" else " ") + m.globals[g].name + (if enters[g] then "!" else "")
+
+    out
+
+// The same of `text`, the step taken and checked by running every function before and after it.
+private own(text: string) -> string
+    val m = parsed(text)
+
+    assert_eq(verify_text(m), "")
+
+    val out = owned_text(m)
+    val (n, e) = localise(m, validation_on())
+
+    assert_eq(e, "")
+    assert_eq(verify_text(m), "")
+    assert_eq(n == 0, out == "")
+
+    // Nothing is left of them, and nothing changed where there was none.
+    if n == 0 then assert_eq(print_module(m), print_module(parsed(text)))
+
+    val (_, globals) = reached_symbols(m)
+
+    for g in 0..<globals.len()
+        if out == m.globals[g].name || out == m.globals[g].name + "!" then assert(!globals[g])
+
+    out
+end own
+
+private own_in(body: string, more: string = "export", others: string = "") -> string = own(HEAD + G + others + func("main", body, more))
+
+// The last function of `text` after the step.
+private made(text: string) -> string
+    val m = parsed(text)
+    val (_, e) = localise(m, validation_on())
+
+    assert_eq(e, "")
+    print_function(m, FuncId(u32(m.funcs.len() - 1)))
+
+// -- a global stored before it is loaded ---------------------------------------------------------------
+
+@test
+own_a_global_stored_before_it_is_loaded()
+    assert_eq(own_in(PUT + GET + "ret %v\n"), "g")
+    assert_eq(made(HEAD + G + func("main", PUT + GET + "ret %v\n")),
+        "func @main() -> i32 export {\n    slot $0 : 4 align 4\n\n    %0 = addr $0\n    store i32 1, %0, align 4\n    %v = load i32, %0, align 4\n    ret %v\n}\n")
+
+@test
+own_a_global_loaded_first_is_another_activations_too()
+    assert_eq(own_in(GET + "ret %v\n"), "")
+    assert_eq(own_in(GET + PUT + "ret %v\n"), "")
+
+@test
+own_a_global_stored_on_one_way_only()
+    val arm = (other: string) -> s"%c = call @peek()\n%f = cmp.eq %c, i32 0\nif %f {\n${PUT}yield\n} else {\n${other}yield\n}\n${GET}ret %v\n"
+
+    assert_eq(own_in(arm("")), "")
+    assert_eq(own_in(arm("store i32 2, @g, align 4\n")), "g")
+
+@test
+own_a_global_only_written_goes()
+    assert_eq(own_in(PUT + "call @ext()\n" + PUT + RET), "g")
+
+@test
+own_a_global_in_a_loop()
+    val loop_of = (before: string, body: string) -> before + "loop 'l (%i = i32 0) {\n" + body + "%j = add.wrap %i, i32 1\n%c = cmp.eq %j, i32 4\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\n" + RET
+
+    // What the trip before stored is read by the next; the first trip reads what was there before the loop.
+    assert_eq(own_in(loop_of(PUT, GET + "store %i, @g, align 4\n")), "g")
+    assert_eq(own_in(loop_of("", GET + "store %i, @g, align 4\n")), "")
+    assert_eq(own_in(loop_of("", "store %i, @g, align 4\n" + GET)), "g")
+
+    // A call on the way round is between them, wherever in the loop it stands.
+    assert_eq(own_in(loop_of(PUT, GET + "store %i, @g, align 4\ncall @ext()\n")), "")
+    assert_eq(own_in(loop_of(PUT, "call @ext()\nstore %i, @g, align 4\n" + GET)), "g")
+
+// -- bytes ---------------------------------------------------------------------------------------------
+
+private bytes(body: string, more: string = "export") -> string = own(replace_all(HEAD, "emit 1\n\n", "emit 1\n\nlayout %p = struct { i32 @0, i32 @4 } size 8 align 4\n\n") +
+    "global @g : %p = { 0: i32 5, 4: i32 6 }, align 4\n\n" + func("main", body, more))
+
+@test
+own_every_byte_read_must_have_been_written()
+    assert_eq(bytes("store i32 1, @g, align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "")
+    assert_eq(bytes("store i32 1, @g, align 4\nstore i32 2, ptr.add(@g, i64 4), align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "g")
+    assert_eq(bytes("store i64 1, @g, align 4\n%v = load i8, ptr.add(@g, i64 7), align 1\nret i32 0\n"), "g")
+    assert_eq(bytes("store i32 1, @g, align 4\n%v = load i32, ptr.add(@g, i64 4), align 4\nret i32 0\n"), "")
+    assert_eq(bytes("store i32 1, @g, align 4\n%q = ptr.add @g, i64 4\nstore i32 2, %q, align 4\n%v = load i32, %q, align 4\nret %v\n"), "g")
+
+@test
+own_a_fill_and_a_copy_write_and_read_bytes()
+    assert_eq(bytes("fill @g, i8 0, i64 8, align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "g")
+    assert_eq(bytes("fill @g, i8 0, i64 7, align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "")
+    assert_eq(bytes("fill @g, i8 0, i64 0, align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "")
+    assert_eq(bytes("slot $s : 8 align 4\n%s = addr $s\nfill %s, i8 3, i64 8, align 4\ncopy @g, %s, i64 8, align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "g")
+    assert_eq(bytes("slot $s : 8 align 4\n%s = addr $s\ncopy %s, @g, i64 8, align 4\nret i32 0\n"), "")
+    assert_eq(bytes("slot $s : 8 align 4\n%s = addr $s\nfill @g, i8 0, i64 4, align 4\ncopy %s, @g, i64 4, align 4\nret i32 0\n"), "g")
+    // One half copied to the other: the half it reads was not written.
+    assert_eq(bytes("copy ptr.add(@g, i64 4), @g, i64 4, align 4\nret i32 0\n"), "")
+    assert_eq(bytes("store i32 1, @g, align 4\ncopy ptr.add(@g, i64 4), @g, i64 4, align 4\n%v = load i64, @g, align 4\nret i32 0\n"), "g")
+
+@test
+own_no_use_of_bytes_nobody_knows()
+    val index = "%c = call @peek()\n%o = and %c, i32 4\n%x = ext.u i64, %o\n%q = ptr.add @g, %x\n"
+
+    assert_eq(bytes(index + "store i32 1, %q, align 4\nret i32 0\n"), "")
+    assert_eq(bytes("%c = call @peek()\n%o = and %c, i32 4\n%x = ext.u i64, %o\nfill @g, i8 0, %x, align 4\nret i32 0\n"), "")
+    // Outside the global, which no run gets to.
+    assert_eq(bytes("%c = call @peek()\n%f = cmp.eq %c, i32 9\nif %f {\nstore i64 1, ptr.add(@g, i64 4), align 4\nyield\n}\nret i32 0\n"), "")
+    assert_eq(bytes("%c = call @peek()\n%f = cmp.eq %c, i32 9\nif %f {\nstore i32 1, ptr.add(@g, i64 -4), align 4\nyield\n}\nret i32 0\n"), "")
+
+@test
+own_no_global_of_more_than_64_bytes()
+    val sized = (n: i64) -> s"emit 1\n\nlayout %a = array ${n} x i8 size ${n} align 1\n\nglobal @g : %a = {}, align 1\n\n" + func("main", s"store i8 1, ptr.add(@g, i64 ${n - 1}), align 1\n%v = load i8, ptr.add(@g, i64 ${n - 1}), align 1\nret i32 0\n")
+
+    assert_eq(own(sized(64)), "g")
+    assert_eq(own(sized(65)), "")
+    assert_eq(own(sized(1)), "g")
+
+    val whole = "emit 1\n\nlayout %a = array 64 x i8 size 64 align 1\n\nglobal @g : %a = {}, align 1\n\n" + func("main", "fill @g, i8 1, i64 64, align 1\n%v = load i8, ptr.add(@g, i64 63), align 1\nret i32 0\n")
+
+    assert_eq(own(whole), "g")
+    assert_eq(own(replace_all(whole, "i8 1, i64 64", "i8 1, i64 63")), "")
+
+@test
+own_no_global_a_slot_is_not_aligned_for()
+    assert_eq(own("emit 1\n\nglobal @g : i32 = i32 5, align 16\n\n" + func("main", PUT + RET)), "g")
+    assert_eq(own("emit 1\n\nglobal @g : i32 = i32 5, align 32\n\n" + func("main", PUT + RET)), "")
+
+// -- what stands between a store and a load ---------------------------------------------------------------
+
+@test
+own_nothing_that_may_come_back_stands_between()
+    for x in ["call @ext()\n", "call @set()\n", "call @both()\n", "%z = call @peek()\n", "call @quit()\n", "fence seq_cst\n", "fence.signal seq_cst\n"]
+        assert_eq(own_in(PUT + x + GET + "ret %v\n"), "")
+        assert_eq(own_in(PUT + GET + x + "ret %v\n"), "g")
+        assert_eq(own_in(x + PUT + GET + "ret %v\n"), "g")
+
+    assert_eq(own_in(PUT + "%z = call @done()\n" + GET + "ret %v\n"), "g")
+
+    val h = "global @h : ptr = @ext, align 8, export\n\nglobal @w : i32 = i32 0, align 4, export\n\n"
+
+    assert_eq(own_in(PUT + "%h = load ptr, @h, align 8\ncall.indirect (), %h()\n" + GET + "ret %v\n", others = h), "")
+    assert_eq(own_in(PUT + "%z = load.volatile i32, @w, align 4\n" + GET + "ret %v\n", others = h), "")
+    assert_eq(own_in(PUT + "store.volatile i32 1, @w, align 4\n" + GET + "ret %v\n", others = h), "")
+    assert_eq(own_in(PUT + "%z = load i32, @w, align 4\nstore i32 1, @w, align 4\n" + GET + "ret %v\n", others = h), "g")
+
+// A function of the module is as good as what it, and what it calls, does.
+@test
+own_a_call_inside_the_module_is_followed()
+    val between = PUT + "%z = call @f()\n" + GET + "ret %v\n"
+
+    assert_eq(own_in(between, others = func("f", RET, "")), "g")
+    assert_eq(own_in(between, others = func("f", "call @ext()\n" + RET, "")), "")
+    assert_eq(own_in(between, others = func("f", "%y = call @h()\nret %y\n", "") + func("h", "call @ext()\n" + RET, "")), "")
+    assert_eq(own_in(between, others = func("f", "%y = call @h()\nret %y\n", "") + func("h", RET, "")), "g")
+    assert_eq(own_in(between, others = func("f", "tail call @h()\n", "") + func("h", "call @ext()\n" + RET, "")), "")
+    // Another body may be linked in place of a weak one.
+    assert_eq(own_in(between, others = func("f", RET, "weak")), "")
+    // It stores the global itself, which one before the load then reads.
+    assert_eq(own_in(between, others = func("f", PUT + RET, "")), "")
+    // In a recursion each does what all of them do.
+    assert_eq(own_in(between, others = func("f", "%y = call @h()\nret %y\n", "") + func("h", "%y = call @f()\ncall @ext()\nret %y\n", "")), "")
+
+@test
+own_a_function_that_calls_itself()
+    assert_eq(own_in(PUT + "%z = call @main()\n" + GET + "ret %v\n"), "")
+    assert_eq(own_in(PUT + GET + "%f = cmp.eq %v, i32 0\nif %f {\n%z = call @main()\nyield\n}\nret i32 0\n"), "g")
+
+// -- a global of several functions ---------------------------------------------------------------------
+
+@test
+own_each_function_its_own()
+    val f = func("f", "store i32 2, @g, align 4\n%w = load i32, @g, align 4\nret %w\n", "")
+
+    assert_eq(own_in(PUT + GET + "%z = call @f()\nret %v\n", others = f), "g")
+    // What it holds after the call is what the callee left.
+    assert_eq(own_in(PUT + "%z = call @f()\n" + GET + "ret %v\n", others = f), "")
+    assert_eq(own_in(PUT + RET, others = func("f", GET + "ret %v\n")), "")
+
+// -- how a global is known to be nobody else's -----------------------------------------------------------
+
+@test
+own_no_global_something_else_names()
+    val body = PUT + GET + "ret %v\n"
+    val with_g = (g: string) -> own(HEAD + g + func("main", body))
+
+    assert_eq(with_g("global @g : i32 = i32 5, align 4, export\n\n"), "")
+    assert_eq(with_g("global @g : i32 = i32 5, align 4, weak\n\n"), "")
+    assert_eq(with_g("global @g : i32 = i32 0, align 4, common\n\n"), "")
+    assert_eq(with_g("global @g : i32, align 4, extern\n\n"), "")
+    assert_eq(with_g("global @g : i32 = i32 5, align 4, used\n\n"), "")
+    assert_eq(with_g(G + "global @a : i32, align 4, export, alias @g\n\n"), "")
+    assert_eq(with_g(G + "global @a : ptr = @g, align 8\n\n"), "")
+    assert_eq(with_g("global @g : i32 = i32 5, align 4, thread_local\n\n"), "g")
+
+@test
+own_no_global_whose_address_goes_anywhere()
+    for x in ["call @take(@g)\n", "%c = ptr.addr @g\n", "%c = cmp.eq @g, ptr null\n", "%c = select i1 1, @g, ptr null\n", "%c = ptr.expose @g\n", "%c = load.volatile i32, @g, align 4\n",
+            "store.volatile i32 1, @g, align 4\n", "%c = load.atomic relaxed i32, @g, align 4\n", "%c = rmw.add relaxed @g, i32 1, align 4\n"]
+        val text = HEAD + G + func("main", PUT + x + RET)
+
+        if verify_text(parse_module(text, 64) match
+            Ok(m) -> m
+            Err(d) -> panic(s"${x}: ${d.message}")) != "" then panic(x)
+
+        assert_eq(own(text), "")
+
+// -- the initialiser -------------------------------------------------------------------------------------
+
+@test
+own_a_once_function_starts_with_the_initialiser()
+    assert_eq(own_in(GET + "ret %v\n", "export once"), "g!")
+    assert_eq(made(HEAD + G + func("main", GET + "ret %v\n", "export once")),
+        "func @main() -> i32 export once {\n    slot $0 : 4 align 4\n\n    %0 = addr $0\n    store i32 5, %0, align 4\n    %v = load i32, %0, align 4\n    ret %v\n}\n")
+
+// Nothing comes back into it, so no call out of the module is between a store and a load.
+@test
+own_a_once_function_keeps_its_globals_across_calls()
+    for x in ["call @ext()\n", "%z = call @peek()\n", "fence seq_cst\n"]
+        assert_eq(own_in(GET + "store i32 1, @g, align 4\n" + x + "%w = load i32, @g, align 4\nret %w\n", "export once"), "g!")
+
+    // What it calls names the global itself.
+    assert_eq(own_in(GET + "%z = call @f()\nret %v\n", "export once", func("f", PUT + RET, "")), "")
+    assert_eq(own_in(PUT + "%z = call @f()\n" + GET + "ret %v\n", "export once", func("f", GET + "ret %v\n", "")), "")
+
+// The way back in is any other function outside code may call that leads to the global.
+@test
+own_a_once_function_beside_another_way_in()
+    val body = PUT + "call @ext()\n" + GET + "ret %v\n"
+    val put = func("f", PUT + RET, "")
+
+    assert_eq(own_in(body, "export once", func("e", RET)), "g")
+    assert_eq(own_in(body, "export once", func("e", PUT + RET)), "")
+    assert_eq(own_in(body, "export once", func("e", PUT + RET, "used")), "")
+    assert_eq(own_in(body, "export once", put + func("e", "%z = call @f()\nret %z\n")), "")
+    assert_eq(own_in(body, "export once", put + "global @p : ptr = @f, align 8, export\n\n"), "")
+    assert_eq(own_in(body, "export once", put + func("e", "%c = ptr.addr @f\nret i32 0\n")), "")
+    assert_eq(own_in(body, "export once", put + "decl @a() -> i32 export alias @f\n\n"), "")
+    assert_eq(own_in(body, "export once", "func @i() {\n" + PUT + "ret\n}\n\nfini @i\n\n"), "")
+    // Each of two may be called while the other runs.
+    assert_eq(own_in(body, "export once", func("e", PUT + RET, "export once")), "")
+    assert_eq(own_in(body, "export once", func("e", RET, "export once")), "g")
+    // One that nothing leads to is there for something this module does not show.
+    assert_eq(own_in(body, "export once", put), "")
+
+@test
+own_the_initialiser_only_of_the_one_function_that_names_it()
+    assert_eq(own_in(GET + "ret %v\n", "export once", func("f", PUT + RET, "")), "")
+    assert_eq(own_in(GET + "ret %v\n", "export"), "")
+
+@test
+own_what_an_initialiser_holds_at_each_place()
+    assert_eq(bytes("%v = load i32, ptr.add(@g, i64 4), align 4\n%w = load i32, @g, align 4\n%u = load i32, @g, align 4\n%x = add.wrap %v, %w\nret %x\n", "export once"), "g!")
+    assert_eq(bytes("%v = load i64, @g, align 4\n%w = load i16, ptr.add(@g, i64 6), align 2\nret i32 0\n", "export once"), "g!")
+    // A copy reads bytes and says no type.
+    assert_eq(bytes("slot $s : 8 align 4\n%s = addr $s\ncopy %s, @g, i64 8, align 4\nret i32 0\n", "export once"), "")
+    assert_eq(own("emit 1\n\nglobal @o : i32 = i32 1, align 4, export\n\nglobal @g : ptr = @o, align 8\n\n" + func("main", "%v = load ptr, @g, align 8\n%w = load i32, %v, align 4\nret %w\n", "export once")), "g!")
+    // Part of an address is no constant.
+    assert_eq(own("emit 1\n\nglobal @o : i32 = i32 1, align 4, export\n\nglobal @g : ptr = @o, align 8\n\n" + func("main", "%v = load i32, @g, align 8\nret i32 0\n", "export once")), "")
+
+    val two = made(replace_all(HEAD, "emit 1\n\n", "emit 1\n\nlayout %p = struct { i32 @0, i32 @4 } size 8 align 4\n\n") + "global @g : %p = { 0: i32 5, 4: i32 6 }, align 4\n\n" +
+        func("main", "%v = load i32, ptr.add(@g, i64 4), align 4\nret %v\n", "export once"))
+
+    assert_eq(two, "func @main() -> i32 export once {\n    slot $0 : 8 align 4\n\n    %0 = addr $0\n    %1 = ptr.add %0, i64 4\n    store i32 6, %1, align 4\n    %2 = ptr.add %0, i64 4\n    %v = load i32, %2, align 4\n    ret %v\n}\n")
+
+// -- several, and the whole phase ------------------------------------------------------------------------
+
+@test
+own_several_globals_each_on_its_own()
+    val text = HEAD + "global @a : i32 = i32 1, align 4\n\nglobal @b : i64 = i64 2, align 8\n\nglobal @c : i32 = i32 3, align 4\n\n" +
+        func("main", "store i32 4, @a, align 4\n%x = load i32, @a, align 4\nstore i64 5, @b, align 8\ncall @ext()\n%y = load i64, @b, align 8\n%z = load i32, @c, align 4\nstore %x, @c, align 4\nret %x\n")
+
+    assert_eq(own(text), "a")
+    assert_eq(own(replace_all(text, "@main() -> i32 export", "@main() -> i32 export once")), "a b c!")
+
+@test
+own_a_module_without_any()
+    assert_eq(own("emit 1\n"), "")
+    assert_eq(own("emit 1\n\nglobal @g : i32 = i32 5, align 4\n"), "")
+    assert_eq(own(HEAD + func("main", RET)), "")
+
+// A program's variables, reached by nothing but its body, are values by the end; the calls stay.
+@test
+own_the_phase_leaves_no_variable_in_memory()
+    val text = "emit 1\n\ndecl @show(i32) export\n\nglobal @n : i32 = i32 0, align 4\n\nglobal @s : i32 = i32 0, align 4\n\nfunc @main() -> i32 export once {\n" +
+        "store i32 0, @n, align 4\nloop {\n%n = load i32, @n, align 4\n%s = load i32, @s, align 4\n%t = add.wrap %s, %n\nstore %t, @s, align 4\ncall @show(%t)\n%m = load i32, @n, align 4\n" +
+        "%o = add.wrap %m, i32 1\nstore %o, @n, align 4\n%c = cmp.eq %o, i32 9\nif %c {\nbreak\n}\ncontinue\n}\n%r = load i32, @s, align 4\nret %r\n}\n"
+    val phase = (t: string) ->
+        val m = parsed(t)
+        val r = module_phase(m, O1)
+
+        assert_eq(r.refused, "")
+        assert_eq(optimise(m, O1, (_: string) -> ""), "")
+        (r.localised, print_module(m))
+    val (n, out) = phase(text)
+
+    assert_eq(n, 2)
+    assert(!out.contains("global "))
+    assert(!out.contains("load"))
+    assert(!out.contains("store"))
+
+    // Without the promise `@show` may call `@main`, and both are where it would find them.
+    val (k, kept) = phase(replace_all(text, " once {", " {"))
+
+    assert_eq(k, 0)
+    assert(kept.contains("global @n"))
+    assert(kept.contains("global @s"))
+
+@test
+own_nothing_at_o0()
+    val m = parsed(HEAD + G + func("main", PUT + GET + "ret %v\n"))
+    val r = module_phase(m, O0)
+
+    assert_eq(r.localised, 0)
+    assert(print_module(m).contains("global @g"))
+
+// A wrong slot is refused: the one planted reads what nobody stored there.
+@test
+own_a_wrong_rewrite_is_refused()
+    val m = parsed(HEAD + G + func("main", PUT + GET + "ret %v\n") + func("wrong", "store i32 2, @g, align 4\n" + GET + "ret %v\n"))
+    val (n, e) = localise(m, plant(m, "localise"))
+
+    assert_eq(n, 1)
+    assert_eq(e, "internal error (a bug in EMIT, not in the program): the pass 'localise' changed what @main does: on sample 0, (), it gave ret i32 1 before and ret i32 2 after")
+
+// What another global holds at the end is still compared.
+@test
+own_another_globals_end_is_held()
+    val o = "global @o : i32 = i32 0, align 4, export\n\n"
+    val m = parsed(HEAD + G + o + func("main", PUT + "store i32 1, @o, align 4\n" + RET) + func("wrong", "store i32 2, @o, align 4\n" + RET))
+    val (_, e) = localise(m, plant(m, "localise"))
+
+    assert(e.ends_with("; @o + 0 holds 0x02 after and 0x01 before"))
+
+// -- what a call reaches ---------------------------------------------------------------------------------
+
+// What a call of each function of `text` may do to `@g`, in order: `r`, `w`, or `-`.
+private reaches_text(text: string) -> string
+    val m = parsed(text)
+    val r = global_reach(m, escaped_globals(m))
+    var g: u32 = 0
+
+    for k in 0..<m.globals.len()
+        if m.globals[k].name == "g" then g = u32(k)
+
+    var out = ""
+
+    for k in 0..<m.funcs.len()
+        val does = r.call(FuncId(u32(k)), g)
+
+        out = out + (if out == "" then "" else " ") + m.funcs[k].name + ":" + (if does == 0 then "-" else (if does & G_READS != 0 then "r" else "") + (if does & G_WRITES != 0 then "w" else ""))
+
+    out
+
+@test
+reach_what_each_call_may_do()
+    val outside = (does: string) -> s"ext:${does} peek:${if does.contains("r") then "r" else "-"} quit:${if does.contains("r") then "r" else "-"} done:- set:${does} both:${does} take:${does}"
+
+    assert_eq(reaches_text(HEAD + G + func("f", GET + "ret %v\n", "") + func("h", PUT + RET, "") + func("n", RET, "") + func("c", "%x = call @f()\nret %x\n", "") + func("main", "%x = call @c()\n%y = call @h()\nret %x\n")),
+        outside("rw") + " f:r h:w n:- c:r main:rw")
+    // `@e` is entered once, and nothing else leads to the store.
+    val once = func("e", "%x = call @h()\nret %x\n", "export once")
+
+    assert_eq(reaches_text(HEAD + G + func("f", GET + "ret %v\n", "") + func("h", PUT + RET, "") + once + func("o", "call @ext()\n" + RET) + func("main", "%x = call @f()\nret %x\n")),
+        outside("r") + " f:r h:w e:w o:r main:r")
+    assert_eq(reaches_text(HEAD + G + func("h", PUT + RET, "") + once + func("main", RET)), outside("-") + " h:w e:w main:-")
+    // One nothing leads to is a way in itself.
+    assert_eq(reaches_text(HEAD + G + func("h", PUT + RET, "") + func("main", RET)), outside("w") + " h:w main:-")
+
+// More globals than a word has bits, each its own.
+@test
+reach_more_globals_than_a_word_holds()
+    var text = "emit 1\n\n"
+    var body = ""
+
+    for k in 0..<70
+        text = text + s"global @v${k} : i32 = i32 0, align 4\n\n"
+        body = body + s"store i32 1, @v${k}, align 4\n"
+
+    val m = parsed(text + G + func("f", "store i32 1, @v63, align 4\nstore i32 1, @v64, align 4\n" + RET, "") + func("main", body + PUT + RET))
+    val r = global_reach(m, escaped_globals(m))
+
+    assert_eq(r.words, 2)
+
+    for k in 0..<71
+        assert_eq(r.call(FuncId(0), u32(k)), if k == 63 || k == 64 then G_WRITES else 0)
+        assert_eq(r.call(FuncId(1), u32(k)), G_WRITES)
+
+// -- `used` ---------------------------------------------------------------------------------------------
+
+// Something outside the IR reaches a `used` global (D671), so it may write it: no load of it is folded.
+@test
+used_global_is_written_from_elsewhere()
+    val text = (more: string) -> s"emit 1\n\nglobal @g : i32 = i32 5, align 4${more}\n\n" + func("main", GET + "ret %v\n")
+    val folds = (t: string) -> constant_globals(parsed(t)).0
+
+    assert_eq(folds(text(", used")), 0)
+    assert_eq(folds(text("")), 1)

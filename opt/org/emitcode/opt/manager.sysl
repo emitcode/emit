@@ -62,6 +62,8 @@ struct Manager
     // By function, whether `promote` has run over it: a session of `egraph` then has a slot it freed
     // promoted (D2650).
     promoted: Buf[bool] = buf()
+    // What the module's calls may reach of its globals (`globals.sysl`, D2891), once something asked.
+    reach: Option[GlobalReach] = None
     // Whether the last promotion made a load, a store, a copy or a fill of a slot into values or nothing,
     // and did not only drop slots nothing accesses.
     moved: bool = false
@@ -124,6 +126,20 @@ struct Manager
             self.computed += 1
 
         self.doms[k].unwrap()
+
+    // What the module's calls may reach of its globals, found when first asked for; `escaped` is by allocation of
+    // a function with `nslots` slots, its globals after them. It stays true whatever the passes write: they make no
+    // access of a global that the function, or one it called, had not.
+    reach_of(*self, escaped: Buf[bool], nslots: usize) -> GlobalReach
+        if self.reach.is_none()
+            var gs: Buf[bool] = buf()
+
+            for g in nslots..<escaped.len()
+                gs.push(escaped[g])
+
+            self.reach = Some(global_reach(self.m, gs))
+
+        self.reach.unwrap()
 
     forest(*self, k: usize) -> LoopForest
         if self.forest_at[k] != self.counts[k]

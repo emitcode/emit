@@ -40,12 +40,14 @@ struct ModuleReport
     summarised: usize = 0
     // Uses of an alias written as uses of what it names (D2521).
     resolved: usize = 0
+    // Globals made slots of the functions whose own they were (D2892).
+    localised: usize = 0
 
 // Module `m`'s module phase at `level`, in place: removal at every level; above `-O0`, aliases resolved
 // (D2521), constant globals, removal again, known indirect calls written direct (D2181), summaries
 // (D2541, and again at the end), inlining (D870) with the target's `costs` and the rule table `rules`, each
 // session audited when `verify`, removal of what inlining left unreached, absorption of each function one
-// call names (D2468), and removal of those. With `verify`, `validation` checks each step's rewrites by
+// call names (D2468), removal of those, and the globals that are a function's own made its slots (D2892). With `verify`, `validation` checks each step's rewrites by
 // running them (D1380). A refused check stops the phase, and the report holds it.
 module_phase(m: &Module, level: OptLevel, costs: Costs = unit_costs(), verify: bool = true, rules: Buf[Rule] = rule_table(), validation: Validation = validation_on()) -> ModuleReport
     val v = if verify then validation else validation_off()
@@ -93,7 +95,15 @@ module_phase(m: &Module, level: OptLevel, costs: Costs = unit_costs(), verify: b
     r.absorbed = absorbed
     r.refused = ae
 
-    if ae == "" then pruned(m, &r, v)
+    if ae != "" || !pruned(m, &r, v) then return r
+
+    // The bodies are as few and as whole as they will be: what each global is to them is plain (D2894).
+    val (localised, le) = localise(m, v)
+
+    r.localised = localised
+    r.refused = le
+
+    if le == "" && localised > 0 then pruned(m, &r, v)
 
     // Again, over the bodies inlining left: a read of what is now the function's own memory is no effect.
     if r.refused == "" then r.summarised += summarise(m)
@@ -294,7 +304,7 @@ end prune
 // -- constant globals ------------------------------------------------------------------------------
 
 // Whether operand `j` of an operation `op` is an address it writes through.
-private writes_through(op: Op, j: u32) -> bool = op match
+writes_through(op: Op, j: u32) -> bool = op match
     OpStore(_, _) -> j == 1
     OpCopy(_, _) -> j == 0
     OpFill(_) -> j == 0
@@ -328,7 +338,7 @@ end unwritten_globals
 
 // The value of integer constant `v` of `f`, sign-extended from its width, when it is one of at most 64
 // bits.
-private small_int(m: &Module, f: &Function, v: ValueId) -> Option[i64] = f.value_at(v).def match
+small_int(m: &Module, f: &Function, v: ValueId) -> Option[i64] = f.value_at(v).def match
     DConst(c) -> m.const_at(c) match
         CInt(t, w) ->
             val n = m.int_bits(t)
