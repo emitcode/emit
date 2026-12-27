@@ -209,6 +209,8 @@ amount; an unsigned comparison of two values extended the same way demands only 
 
 An operand that stands for two fields (a mask by its bounds) needs its codec to run both ways. That is a fact, and goes in the description.
 
+[`bitmaps.md`](bitmaps.md) is this ability's design. It needs no codec: the immediates are read back from the form's own semantics.
+
 **3. An identity is an alternative in the graph and not a pattern.** `x − 5` is `x + (−5)`, and `x < 10` is `x ≤ 9`. The e-graph already holds both
 spellings, once the rule that makes the second is allowed in the back session. A form with an `Immediate(range)` then takes whichever fits, and needs no computed immediate.
 Only the bit maps compute immediates.
