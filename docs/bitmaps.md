@@ -158,9 +158,9 @@ them, and no description was changed for them.
 |---|---|---|---|
 | RISC-V, every extension | 22 | 728 | 726 |
 | PowerPC | 34 | 83,030 | 81,974 |
-| Hexagon | 35 | 4,219 | HEXASKED |
+| Hexagon | 35 | 4,219 | 3,961 |
 
-Every map asked for was read back, but for one kind: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
+Every map asked for was read back, but for three of Hexagon's, whose immediate is a number added to the sign alone, and one kind of PowerPC's: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
 register holding a word twice, and the low half of that map, which is a rotate of a word, is found.
 
 **What differs from the design:**

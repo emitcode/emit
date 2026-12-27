@@ -1024,7 +1024,7 @@ impl[L: Level] DSel[L]
 
             one.push(s"%a${k}")
             args.push(one)
-            names.push((s"%a${k}", self.widen(self.reg(a)?, self.vbits(a), if w < self.vbits(a) then self.vbits(a) else w, self.m.sig_at(g.sig).attr(usize(k)) is PaSext)?))
+            names.push((s"%a${k}", self.widen(self.reg(a)?, self.vbits(a), if w < self.vbits(a) then self.vbits(a) else w, by_sign(self.m.sig_at(g.sig).attr(usize(k))))?))
 
         for k in 0..<n.nresults
             var one: Buf[string] = buf()
@@ -1199,7 +1199,7 @@ impl[L: Level] DSel[L]
                 var vs: Buf[ValueId] = buf()
 
                 for v in self.src.args(i)
-                    vs.push(self.widen(self.reg(v)?, self.vbits(v), self.by.table.limb(), self.m.sig_at(self.src.sig).rattr(vs.len()) is PaSext)?)
+                    vs.push(self.widen(self.reg(v)?, self.vbits(v), self.by.table.limb(), by_sign(self.m.sig_at(self.src.sig).rattr(vs.len())))?)
 
                 val op = ret_form(self.t, self.own.results) match
                     Some(x) -> x
@@ -1689,6 +1689,11 @@ select_desc[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Modu
             counts[k] += cs[k]
 
     Ok(DescSelected(out, counts, loose))
+
+// Whether mark `a` says that a value is extended by its sign, from its own width or from a narrower one.
+private by_sign(a: PAttr) -> bool = a match
+    PaSext | PaSextFrom(_) -> true
+    _ -> false
 
 // Whether `o` extends, by the sign or by zeros as `signed` says.
 private extends(o: Op, signed: bool) -> bool = o match

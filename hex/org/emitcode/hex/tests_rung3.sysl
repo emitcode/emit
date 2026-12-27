@@ -215,4 +215,7 @@ hex_rung3_functions_made_at_random()
 
         texts.push(hex_func(ps, to, lines))
 
-    all_hold(texts)
+    val r = rung3(texts)
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq((r.exhaustive + r.boundary, r.refused), (150, 0))

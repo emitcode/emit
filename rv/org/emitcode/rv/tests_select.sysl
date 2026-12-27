@@ -92,7 +92,7 @@ private val EXTENDED: []const (string, string, string, string, string, string) =
         "bltu %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%b)\n^2:\nj ^0(%a)"),
     ("zbb", "%a: i64, %b: i64", "i64", "%r = rotl %a, %b\nret %r",
         "%r:x = rol %r, %a, %b\nret a0: %r",
-        "%0:x = andi %0, %b, 63\n%1:x = sll %1, %a, %0\n%2:x0 = zero\n%3:x = sub %3, %2, %b\n%4:x = andi %4, %3, 63\n%5:x = srl %5, %a, %4\n%r:x = or %r, %1, %5\nret a0: %r"),
+        "%0:x = sll %0, %a, %b\n%1:x0 = zero\n%2:x = sub %2, %1, %b\n%3:x = srl %3, %a, %2\n%r:x = or %r, %0, %3\nret a0: %r"),
     ("zbb", "%a: i64", "i64", "%r = bswap %a\nret %r",
         "%r:x = rev8 %r, %a\nret a0: %r",
         ""),
@@ -136,7 +136,7 @@ private val EXTENDED: []const (string, string, string, string, string, string) =
         "%r:x = mul %r, %a, %b\nret a0: %r",
         "%r:x = call @__muldi3(a0: %a, a1: %b) -> a0\nret a0: %r"),
     ("m", "%a: i32, %b: i32", "i32", "%r = mul.wrap %a, %b\nret %r",
-        "%0:x = mulw %0, %a, %b\nret a0: %0",
+        "%r:x = mulw %r, %a, %b\nret a0: %r",
         "%r:x = call @__muldi3(a0: %a, a1: %b) -> a0\n%0:x = addiw %0, %r, 0\nret a0: %0"),
     ("m", "%a: i64, %b: i64", "i64", "%r = mul.high.s %a, %b\nret %r",
         "%r:x = mulh %r, %a, %b\nret a0: %r",
@@ -148,16 +148,18 @@ private val EXTENDED: []const (string, string, string, string, string, string) =
 
 @test
 an_extension_s_instruction_is_selected_where_it_is_on_and_only_there()
+    var bad: Buf[string] = buf()
+
     for (ext, params, result, body, on, off) in EXTENDED
         val text = rv_func(params, result, body)
         val word = on.split(" ")[2]
         val got = rv_body([ext], text)
 
-        assert_eq(s"${ext} ${body}\n${got}", s"${ext} ${body}\n${on}")
+        if got != on then bad.push(s"${ext} ${body}\n==> ${got}")
 
         val plain = rv_body(["rv64"], text)
 
-        if off != "" then assert_eq(s"${body}\n${plain}", s"${body}\n${off}")
+        if off != "" && plain != off then bad.push(s"${body}\n==> ${plain}")
 
         // Neither the base nor all the other extensions together have it.
         assert(!mentions(plain, word), plain)
@@ -170,6 +172,8 @@ an_extension_s_instruction_is_selected_where_it_is_on_and_only_there()
         val rest = rv_body(others.view(), text)
 
         assert(!mentions(rest, word), rest)
+
+    assert_eq(bad.join("\n\n"), "")
 
 // Whether an instruction of `text` is `word`.
 private mentions(text: string, word: string) -> bool
@@ -188,17 +192,17 @@ private val PLAIN: []const (string, string, string, string) = [
     ("%a: i32, %b: i32", "i32", "%r = add.wrap %a, %b\nret %r",
         "%r:x = addw %r, %a, %b\nret a0: %r"),
     ("%a: i32", "i32", "%r = add.wrap %a, i32 5\nret %r",
-        "%0:x = addiw %0, %a, 5\nret a0: %0"),
+        "%r:x = addiw %r, %a, 5\nret a0: %r"),
     ("%a: i32, %b: i32", "i32", "%r = sub.wrap %a, %b\nret %r",
-        "%0:x = subw %0, %a, %b\nret a0: %0"),
+        "%r:x = subw %r, %a, %b\nret a0: %r"),
     ("%a: i32, %b: i32", "i32", "%r = shl.mod %a, %b\nret %r",
-        "%0:x = sllw %0, %a, %b\nret a0: %0"),
+        "%r:x = sllw %r, %a, %b\nret a0: %r"),
     ("%a: i32, %b: i32", "i32", "%r = shr.u.mod %a, %b\nret %r",
-        "%0:x = srlw %0, %a, %b\nret a0: %0"),
+        "%r:x = srlw %r, %a, %b\nret a0: %r"),
     ("%a: i32", "i32", "%r = shr.s.mod %a, i32 3\nret %r",
-        "%0:x = sraiw %0, %a, 3\nret a0: %0"),
+        "%r:x = srai %r, %a, 3\nret a0: %r"),
     ("%a: i32", "i32", "%r = shr.u.mod %a, i32 3\nret %r",
-        "%0:x = srliw %0, %a, 3\nret a0: %0"),
+        "%r:x = srliw %r, %a, 3\nret a0: %r"),
     ("%a: i64, %b: i64", "i1", "%r = cmp.eq %a, %b\nret %r",
         "%0:x = sub %0, %b, %a\n%r:x = sltiu %r, %0, 1\nret a0: %r"),
     ("%a: i64", "i1", "%r = cmp.ne %a, i64 0\nret %r",
@@ -206,7 +210,7 @@ private val PLAIN: []const (string, string, string, string) = [
     ("%a: i64, %b: i64", "i1", "%r = cmp.sle %a, %b\nret %r",
         "%0:x = slt %0, %b, %a\n%r:x = slti %r, %0, 1\nret a0: %r"),
     ("%a: i32, %b: i32", "i1", "%r = cmp.slt %a, %b\nret %r",
-        "%0:x = addiw %0, %a, 0\n%1:x = addiw %1, %b, 0\n%r:x = slt %r, %0, %1\nret a0: %r"),
+        "%r:x = slt %r, %a, %b\nret a0: %r"),
     ("%a: i64", "i64", "%c = cmp.sgt %a, i64 0\nbr.if %c, ^y, ^n\n^y:\nret i64 1\n^n:\nret %a",
         "%0:x0 = zero\nblt %0, %a, ^y, else ^n\n^n:\nret a0: %a\n^y:\n%1:x0 = zero\n%2:x = addi %2, %1, 1\nret a0: %2"),
     ("%a: i64", "i64", "%x = and %a, i64 4\n%c = cmp.ne %x, i64 0\nbr.if %c, ^y, ^n\n^y:\nret i64 1\n^n:\nret %a",
@@ -229,8 +233,14 @@ private val PLAIN: []const (string, string, string, string) = [
 
 @test
 the_base_s_selection()
+    var bad: Buf[string] = buf()
+
     for (params, result, body, want) in PLAIN
-        assert_eq(s"${body}\n${rv_body(["rv64"], rv_func(params, result, body))}", s"${body}\n${want}")
+        val got = rv_body(["rv64"], rv_func(params, result, body))
+
+        if got != want then bad.push(s"${body}\n==> ${got}")
+
+    assert_eq(bad.join("\n\n"), "")
 
 // The C extension changes how an instruction is written, never which is selected.
 @test
