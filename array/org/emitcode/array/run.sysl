@@ -78,7 +78,10 @@ struct Ready
 end Ready
 
 // `env` lowered, and for `of`, one of its functions, a way in beside (`add_entry`). `env` is left as it is.
-made_ready(env: &ArrayEnv, of: Option[&ArrayFunc]) -> Ready
+made_ready(env: &ArrayEnv, of: Option[&ArrayFunc]) -> Ready = ready_by(env, of, lower_plain)
+
+// The same by another lowering than the plain one: what it gives may be held to the plain one's by `run_differs`.
+ready_by(env: &ArrayEnv, of: Option[&ArrayFunc], lower: &Fn(&ArrayEnv, &Module, &ArrayHost) -> Buf[VerifyError]) -> Ready
     val errors = verify_array(env)
 
     val m = env.m.copy()
@@ -99,7 +102,7 @@ made_ready(env: &ArrayEnv, of: Option[&ArrayFunc]) -> Ready
 
     if get.is_none() || free.is_none() then return refused("the program has a `malloc` or a `free` that is not the host's")
 
-    val lowered = lower_plain(env, m, host)
+    val lowered = lower(env, m, host)
 
     if !lowered.is_empty() then return refused(errors_text(lowered))
 
@@ -113,7 +116,7 @@ made_ready(env: &ArrayEnv, of: Option[&ArrayFunc]) -> Ready
     if !wrong.is_empty() then return refused(errors_text(wrong))
 
     Ready("", m, host, mine, entry)
-end made_ready
+end ready_by
 
 // Adds a function `name` to `m` that calls the lowered `f` with memory laid out as the caller says, and gives what it
 // gives. Its parameters are `f`'s, but that after the address of each array or place it takes how many bytes from there

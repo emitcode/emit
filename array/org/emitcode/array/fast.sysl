@@ -1,0 +1,801 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// The fast lowering (`docs/array.md § 5`): the plain one with each array where its placement says, and with the loops
+// of `nests.sysl` for what computes elements in any order. What it does not take on is lowered as the plain one does.
+//
+// It says none of the rules the interpreter reports a program by: a program that breaks one is undefined.
+
+// Lowers every array function of `env`, which is well formed, into `m`, as `lower_plain` does.
+lower_fast(env: &ArrayEnv, m: &Module, host: &ArrayHost, on: Machine) -> Buf[VerifyError] =
+    lower_with(env, m, host, f ->
+        val p = placed(env, f, on)
+        val why = misplaced(env, f, p)
+
+        // The pass chose a home the checker refuses: that is a bug here, and wrong numbers would be its only other sign.
+        if why != "" then panic(s"placement: ${why}")
+
+        Some(quick(env, f, p)))
+
+// How the fast lowering runs an operation.
+private[array] enum Running
+    // By loops that hold the body as it stands.
+    RnLoops
+    // Element by element as the plain lowering, but into the operation's home.
+    RnCareful
+    RnPlain
+
+// Whether body `r` is one block, and none of its points is inside another operation of it.
+private is_straight(f: &ArrayFunc, r: RegionId) -> bool
+    if f.region_at(r).blocks.len() != 1 then return false
+
+    for i in f.block_at(f.region_at(r).entry()).insts
+        var ops: Buf[InstId] = buf()
+
+        ops_within(f, i, ops)
+
+        for j in ops
+            if f.inst_at(j).op is AoFail(_) then return false
+
+    true
+end is_straight
+
+// A failing element goes on to its end in a loop that keeps flags, and so do those after it. So where a body can fail, all
+// of it must end, and be able to do nothing undefined whatever its values are.
+private[array] running_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Running
+    val n = f.inst_at(i)
+
+    n.op match
+        AoMap(_, kind, _, _, _) ->
+            if kind == MkInOrder || !is_straight(f, n.region(0)) then return RnCareful
+
+            if !acts_in(env, f, n.region(0)).fails then return RnLoops
+
+            if acts_of(env, f, i).ends && known_at(env, f, i).body_harmless(n.region(0)) then RnLoops else RnCareful
+        AoFold(_, over, order, _, _, _, _) ->
+            if !is_straight(f, n.region(0)) || !is_straight(f, n.region(1)) || acts_in(env, f, n.region(1)).fails then return RnPlain
+
+            if order is FoTree(_) && (!over.is_empty() || extents_run(env, f, i).len() > 1) then return RnPlain
+
+            if !acts_in(env, f, n.region(0)).fails then return RnLoops
+
+            val known = known_at(env, f, i)
+
+            if acts_of(env, f, i).ends && known.body_harmless(n.region(0)) && known.body_harmless(n.region(1)) then RnLoops else RnPlain
+        _ -> RnLoops
+end running_of
+
+// The memory of a buffer in use: where it is, and how many bytes were asked for; none of a buffer in the frame.
+private[array] struct InUse
+    base: ValueId
+    bytes: Option[ValueId]
+
+private[array] struct Quick
+    env: &ArrayEnv
+    f: &ArrayFunc
+    placement: Placement
+    rooms: Buf[Option[InUse]]
+    // The operation being handed back to the plain lowering.
+    handed: Option[InstId] = None
+
+    // Whether operation `i` keeps buffers in cells: those of arrays that have no home, or its own.
+    needs_cells(self, i: InstId) -> bool
+        val n = self.f.inst_at(i)
+
+        if n.op is AoFold(_, _, _, _, _, _, _)
+            if running_of(self.env, self.f, i) == RnPlain then return true
+
+            // Its result is made in memory though nobody reads it: the fold may be there to fail.
+            return is_array(self.f.type_of(n.result(0))) && self.placement.home(n.result(0)).is_none()
+
+        for k in 0..<n.nresults
+            if self.placement.home(n.result(k)).is_none() && self.is_used(n.result(k)) then return true
+
+        false
+    end needs_cells
+
+    private is_used(self, v: ValueId) -> bool = !users_of(self.f, v).is_empty()
+
+    // Lowers `i`, or says that the plain lowering is to.
+    takes(&self, p: *Plain, i: InstId) -> bool
+        if self.handed == Some(i) then return false
+
+        if !self.does(p, i)
+            self.handed = Some(i)
+            p.operation(i)
+            self.handed = None
+
+        for (e, b) in self.placement.ends
+            if e == i
+                self.release(p, usize(b))
+                self.rooms[usize(b)] = None
+
+        true
+    end takes
+
+    // -- buffers
+
+    private release(self, p: *Plain, b: usize)
+        val r = self.rooms[b] match
+            Some(r) -> r
+            None -> return
+        val bytes = r.bytes match
+            Some(n) -> n
+            None -> return
+        val back = p.b.cur
+        val i = p.b.if_op(p.b.cmp(CcNe, r.base, p.b.null_ptr()), [], false)
+
+        p.b.at(p.b.entry_of(i, 0))
+        p.host.release(&p.b, r.base, bytes)
+        p.b.yields([])
+        p.b.at(back)
+    end release
+
+    // Releases every buffer that is in use.
+    release_all(self, p: *Plain)
+        for b in 0..<self.rooms.len()
+            self.release(p, b)
+
+    // Where result `k` of operation `i` is to be made: at its home, or in a buffer of its own.
+    private home_for(&self, p: *Plain, i: InstId, k: u32) -> Held
+        val v = self.f.inst_at(i).result(k)
+        val t = self.f.type_of(v)
+        val by = p.lengths(extents_of(t))
+
+        self.placement.home(v) match
+            Some(HmPlace(q)) -> p.held_of(q)
+            Some(HmBuffer(b)) ->
+                val r = self.rooms[usize(b)] match
+                    Some(r) -> r
+                    None ->
+                        val r = self.new_room(p, self.placement.rooms[usize(b)], by, elem_of(t))
+
+                        self.rooms[usize(b)] = Some(r)
+                        r
+
+                Held(r.base, p.dense(by, elem_layout(p.m, elem_of(t)).size))
+            None -> p.buffer(p.op_cells[i.ix()] + k, by, elem_of(t))
+    end home_for
+
+    private new_room(self, p: *Plain, r: Room, by: Buf[ValueId], e: Elem) -> InUse
+        if !r.framed
+            val (base, bytes) = p.asked(by, elem_layout(p.m, e), (_, _) -> ())
+
+            return InUse(base, Some(bytes))
+
+        var bytes = r.size
+
+        for x in r.by
+            x match
+                ExNumber(n) -> bytes *= u64(n)
+                _ -> ()
+
+        InUse(p.b.addr(p.b.f.slot("", bytes, r.align)), None)
+    end new_room
+
+    // -- operations
+
+    // Lowers `i`, if it is one this lowering has a way for.
+    private does(&self, p: *Plain, i: InstId) -> bool
+        val f = self.f
+        val n = f.inst_at(i)
+        val a = f.args(i)
+
+        n.op match
+            AoRead -> ()
+            AoWrite -> ()
+            AoSplat(_) -> ()
+            AoElements(_) -> ()
+            AoUnwritten(_) -> ()
+            AoMap(_, _, _, _, _) -> ()
+            AoFold(_, _, _, _, _, _, _) -> if running_of(self.env, f, i) == RnPlain then return false
+            AoIr(OpFreeze) if is_array(f.type_of(a[0])) -> ()
+            _ -> return false
+
+        // An array nobody reads is made only by what may fail.
+        if !has_body(n.op) && n.nresults == 1 && !self.is_used(n.result(0)) then return true
+
+        if self.needs_cells(i) then p.empty_cells(p.op_cells[i.ix()], p.cells_of(i))
+
+        n.op match
+            AoRead ->
+                if self.placement.home(n.result(0)) == Some(HmPlace(a[0]))
+                    p.bind(n.result(0), p.held_of(a[0]))
+                else
+                    self.copied_to(p, i, p.held_of(a[0]), false)
+            AoIr(_) -> self.copied_to(p, i, p.held_of(a[0]), true)
+            AoWrite ->
+                if self.placement.home(a[1]) != Some(HmPlace(a[0]))
+                    val t = f.type_of(a[0])
+
+                    self.copy(p, p.held_of(a[1]), p.held_of(a[0]), p.lengths(extents_of(t)), elem_of(t), false)
+            AoSplat(parts) ->
+                val to = self.home_for(p, i, 0)
+                val t = f.type_of(n.result(0))
+                val by = p.lengths(extents_of(t))
+                val vs = p.scalars(a[0..<usize(parts)])
+                var ss: Buf[Stream] = buf()
+
+                ss.push(Stream(to.base, to.strides, elem_of(t), false))
+                self.over_all(p, by, ss, true, false, buf(), (_, parts, _) ->
+                    p.store_element(vs.view(), parts[0][0], elem_of(t))
+                    buf())
+                p.bind(n.result(0), to)
+            AoElements(parts) ->
+                val to = self.home_for(p, i, 0)
+                val e = elem_of(f.type_of(n.result(0)))
+                val vs = p.scalars(a)
+
+                for k in 0..<a.len / usize(parts)
+                    val at = p.offset(to.base, p.times(p.i64_of(i64(k)), to.strides[0]))
+
+                    p.store_element(vs.view()[k * usize(parts)..<(k + 1) * usize(parts)], at, e)
+
+                p.bind(n.result(0), to)
+            AoUnwritten(_) -> p.bind(n.result(0), self.home_for(p, i, 0))
+            AoMap(to, kind, axes, _, own) -> self.map(p, i, to, kind, axes, own)
+            AoFold(to, over, order, _, axes, _, own) -> self.fold(p, i, to, over, order, axes, own)
+            _ -> ()
+
+        true
+    end does
+
+    // The one result of `i` is the elements of `from`.
+    private copied_to(&self, p: *Plain, i: InstId, from: Held, freeze: bool)
+        val v = self.f.inst_at(i).result(0)
+        val to = self.home_for(p, i, 0)
+
+        self.copy(p, from, to, p.lengths(extents_of(self.f.type_of(v))), elem_of(self.f.type_of(v)), freeze)
+        p.bind(v, to)
+
+    private copy(self, p: *Plain, from: Held, to: Held, by: Buf[ValueId], e: Elem, freeze: bool)
+        var ss: Buf[Stream] = buf()
+
+        ss.push(Stream(from.base, from.strides, e, true))
+        ss.push(Stream(to.base, to.strides, e, false))
+        self.over_all(p, by, ss, true, false, buf(), (_, parts, _) ->
+            var vs = parts[0]
+
+            if freeze
+                vs = buf()
+
+                for v in parts[0]
+                    vs.push(p.b.freeze(v))
+
+            p.store_element(vs.view(), parts[1][0], e)
+            buf())
+    end copy
+
+    // -- shapes
+
+    // The axes of a shape of rank `n`, the slowest in element order first.
+    private in_order(self, p: *Plain, n: usize) -> Buf[usize]
+        var out: Buf[usize] = buf()
+
+        for k in 0..<n
+            out.push(if p.first() then n - 1 - k else k)
+
+        out
+
+    // Runs `each` at every point of the shape `by`. With `free`, in any order: then the streams of a matrix that lie one
+    // after another along its slow axis alone are gone along that one innermost (D2866).
+    private over_all(self, p: *Plain, by: Buf[ValueId], ss: Buf[Stream], free: bool, indexed: bool, inits: Buf[ValueId], each: EachPoint,
+            split: bool = true) -> Buf[ValueId]
+        val nest = Nest(p, by, ss, free, split, indexed, each)
+        val axes = self.in_order(p, by.len())
+
+        if !free || by.len() != 2 then return nest.run(axes, inits)
+
+        var other: Buf[usize] = buf()
+
+        other.push(axes[1])
+        other.push(axes[0])
+
+        val slow = nest.unit(axes[0]) match
+            UtNever -> return nest.run(axes, inits)
+            UtKnown(_) -> None
+            UtAsk(fast, _) -> Some(fast)
+        val quick = nest.unit(axes[1]) match
+            UtKnown(_) -> return nest.run(axes, inits)
+            UtNever -> None
+            UtAsk(fast, _) -> Some(fast)
+
+        (slow, quick) match
+            (None, None) -> nest.run(other, inits)
+            (None, Some(q)) -> either_way(p, q, inits, () -> nest.run(axes, inits), () -> nest.run(other, inits))
+            (Some(s), None) -> either_way(p, s, inits, () -> nest.run(other, inits), () -> nest.run(axes, inits))
+            (Some(s), Some(q)) -> either_way(p, p.both(s, p.b.bit_not(q)), inits, () -> nest.run(other, inits), () -> nest.run(axes, inits))
+    end over_all
+
+    // -- bodies
+
+    // What the arrays a map or a fold reads are to a nest.
+    private streams(self, p: *Plain, arrays: []const ValueId) -> Buf[Stream]
+        var out: Buf[Stream] = buf()
+
+        for a in arrays
+            val h = p.held_of(a)
+
+            out.push(Stream(h.base, h.strides, elem_of(self.f.type_of(a)), true))
+
+        out
+
+    // One run of region `r`, a single block, given its parameters: what it yields. The conditions of its points go to
+    // `points`. With `loose` its float additions may be done in any order.
+    private inlined(self, p: *Plain, r: RegionId, given: Buf[ValueId], known: Known, points: Buf[ValueId], loose: bool) -> Buf[ValueId]
+        val f = self.f
+        val entry = f.block_at(f.region_at(r).entry())
+        val home = p.b.loc
+        var out: Buf[ValueId] = buf()
+
+        for k in 0..<given.len()
+            var one: Buf[ValueId] = buf()
+
+            one.push(given[k])
+            p.vals[entry.param(u32(k)).ix()] = one
+
+            if p.b.f.value_at(given[k]).name == "" then p.b.f.name_value(given[k], f.value_at(entry.param(u32(k))).name)
+
+        for i in entry.insts
+            p.b.loc = f.inst_at(i).loc
+            p.at_op = Some(i)
+
+            f.inst_at(i).op match
+                AoFail(_) ->
+                    val c = f.arg(i, 0)
+
+                    // A poison condition may fail or not, but it must not hide that another element fails (D2835).
+                    points.push(if known.is_defined(c) then p.scalar(c) else p.b.freeze(p.scalar(c)))
+                AoIr(OpYield) -> out = p.scalars(f.args(i))
+                AoIr(OpFBin(FbAdd, env)) if loose -> p.copied(i, OpFBin(FbAdd, FpEnv(env.round, env.observe, env.flags | FP_REASSOC)))
+                _ -> p.operation(i)
+
+        p.b.loc = home
+        out
+    end inlined
+
+    // `bad`, or something not 0 where one of `points` holds. It is of the type of a lane of the loop.
+    private flagged(self, p: *Plain, bad: ValueId, points: Buf[ValueId]) -> ValueId
+        var c = points[0]
+
+        for k in 1..<points.len()
+            c = p.either(c, points[k])
+
+        p.either(bad, p.b.ext(false, p.b.type_of(bad), c))
+
+    // The integer as wide as an element of `ss`, for the flags of a loop over them.
+    private lane(self, p: *Plain, ss: Buf[Stream]) -> TypeId
+        for s in ss
+            val n = u32(p.m.store_size(s.elem[0])) * 8
+
+            if n == 8 || n == 16 || n == 32 || n == 64 then return p.m.int(n)
+
+        p.m.int(64)
+
+    // Where `bad` is not 0 some element failed: the body is run again, in element order and storing nothing, to find the
+    // point and the element. That is rare. It may find none, where what failed was poison.
+    private find_failure(self, p: *Plain, i: InstId, by: Buf[ValueId], arrays: []const ValueId, axes: u32, bad: ValueId)
+        val back = p.b.cur
+        val w = p.b.if_op(p.b.cmp(CcNe, bad, p.b.constant(p.m.const_int(p.b.type_of(bad), 0))), [], false)
+
+        p.b.weigh(w, [1, 2000])
+        p.b.at(p.b.entry_of(w, 0))
+        p.elements_of(self.f.inst_at(i).region(0), by, arrays, axes, buf(), buf(), true)
+        p.b.yields([])
+        p.b.at(back)
+    end find_failure
+
+    private map(&self, p: *Plain, i: InstId, to: Buf[Elem], kind: MapKind, axes: u32, own: u32)
+        val f = self.f
+        val n = f.inst_at(i)
+        val (by, arrays) = p.runs_over(i, own, f.args(i).len)
+        val straight = running_of(self.env, f, i) == RnLoops
+        var made: Buf[Held] = buf()
+        // The results that somebody reads; an element-by-element map stores them all.
+        var kept: Buf[u32] = buf()
+
+        for k in 0..<u32(to.len())
+            if self.is_used(n.result(k)) || !straight
+                val h = if self.is_used(n.result(k)) then self.home_for(p, i, k) else Held(p.b.null_ptr(), buf())
+
+                made.push(h)
+                kept.push(k)
+
+        if !straight
+            self.map_carefully(p, i, to, kind, axes, by, arrays, made)
+            return
+
+        val r = n.region(0)
+        val known = known_at(self.env, f, i)
+        val fails = acts_in(self.env, f, r).fails
+        val ss = self.streams(p, arrays)
+
+        for q in 0..<kept.len()
+            ss.push(Stream(made[q].base, made[q].strides, to[usize(kept[q])], false))
+
+        var inits: Buf[ValueId] = buf()
+
+        if fails then inits.push(p.b.constant(p.m.const_int(self.lane(p, ss), 0)))
+
+        val out = self.over_all(p, by, ss, true, axes > 0, inits, (at, parts, carried) ->
+            var points: Buf[ValueId] = buf()
+            val vs = self.inlined(p, r, self.params(at, parts, arrays.len, axes), known, points, false)
+
+            for q in 0..<kept.len()
+                var from: usize = 0
+
+                for k in 0..<usize(kept[q])
+                    from += to[k].len()
+
+                val e = to[usize(kept[q])]
+
+                p.store_element(vs.view()[from..<from + e.len()], parts[arrays.len + q][0], e)
+
+            var on: Buf[ValueId] = buf()
+
+            if fails then on.push(self.flagged(p, carried[0], points))
+
+            on)
+
+        if fails then self.find_failure(p, i, by, arrays, axes, out[0])
+
+        for q in 0..<kept.len()
+            p.bind(n.result(kept[q]), made[q])
+    end map
+
+    // The parameters of a body: its indices, and the parts of the first `n` streams.
+    private params(self, at: Buf[ValueId], parts: Buf[Buf[ValueId]], n: usize, axes: u32) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        if axes > 0 then out.extend(at.view())
+
+        for q in 0..<n
+            out.extend(parts[q].view())
+
+        out
+
+    // A map whose body is no straight run, or whose elements must run in turn. A result nobody reads is made in the frame,
+    // one element over another.
+    private map_carefully(self, p: *Plain, i: InstId, to: Buf[Elem], kind: MapKind, axes: u32, by: Buf[ValueId], arrays: []const ValueId, made: Buf[Held])
+        val n = self.f.inst_at(i)
+
+        for k in 0..<to.len()
+            if made[k].strides.is_empty()
+                val layout = elem_layout(p.m, to[k])
+
+                made[k] = Held(p.b.addr(p.b.f.slot("", layout.size, layout.align)), buf_filled(by.len(), p.i64_of(0)))
+
+        p.elements_of(n.region(0), by, arrays, axes, made, to, kind != MkInOrder)
+
+        for k in 0..<to.len()
+            p.bind(n.result(u32(k)), made[k])
+    end map_carefully
+
+    // -- folds
+
+    // Whether region `r` only adds: each part it yields is the sum of that part of one side and of the other. Then any order
+    // of a sum is its own.
+    private only_adds(self, r: RegionId, parts: usize) -> bool
+        val f = self.f
+        val b = f.block_at(f.region_at(r).entry())
+        val out = f.args(b.insts[b.insts.len() - 1])
+
+        if b.insts.len() != parts + 1 then return false
+
+        for q in 0..<parts
+            val i = f.value_at(out[q]).def match
+                DResult(i, _) -> i
+                _ -> return false
+            val a = f.args(i)
+            val (x, y) = (b.param(u32(q)), b.param(u32(parts + q)))
+
+            if !(f.inst_at(i).op is AoIr(OpFBin(FbAdd, _))) || !(a[0] == x && a[1] == y || a[0] == y && a[1] == x) then return false
+
+        true
+    end only_adds
+
+    private fold(&self, p: *Plain, i: InstId, to: Elem, over: Buf[u32], order: FoldOrder, axes: u32, own: u32)
+        val f = self.f
+        val n = f.inst_at(i)
+        val a = f.args(i)
+        val (ident, init) = fold_tail(to, order)
+        val z = a.len - ident - init
+        val (by, arrays) = p.runs_over(i, own, z)
+        val known = known_at(self.env, f, i)
+        val fails = acts_in(self.env, f, n.region(0)).fails
+        val free = order == FoAny
+        val loose = free && self.only_adds(n.region(1), to.len())
+        val ss = self.streams(p, arrays)
+        val parts = to.len()
+        val first = p.scalars(a[z + ident..<a.len])
+        // One step at the point the nest is at: `acc` with that point's contribution, and the flags.
+        val step: EachPoint = (at, given, carried) ->
+            var points: Buf[ValueId] = buf()
+            val both: Buf[ValueId] = buf()
+
+            both.extend(carried.view()[0..<parts])
+            both.extend(self.inlined(p, n.region(0), self.params(at, given, arrays.len, axes), known, points, false).view())
+
+            val on = self.inlined(p, n.region(1), both, known, buf(), loose)
+
+            if fails then on.push(self.flagged(p, carried[parts], points))
+
+            on
+        var flags: Buf[ValueId] = buf()
+
+        if fails then flags.push(p.b.constant(p.m.const_int(self.lane(p, ss), 0)))
+
+        if !over.is_empty()
+            val home = self.home_or_cell(p, i)
+            val bad = self.fold_axes(p, by, over, ss, free, axes > 0, to, first, flags, home, step)
+
+            if fails then self.find_failure(p, i, by, arrays, axes, bad[0])
+
+            p.bind(n.result(0), home)
+            return
+
+        val inits = first.copy()
+
+        inits.extend(flags.view())
+
+        val out = order match
+            FoTree(block) -> self.tree(p, by, ss, axes > 0, i64(block), p.scalars(a[z..<z + ident]), first, flags, n.region(1), known, to, step)
+            _ -> self.over_all(p, by, ss, free, axes > 0, inits, step, free || self.is_exact(p, to))
+
+        if fails then self.find_failure(p, i, by, arrays, axes, out[parts])
+
+        for k in 0..<parts
+            var one: Buf[ValueId] = buf()
+
+            one.push(out[k])
+            p.vals[n.result(u32(k)).ix()] = one
+            p.name_parts(n.result(u32(k)), one)
+    end fold
+
+    private home_or_cell(&self, p: *Plain, i: InstId) -> Held = self.home_for(p, i, 0)
+
+    // Whether every part of `e` is an integer, so that EMIT may fold in any order whatever the program says of it.
+    private is_exact(self, p: *Plain, e: Elem) -> bool
+        for t in e
+            if !(p.m.type_at(t) is TInt(_)) then return false
+
+        true
+
+    // A fold along the axes of `over` alone, into `to`. The elements of the result are made side by side where all the
+    // arrays lie one after another along the one axis that is kept: each still gets its contributions in order. Else one
+    // after the other. It gives the flags.
+    private fold_axes(self, p: *Plain, by: Buf[ValueId], over: Buf[u32], ss: Buf[Stream], free: bool, indexed: bool, e: Elem, first: Buf[ValueId],
+            flags: Buf[ValueId], to: Held, step: EachPoint) -> Buf[ValueId]
+        val parts = e.len()
+        var kept: Buf[usize] = buf()
+        var folded: Buf[usize] = buf()
+        // The strides of the result by the axes of the whole.
+        var strides = buf_filled(by.len(), p.i64_of(0))
+
+        for k in self.in_order(p, by.len())
+            if over.contains(u32(k)) then folded.push(k) else kept.push(k)
+
+        var q: usize = 0
+
+        for k in 0..<by.len()
+            if !over.contains(u32(k))
+                strides[k] = to.strides[q]
+                q += 1
+
+        val result = Stream(to.base, strides, e, false)
+        val all = ss.copy()
+        val alone: Buf[Stream] = buf()
+
+        all.push(result)
+        alone.push(result)
+
+        // Side by side: the result is `init`, then takes in one row of contributions after another.
+        val beside = Nest(p, by, all, true, true, indexed, (at, given, carried) ->
+            val place = given[ss.len()][0]
+            val had = p.load_element(place, e)
+
+            had.extend(carried.view())
+
+            val on = step(at, given, had)
+
+            p.store_element(on.view()[0..<parts], place, e)
+
+            val rest: Buf[ValueId] = buf()
+
+            rest.extend(on.view()[parts..<on.len()])
+            rest)
+        val side_by_side = () ->
+            val fill = Nest(p, by, alone, true, true, false, (_, given, _) ->
+                p.store_element(first.view(), given[0][0], e)
+                buf())
+            var axes: Buf[usize] = buf()
+
+            fill.run(kept, buf())
+            axes.push(folded[0])
+            axes.push(kept[0])
+            beside.run(axes, flags)
+        val each_alone = () ->
+            // Down to one element of the result, the streams are only gone along.
+            val outer: Buf[Stream] = buf()
+
+            for s in all
+                outer.push(Stream(s.base, s.strides, s.elem, false))
+
+            Nest(p, by, outer, false, false, indexed, (at, places, carried) ->
+                val rows: Buf[Stream] = buf()
+
+                for k in 0..<ss.len()
+                    rows.push(Stream(places[k][0], ss[k].strides, ss[k].elem, true))
+
+                val inits = first.copy()
+
+                inits.extend(carried.view())
+
+                val out = Nest(p, by, rows, free, free || self.is_exact(p, e), indexed, (here, given, had) ->
+                    val whole = here.copy()
+
+                    for k in kept
+                        whole[k] = at[k]
+
+                    step(whole, given, had)).run(folded, inits)
+
+                p.store_element(out.view()[0..<parts], places[ss.len()][0], e)
+
+                val rest: Buf[ValueId] = buf()
+
+                rest.extend(out.view()[parts..<out.len()])
+                rest).run(kept, flags)
+
+        if kept.len() != 1 || folded.len() != 1 then return each_alone()
+
+        beside.unit(kept[0]) match
+            UtKnown(_) -> side_by_side()
+            UtNever -> each_alone()
+            UtAsk(fast, _) -> either_way(p, fast, flags, side_by_side, each_alone)
+    end fold_axes
+
+    // A fold of a vector in the order `tree`. Each block is folded from the identity, and its sum joined with those of the
+    // blocks before it as a binary counter carries: level `k` holds the sum of 2^k blocks that waits for its neighbour.
+    // Those left at the end are joined from the last, which is what pairing in rounds with an odd one carried up comes to.
+    private tree(self, p: *Plain, by: Buf[ValueId], ss: Buf[Stream], indexed: bool, block: i64, identity: Buf[ValueId], first: Buf[ValueId],
+            flags: Buf[ValueId], with: RegionId, known: Known, e: Elem, step: EachPoint) -> Buf[ValueId]
+        val parts = e.len()
+        val layout = elem_layout(p.m, e)
+        val sums = p.b.addr(p.b.f.slot("", layout.size * 64, layout.align))
+        val size = p.i64_of(i64(layout.size))
+        val n = by[0]
+        val join = (x: Buf[ValueId], y: Buf[ValueId]) ->
+            val both = x.copy()
+
+            both.extend(y.view())
+            self.inlined(p, with, both, known, buf(), false)
+        val none = first.copy()
+
+        none.extend(flags.view())
+
+        either_way(p, p.b.cmp(CcSgt, n, p.i64_of(0)), none, () ->
+            // How many blocks there are: `n - 1` cannot go below 0, nor the sum past what `n` was.
+            val count = p.plus(p.b.div(DvDivU, DmPoison, p.b.sub(OvWrap, n, p.i64_of(1)), p.i64_of(block)), p.i64_of(1))
+            val bad = counted(p, count, [], flags, (b, _, carried) ->
+                val from = p.times(b, p.i64_of(block))
+                val left = p.b.sub(OvWrap, n, from)
+                val here: Buf[ValueId] = buf()
+                val rows: Buf[Stream] = buf()
+                val inits = identity.copy()
+
+                here.push(p.b.min_max(MmMinS, left, p.i64_of(block)))
+                inits.extend(carried.view())
+
+                for s in ss
+                    rows.push(Stream(p.offset(s.base, p.times(from, s.strides[0])), s.strides, s.elem, true))
+
+                var axes: Buf[usize] = buf()
+
+                axes.push(0)
+
+                val out = Nest(p, here, rows, false, self.is_exact(p, e), indexed, (at, given, had) ->
+                    val whole: Buf[ValueId] = buf()
+
+                    whole.push(p.plus(from, at[0]))
+                    step(whole, given, had)).run(axes, inits)
+                val sum: Buf[ValueId] = buf()
+                val rest: Buf[ValueId] = buf()
+
+                sum.extend(out.view()[0..<parts])
+                rest.extend(out.view()[parts..<out.len()])
+                self.carry(p, b, sum, sums, size, e, join)
+                rest)
+            val total = self.join_left(p, count, sums, size, e, join)
+            val out = join(first, total)
+
+            out.extend(bad.view())
+            out, () -> none)
+    end tree
+
+    // Adds the sum of block `b`: it joins the sum at each level whose bit is set in `b`, and waits at the first where none is.
+    private carry(self, p: *Plain, b: ValueId, sum: Buf[ValueId], sums: ValueId, size: ValueId, e: Elem,
+            join: &Fn(Buf[ValueId], Buf[ValueId]) -> Buf[ValueId])
+        val starts: Buf[ValueId] = buf()
+
+        starts.push(b)
+        starts.push(sums)
+        starts.extend(sum.view())
+
+        val back = p.b.cur
+        val l = p.b.loop_op("", starts.view(), [])
+        val entry = p.b.f.block_at(p.b.entry_of(l, 0))
+        val had: Buf[ValueId] = buf()
+
+        for k in 0..<sum.len()
+            had.push(entry.param(u32(2 + k)))
+
+        p.b.at(p.b.entry_of(l, 0))
+
+        val here = p.b.cur
+        val ends = p.b.if_op(p.is_zero(p.both(entry.param(0), p.i64_of(1))), [], false)
+
+        p.b.at(p.b.entry_of(ends, 0))
+        p.store_element(had.view(), entry.param(1), e)
+        p.b.break_to(p.b.region_of(l, 0), [])
+        p.b.at(here)
+
+        val next: Buf[ValueId] = buf()
+
+        next.push(p.b.shift(ShShrU, AmMod, entry.param(0), p.i64_of(1)))
+        next.push(p.offset(entry.param(1), size))
+        next.extend(join(p.load_element(entry.param(1), e), had).view())
+        p.b.continue_to(p.b.region_of(l, 0), next.view())
+        p.b.at(back)
+    end carry
+
+    // What the sums that still wait after `count` blocks come to, from the last block's to the first's.
+    private join_left(self, p: *Plain, count: ValueId, sums: ValueId, size: ValueId, e: Elem, join: &Fn(Buf[ValueId], Buf[ValueId]) -> Buf[ValueId]) -> Buf[ValueId]
+        val low = p.b.count(CtCtz, count)
+        val from = p.offset(sums, p.times(low, size))
+        val starts: Buf[ValueId] = buf()
+
+        starts.push(p.b.shift(ShShrU, AmMod, count, low))
+        starts.push(from)
+        starts.extend(p.load_element(from, e).view())
+
+        val back = p.b.cur
+        val ts: Buf[TypeId] = e.copy()
+        val l = p.b.loop_op("", starts.view(), ts.view())
+        val entry = p.b.f.block_at(p.b.entry_of(l, 0))
+        val had: Buf[ValueId] = buf()
+
+        for k in 0..<e.len()
+            had.push(entry.param(u32(2 + k)))
+
+        p.b.at(p.b.entry_of(l, 0))
+
+        // The bit of the level just taken goes, and with it nothing may be left.
+        val left = p.b.shift(ShShrU, AmMod, entry.param(0), p.i64_of(1))
+        val at = p.offset(entry.param(1), size)
+        val here = p.b.cur
+        val ends = p.b.if_op(p.is_zero(left), [], false)
+
+        p.b.at(p.b.entry_of(ends, 0))
+        p.b.break_to(p.b.region_of(l, 0), had.view())
+        p.b.at(here)
+
+        val next: Buf[ValueId] = buf()
+
+        next.push(left)
+        next.push(at)
+        next.extend(either_way(p, p.is_zero(p.both(left, p.i64_of(1))), had, () -> had, () -> join(p.load_element(at, e), had)).view())
+        p.b.continue_to(p.b.region_of(l, 0), next.view())
+        p.b.at(back)
+
+        val out: Buf[ValueId] = buf()
+
+        for k in 0..<e.len()
+            out.push(p.b.result(l, u32(k)))
+
+        out
+    end join_left
+end Quick
+
+private quick(env: &ArrayEnv, f: &ArrayFunc, p: Placement) -> &Quick = Quick(env, f, p, buf_filled(p.rooms.len(), None))

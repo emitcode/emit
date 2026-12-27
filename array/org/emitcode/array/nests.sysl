@@ -1,0 +1,307 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// The loops of the fast lowering (`docs/array.md § 5`): a nest that goes along several arrays at once.
+//
+// The innermost loop is written in the shape EMIT's vectoriser takes: one block, a counter that goes up by 1, every
+// access before the one way out, which is at the bottom. Where the arrays' strides are not known until the function
+// runs, a test before the nest says whether each is the size of its element, and the loop is there twice: for elements
+// one after another, and for any strides. Where the elements may be done in any order, arrays that all go backwards are
+// gone along from their other end, which is forwards (D2866).
+
+// An array a nest goes along.
+private[array] struct Stream
+    base: ValueId
+    // In bytes, by axis of the shape.
+    strides: Buf[ValueId]
+    elem: Elem
+    // Whether the nest loads its elements for the body, or gives it their addresses.
+    loads: bool
+
+// What a body is given at one point: the index along each axis, for each stream the parts of its element or their
+// address, and what the loops carry. It gives what they carry on.
+type EachPoint = &Fn(Buf[ValueId], Buf[Buf[ValueId]], Buf[ValueId]) -> Buf[ValueId]
+
+// Whether the elements of the streams lie one after another along an axis.
+private[array] enum Unit
+    // They do, forwards or all of them `back`wards.
+    UtKnown(back: bool)
+    // Some do not, or it is not worth asking.
+    UtNever
+    // They do where `fast` holds, and backwards where `back` does.
+    UtAsk(fast: ValueId, back: Option[ValueId])
+
+private[array] struct Nest
+    p: *Plain
+    // How long each axis is.
+    by: Buf[ValueId]
+    streams: Buf[Stream]
+    // Whether the innermost loop may go from its last element to its first.
+    free: bool
+    // Whether it is worth asking for strides that are not known.
+    split: bool
+    // Whether the body looks at its indices.
+    indexed: bool
+    each: EachPoint
+
+    // Runs the loops over `axes`, the outermost first, carrying `inits`.
+    run(self, axes: Buf[usize], inits: Buf[ValueId]) -> Buf[ValueId]
+        val p = self.p
+        var some = p.b.cmp(CcSgt, self.by[axes[0]], p.i64_of(0))
+
+        for k in 1..<axes.len()
+            some = p.both(some, p.b.cmp(CcSgt, self.by[axes[k]], p.i64_of(0)))
+
+        either_way(p, some, inits, () ->
+            var bases: Buf[ValueId] = buf()
+
+            for s in self.streams
+                bases.push(s.base)
+
+            self.level(axes, 0, self.unit(axes[axes.len() - 1]), bases, buf_filled(self.by.len(), p.i64_of(0)), inits), () -> inits)
+    end run
+
+    // How the streams lie along `axis`. One that stays where it is does not matter, if it is only read.
+    unit(self, axis: usize) -> Unit
+        val p = self.p
+        var fore = true
+        var back = self.free
+        var asked: Buf[(ValueId, i64)] = buf()
+
+        for s in self.streams
+            val size = self.size_of(s)
+
+            number_of(p, s.strides[axis]) match
+                Some(n) ->
+                    if n == 0 && s.loads then continue
+
+                    if n != size then fore = false
+
+                    if n != -size then back = false
+                None -> asked.push((s.strides[axis], size))
+
+        if !fore && !back || !asked.is_empty() && !self.split then return UtNever
+
+        if asked.is_empty() then return UtKnown(!fore)
+
+        if !back then return UtAsk(self.all_are(asked, 1), None)
+
+        val turned = self.all_are(asked, -1)
+
+        if !fore then return UtAsk(turned, Some(p.b.int(1, 1)))
+
+        UtAsk(p.either(self.all_are(asked, 1), turned), Some(turned))
+    end unit
+
+    private all_are(self, asked: Buf[(ValueId, i64)], sign: i64) -> ValueId
+        val p = self.p
+        var c = p.b.cmp(CcEq, asked[0].0, p.i64_of(sign * asked[0].1))
+
+        for k in 1..<asked.len()
+            c = p.both(c, p.b.cmp(CcEq, asked[k].0, p.i64_of(sign * asked[k].1)))
+
+        c
+
+    private size_of(self, s: Stream) -> i64 = i64(elem_layout(self.p.m, s.elem).size)
+
+    // Loop `k` of the nest and those inside it. The streams are at `bases` along the axes outside it, whose indices are
+    // in `at`.
+    private level(self, axes: Buf[usize], k: usize, unit: Unit, bases: Buf[ValueId], at: Buf[ValueId], inits: Buf[ValueId]) -> Buf[ValueId]
+        val p = self.p
+        val axis = axes[k]
+
+        if k + 1 == axes.len() then return self.innermost(axis, unit, bases, at, inits)
+
+        counted(p, self.by[axis], [], inits, (i, _, carried) ->
+            var rows: Buf[ValueId] = buf()
+
+            for q in 0..<self.streams.len()
+                rows.push(self.along(bases[q], self.streams[q].strides[axis], i))
+
+            val here = at.copy()
+
+            here[axis] = i
+            self.level(axes, k + 1, unit, rows, here, carried))
+    end level
+
+    private along(self, base: ValueId, stride: ValueId, i: ValueId) -> ValueId =
+        if number_of(self.p, stride) == Some(0) then base else self.p.offset(base, self.p.times(i, stride))
+
+    private innermost(self, axis: usize, unit: Unit, bases: Buf[ValueId], at: Buf[ValueId], inits: Buf[ValueId]) -> Buf[ValueId]
+        val p = self.p
+
+        unit match
+            UtKnown(back) -> self.one_after_another(axis, if back then Some(p.b.int(1, 1)) else None, bases, at, inits)
+            UtNever -> self.by_strides(axis, bases, at, inits)
+            UtAsk(fast, back) ->
+                either_way(p, fast, inits, () -> self.one_after_another(axis, back, bases, at, inits), () -> self.by_strides(axis, bases, at, inits))
+    end innermost
+
+    // Whether stream `s` stays where it is along `axis`, so that what is there may be loaded once.
+    private stays(self, s: Stream, axis: usize) -> bool = s.loads && number_of(self.p, s.strides[axis]) == Some(0)
+
+    // What the body is given of each stream that stays where it is, and nothing for the others.
+    private loaded_once(self, axis: usize, bases: Buf[ValueId]) -> Buf[Buf[ValueId]]
+        var out: Buf[Buf[ValueId]] = buf()
+
+        for q in 0..<self.streams.len()
+            out.push(if self.stays(self.streams[q], axis) then self.p.load_element(bases[q], self.streams[q].elem) else buf())
+
+        out
+
+    private given(self, q: usize, p: ValueId) -> Buf[ValueId]
+        if self.streams[q].loads then return self.p.load_element(p, self.streams[q].elem)
+
+        var one: Buf[ValueId] = buf()
+
+        one.push(p)
+        one
+
+    // The innermost loop where elements lie one after another; where `back` holds from the last, which is the lowest.
+    private one_after_another(self, axis: usize, back: Option[ValueId], bases: Buf[ValueId], at: Buf[ValueId], inits: Buf[ValueId]) -> Buf[ValueId]
+        val p = self.p
+        val n = self.by[axis]
+        val last = p.b.sub(OvWrap, n, p.i64_of(1))
+        var from: Buf[ValueId] = buf()
+
+        for q in 0..<self.streams.len()
+            back match
+                Some(c) if !self.stays(self.streams[q], axis) -> from.push(p.b.select(c, p.offset(bases[q], p.times(last, self.streams[q].strides[axis])), bases[q]))
+                _ -> from.push(bases[q])
+
+        // The index of trip `t` is `first + step * t`.
+        val (first, step) = back match
+            Some(c) if self.indexed -> (p.b.select(c, last, p.i64_of(0)), p.b.select(c, p.i64_of(-1), p.i64_of(1)))
+            _ -> (p.i64_of(0), p.i64_of(1))
+        val once = self.loaded_once(axis, from)
+
+        counted(p, n, [], inits, (t, _, carried) ->
+            var parts: Buf[Buf[ValueId]] = buf()
+
+            for q in 0..<self.streams.len()
+                val s = self.streams[q]
+
+                if self.stays(s, axis)
+                    parts.push(once[q])
+                else
+                    parts.push(self.given(q, p.b.ptr_add(true, from[q], p.times(t, p.i64_of(self.size_of(s))))))
+
+            val here = at.copy()
+
+            here[axis] = if self.indexed && back is Some(_) then p.plus(first, p.times(t, step)) else t
+            self.each(here, parts, carried))
+    end one_after_another
+
+    // The innermost loop for any strides: each stream's address goes up by its own.
+    private by_strides(self, axis: usize, bases: Buf[ValueId], at: Buf[ValueId], inits: Buf[ValueId]) -> Buf[ValueId]
+        val p = self.p
+        val once = self.loaded_once(axis, bases)
+        var steps: Buf[(ValueId, ValueId)] = buf()
+
+        for q in 0..<self.streams.len()
+            if !self.stays(self.streams[q], axis) then steps.push((bases[q], self.streams[q].strides[axis]))
+
+        counted(p, self.by[axis], steps.view(), inits, (i, places, carried) ->
+            var parts: Buf[Buf[ValueId]] = buf()
+            var k: usize = 0
+
+            for q in 0..<self.streams.len()
+                if self.stays(self.streams[q], axis)
+                    parts.push(once[q])
+                else
+                    parts.push(self.given(q, places[k]))
+                    k += 1
+
+            val here = at.copy()
+
+            here[axis] = i
+            self.each(here, parts, carried))
+    end by_strides
+end Nest
+
+// `v` as a number, where it is a constant.
+private[array] number_of(p: *Plain, v: ValueId) -> Option[i64] = p.b.f.constant_at(v) match
+    Some(c) -> p.m.const_at(c) match
+        CInt(_, ws) -> Some(i64.wrap(ws[0]))
+        _ -> None
+    None -> None
+
+private types_of(p: *Plain, vs: Buf[ValueId]) -> Buf[TypeId]
+    var ts: Buf[TypeId] = buf()
+
+    for v in vs
+        ts.push(p.b.type_of(v))
+
+    ts
+
+private results_of(p: *Plain, i: InstId, n: usize) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    for k in 0..<n
+        out.push(p.b.result(i, u32(k)))
+
+    out
+
+// What `yes` gives where `c` holds and `no` where not, each as many values as `like` and of its types.
+private[array] either_way(p: *Plain, c: ValueId, like: Buf[ValueId], yes: &Fn() -> Buf[ValueId], no: &Fn() -> Buf[ValueId]) -> Buf[ValueId]
+    val back = p.b.cur
+    val i = p.b.if_op(c, types_of(p, like).view(), true)
+
+    p.b.at(p.b.entry_of(i, 0))
+    p.b.yields(yes().view())
+    p.b.at(p.b.entry_of(i, 1))
+    p.b.yields(no().view())
+    p.b.at(back)
+    results_of(p, i, like.len())
+end either_way
+
+// A loop of `n` trips, one at the least, that carries `inits`: `body` is given the trip, the pointers `steps` start as,
+// each gone up by its second value every trip, and what is carried, and gives what is carried on.
+private[array] counted(p: *Plain, n: ValueId, steps: []const (ValueId, ValueId), inits: Buf[ValueId],
+        body: &Fn(ValueId, Buf[ValueId], Buf[ValueId]) -> Buf[ValueId]) -> Buf[ValueId]
+    var starts: Buf[ValueId] = buf()
+
+    starts.push(p.i64_of(0))
+
+    for (from, _) in steps
+        starts.push(from)
+
+    starts.extend(inits.view())
+
+    val back = p.b.cur
+    val l = p.b.loop_op("", starts.view(), types_of(p, inits).view())
+    val entry = p.b.f.block_at(p.b.entry_of(l, 0))
+    var places: Buf[ValueId] = buf()
+    var carried: Buf[ValueId] = buf()
+
+    for k in 0..<steps.len
+        places.push(entry.param(u32(1 + k)))
+
+    for k in 0..<inits.len()
+        carried.push(entry.param(u32(1 + steps.len + k)))
+
+    p.b.at(p.b.entry_of(l, 0))
+
+    val on = body(entry.param(0), places, carried)
+    var next: Buf[ValueId] = buf()
+
+    // It stops at `n`, which it does not go past.
+    next.push(p.b.add(OvPoison(SgSU), entry.param(0), p.i64_of(1)))
+
+    for k in 0..<steps.len
+        next.push(p.offset(places[k], steps[k].1))
+
+    next.extend(on.view())
+
+    val here = p.b.cur
+    val i = p.b.if_op(p.b.cmp(CcEq, next[0], n), [], false)
+
+    p.b.at(p.b.entry_of(i, 0))
+    p.b.break_to(p.b.region_of(l, 0), on.view())
+    p.b.at(here)
+    p.b.continue_to(p.b.region_of(l, 0), next.view())
+    p.b.at(back)
+    results_of(p, l, inits.len())
+end counted

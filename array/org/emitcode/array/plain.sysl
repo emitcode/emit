@@ -95,7 +95,10 @@ end passing
 // Lowers every array function of `env`, which is well formed, into `m`: the module beside it, or a copy of that
 // one. A function gets its own name, linkage and effects. Answers what cannot be lowered with `host`; `m` is
 // then of no use.
-lower_plain(env: &ArrayEnv, m: &Module, host: &ArrayHost) -> Buf[VerifyError]
+lower_plain(env: &ArrayEnv, m: &Module, host: &ArrayHost) -> Buf[VerifyError] = lower_with(env, m, host, _ -> None)
+
+// The lowering of every function, each by what `way` gives for it.
+private[array] lower_with(env: &ArrayEnv, m: &Module, host: &ArrayHost, way: &Fn(&ArrayFunc) -> Option[&Quick]) -> Buf[VerifyError]
     var out: Buf[VerifyError] = buf()
     var ids: Buf[FuncId] = buf()
 
@@ -106,10 +109,11 @@ lower_plain(env: &ArrayEnv, m: &Module, host: &ArrayHost) -> Buf[VerifyError]
         if env.fs[k].is_defined()
             var p = plain(env, m, host, k, ids, out)
 
+            p.quick = way(env.fs[k])
             p.function()
 
     out
-end lower_plain
+end lower_with
 
 private declare(env: &ArrayEnv, m: &Module, f: &ArrayFunc) -> FuncId
     val entry = f.block_at(f.entry())
@@ -166,19 +170,19 @@ private stride_name(f: &ArrayFunc, v: ValueId, axis: u32) -> string
     if n == "" then "" else s"${n}.s${axis}"
 
 // An array or a place as the lowered function holds it.
-private struct Held
+private[array] struct Held
     base: ValueId
     strides: Buf[ValueId]
 
 // The loops open over a shape: each `loop`, the block it is in, and the index of each axis.
-private struct Loops
+private[array] struct Loops
     ops: Buf[InstId]
     around: Buf[BlockId]
     at: Buf[ValueId]
 
 // Where the body being copied leaves an element: `yield` of region `from` stores to `to`, whose parts are those of
 // `elems`, and ends `out`.
-private struct Sink
+private[array] struct Sink
     from: RegionId
     out: RegionId
     to: Buf[ValueId]
@@ -186,12 +190,12 @@ private struct Sink
 
 // The failure points of a map whose elements run in any order, in the order of the text: the operation of each and
 // where its operands are kept, and where the least that has failed is.
-private struct Points
+private[array] struct Points
     ops: Buf[InstId]
     kept: Buf[Buf[SlotId]]
     least: SlotId
 
-private struct Plain
+private[array] struct Plain
     env: &ArrayEnv
     m: &Module
     host: &ArrayHost
@@ -212,6 +216,9 @@ private struct Plain
     points: Option[Points] = None
     // The operation being lowered.
     at_op: Option[InstId] = None
+    // How the fast lowering goes about this function (`fast.sysl`). The plain lowering has none, and all that is said
+    // of it here is where the fast one does otherwise.
+    quick: Option[&Quick] = None
 
     // -- the function ----------------------------------------------------------------------------
 
@@ -237,13 +244,14 @@ private struct Plain
 
             self.b.fill(all, self.b.int(8, 0), self.i64_of(i64(self.cells) * 16), 8)
 
-        self.entry_promises()
+        if self.quick.is_none() then self.entry_promises()
+
         self.region(f.body(), g.body(), g.entry())
     end function
 
     // Numbers the cells: a buffer for each array an operation makes, two more for a fold's own, and two for each
     // array a block receives, the second for its copy while the first still holds the one before.
-    private count_cells(*self)
+    private[array] count_cells(*self)
         for i in 0..<self.f.insts.len()
             self.op_cells.push(self.cells)
             self.cells += self.cells_of(InstId(u32(i)))
@@ -257,7 +265,14 @@ private struct Plain
                 for q in 0..<blk.nparams
                     if is_array(self.f.type_of(blk.param(q))) then self.cells += 2
 
-    private cells_of(self, i: InstId) -> u32 = self.f.inst_at(i).op match
+    private[array] cells_of(self, i: InstId) -> u32
+        val n = self.plain_cells(i)
+
+        self.quick match
+            Some(q) -> if q.needs_cells(i) then n else 0
+            None -> n
+
+    private plain_cells(self, i: InstId) -> u32 = self.f.inst_at(i).op match
         AoSplat(_) -> 1
         AoElements(_) -> 1
         AoUnwritten(_) -> 1
@@ -268,7 +283,7 @@ private struct Plain
         _ -> 0
 
     // Binds the parameters of `f` to those of the lowered function.
-    private receive(*self)
+    private[array] receive(*self)
         val entry = self.f.block_at(self.f.entry())
         val how = passing(self.env, self.f)
 
@@ -282,8 +297,10 @@ private struct Plain
 
             self.vals[entry.param(k).ix()].push(v)
 
-    // What holds as the function begins: no extent its parameters have is negative, and an `out` place is unwritten.
-    private entry_promises(*self)
+    // What holds as the function begins: no extent its parameters have is negative, an `out` place is unwritten, and an
+    // `inout` one that is `noalias` is the function's own. To say so each of its elements is written with what it is:
+    // what is then read or written there another way breaks the promise of EMIT's `noalias` (D2860).
+    private[array] entry_promises(*self)
         val h = self.env.head(self.f)
         val entry = self.f.block_at(self.f.entry())
         var seen: Buf[Extent] = buf()
@@ -309,23 +326,28 @@ private struct Plain
 
                 self.store_element(none.view(), p, e)
                 self.close(loops)
+            elif h.modes[usize(k)] == PmInOut && self.f.is_noalias(k)
+                val v = entry.param(k)
+                val t = self.f.type_of(v)
+
+                self.copy(self.held_of(v), self.held_of(v), self.lengths(extents_of(t)), elem_of(t), false)
     end entry_promises
 
     // -- numbers ---------------------------------------------------------------------------------
 
-    private i64_of(*self, n: i64) -> ValueId = self.b.int(64, n)
-    private times(*self, x: ValueId, y: ValueId) -> ValueId = self.b.mul(OvWrap, x, y)
-    private plus(*self, x: ValueId, y: ValueId) -> ValueId = self.b.add(OvWrap, x, y)
-    private both(*self, x: ValueId, y: ValueId) -> ValueId = self.b.bit(BwAnd, x, y)
-    private either(*self, x: ValueId, y: ValueId) -> ValueId = self.b.bit(BwOr, x, y)
-    private is_zero(*self, x: ValueId) -> ValueId = self.b.cmp(CcEq, x, self.i64_of(0))
+    private[array] i64_of(*self, n: i64) -> ValueId = self.b.int(64, n)
+    private[array] times(*self, x: ValueId, y: ValueId) -> ValueId = self.b.mul(OvWrap, x, y)
+    private[array] plus(*self, x: ValueId, y: ValueId) -> ValueId = self.b.add(OvWrap, x, y)
+    private[array] both(*self, x: ValueId, y: ValueId) -> ValueId = self.b.bit(BwAnd, x, y)
+    private[array] either(*self, x: ValueId, y: ValueId) -> ValueId = self.b.bit(BwOr, x, y)
+    private[array] is_zero(*self, x: ValueId) -> ValueId = self.b.cmp(CcEq, x, self.i64_of(0))
 
-    private length(*self, x: Extent) -> ValueId = x match
+    private[array] length(*self, x: Extent) -> ValueId = x match
         ExValue(v) -> self.scalar(v)
         ExNumber(n) -> self.i64_of(n)
         ExPoison -> self.b.poison(self.m.int(64))
 
-    private lengths(*self, by: Buf[Extent]) -> Buf[ValueId]
+    private[array] lengths(*self, by: Buf[Extent]) -> Buf[ValueId]
         var out: Buf[ValueId] = buf()
 
         for x in by
@@ -333,13 +355,40 @@ private struct Plain
 
         out
 
-    private not_negative(*self, n: ValueId)
-        val ok = self.b.cmp(CcSge, n, self.i64_of(0))
+    private[array] not_negative(*self, n: ValueId)
+        self.promise(self.b.cmp(CcSge, n, self.i64_of(0)))
 
-        self.b.assume(ok)
+    // `c` holds here, or the program is undefined.
+    private promise(*self, c: ValueId)
+        if self.quick.is_none() then self.b.assume(c)
+
+    // No two elements of a place share memory: taking the axes that are longer than 1 by their strides, the least
+    // first, each stride goes past all that those before it cover (D2861). A place with no element has none that do.
+    private elements_apart(*self, h: Held, by: Buf[ValueId], size: u64)
+        val none = self.is_empty(by)
+        var far: Buf[ValueId] = buf()
+        var reach: Buf[ValueId] = buf()
+
+        for k in 0..<by.len()
+            far.push(self.b.abs(OvWrap, h.strides[k]))
+            reach.push(self.times(far[k], self.b.sub(OvWrap, by[k], self.i64_of(1))))
+
+        for k in 0..<by.len()
+            var under = self.i64_of(i64(size))
+
+            for j in 0..<by.len()
+                if j != k
+                    val less = self.b.cmp(if j < k then CcUle else CcUlt, far[j], far[k])
+
+                    under = self.plus(under, self.b.select(less, reach[j], self.i64_of(0)))
+
+            val short = self.b.cmp(CcSle, by[k], self.i64_of(1))
+
+            self.promise(self.either(none, self.either(short, self.b.cmp(CcUge, far[k], under))))
+    end elements_apart
 
     // Whether a shape has no elements.
-    private is_empty(*self, by: Buf[ValueId]) -> ValueId
+    private[array] is_empty(*self, by: Buf[ValueId]) -> ValueId
         var none = self.is_zero(by[0])
 
         for k in 1..<by.len()
@@ -348,7 +397,7 @@ private struct Plain
         none
 
     // The strides of a buffer that holds elements of `size` bytes in element order, one after another.
-    private dense(*self, by: Buf[ValueId], size: u64) -> Buf[ValueId]
+    private[array] dense(*self, by: Buf[ValueId], size: u64) -> Buf[ValueId]
         val n = by.len()
         var out = buf_filled(n, self.i64_of(i64(size)))
 
@@ -360,12 +409,12 @@ private struct Plain
 
         out
 
-    private first(self) -> bool = self.env.head(self.f).first
+    private[array] first(self) -> bool = self.env.head(self.f).first
 
     // -- values ----------------------------------------------------------------------------------
 
     // What stands for value `v` of `f`.
-    private held_vals(*self, v: ValueId) -> Buf[ValueId]
+    private[array] held_vals(*self, v: ValueId) -> Buf[ValueId]
         self.f.constant_at(v) match
             Some(c) ->
                 var one: Buf[ValueId] = buf()
@@ -374,9 +423,9 @@ private struct Plain
                 one
             None -> self.vals[v.ix()]
 
-    private scalar(*self, v: ValueId) -> ValueId = self.held_vals(v)[0]
+    private[array] scalar(*self, v: ValueId) -> ValueId = self.held_vals(v)[0]
 
-    private scalars(*self, vs: []const ValueId) -> Buf[ValueId]
+    private[array] scalars(*self, vs: []const ValueId) -> Buf[ValueId]
         var out: Buf[ValueId] = buf()
 
         for v in vs
@@ -384,14 +433,14 @@ private struct Plain
 
         out
 
-    private held_of(*self, v: ValueId) -> Held
+    private[array] held_of(*self, v: ValueId) -> Held
         val all = self.vals[v.ix()]
         var strides: Buf[ValueId] = buf()
 
         strides.extend(all.view()[1..<all.len()])
         Held(all[0], strides)
 
-    private bind(*self, v: ValueId, h: Held)
+    private[array] bind(*self, v: ValueId, h: Held)
         var all: Buf[ValueId] = buf()
 
         all.push(h.base)
@@ -401,7 +450,7 @@ private struct Plain
         if name_of(self.f, v) != "" && self.b.f.value_at(h.base).name == "" then self.b.f.name_value(h.base, name_of(self.f, v))
 
     // The types of what stands for a value of type `t`.
-    private types(self, t: ArrayTy) -> Buf[TypeId]
+    private[array] types(self, t: ArrayTy) -> Buf[TypeId]
         var ts: Buf[TypeId] = buf()
 
         t match
@@ -416,10 +465,10 @@ private struct Plain
 
     // -- memory ----------------------------------------------------------------------------------
 
-    private offset(*self, p: ValueId, n: ValueId) -> ValueId = self.b.ptr_add(false, p, n)
+    private[array] offset(*self, p: ValueId, n: ValueId) -> ValueId = self.b.ptr_add(false, p, n)
 
     // The address of element `at` of `h`.
-    private element(*self, h: Held, at: Buf[ValueId]) -> ValueId
+    private[array] element(*self, h: Held, at: Buf[ValueId]) -> ValueId
         var p = h.base
 
         for k in 0..<at.len()
@@ -429,11 +478,11 @@ private struct Plain
 
         p
 
-    private part(*self, p: ValueId, layout: ElemLayout, k: usize) -> ValueId =
+    private[array] part(*self, p: ValueId, layout: ElemLayout, k: usize) -> ValueId =
         if layout.offsets[k] == 0 then p else self.offset(p, self.i64_of(i64(layout.offsets[k])))
 
     // The parts of the element at `p`. No alignment is promised of a place, so none is said.
-    private load_element(*self, p: ValueId, e: Elem) -> Buf[ValueId]
+    private[array] load_element(*self, p: ValueId, e: Elem) -> Buf[ValueId]
         val layout = elem_layout(self.m, e)
         var out: Buf[ValueId] = buf()
 
@@ -444,7 +493,7 @@ private struct Plain
 
         out
 
-    private store_element(*self, vs: []const ValueId, p: ValueId, e: Elem)
+    private[array] store_element(*self, vs: []const ValueId, p: ValueId, e: Elem)
         val layout = elem_layout(self.m, e)
 
         for k in 0..<e.len()
@@ -453,7 +502,7 @@ private struct Plain
             self.b.store(vs[k], at, 1, false)
 
     // Copies `from` to `to`, both with extents `by`, in element order; each part frozen where `freeze` says so.
-    private copy(*self, from: Held, to: Held, by: Buf[ValueId], e: Elem, freeze: bool)
+    private[array] copy(*self, from: Held, to: Held, by: Buf[ValueId], e: Elem, freeze: bool)
         val loops = self.open(by)
         val q = self.element(from, loops.at)
         var vs = self.load_element(q, e)
@@ -472,7 +521,7 @@ private struct Plain
 
     // Opens a loop for each axis of `by`, the slowest outermost; the builder is left in the innermost. A shape with
     // no elements has no trips of any of them, however long its other axes are.
-    private open(*self, by: Buf[ValueId]) -> Loops
+    private[array] open(*self, by: Buf[ValueId]) -> Loops
         val n = by.len()
         var ops: Buf[InstId] = buf()
         var around: Buf[BlockId] = buf()
@@ -498,7 +547,7 @@ private struct Plain
         Loops(ops, around, at)
     end open
 
-    private leave_if(*self, c: ValueId, out: RegionId)
+    private[array] leave_if(*self, c: ValueId, out: RegionId)
         val back = self.b.cur
         val i = self.b.if_op(c, [], false)
 
@@ -506,7 +555,7 @@ private struct Plain
         self.b.break_to(out, [])
         self.b.at(back)
 
-    private close(*self, loops: Loops)
+    private[array] close(*self, loops: Loops)
         for q in 0..<loops.ops.len()
             val k = loops.ops.len() - 1 - q
             val l = loops.ops[k]
@@ -519,15 +568,26 @@ private struct Plain
     // -- buffers ---------------------------------------------------------------------------------
 
     // The address of cell `k`, and of the size in it.
-    private cell(*self, k: u32) -> (ValueId, ValueId)
+    private[array] cell(*self, k: u32) -> (ValueId, ValueId)
         val all = self.b.addr(self.held.unwrap())
         val p = self.offset(all, self.i64_of(i64(k) * 16))
 
         (p, self.offset(p, self.i64_of(8)))
 
     // A buffer of extents `by`, in cell `k`, which is empty. With no elements there is none, and the base is null.
-    private buffer(*self, k: u32, by: Buf[ValueId], e: Elem) -> Held
+    private[array] buffer(*self, k: u32, by: Buf[ValueId], e: Elem) -> Held
         val layout = elem_layout(self.m, e)
+        val (p, _) = self.asked(by, layout, (p, size) ->
+            val (at, n) = self.cell(k)
+
+            self.b.store(p, at, 8, false)
+            self.b.store(size, n, 8, false))
+
+        Held(p, self.dense(by, layout.size))
+
+    // Memory for elements of `layout` and extents `by`, and how many bytes it has. With no elements it is null, and else
+    // it is given to `keep`.
+    private[array] asked(*self, by: Buf[ValueId], layout: ElemLayout, keep: &Fn(ValueId, ValueId) -> unit) -> (ValueId, ValueId)
         var bytes = self.i64_of(i64(layout.size))
         var over = self.b.int(1, 0)
 
@@ -558,20 +618,16 @@ private struct Plain
         val no = self.b.cmp(CcEq, p, self.b.null_ptr())
 
         self.fail_if(no, FaNoMemory, [])
-
-        val (at, n) = self.cell(k)
-
-        self.b.store(p, at, 8, false)
-        self.b.store(size, n, 8, false)
+        keep(p, size)
         self.b.yields([p])
         self.b.at(self.b.entry_of(i, 1))
         self.b.yields([self.b.null_ptr()])
         self.b.at(back)
-        Held(self.b.result(i, 0), self.dense(by, layout.size))
-    end buffer
+        (self.b.result(i, 0), size)
+    end asked
 
     // Releases what the cell at `at` holds, if anything, and empties it.
-    private empty(*self, at: ValueId, n: ValueId)
+    private[array] empty(*self, at: ValueId, n: ValueId)
         val p = self.b.load(self.m.ptr(), at, 8, false)
         val some = self.b.cmp(CcNe, p, self.b.null_ptr())
         val back = self.b.cur
@@ -587,14 +643,18 @@ private struct Plain
         self.b.at(back)
     end empty
 
-    private empty_cells(*self, from: u32, n: u32)
+    private[array] empty_cells(*self, from: u32, n: u32)
         for k in from..<from + n
             val (at, size) = self.cell(k)
 
             self.empty(at, size)
 
     // Releases every buffer the function holds.
-    private empty_all(*self)
+    private[array] empty_all(*self)
+        self.quick match
+            Some(q) -> q.release_all(self)
+            None -> ()
+
         if self.held.is_none() then return
 
         var by: Buf[ValueId] = buf()
@@ -612,7 +672,7 @@ private struct Plain
     // -- failing ---------------------------------------------------------------------------------
 
     // The first refusal of the function.
-    private refuse(*self, message: string)
+    private[array] refuse(*self, message: string)
         val i = self.at_op.unwrap_or(InstId(0))
 
         for e in self.errors
@@ -622,7 +682,7 @@ private struct Plain
             self.f.loc_at(self.f.first_place(self.b.loc)).place(), message))
 
     // Ends the function: the buffers released, then the host's failure.
-    private fail(*self, why: Failure, operands: []const ValueId)
+    private[array] fail(*self, why: Failure, operands: []const ValueId)
         self.empty_all()
         self.host.fail(&self.b, why, operands)
 
@@ -632,7 +692,7 @@ private struct Plain
 
         if !ended then self.b.unreachable()
 
-    private fail_if(*self, c: ValueId, why: Failure, operands: []const ValueId)
+    private[array] fail_if(*self, c: ValueId, why: Failure, operands: []const ValueId)
         val back = self.b.cur
         val i = self.b.if_op(c, [], false)
 
@@ -643,7 +703,7 @@ private struct Plain
     // `fail.if` where a failing element does not end the map: it is kept if no point before it has failed, and the
     // element ends. A poison condition may fail or not (D2835): the other elements run whatever this one does, and one that
     // is undefined would be so though a point before this has failed.
-    private point(*self, i: InstId, c: ValueId, operands: Buf[ValueId], ps: Points)
+    private[array] point(*self, i: InstId, c: ValueId, operands: Buf[ValueId], ps: Points)
         val back = self.b.cur
         val sure = self.b.freeze(c)
         val failed = self.b.if_op(sure, [], false)
@@ -674,7 +734,7 @@ private struct Plain
     end point
 
     // The failure points inside region `r`, in the order of the text.
-    private points_in(self, r: RegionId, out: Buf[InstId])
+    private[array] points_in(self, r: RegionId, out: Buf[InstId])
         for b in self.f.region_at(r).blocks
             for i in self.f.block_at(b).insts
                 val n = self.f.inst_at(i)
@@ -685,7 +745,7 @@ private struct Plain
                     self.points_in(n.region(k), out)
 
     // Readies the points of a body whose elements run in any order, before the first runs.
-    private begin_points(*self, r: RegionId) -> Option[Points]
+    private[array] begin_points(*self, r: RegionId) -> Option[Points]
         var ops: Buf[InstId] = buf()
         var kept: Buf[Buf[SlotId]] = buf()
 
@@ -712,7 +772,7 @@ private struct Plain
     end begin_points
 
     // Fails at the earliest point that any element failed at, once all have run.
-    private end_points(*self, had: Option[Points])
+    private[array] end_points(*self, had: Option[Points])
         val ps = had match
             Some(p) -> p
             None -> return
@@ -747,7 +807,7 @@ private struct Plain
     // -- bodies ----------------------------------------------------------------------------------
 
     // One run of region `r` with parameters `given`: what it yields is stored to `to`, whose parts are `elems`'.
-    private element_body(*self, r: RegionId, given: Buf[ValueId], to: Buf[ValueId], elems: Buf[Elem])
+    private[array] element_body(*self, r: RegionId, given: Buf[ValueId], to: Buf[ValueId], elems: Buf[Elem])
         val back = self.b.cur
         val home = self.b.loc
         val i = self.b.block_op("", [])
@@ -770,7 +830,7 @@ private struct Plain
     end element_body
 
     // The elements of `arrays` at `at`, after the indices where the body names them.
-    private element_params(*self, arrays: []const ValueId, at: Buf[ValueId], axes: u32) -> Buf[ValueId]
+    private[array] element_params(*self, arrays: []const ValueId, at: Buf[ValueId], axes: u32) -> Buf[ValueId]
         var given: Buf[ValueId] = buf()
 
         if axes > 0 then given.extend(at.view())
@@ -785,7 +845,7 @@ private struct Plain
     // -- copying the function --------------------------------------------------------------------
 
     // The blocks of `r` control may reach from its entry, each before those it alone leads to.
-    private order(self, r: RegionId) -> Buf[BlockId]
+    private[array] order(self, r: RegionId) -> Buf[BlockId]
         val blocks = self.f.region_at(r).blocks
         var seen: Buf[BlockId] = buf()
         var post: Buf[BlockId] = buf()
@@ -799,7 +859,7 @@ private struct Plain
 
         out
 
-    private visit(self, b: BlockId, seen: Buf[BlockId], post: Buf[BlockId])
+    private[array] visit(self, b: BlockId, seen: Buf[BlockId], post: Buf[BlockId])
         seen.push(b)
 
         self.f.last(b) match
@@ -814,7 +874,7 @@ private struct Plain
 
     // Region `r` of `f` as region `to`, whose entry is `entry`. The parameters of a region that computes elements, and
     // of the function, are bound already.
-    private region(*self, r: RegionId, to: RegionId, entry: BlockId)
+    private[array] region(*self, r: RegionId, to: RegionId, entry: BlockId)
         self.regions[r.ix()] = u32(to)
 
         val order = self.order(r)
@@ -861,7 +921,7 @@ private struct Plain
                 self.operation(i)
     end region
 
-    private name_parts(*self, v: ValueId, vs: Buf[ValueId])
+    private[array] name_parts(*self, v: ValueId, vs: Buf[ValueId])
         self.b.f.name_value(vs[0], name_of(self.f, v))
 
         for k in 1..<vs.len()
@@ -869,7 +929,7 @@ private struct Plain
 
     // Copies the arrays block `b` receives into buffers of its own: every copy is made before any buffer the block had
     // is released, since one array may be in the buffer of another.
-    private keep_params(*self, b: BlockId)
+    private[array] keep_params(*self, b: BlockId)
         val blk = self.f.block_at(b)
         val first = self.block_cells[b.ix()]
         var made: Buf[Held] = buf()
@@ -905,7 +965,7 @@ private struct Plain
     end keep_params
 
     // An operation of the IR's, on what stands for its operands.
-    private copied(*self, i: InstId, op: Op)
+    private[array] copied(*self, i: InstId, op: Op)
         val n = self.f.inst_at(i)
         val to = op match
             OpBreak(t) -> OpBreak(RegionId(self.regions[t.ix()]))
@@ -963,9 +1023,13 @@ private struct Plain
 
     // -- operations ------------------------------------------------------------------------------
 
-    private operation(*self, i: InstId)
+    private[array] operation(*self, i: InstId)
         val a = self.f.args(i)
         val n = self.f.inst_at(i)
+
+        self.quick match
+            Some(q) -> if q.takes(self, i) then return
+            None -> ()
 
         // What it made when it last ran.
         if self.held.is_some() then self.empty_cells(self.op_cells[i.ix()], self.cells_of(i))
@@ -1029,8 +1093,11 @@ private struct Plain
                 self.bind(n.result(0), to)
             AoWrite ->
                 val t = self.f.type_of(a[0])
+                val by = self.lengths(extents_of(t))
+                val to = self.held_of(a[0])
 
-                self.copy(self.held_of(a[1]), self.held_of(a[0]), self.lengths(extents_of(t)), elem_of(t), false)
+                self.elements_apart(to, by, elem_layout(self.m, elem_of(t)).size)
+                self.copy(self.held_of(a[1]), to, by, elem_of(t), false)
             AoPlace(_) ->
                 val t = self.f.type_of(n.result(0))
                 val rank = extents_of(t).len()
@@ -1053,7 +1120,7 @@ private struct Plain
     end operation
 
     // Extents an operation is the first to say.
-    private new_extents(*self, by: Buf[Extent]) -> Buf[ValueId]
+    private[array] new_extents(*self, by: Buf[Extent]) -> Buf[ValueId]
         val out = self.lengths(by)
 
         for n in out
@@ -1061,7 +1128,7 @@ private struct Plain
 
         out
 
-    private of_ir(*self, i: InstId, op: Op)
+    private[array] of_ir(*self, i: InstId, op: Op)
         val n = self.f.inst_at(i)
         val a = self.f.args(i)
 
@@ -1100,7 +1167,7 @@ private struct Plain
                 var vs: Buf[ValueId] = buf()
 
                 // An array has no poison but its elements', so choosing one by poison is undefined.
-                self.b.assume(self.either(c, self.b.bit_not(c)))
+                self.promise(self.either(c, self.b.bit_not(c)))
 
                 for k in 0..<x.len()
                     vs.push(self.b.select(c, x[k], y[k]))
@@ -1111,20 +1178,20 @@ private struct Plain
     end of_ir
 
     // The address of element `at` of `v`, each subscript inside its axis.
-    private checked(*self, v: ValueId, at: []const ValueId) -> ValueId
+    private[array] checked(*self, v: ValueId, at: []const ValueId) -> ValueId
         val by = self.lengths(extents_of(self.f.type_of(v)))
         val idx = self.scalars(at)
 
         for k in 0..<by.len()
             val inside = self.b.cmp(CcUlt, idx[k], by[k])
 
-            self.b.assume(inside)
+            self.promise(inside)
 
         self.element(self.held_of(v), idx)
 
     // A view: the base moved by the offsets, and along each new axis the strides of those that follow it. The first
     // and the last subscript along each axis of the source are inside it, unless the view has no element.
-    private view(*self, i: InstId)
+    private[array] view(*self, i: InstId)
         val n = self.f.inst_at(i)
         val from = self.f.arg(i, 0)
         val had = self.held_of(from)
@@ -1154,21 +1221,21 @@ private struct Plain
                     strides[usize(axis)] = self.plus(strides[usize(axis)], self.times(step, had.strides[k]))
                 None -> ()
 
-            self.b.assume(self.either(none, inside))
+            self.promise(self.either(none, inside))
             base = self.offset(base, self.times(offset, had.strides[k]))
 
         self.bind(n.result(0), Held(base, strides))
     end view
 
     // The extents and the arrays a map or a fold runs over.
-    private runs_over(*self, i: InstId, own: u32, arrays: usize) -> (Buf[ValueId], []const ValueId)
+    private[array] runs_over(*self, i: InstId, own: u32, arrays: usize) -> (Buf[ValueId], []const ValueId)
         val a = self.f.args(i)
 
         if own > 0 then return (self.new_extents(extents(self.m, self.f, a[0..<usize(own)])), [])
 
         (self.lengths(extents_of(self.f.type_of(a[0]))), a[0..<arrays])
 
-    private map(*self, i: InstId, to: Buf[Elem], kind: MapKind, axes: u32, own: u32)
+    private[array] map(*self, i: InstId, to: Buf[Elem], kind: MapKind, axes: u32, own: u32)
         val n = self.f.inst_at(i)
         val (by, arrays) = self.runs_over(i, own, self.f.args(i).len)
         var made: Buf[Held] = buf()
@@ -1184,7 +1251,7 @@ private struct Plain
 
     // Runs body `r` for each index of `by`, in element order, into `made`. With `free` every element runs, and then
     // the earliest failure point that any failed at fails; else the first failure is at once.
-    private elements_of(*self, r: RegionId, by: Buf[ValueId], arrays: []const ValueId, axes: u32, made: Buf[Held], to: Buf[Elem], free: bool)
+    private[array] elements_of(*self, r: RegionId, by: Buf[ValueId], arrays: []const ValueId, axes: u32, made: Buf[Held], to: Buf[Elem], free: bool)
         val ps = if free then self.begin_points(r) else None
         val loops = self.open(by)
         val given = self.element_params(arrays, loops.at, axes)
@@ -1201,7 +1268,7 @@ private struct Plain
     end elements_of
 
     // Combines the elements at `x` and `y` by region `r` into `to`.
-    private combine(*self, r: RegionId, x: ValueId, y: ValueId, to: ValueId, e: Elem)
+    private[array] combine(*self, r: RegionId, x: ValueId, y: ValueId, to: ValueId, e: Elem)
         var given = self.load_element(x, e)
         var where: Buf[ValueId] = buf()
         var es: Buf[Elem] = buf()
@@ -1213,7 +1280,7 @@ private struct Plain
 
     // A fold: every contribution first, as a map gives them; then each element of the result, in element order, from the
     // contributions along the axes folded, in element order. One element is held in memory as it is made.
-    private fold(*self, i: InstId, to: Elem, over: Buf[u32], order: FoldOrder, axes: u32, own: u32)
+    private[array] fold(*self, i: InstId, to: Elem, over: Buf[u32], order: FoldOrder, axes: u32, own: u32)
         val n = self.f.inst_at(i)
         val a = self.f.args(i)
         val cells = self.op_cells[i.ix()]
@@ -1303,7 +1370,7 @@ private struct Plain
     end fold
 
     // An index of the whole shape from one of the axes kept and one of those folded.
-    private merged(self, over: Buf[u32], kept: Buf[ValueId], folded: Buf[ValueId]) -> Buf[ValueId]
+    private[array] merged(self, over: Buf[u32], kept: Buf[ValueId], folded: Buf[ValueId]) -> Buf[ValueId]
         var at: Buf[ValueId] = buf()
         var k: usize = 0
         var q: usize = 0
@@ -1320,7 +1387,7 @@ private struct Plain
     end merged
 
     // Folds each `size` contributions in turn, those of result element `kept`, from the identity into `sums`.
-    private blocks_of(*self, with: RegionId, some: Held, sums: Held, by: Buf[ValueId], over: Buf[u32], folded: Buf[ValueId], kept: Buf[ValueId],
+    private[array] blocks_of(*self, with: RegionId, some: Held, sums: Held, by: Buf[ValueId], over: Buf[u32], folded: Buf[ValueId], kept: Buf[ValueId],
             size: ValueId, identity: Buf[ValueId], e: Elem)
         val loops = self.open(folded)
         // Which of them this is: its place in element order.
@@ -1352,7 +1419,7 @@ private struct Plain
 
     // Combines the first `n` of `sums` in rounds, each with its neighbour, an odd last one carried up, until one is left,
     // the first.
-    private pair(*self, with: RegionId, sums: Held, n: ValueId, e: Elem)
+    private[array] pair(*self, with: RegionId, sums: Held, n: ValueId, e: Elem)
         val back = self.b.cur
         val rounds = self.b.loop_op("", [n], [])
 
@@ -1392,14 +1459,14 @@ private struct Plain
         self.b.at(back)
     end pair
 
-    private sum_at(*self, sums: Held, k: ValueId) -> ValueId
+    private[array] sum_at(*self, sums: Held, k: ValueId) -> ValueId
         var at: Buf[ValueId] = buf()
 
         at.push(k)
         self.element(sums, at)
 
     // A call of array function `g`, passing what `passing` says.
-    private call(*self, i: InstId, g: ArrayFuncId)
+    private[array] call(*self, i: InstId, g: ArrayFuncId)
         val callee = self.env.func_at(g)
         val a = self.f.args(i)
         val n = self.f.inst_at(i)

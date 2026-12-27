@@ -1,0 +1,43 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// Where `placed` puts the arrays of a function, each rule where it holds and where it does not. Every function here is also
+// run both ways: lowered by its placement it does what its plain lowering may (`lowering_differs`).
+
+// The placement of the program of one function `@f`, given from its parameters on.
+private homes(func: string) -> string
+    val env = read_array(s"emit 1\n\narray func @f${func}\n") match
+        Ok(env) -> env
+        Err(e) -> return s"error: ${e}"
+    val errors = verify_array_text(env)
+
+    if errors != "" then return s"verify: ${errors}"
+
+    val f = env.fs[0]
+    val p = placed(env, f, a64_machine())
+    val why = misplaced(env, f, p)
+
+    if why != "" then return s"misplaced: ${why}"
+
+    val differs = lowering_differs(env, a64_machine())
+
+    if differs != "" then return differs
+
+    placement_text(env, f, p)
+end homes
+
+private axpy(y: string) -> string =
+    s"(%a: f64, %x: [f64; %n], %y: ${y}) order first {\n    %old = read %y\n    %new = map (%xe = %x, %ye = %old) -> f64 {\n        %p = fmul %a, %xe\n        %s = fadd %p, %ye\n        yield %s\n    }\n    write %y, %new\n    ret\n}"
+
+@test
+place_axpy_in_place()
+    assert_eq(homes(axpy("inout [f64; %n] noalias")), "%old in %y\n%new in %y")
+
+// `%x` may be the memory of `%y`, an element further on.
+@test
+place_axpy_that_may_overlap()
+    assert_eq(homes(axpy("inout [f64; %n]")), "%old in %y\n%new in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")

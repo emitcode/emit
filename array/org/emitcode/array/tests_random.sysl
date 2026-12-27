@@ -298,6 +298,12 @@ private hold(from: u64, count: u64)
                     if name == "all"
                         before += maps_in(env)
                         after += maps_in(e)
+
+                        // The fast lowering of what the passes made, and of what they were given.
+                        for p in [e, env]
+                            val why = lowering_differs(p, a64_machine())
+
+                            if why != "" then panic(s"seed ${seed}: ${why}\n${print_layer[ArrayLevel](p)}")
                 Err(why) -> panic(s"seed ${seed}: ${why}\n${text}")
     end for
 

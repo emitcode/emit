@@ -18,6 +18,8 @@ struct Machine
     load: u32
     // How many operations fusing two maps may add to the branches where a check fails.
     cold: u32
+    // The most bytes of a buffer that is part of the function's frame.
+    frame: u32 = 4096
 
 // A64: 32 registers for floats, and 31 for integers, of which a loop's body has what the frame, the platform and the
 // moving of values leave. That 16 arrays are followed at once, and that a load costs 4, are not measured.

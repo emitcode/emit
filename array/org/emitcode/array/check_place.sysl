@@ -1,0 +1,252 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// The placement checker (`docs/array.md § 4`): a walk down the entry block that keeps which home holds which array, and
+// refuses a placement under which some operation would find another array where it reads one, or anyone would see a place
+// hold what the program has not written there. It does not ask why a home was chosen.
+
+private enum RoomState
+    RsUnused
+    RsOpen
+    RsEnded
+
+private struct Walk
+    env: &ArrayEnv
+    f: &ArrayFunc
+    p: Placement
+    // The arrays that are where their homes say.
+    held: Buf[(ValueId, Home)]
+    // The places that hold an array before the program writes it there.
+    early: Buf[(ValueId, ValueId)]
+    rooms: Buf[RoomState]
+    // The operation looked at, and the first thing wrong.
+    at: InstId = InstId(0)
+    wrong: string = ""
+
+    private name(self, v: ValueId) -> string = value_name(self.f, v)
+
+    private refuse(*self, why: string)
+        if self.wrong == "" then self.wrong = s"@${self.f.name}: ${ArrayLevel.word(self.f.inst_at(self.at).op)} ${index_in_block(self.f, self.at)} ${why}"
+
+    private holds(self, v: ValueId) -> bool
+        for (w, _) in self.held
+            if w == v then return true
+
+        false
+
+    // Whether writing home `h` may change what is in home `g`.
+    private meets(self, h: Home, g: Home) -> bool = (h, g) match
+        (HmPlace(p), HmPlace(q)) -> !apart(self.f, p, q)
+        (HmBuffer(a), HmBuffer(b)) -> a == b
+        _ -> false
+
+    private lose(*self, gone: &Fn(ValueId, Home) -> bool)
+        var left: Buf[(ValueId, Home)] = buf()
+
+        for (w, h) in self.held
+            if !gone(w, h) then left.push((w, h))
+
+        self.held = left
+
+    // The arrays operation `i`, or what it holds, reads: each by what it is a view of.
+    private read_by(self, i: InstId) -> Buf[ValueId]
+        var ops: Buf[InstId] = buf()
+        var out: Buf[ValueId] = buf()
+
+        ops.push(i)
+        ops_within(self.f, i, ops)
+
+        for j in ops
+            if self.f.inst_at(j).op is AoView(_, _) then continue
+
+            for v in self.f.args(j)
+                val s = source_of(self.f, v)
+
+                if is_array(self.f.type_of(v)) && !out.contains(s) then out.push(s)
+
+        out
+    end read_by
+
+    private operation(*self, i: InstId)
+        self.at = i
+
+        val t = touch_of(self.env, self.f, i)
+        val reads = self.read_by(i)
+        var lent = false
+
+        for v in reads
+            self.p.home(v) match
+                None -> lent = true
+                Some(_) -> if !self.holds(v) then self.refuse(s"reads ${self.name(v)}, which is not in its home")
+
+        self.f.inst_at(i).op match
+            AoWrite -> self.write(self.f.arg(i, 0), self.f.arg(i, 1), t, lent)
+            _ ->
+                self.reach(t, lent, None)
+
+                for (w, h) in self.held
+                    h match
+                        HmPlace(q) -> if reads.contains(w) && t.may_write(self.f, q) then self.refuse(s"may write over ${self.name(w)} as it reads it")
+                        HmBuffer(_) -> ()
+
+                self.lose((_, h) -> h match
+                    HmPlace(q) -> t.may_write(self.f, q)
+                    HmBuffer(_) -> false)
+
+        self.results(i, t, reads, lent)
+
+        for (e, b) in self.p.ends
+            if e == i
+                if b >= self.rooms.len() || self.rooms[usize(b)] != RsOpen
+                    self.refuse(s"ends $$${b}, which is not in use")
+                else
+                    self.rooms[usize(b)] = RsEnded
+                    self.lose((_, h) -> h == HmBuffer(b))
+    end operation
+
+    // Whether an operation that does `t` may see, or let be seen, a place that holds an array too early. `but` is the pair
+    // the operation makes good.
+    private reach(*self, t: Touch, lent: bool, but: Option[(ValueId, ValueId)])
+        for (p, v) in self.early
+            if but == Some((p, v)) then continue
+
+            if t.leaves || t.fails && !is_unseen(self.env, self.f, p) then self.refuse(s"may leave the function while ${self.name(p)} already holds ${self.name(v)}")
+
+            if t.may_read(self.f, p) || t.may_write(self.f, p) || lent && !is_own(self.f, p) then self.refuse(s"may reach ${self.name(p)}, which already holds ${self.name(v)}")
+    end reach
+
+    private write(*self, p: ValueId, v: ValueId, t: Touch, lent: bool)
+        self.p.home(source_of(self.f, v)) match
+            Some(HmPlace(q)) ->
+                // It is there.
+                if q == p && !(self.f.value_at(v).def is DParam(_, _)) && source_of(self.f, v) == v
+                    self.reach(t, lent, Some((p, v)))
+
+                    var left: Buf[(ValueId, ValueId)] = buf()
+
+                    for (a, b) in self.early
+                        if a != p || b != v then left.push((a, b))
+
+                    self.early = left
+                    return
+
+                if !apart(self.f, p, q) then self.refuse(s"copies ${self.name(v)} to memory it may share")
+            _ -> ()
+
+        self.reach(t, lent, None)
+        self.lose((_, h) -> self.meets(HmPlace(p), h))
+    end write
+
+    private results(*self, i: InstId, t: Touch, reads: Buf[ValueId], lent: bool)
+        val n = self.f.inst_at(i)
+
+        for k in 0..<n.nresults
+            val v = n.result(k)
+            val h = self.p.home(v) match
+                Some(h) -> h
+                None -> continue
+
+            if !is_maker(self.env, self.f, i)
+                self.refuse(s"does not say where ${self.name(v)} goes")
+                return
+
+            h match
+                HmPlace(q) ->
+                    // What is read stays where it is.
+                    if n.op is AoRead && self.f.arg(i, 0) == q
+                        self.held.push((v, h))
+                        continue
+
+                    self.into_place(i, q, v, t, lent)
+                HmBuffer(b) -> self.into_room(b, v)
+
+            if self.wrong != "" then return
+
+            for (w, g) in self.held
+                if self.meets(h, g)
+                    if self.made_by(w, i) then self.refuse(s"puts ${self.name(w)} and ${self.name(v)} in one home")
+                    elif reads.contains(w) && (g != h || !reads_in_step(self.env, self.f, i, w)) then self.refuse(s"writes ${self.name(v)} over ${self.name(w)} as it reads it")
+
+            self.lose((_, g) -> self.meets(h, g))
+            self.held.push((v, h))
+        end for
+    end results
+
+    private made_by(self, v: ValueId, i: InstId) -> bool = self.f.value_at(v).def match
+        DResult(j, _) -> j == i
+        _ -> false
+
+    // Operation `i` puts `v` into place `q`, which the program has yet to write.
+    private into_place(*self, i: InstId, q: ValueId, v: ValueId, t: Touch, lent: bool)
+        val f = self.f
+        val known = f.value_at(q).def match
+            DParam(b, _) -> b == f.entry()
+            DResult(j, _) -> f.inst_at(j).block == f.entry() && index_in_block(f, j) < index_in_block(f, i)
+            DConst(_) -> false
+
+        if !known
+            self.refuse(s"comes before ${self.name(q)} is known")
+            return
+
+        if elem_of(f.type_of(q)) != elem_of(f.type_of(v)) || extents_of(f.type_of(q)) != extents_of(f.type_of(v))
+            self.refuse(s"has no room for ${self.name(v)} in ${self.name(q)}")
+
+        self.early.push((q, v))
+        self.reach(t, lent, None)
+    end into_place
+
+    private into_room(*self, b: u32, v: ValueId)
+        if usize(b) >= self.rooms.len()
+            self.refuse(s"puts ${self.name(v)} in $$${b}, which there is not")
+            return
+
+        val r = self.p.rooms[usize(b)]
+        val t = self.f.type_of(v)
+        val layout = elem_layout(self.env.m, elem_of(t))
+
+        if r.by != extents_of(t) || r.size != layout.size || r.align != layout.align then self.refuse(s"has no room for ${self.name(v)} in $$${b}")
+
+        if self.rooms[usize(b)] == RsEnded then self.refuse(s"puts ${self.name(v)} in $$${b}, which has ended")
+
+        self.rooms[usize(b)] = RsOpen
+    end into_room
+
+    // What must hold once the entry block has run.
+    private finish(*self)
+        for (p, v) in self.early
+            self.refuse(s"is the last, and ${self.name(p)} still holds ${self.name(v)}, which was not written")
+
+        for k in 0..<self.p.homes.len()
+            val v = ValueId(u32(k))
+
+            self.p.homes[k] match
+                None -> continue
+                Some(h) ->
+                    val here = self.f.value_at(v).def match
+                        DResult(i, _) -> self.f.inst_at(i).block == self.f.entry()
+                        _ -> false
+
+                    if !here then self.refuse(s"is the last, and ${self.name(v)} was not made in the entry block")
+                    elif life_of(self.f, v).escapes
+                        if h is HmPlace(_) then self.refuse(s"is the last, and ${self.name(v)} is needed after it, in a place")
+                        elif !self.holds(v) then self.refuse(s"is the last, and ${self.name(v)} is needed after it")
+
+        for (i, b) in self.p.ends
+            if self.f.inst_at(i).block != self.f.entry() then self.refuse(s"is the last, and $$${b} ends elsewhere")
+    end finish
+end Walk
+
+// Why placement `p` of `f` is wrong, or "".
+misplaced(env: &ArrayEnv, f: &ArrayFunc, p: Placement) -> string
+    var w = Walk(env, f, p, buf(), buf(), buf_filled(p.rooms.len(), RsUnused))
+
+    for i in f.block_at(f.entry()).insts
+        w.operation(i)
+
+        if w.wrong != "" then return w.wrong
+
+    w.finish()
+    w.wrong
+end misplaced

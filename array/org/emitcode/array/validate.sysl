@@ -38,22 +38,39 @@ refines(before: &ArrayEnv, after: &ArrayEnv, name: string) -> string
 
         if lost != "" then return lost
 
-        val b = made_ready(before, Some(f))
-        val a = made_ready(after, Some(after.fs[k]))
+        val why = samples_differ(before, f, made_ready(before, Some(f)), made_ready(after, Some(after.fs[k])), name)
 
-        for s in 0..<ARRAY_SAMPLES
-            val xs = sample(before, f, s) match
-                Some(xs) -> xs
-                None -> break
-            val rb = run_sample(b, xs)
-            val ra = a.run(a.entry, xs.args, Options(a.entry, false, 0, RUN_STEPS * MORE_STEPS, 100, 4194304))
-            val why = run_differs(rb, ra)
-
-            if why != "" then return s"after `${name}`, @${f.name} on sample ${s} (${xs.said}): ${why}"
+        if why != "" then return why
     end for
 
     ""
 end refines
+
+// Why what the fast lowering for `on` makes of the functions of `env` does something `env` may not, or "".
+lowering_differs(env: &ArrayEnv, on: Machine) -> string
+    for f in env.fs
+        if !f.is_defined() then continue
+
+        val why = samples_differ(env, f, made_ready(env, Some(f)), ready_by(env, Some(f), (e, m, h) -> lower_fast(e, m, h, on)), "lower")
+
+        if why != "" then return why
+
+    ""
+
+// Why `a`, made of function `f` of `env` by `name`, does something on a sample that `b` may not, or "".
+private samples_differ(env: &ArrayEnv, f: &ArrayFunc, b: Ready, a: Ready, name: string) -> string
+    for s in 0..<ARRAY_SAMPLES
+        val xs = sample(env, f, s) match
+            Some(xs) -> xs
+            None -> break
+        val rb = run_sample(b, xs)
+        val ra = a.run(a.entry, xs.args, Options(a.entry, false, 0, RUN_STEPS * MORE_STEPS, 100, 4194304))
+        val why = run_differs(rb, ra)
+
+        if why != "" then return s"after `${name}`, @${f.name} on sample ${s} (${xs.said}): ${why}"
+
+    ""
+end samples_differ
 
 // What a function does on sample `xs`.
 run_sample(b: Ready, xs: Sample) -> ArrayRun = b.run(b.entry, xs.args, Options(b.entry, false, 0, RUN_STEPS, 100, 4194304))
