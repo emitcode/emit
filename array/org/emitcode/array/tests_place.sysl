@@ -148,6 +148,20 @@ place_a_call_between()
     assert_eq(between(" effects(reads)", "    %e = load i64, %z, align 8\n    ret %e\n"), "%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
     assert_eq(between(" effects()", "    ret i64 1\n"), "%t in %o")
 
+// Two places that may be the same memory: what one holds is not written over while it is needed, nor read as the other is
+// written, though it be element by element.
+@test
+place_beside_what_is_read()
+    val o = "%n: i64, %r: inout [i64; %n], %s: inout [i64; %n], %q: out [i64; %n] noalias"
+    val counted = "    %t = map at (%i: %n) -> i64 {\n        yield %i\n    }\n"
+
+    assert_eq(homes(o, "    %v = read %r\n    write %q, %v\n" + counted + "    write %s, %t\n"), "%v in %r\n%t in %s")
+    assert_eq(homes(o, "    %v = read %r\n" + counted + "    write %q, %v\n    write %s, %t\n"), "%v in %r\n%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 3")
+    assert_eq(homes(o, "    %v = read %r\n" + twice("t", "v") + "    write %s, %t\n"), "%v in %r\n%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 2")
+    assert_eq(homes(o, "    %v = read %r\n" + twice("t", "v") + "    write %r, %t\n"), "%v in %r\n%t in %r")
+    assert_eq(homes(o, "    %v = read %r\n" + twice("t", "v") + "    write %q, %v\n    write %r, %t\n"), "%v in %r\n%t in $0\n$0: 8 bytes [%n]\n$0 ends after write 3")
+end place_beside_what_is_read
+
 // A view of a lent array reads nothing by itself, though `%o` may be the array's memory.
 @test
 place_a_view_between()

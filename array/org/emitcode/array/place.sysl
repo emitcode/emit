@@ -247,12 +247,6 @@ private struct Placer
     out: Placement
     taken: Buf[Taken]
 
-    private life(self, v: ValueId) -> Life
-        for (w, l) in self.lives
-            if w == v then return l
-
-        life_of(self.f, v)
-
     private run(*self)
         for at in 0..<self.ops.len()
             val i = self.ops[at]
@@ -425,7 +419,7 @@ private struct Placer
     // Whether operation `at` reads of the arrays of one buffer only what it is writing over.
     private in_step(self, at: usize, vs: Buf[ValueId]) -> bool
         for w in vs
-            if self.life(w).last == at && !reads_in_step(self.env, self.f, self.ops[at], w) then return false
+            if !reads_in_step(self.env, self.f, self.ops[at], w) then return false
 
         true
 
