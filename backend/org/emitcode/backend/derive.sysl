@@ -617,6 +617,8 @@ pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], b
         SoSext(a) -> Ok(MpOp(OpExt(true, TypeId(0)), w, one(sub(a)?)))
         SoTrunc(a) -> Ok(MpOp(OpTrunc(TrWrap, TypeId(0)), w, one(sub(a)?)))
         SoExtract(a, lo) ->
+            if high_product(s, ix) is Some((l, r, signed)) then return Ok(MpOp(OpMulHigh(signed), w, pair(sub(l)?, sub(r)?)))
+
             val x = sub(a)?
             val aw = s.steps[usize(a)].w
             val shifted = if lo == 0 then x else MpOp(OpShift(ShShrU, AmMod), aw, pair(x, MpLit(u64(lo), aw)))
@@ -699,8 +701,6 @@ private tidy(op: Op, bits: u32, xs: Buf[MPat]) -> MPat
                         zs.push(trunc(y))
 
                     return tidy(k, bits, zs)
-
-                if high_product(xs[0], bits) is Some(m) then return m
             _ -> ()
         OpExt(_, _) -> if pat_bits(xs[0]) == bits then return xs[0]
         OpSelect ->
@@ -752,20 +752,20 @@ private tidy(op: Op, bits: u32, xs: Buf[MPat]) -> MPat
     MpOp(op, bits, xs)
 end tidy
 
-// The high half of a product (D2933): `x`, whose low `bits` bits are kept, is the product of two values of `bits`
-// bits extended alike to twice as many, shifted right by `bits`. The IR has an operation for it (D2603), and a
+// The high half of a product (D2933): step `ix` of `s` is bits `w` up of the product, 2`w` bits wide, of two values of
+// `w` bits extended alike; the two and whether by the sign. The IR has an operation for it (D2603), and a
 // multiplication twice as wide is one no selector's graph of a register's width holds.
-private high_product(x: MPat, bits: u32) -> Option[MPat]
-    if pat_bits(x) != 2 * bits then return None
+private high_product(s: Sem, ix: u32) -> Option[(u32, u32, bool)]
+    val w = s.steps[usize(ix)].w
 
-    x match
-        MpOp(OpShift(ShShrU, _), _, ys) ->
-            if !is_lit(ys[1], u64(bits)) then return None
+    s.steps[usize(ix)].op match
+        SoExtract(m, lo) ->
+            if lo != w || s.steps[usize(m)].w != 2 * w then return None
 
-            ys[0] match
-                MpOp(OpArith(ArMul, OvWrap), _, zs) -> (zs[0], zs[1]) match
-                    (MpOp(OpExt(s, _), _, a), MpOp(OpExt(t, _), _, b)) ->
-                        if s == t && pat_bits(a[0]) == bits && pat_bits(b[0]) == bits then Some(MpOp(OpMulHigh(s), bits, pair(a[0], b[0]))) else None
+            s.steps[usize(m)].op match
+                SoArith(ArMul, x, y) -> (s.steps[usize(x)].op, s.steps[usize(y)].op) match
+                    (SoZext(a), SoZext(b)) -> if s.steps[usize(a)].w == w && s.steps[usize(b)].w == w then Some((a, b, false)) else None
+                    (SoSext(a), SoSext(b)) -> if s.steps[usize(a)].w == w && s.steps[usize(b)].w == w then Some((a, b, true)) else None
                     _ -> None
                 _ -> None
         _ -> None

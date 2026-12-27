@@ -1,7 +1,7 @@
 module org.emitcode.b8
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.legal.{LegalTable, Fam, Row, Routine, Step, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmFAdd,
+import org.emitcode.legal.{LegalTable, Fam, Row, Routine, Step, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFAdd,
     FmFSub, FmFMul, FmFDiv, SoftFloat, CmpRoutine, libgcc_convs, routine, widths}
 
 // Bitty8's table (`retro-targets.md` § 2.6, D1208), from its description and `bitty8.md`: registers of
@@ -36,7 +36,7 @@ bitty8_table(abi: B8Abi = B8Abi()) -> LegalTable
     steps.push(Step(16, 8))
     rows.push(Row(FmShiftConst, widths([8, 16]), buf(), true, steps))
 
-    for f in [FmClz, FmCtz, FmPopcnt]
+    for f in [FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs]
         rows.push(Row(f, buf(), buf(), true, buf()))
 
     for (f, s, d) in [(FmFAdd, "__addsf3", "__adddf3"), (FmFSub, "__subsf3", "__subdf3"), (FmFMul, "__mulsf3", "__muldf3"),

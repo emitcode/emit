@@ -172,7 +172,8 @@ guards)` adds one. A field holds a **part** of an operand: `bind_part(letter, na
 bias)` puts the bits from `lo` up of `(v − bias) / scale` into the field, complemented when `invert` is
 set, and a plain `bind` is the part from bit 0. These four numbers replace the transform list above:
 `split` is two parts, `scaled(k)` is a scale, `neg` is a complement, and a field holding `width − 1` is a
-bias. A guard is `same(a, b)`, `equals(x, v)`, `differs(x, v)` or `within(x, lo, hi, scale)`.
+bias. A guard is `same(a, b)`, `equals(x, v)`, `differs(x, v)` or `within(x, lo, hi, scale)`, which ranges
+a register too: RISC-V's three-bit fields hold x8 to x15 (D2934).
 `encode_form` (`backend/codec.sysl`) writes the shortest encoding whose guards all hold, taking the
 first in the description among encodings of one length, and `encode_with(k)` writes encoding k (an
 assembler's `.W`). `decode_form(t, bits, width)` is the reference decoder: a linear scan for the first
@@ -249,18 +250,24 @@ has no selector code of its own. Bitty8's `impl Stages` is five one-line members
 - **the rules**: those derived at level 0, the target's level-1 table, then its **authored rules**;
 - **the memory and constant forms**, found in the semantics (D1515). A memory form is one load or store
   through a register, a register plus an offset, an absolute address, a frame object or the incoming
-  area. A constant form writes one register from an immediate and reads nothing;
+  area; it may extend what it loads or store a register's low bits (D2928). A constant form writes one
+  register from an immediate and reads nothing but a register that always reads as zero (D2923);
 - **the selection roles** (D1512): `arg`, `ret`, `call`, `address`, `parts` and `join`, the forms for
   what no instruction says. `verify_target` checks each one's shape;
 - **the legal table and the conventions**, for calls and parameters.
 
 It selects each operation by the cheapest rule whose pattern matches. A pure operation whose one use is in
 its own block waits for that use, so a pattern covering it folds it there (D1523); otherwise the use
-selects it on demand. A commutative operation is also tried with its operands swapped.
+selects it on demand. A commutative operation is also tried with its operands swapped, and a `select` with
+its comparison inverted and its arms exchanged (D2930). A rule whose pattern computes at a width the target
+promotes is first spelled as legalisation spells it, by legalising it (D2931).
 The selector writes the rest itself:
 - a compare used by one branch is the branch, and any other branch tests its value against zero;
 - a `select` that no rule's pattern covers is a diamond whose join block takes the chosen value;
 - an edge that carries values goes through a block of its own (D1520);
+- a constant no form makes in one instruction is the shortest chain of the target's own rules that does, found
+  by running them backwards (D2929);
+- a 0 that an instruction reads is the register that always reads as zero, where its class has one (D2923);
 - a constant offset from a pointer or a frame object is folded into the memory form's displacement;
 - an `i1` is extended (D1519);
 - a call is lowered by `call_lower` and written as the call role, its arguments widened to what carries
@@ -636,24 +643,32 @@ code needs one. Selection rules (D120) are not hooks. They are the rule table.
 
 ## Features and subtargets
 
-A target declares `enum Feature` and gets `FeatureSet`, a bitset over it (D159). Implications are data
-(`Sve2 → Sve → Fp`). A named CPU is a feature set and, optionally, a scheduling model. A form, a rule,
-a legal-table entry and an alias each carry `requires: FeatureSet` (empty by default). The legal table
-is computed for the active set, `legal(features)`, so legality and selection never disagree about
-what a subtarget has.
+A target lists its features as data, each a `FeatureDesc` (`backend/features.sysl`). **Decided (Claude,
+2026-12-17, D1410; 2026-12-26, D2920):** a feature is one of two things.
+
+- **One of a group** of alternatives, of which exactly one is in force: an ABI's choices, a register's
+  width. One of each group is its default. Bitty8 has `int16` and `int32`; RISC-V has `rv64` and `rv32`.
+- **A switch**, off until it is asked for: an extension of the instruction set, such as `zbb`.
+
+Either may **imply** others, and the set is closed over that: asking for `d` brings `f`. An implication
+that meets the other alternative of a group is refused, naming the two. `select_features` answers the
+`FeatureSet` in force or the reason there is none, and `feature_errors`, which `verify_target` runs, holds
+the list to its own rules.
+
+**Decided (Claude, 2026-12-26, D2921):** a **form** says which features it `requires`, with
+`needing([…])`, and it is the only thing that does. A form whose features are off is not the target's: it
+derives no rule, is no memory or constant form, is neither encoded nor decoded, and is not checked. A rule
+has no `requires` of its own, since it is made of forms and is there when they are; that is how `sh2add`
+or `czero.eqz` is selected when its extension is on and never otherwise. The legal table and the
+conventions are functions of the set, as `rv_table(features)` is, so legality and selection cannot
+disagree about what a subtarget has. A named CPU is a feature set and, optionally, a scheduling model.
 
 A feature is marked `abi` when it changes a convention (hard against soft float, a register width).
 Per-function features, which are attributes on a function as in clang's `target("…")`, may add only
-non-`abi` features, and a mismatch is refused when the function is verified, not at link time. The
-target id parses a feature name once, in the driver, into the enum.
-
-An ABI choice that is one of several alternatives is a **group** (`backend/features.sysl`, **Decided
-(Claude, 2026-12-17, D1410)**): each `FeatureDesc` names its group and whether it is its default, and
-`select_features` keeps exactly one of each, refusing an unknown name and two of one group by name.
-The target's description functions take the selection as a parameter: Bitty8's `int` group (`int16`,
-`int32` for `-mint32`) and `double` group (`double64`, `double32` for `-mdouble=32`) give a `B8Abi`
-that `bitty8_table(abi)` reads, softening `f32` alone under `double32`; the conventions need no
-parameter, since they place values by size.
+non-`abi` features, and a mismatch is refused when the function is verified, not at link time. The driver
+parses a feature's name once, from the target id. Bitty8's `int` and `double` groups give a `B8Abi` that
+`bitty8_table(abi)` reads, softening `f32` alone under `double32`; its conventions need no parameter,
+since they place values by size.
 
 ## Scheduling and cost
 

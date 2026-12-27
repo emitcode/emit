@@ -26,6 +26,8 @@ struct ConstPlan[F]
     zeros: Buf[string]
     named: bool
     steps: Buf[ConstStep]
+    // The summed cost of its forms.
+    cost: u64
 
 // The most steps a chain has: a 64-bit constant is at most eight instructions of 12-bit immediates and shifts.
 private val MOST_STEPS: usize = 7
@@ -55,7 +57,7 @@ private one_form[F, C: Eq](t: TargetDesc[F, C], forms: Buf[ConstForm[F]], x: u64
 
         op match
             Some(o) ->
-                best = Some(ConstPlan(o, cf.zeros, cf.named, buf()))
+                best = Some(ConstPlan(o, cf.zeros, cf.named, buf(), cf.cost))
                 cost = cf.cost
             None -> ()
 
@@ -68,6 +70,7 @@ private struct Backward
     reg: u32
     slot: u32
     check: ImmCheck
+    cost: u64
 
 private backwards[F](rules: Buf[Derived[F]], w: u32) -> Buf[Backward]
     var out: Buf[Backward] = buf()
@@ -88,7 +91,7 @@ private backwards[F](rules: Buf[Derived[F]], w: u32) -> Buf[Backward]
                     _ -> false
                 val (x, y) = (args[0], args[1])
 
-                if usable && x is MpReg(i, _) && y is MpImm(j, _) then out.push(Backward(k, op, i, j, r.checks[usize(j)].unwrap()))
+                if usable && x is MpReg(i, _) && y is MpImm(j, _) then out.push(Backward(k, op, i, j, r.checks[usize(j)].unwrap(), r.cost))
             _ -> ()
 
     out
@@ -144,8 +147,11 @@ private chain[F, C: Eq](t: TargetDesc[F, C], bs: Buf[Backward], forms: Buf[Const
 
         chain(t, bs, forms, y, w, n - 1, adds) match
             Some(p) ->
-                p.steps.push(ConstStep(b.rule, b.reg, b.slot, imm))
-                return Some(p)
+                var q = p
+
+                q.steps.push(ConstStep(b.rule, b.reg, b.slot, imm))
+                q.cost += b.cost
+                return Some(q)
             None -> ()
 
     None

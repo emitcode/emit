@@ -2,7 +2,7 @@ module org.emitcode.rv
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.backend.{FeatureSet}
-import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMulHigh, native, routine, widths}
+import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMulHigh, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, FmAbs, FmFlag, native, routine, widths}
 
 // RISC-V's legality table under the features `fs` (`docs/riscv.md`, D2924): one register width, XLEN, a
 // narrower integer promoted into a register and a wider one split into two; `i1` a 0 or 1 in a register;
@@ -40,8 +40,12 @@ rv_table(fs: FeatureSet) -> LegalTable
 
     if fs.has("m") then rows.push(native(FmMulHigh, here))
 
-    for f in [FmClz, FmCtz, FmPopcnt]
+    for f in [FmClz, FmCtz, FmPopcnt, FmMinMax, FmRotate, FmByteSwap]
         rows.push(if fs.has("zbb") then native(f, here) else Row(f, buf(), buf(), true, buf()))
+
+    // No extension has these three: they are written out (D2935).
+    for f in [FmBitReverse, FmAbs, FmFlag]
+        rows.push(Row(f, buf(), buf(), true, buf()))
 
     var t = LegalTable("riscv", widths(here), widths(if x == 64 then [8, 16, 32, 64] else [8, 16, 32]), true, rows, buf(), buf(), x / 8, buf())
 

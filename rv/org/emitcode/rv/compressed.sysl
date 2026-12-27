@@ -15,10 +15,10 @@ private few(name: string) -> Guard = within(name, 8, 15)
 // A six-bit signed immediate: bit 5, then bits 4 to 0.
 private six(name: string) -> Guard = within(name, -32, 31)
 
+// `mv` is `addi`'s alone, which is the copy: one word is one form's (D1052). An `add` with x0, which the selector never
+// writes, stays four bytes.
 private add_short(d: Desc[RvCls]) -> Desc[RvCls] =
-    d.encoded("100" + "0" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "b")], [equals("a", 0), differs("d", 0), differs("b", 0)])
-        .encoded("100" + "0" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "a")], [equals("b", 0), differs("d", 0), differs("a", 0)])
-        .encoded("100" + "1" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "b")], [same("d", "a"), differs("d", 0), differs("b", 0)])
+    d.encoded("100" + "1" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "b")], [same("d", "a"), differs("d", 0), differs("b", 0)])
         .encoded("100" + "1" + "ddddd" + "sssss" + "10", [bind("d", "d"), bind("s", "a")], [same("d", "b"), differs("d", 0), differs("a", 0)])
 
 // An operation of two registers of x8 to x15, `w` and `f` its codes, the result in the first source; `swaps`

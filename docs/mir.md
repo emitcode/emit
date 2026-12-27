@@ -277,7 +277,9 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
-  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a promoted
+  (Claude, 2026-12-10, D98).** A table may name one width that crosses sign-extended instead, unmarked
+  (`crosses_signed`): the RISC-V psABI's 32-bit integers on RV64. **Decided (Claude, 2026-12-26,
+  D2926).** Signatures keep their attributes: `byval`/`sret` stay, a promoted
   `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended. **Decided
   (Claude, 2026-12-10, D125).** A limb says which limb of which integer it is (`i64 limb 0 of
   i100`), and an expanded value's `sext`/`zext` is not kept. **Decided (Claude, 2026-12-18,

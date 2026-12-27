@@ -609,7 +609,7 @@ private a64_derives() -> Buf[MOp]
     var out: Buf[MOp] = buf()
 
     out.extend([MAlu(AlAdd, SzX, SkLsl, 0), MAluX(false, false, 0), MAluI(AlAdd, SzX, 0), MNeg(SzX, SkLsl, false, 0), MMvn(SzX),
-        MMul(SzX), MMadd(SzX), MMsub(SzX), MMneg(SzX), MMull(false), MMnegl(false), MDiv(false, SzX), MShiftV(SkLsl, SzX),
+        MMul(SzX), MMadd(SzX), MMsub(SzX), MMneg(SzX), MMulh(false), MMull(false), MMnegl(false), MDiv(false, SzX), MShiftV(SkLsl, SzX),
         MShiftI(SkLsl, SzX, 0), MClz(SzX), MRbit(SzX), MRev(SzX)])
     out
 

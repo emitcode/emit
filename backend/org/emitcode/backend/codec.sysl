@@ -303,6 +303,17 @@ private read_operands[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], e: Encoding, bi
     vals
 end read_operands
 
+// The operands of encoding `e` of `fd` where `bits`, a word of its width, is one: its fixed bits, its operands in
+// their classes and ranges, and its guards.
+decode_as[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], e: Encoding, bits: u64) -> Option[Buf[i64]]
+    val (m, v) = fixed_bits(e)
+
+    if (bits & m) != v then return None
+
+    val vals = read_operands(t, fd.desc, e, bits)
+
+    if instance_error(t, fd, vals.view()) == "" && guards_hold(fd.desc, e, vals.view()) then Some(vals) else None
+
 // What `bits`, an instruction `width` bits long, decodes to in target `t`, or `None`.
 decode_form[F, C: Eq](t: TargetDesc[F, C], bits: u64, width: u32) -> Option[Decoded]
     for f in 0..<t.forms.len()
@@ -314,11 +325,6 @@ decode_form[F, C: Eq](t: TargetDesc[F, C], bits: u64, width: u32) -> Option[Deco
             val e = fd.desc.encodings[k]
 
             if u32(e.pattern.bytes.len) == width && bits_error(e.pattern) == ""
-                val (m, v) = fixed_bits(e)
-
-                if (bits & m) == v
-                    val vals = read_operands(t, fd.desc, e, bits)
-
-                    if instance_error(t, fd, vals.view()) == "" && guards_hold(fd.desc, e, vals.view()) then return Some(Decoded(f, k, vals))
+                if decode_as(t, fd, e, bits) is Some(vals) then return Some(Decoded(f, k, vals))
 
     None

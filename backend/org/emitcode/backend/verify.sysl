@@ -1066,11 +1066,37 @@ private fields_of(e: Encoding, name: string) -> usize
 
     n
 
+// The most free bits every word of two encodings is tried over.
+private val MOST_FREE: u32 = 16
+
+// A word both `a` and `b` match, whose fixed bits agree: of two encodings of one width with a guard on either and at
+// most `MOST_FREE` bits both leave free, the lowest that reads as an instance of each, or `None`; of others, the
+// one with the free bits 0.
+private shared_word[F, C: Eq](t: TargetDesc[F, C], a: Enc, b: Enc) -> Option[u64]
+    val w = if a.width < b.width then a.width else b.width
+    val word = (a.value | b.value) & low(w)
+    val free = low(w) & ~(a.mask | b.mask)
+    val (fa, fb) = (t.forms[a.form], t.forms[b.form])
+    val (ea, eb) = (fa.desc.encodings[a.index], fb.desc.encodings[b.index])
+
+    if a.width != b.width || (ea.guards.is_empty() && eb.guards.is_empty()) || u32(free.count_ones()) > MOST_FREE then return Some(word)
+
+    var s: u64 = 0
+
+    loop
+        if decode_as(t, fa, ea, word | s).is_some() && decode_as(t, fb, eb, word | s).is_some() then return Some(word | s)
+
+        // The next choice of the free bits, 0 after the last.
+        s = (s -% free) & free
+
+        if s == 0 then return None
+
 // Every pair of encodings of two sound forms that one word matches: of one width, every bit both fix
 // agrees; of two widths, the shorter's bits agree with the longer's first, low bits, so that the length
 // of an instruction is not known from its start (D1052). A register field whose class excludes what the
 // other fixes there tells them apart. Encodings of one form may share words (the 48K's `MV rd, rd` and
-// `ADD rd, r0` stand for one instruction).
+// `ADD rd, r0` stand for one instruction). Where a guard is on either of two of one width and few enough bits are
+// left free, every word both patterns match is read as each, and only one that is both is a fault (D2938).
 private check_overlaps[F, C: Eq](t: TargetDesc[F, C], sound: Buf[bool], out: Buf[string])
     var es: Buf[Enc] = buf()
 
@@ -1098,7 +1124,9 @@ private check_overlaps[F, C: Eq](t: TargetDesc[F, C], sound: Buf[bool], out: Buf
 
                 if ((a.value ^ b.value) & ma & mb) == 0 && !class_excludes(t, fa, fa.desc.encodings[a.index], mb, b.value & low(w), w) &&
                         !class_excludes(t, fb, fb.desc.encodings[b.index], ma, a.value & low(w), w)
-                    val word = (a.value | b.value) & low(w)
+                    val word = shared_word(t, a, b) match
+                        Some(x) -> x
+                        None -> continue
                     val name = (e: Enc) -> if t.forms[e.form].desc.encodings.len() > 1 then s"'${t.forms[e.form].form.name}' (encoding ${e.index + 1})" else s"'${t.forms[e.form].form.name}'"
                     val how = if a.width == b.width then "both match" else "both begin"
 

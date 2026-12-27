@@ -76,7 +76,7 @@ private d_sem(op: DOp) -> Option[Sem]
             val q = s.select(wraps, min, s.div(DvDivS, x, y))
 
             s.set("d", s.select(s.cmp(CcEq, y, zero), zero, q))
-        DWide -> s.set("d", s.extract(s.mul(s.zext(s.r("n", 64), 128), s.zext(s.r("m", 64), 128)), 64, 64))
+        DWide -> s.set("d", s.extract(s.mul(s.sext(s.r("n", 64), 128), s.zext(s.r("m", 64), 128)), 64, 64))
         DBfx(_, _) ->
             val keep = s.sub(s.k(64, 64), s.r("width", 64))
 
@@ -116,7 +116,7 @@ private d_shape(op: DOp) -> Desc[DCls] = op match
     DAdds -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "adds").sets("f")
     DTwo -> syntax_desc([def("d", D64), def("e", D64), use("n", D64)], "two")
     DDiv -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "div")
-    DWide -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "mulh")
+    DWide -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "mulhsu")
     DBfx(_, _) -> syntax_desc([def("d", D64), use("n", D64), imm[DCls]("lsb", 0, 63), imm[DCls]("width", 1, 64)], "bfx")
     DFix -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "fix", [Fixed("m", 2)])
     DNoSem -> syntax_desc([def("d", D64), use("n", D64)], "nosem")

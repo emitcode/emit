@@ -7,7 +7,7 @@ import sysl.slices.{sort_stable_by}
 import org.emitcode.ir.*
 import org.emitcode.interp.{IVal, int_val}
 import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mpat_text, mach_value}
-import org.emitcode.legal.{LegalTable, Fam, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMulHigh, fam_name}
+import org.emitcode.legal.{LegalTable, Fam, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmMulHigh, FmMinMax, FmRotate, FmByteSwap, FmBitReverse, fam_name}
 
 // Level 1 (`docs/optimizer.md § Rules derived from instruction semantics`, D999, D1328–D1333): a bounded
 // search against a finite **catalogue** — every key the target's legal table admits at each width it
@@ -67,7 +67,7 @@ val CMPS: []const Cc = [CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge, CcUlt, CcUle, Cc
 
 // The catalogue of `lt` (D1328): at each register width `w`, `add`, `sub`, `and`, `or`, `xor`, `not` and
 // `neg`; `mul`, the four divisions, the shifts by a register, `clz`, `ctz` and `popcnt` where their rows
-// have an instruction at `w`; each shift by a constant, by each step a row lists at `w`, or by an
+// have an instruction at `w`, and so `min`, `max`, the rotates, `bswap` and `bitrev`; each shift by a constant, by each step a row lists at `w`, or by an
 // immediate where it lists none; the ten comparisons, as values and as branches; `select`; and the
 // extensions to each wider register width and the truncations from it.
 catalogue(lt: LegalTable) -> Buf[Entry]
@@ -114,6 +114,17 @@ catalogue(lt: LegalTable) -> Buf[Entry]
             None -> ()
 
         for (f, k) in [(FmClz, CtClz), (FmCtz, CtCtz), (FmPopcnt, CtPopcnt)]
+            if native_at(lt, f, w) then v(op1(OpCount(k), w, reg(0, w)))
+
+        if native_at(lt, FmMinMax, w)
+            for k in [MmMinS, MmMinU, MmMaxS, MmMaxU]
+                v(op2(OpMinMax(k), w, reg(0, w), reg(1, w)))
+
+        if native_at(lt, FmRotate, w)
+            for k in [CtRotl, CtRotr]
+                v(op2(OpCount(k), w, reg(0, w), reg(1, w)))
+
+        for (f, k) in [(FmByteSwap, CtBswap), (FmBitReverse, CtBitrev)]
             if native_at(lt, f, w) then v(op1(OpCount(k), w, reg(0, w)))
 
         for c in CMPS

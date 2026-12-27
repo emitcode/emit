@@ -21410,3 +21410,108 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
 **Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
 **Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
+
+## D2920. A feature is a switch or one of a group, and one may imply another
+*2026-12-26 · `backend/…/features.sysl` · Decided (Claude, 2026-12-26, D2920)*
+
+**Question:** `backends.md` promises a feature set with implications; the code has only groups of alternatives with exactly one on (D1410). RISC-V's extensions are each on or off alone, and some bring others. Which is it?
+**Choice:** both, as one list. A `FeatureDesc` with a group is one of its alternatives, as before; with none it is a switch, off until asked for or implied. Either may name what it implies, and `select_features` closes the set over that. An implication that meets a group's other alternative is refused, naming both. `feature_errors` holds the list itself to its rules. The set is names, not a bitset over an enum: a description is data, and nothing asks a feature on a hot path.
+**Alternatives:** *A switch as a group of two (`zbb`, `no-zbb`)* — every target would name each absence, and an implication would have two ends. *Two mechanisms* — a group's choice can imply a switch, so they would have to know each other.
+
+## D2921. A form says which features it requires, and without them it is not the target's
+*2026-12-26 · `backend/…/desc.sysl` `needing`, `has_form` · Decided (Claude, 2026-12-26, D2921)*
+
+**Question:** where is "this instruction exists only with `zbb`" said, and who reads it?
+**Choice:** on the form, once: `desc.needing(["zbb"])`. The forms of a target are an enum, so an absent one is still described; `has_form` says whether it is the target's. Derivation, the level-1 table, the memory and constant forms, the encoder, the decoder and `verify_target` ask it. So a rule needs no `requires` of its own: it is derived from a form, or composed of forms, and is there when they are. A role filled by an absent form is a defect.
+**Alternatives:** *`requires` on rules too*, as the page said — a second statement of the same fact, which can only disagree with the first. *Leave absent forms out of the list* — a form's place in the list would then depend on the features, and a level-1 table names forms.
+
+## D2922. RISC-V's register width is a parameter of its description
+*2026-12-26 · `rv/…/describe.sysl`, `semantics.sysl` · Decided (Claude, 2026-12-26, D2922)*
+
+**Question:** are RV32 and RV64 one member or two?
+**Choice:** one. The width `x` is a parameter of the shapes, the semantics, the legal table and the convention, read from the feature group `rv64`/`rv32`. The manual itself defines the instructions over XLEN, so its words are the description. What only RV64 has (`…w`, `ld`, `lwu`) requires `rv64` as another instruction requires `zbb`.
+**Alternatives:** *Two members* — the same fifty forms twice.
+
+## D2923. The register that reads as zero is a fact of the bank, and a class of its own
+*2026-12-26 · `backend/…/select_mem.sysl` `class_zero`, `select_desc.sysl` · Decided (Claude, 2026-12-26, D2923)*
+
+**Question:** how does a description say that x0 always reads 0 and discards what is written, in general terms, and what does the engine do with it?
+**Choice:** the bank already says it (`with_zero`, D1054: the 48K's `r0`). The engine now reads three things from that. A form reading registers that may be the zero one is a **constant form** where, with them 0, it writes its immediate: `addi d, x0, k` makes a constant, and nothing says "li". A 0 an instruction reads is **that register**, wherever the operand's class has it. And a value that must be in a register at all may be **named** as the class holding that register alone, by a form that costs nothing. `verify_target` lets such a class have no register to give out. The 48K's description says the same of `r0`, and has this when it selects through the shared selector.
+**Alternatives:** *A constant 0 is always made in a register, and a peephole puts x0 there* — a peephole for each reader. *A pseudo instruction the target selects* — selector code in the target.
+
+## D2924. RISC-V's legal table is computed from its features
+*2026-12-26 · `rv/…/table.sysl` · Decided (Claude, 2026-12-26, D2924)*
+
+**Question:** what is legal on a machine with sixty-four combinations of extensions?
+**Choice:** one register width, XLEN. Every narrower integer is promoted, `i32` on RV64 with them: every register has 64 bits, nothing compares, ands or loads into 32 alone, and a `…w` instruction is a 64-bit one that sign-extends. Multiplication, its high half and division are native with M and compiler-rt's routines without; the counts are native with Zbb and expanded without. What Zba, Zbs and Zicond add changes no row: they are shorter ways to write what is legal already, which is the rules' matter.
+**Alternatives:** *`i32` legal on RV64* — then `and`, `or`, the comparisons and the loads of 32 bits would each need a rule for what bits 32 to 63 hold, which is the promotion written again in the target.
+
+## D2925. The integer convention alone, and what the vocabulary cannot say of it
+*2026-12-26 · `rv/…/abi.sysl` · Decided (Claude, 2026-12-26, D2925)*
+
+**Question:** how much of the RISC-V psABI is described?
+**Choice:** `lp64` and `ilp32`: integers and pointers in a0 to a7, two registers for a value twice as wide, the stack after. Three of its rules have no words in the shared vocabulary and are listed as gaps in `riscv.md`, not approximated.
+**Alternatives:** *Leave the convention out of this item* — rung 3 needs parameters and results.
+
+## D2926. How a promoted integer crosses a call is the target's to say
+*2026-12-26 · `legal/…/table.sysl` `crosses_signed` · Decided (Claude, 2026-12-26, D2926)*
+
+**Question:** a promoted value crosses a call zero-extended unless marked (D251). The RISC-V psABI has a 32-bit integer sign-extended in a 64-bit register whatever its sign.
+**Choice:** the table names one width, `crosses_signed`, that crosses sign-extended unmarked. It is what a machine whose 32-bit instructions sign-extend wants, and MIPS64 and LoongArch say the same. 0, the default, is today's rule.
+**Alternatives:** *The front end marks every `unsigned`* — the IR would say `sext` of an unsigned value, for one target.
+
+## D2927. A guarded division, a minimum and a maximum are read as themselves
+*2026-12-26 · `backend/…/derive.sysl` · Decided (Claude, 2026-12-26, D2927)*
+
+**Question:** RISC-V defines a remainder by zero as the dividend, so `rem`'s semantics is a select of an operand; and `min` is written `a < b ? a : b`. Derivation read neither as the IR's operation.
+**Choice:** the guard of a division may answer an operand as well as a literal: the IR leaves those inputs undefined either way, and the check holds the rule to it. A select between the two values its condition compares is `min.s` and its kin, whichever order the manual writes. Any target with either gains the rule.
+**Alternatives:** *Write the semantics as the IR's operation* — then the check proves the description against itself.
+
+## D2928. A load that extends and a store of the low bits are memory forms
+*2026-12-26 · `backend/…/select_mem.sysl` `MemExt` · Decided (Claude, 2026-12-26, D2928)*
+
+**Question:** a memory form moved a register as wide as the access (D1515), so a machine of one register width had none for a byte.
+**Choice:** a form also says what lies between: zeros or the sign for a load, the low bits for a store. The selector takes a narrow load whose uses are all one extension as that load, and the extension is then nothing.
+**Alternatives:** *A rule whose pattern has a load* — loads do not move, and patterns are pure.
+
+## D2929. A constant no form makes is found by running the rules backwards
+*2026-12-26 · `backend/…/select_const.sysl` · Decided (Claude, 2026-12-26, D2929)*
+
+**Question:** RISC-V makes a 64-bit constant of up to eight instructions, `lui`, `addi` and `slli` in turn. LLVM has a file of code for it.
+**Choice:** none in the target. A rule over one register and one immediate can be run backwards: what `addi` must have been given to answer `x`, what `slli` must have, what `srli` must have. The shortest chain back to something a constant form makes is the plan, tried by length. The forms' own ranges say which immediates there are.
+**Alternatives:** *A `constant` hook* — every target writes the search again, and each new instruction means editing it. *A pool in memory* — wanted past some length, and is a cost question (`riscv.md`).
+
+## D2930. A select is matched with its condition inverted too
+*2026-12-26 · `backend/…/select_desc.sysl` · Decided (Claude, 2026-12-26, D2930)*
+
+**Question:** `czero.eqz` keeps a value where the condition holds. `select(c, 0, a)` is `czero.nez`, or the first with the comparison inverted.
+**Choice:** a select of a comparison is tried as it is and with the comparison inverted and its arms exchanged, as a commutative operation is tried both ways. A property of `select`, not of a form.
+**Alternatives:** *Two rules for each form* — twice the rules, and level 1 would search for both.
+
+## D2931. A rule at a width the target promotes is spelled as legalisation spells it
+*2026-12-26 · `backend/…/spell.sysl` · Decided (Claude, 2026-12-26, D2931)*
+
+**Question:** `addw` adds 32 bits and sign-extends. Its pattern has an `i32` in it, and the legal IR of RV64 has none, so the rule never matched.
+**Choice:** the pattern is made a function, legalised by the pass that legalises programs with the same table, and read back. `addw` becomes `shr.s(shl(add(a, b), 32), 32)`, which is what a promoted `i32` addition looks like where its upper bits are read. No target says how its narrow instructions appear, and a change to legalisation changes the rules with it.
+**Alternatives:** *Write each `…w` rule by hand* — thirty authored rules, wrong the day promotion changes. *Say the upper bits of every value (`places.md`)* — better, and larger; this is what is right without it.
+
+## D2932. The level-1 search also covers what legalisation writes
+*2026-12-26 · `backend/…/compose.sysl` `legal_idioms` · Decided (Claude, 2026-12-26, D2932)*
+
+**Question:** the catalogue is the legal table's operations. A promoting target also needs `and(x, 0xffff)`, whose constant fits no immediate: two instructions through a register, or two shifts.
+**Choice:** the search takes a second list, made from the table: the zero- and sign-extension of each width below a register's, and a comparison with 0. Those are what promotion writes at every use that reads the bits above. The generated table has their lines after the catalogue's. It is made on the base target alone and serves every set of features: where an extension has one instruction for an entry, level 0 has the rule and it is cheaper.
+**Alternatives:** *Every constant* — no end to them. *A table for each set of features* — sixty-four tables.
+
+## D2933. The high half of a product is `mul.high`
+*2026-12-26 · `backend/…/derive.sysl` `high_product` · Decided (Claude, 2026-12-26, D2933)*
+
+**Question:** `mulhu`'s semantics multiplies at twice the register's width, which derivation refused at 128 bits, so `mul.high.u` (D2603) had no rule though the IR has the operation.
+**Choice:** the bits from `w` up of a `2w`-bit product of two values extended alike are `mul.high`, read as one. A64's `umulh` and `smulh` derive too, and coverage holds a table with the row to having them.
+**Alternatives:** *Patterns of 128 bits* — no graph on these targets has such a node.
+
+## D2934. Short encodings are guards, and a guard may range a register
+*2026-12-26 · `rv/…/compressed.sysl`, `backend/…/verify.sysl` · Decided (Claude, 2026-12-26, D2934)*
+
+**Question:** the C extension writes about thirty instructions in sixteen bits: where the destination is a source, where the immediate is small, where the registers are x8 to x15.
+**Choice:** every one is an encoding of a form that exists (D1000), and no form is added: selection, the rules and the semantics do not know. The only thing missing was a guard that a register is in a run, so `within` takes a register operand too, each number of the run in its class. `add` and `addi` share one encoding, `mv`; it decodes as whichever the target lists first.
+**Alternatives:** *Forms of their own, and a pass that shrinks* — LLVM's way: the instructions twice, and a table between them.
