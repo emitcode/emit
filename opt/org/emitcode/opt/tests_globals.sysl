@@ -366,7 +366,7 @@ own_another_globals_end_is_held()
 // What a call of each function of `text` may do to `@g`, in order: `r`, `w`, or `-`.
 private reaches_text(text: string) -> string
     val m = parsed(text)
-    val r = global_reach(m, escaped_globals(m))
+    val r = globals_of(m)
     var g: u32 = 0
 
     for k in 0..<m.globals.len()
@@ -407,13 +407,72 @@ reach_more_globals_than_a_word_holds()
         body = body + s"store i32 1, @v${k}, align 4\n"
 
     val m = parsed(text + G + func("f", "store i32 1, @v63, align 4\nstore i32 1, @v64, align 4\n" + RET, "") + func("main", body + PUT + RET))
-    val r = global_reach(m, escaped_globals(m))
+    val r = globals_of(m)
 
     assert_eq(r.words, 2)
 
     for k in 0..<71
         assert_eq(r.call(FuncId(0), u32(k)), if k == 63 || k == 64 then G_WRITES else 0)
         assert_eq(r.call(FuncId(1), u32(k)), G_WRITES)
+
+// -- the session: memory is what may be reached, whichever kind it is ------------------------------------
+
+// The last function of `text` after a session, printed.
+private after_session(text: string) -> string
+    val m = parsed(rewritten(text))
+
+    print_function(m, FuncId(u32(m.funcs.len() - 1)))
+
+private val STILL = func("still", "%z = load.volatile i32, @w, align 4\nret %z\n", "") + func("names", PUT + RET, "") + func("reader", GET + "ret %v\n", "")
+private val W = "global @w : i32 = i32 1, align 4, export\n\n"
+
+// A global keeps its value past a call that cannot come to it, as a slot always did.
+@test
+session_a_global_past_a_call_that_does_not_name_it()
+    val past = (x: string, more: string) -> !after_session(HEAD + G + W + STILL + func("main", "store i32 7, @g, align 4\n" + x + GET + "%y = call @names()\n%x = call @reader()\nret %v\n", more)).contains("load")
+
+    for x in ["call @still()\n", "call @names()\n", "call @reader()\n", "call @done()\n"]
+        assert_eq(past("%z = " + x, "export once"), !x.contains("names"))
+
+    for x in ["call @ext()\n", "call @both()\n", "fence seq_cst\n", "store.volatile i32 1, @w, align 4\n"]
+        // `@main` is a way back to itself, and is not when it is entered once.
+        assert_eq(past(x, "export"), false)
+        assert_eq(past(x, "export once"), true)
+
+    // What `@still` reads as a device may order this thread with one in `@main`.
+    assert_eq(past("%z = call @still()\n", "export"), false)
+
+// A load the loop does not change leaves it, past such a call.
+@test
+session_a_load_of_a_global_leaves_a_loop_with_a_call()
+    val round = (more: string) -> after_session(HEAD + G + func("main", "store i32 7, @g, align 4\ncall @ext()\nloop 'l (%i = i32 0) {\n" + GET + "call @ext()\n%j = add.wrap %i, i32 1\n%c = cmp.eq %j, %v\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\nret i32 0\n", more))
+
+    assert(!round("export once").contains("load"))
+    assert(round("export").contains("load"))
+
+// Two calls that only compute are one where nothing between writes what they read.
+@test
+session_a_call_is_given_only_the_globals_it_reads()
+    val both = (put: string) -> after_session(HEAD + G + "global @h : i32 = i32 1, align 4\n\n" + "func @reader() -> i32 effects(reads) {\n" + GET + "ret %v\n}\n\n" +
+        func("other", "%v = load i32, @h, align 4\nret %v\n") + func("main", "%a = call @reader()\n" + put + "%b = call @reader()\n%c = add.wrap %a, %b\nret %c\n")).split("call @reader").len - 1
+
+    assert_eq(both("store i32 3, @h, align 4\n"), 1)
+    assert_eq(both("store i32 3, @g, align 4\n"), 2)
+
+@test
+reach_nothing_writes_a_constant()
+    val m = parsed(HEAD + "global @g : i32 = i32 5, align 4, constant\n\n" + func("main", GET + "ret %v\n"))
+    val r = globals_of(m)
+
+    assert_eq(r.call(FuncId(0), 0), G_READS)
+    assert_eq(r.outer(0), G_READS)
+
+@test
+reach_an_escaped_global_is_anyones()
+    val m = parsed(HEAD + "global @g : i32 = i32 5, align 4, export\n\n" + func("main", RET))
+
+    assert_eq(globals_of(m).call(FuncId(3), 0), G_READS | G_WRITES)
+    assert_eq(globals_of(m).outer(0), G_READS | G_WRITES)
 
 // -- `used` ---------------------------------------------------------------------------------------------
 

@@ -97,8 +97,10 @@ struct Memory
     escaped: Buf[bool]
     part_of: Buf[u32]
     parts: u32
-    // The partitions that are globals, which a call or a synchronising operation may write.
-    globals: u64
+    // By partition: the global it is, or `NONE`; and what is known of the module's globals, which says what of
+    // them an operation that has no address of one may read and write (`globals.sysl`, D2898).
+    global_at: Buf[u32]
+    reach: &GlobalReach
     // By flow node: the partitions its skeleton operations may write.
     writes: Buf[u64]
     // By flow node: the version of each partition at its end; empty until the build has been there.
@@ -128,8 +130,17 @@ struct Memory
     // Every partition, as a mask.
     all(self) -> u64 = if self.parts >= 64 then 0xffffffffffffffff else (u64(1) << u64(self.parts)) - 1
 
-    // The partitions a call or another thread may reach.
-    shared(self) -> u64 = 1 | self.globals
+    // The partitions operation `i` of `f` may do `what` to through no address it was given: whatever is reached by
+    // unknown pointers, and each global it may lead to a function that names.
+    led_to(self, m: &Module, f: &Function, i: InstId, what: u8) -> u64
+        var out: u64 = 1
+
+        for p in 1..<self.parts
+            val g = self.global_at[usize(p)]
+
+            if g != NONE && self.reach.leads(m, f, i, g) & what != 0 then out = out | bit(p)
+
+        out
 
     // The number of list `list` with `x` after it; the empty list is `NONE`.
     tuple(*self, list: u32, x: u32) -> u32
@@ -266,13 +277,13 @@ end escaped_globals
 // The memory of `f` before the build: which allocations escaped, the partitions, at most `cap` of
 // them counting partition 0, given in the order the function first names each allocation, and what
 // each flow node may write.
-memory_of(m: &Module, f: &Function, flow: Flow, globals: Buf[bool], cap: u32) -> &Memory
+memory_of(m: &Module, f: &Function, flow: Flow, globals: &GlobalReach, cap: u32) -> &Memory
     val nslots = u32(f.slots.len())
     val total = usize(nslots) + m.globals.len()
     var escaped: Buf[bool] = buf_filled(total, false)
 
     for g in 0..<m.globals.len()
-        if g < globals.len() && globals[g] then escaped[usize(nslots) + g] = true
+        if globals.escaped[g] then escaped[usize(nslots) + g] = true
 
     for a in escapes_of(m, f)
         escaped[usize(a)] = true
@@ -280,7 +291,7 @@ memory_of(m: &Module, f: &Function, flow: Flow, globals: Buf[bool], cap: u32) ->
     val most = if cap > 64 then 64 else if cap == 0 then 1 else cap
     var part_of: Buf[u32] = buf_filled(total, 0)
     var parts: u32 = 1
-    var gl: u64 = 0
+    var global_at: Buf[u32] = buf_filled(1, NONE)
 
     for k in 0..<f.insts.len()
         val i = InstId(u32(k))
@@ -291,8 +302,7 @@ memory_of(m: &Module, f: &Function, flow: Flow, globals: Buf[bool], cap: u32) ->
             if a != NONE && !escaped[usize(a)] && part_of[usize(a)] == 0 && parts < most
                 part_of[usize(a)] = parts
 
-                if a >= nslots then gl = gl | bit(parts)
-
+                global_at.push(if a >= nslots then a - nslots else NONE)
                 parts += 1
 
     // What a confined `noalias` parameter reaches: no call and no other thread writes it while the promise
@@ -303,6 +313,7 @@ memory_of(m: &Module, f: &Function, flow: Flow, globals: Buf[bool], cap: u32) ->
     for j in 0..<f.noalias.len()
         if origins.confined(j) && parts < most
             promised[j] = parts
+            global_at.push(NONE)
             parts += 1
 
     var ver_out: Buf[Buf[u32]] = buf()
@@ -310,7 +321,7 @@ memory_of(m: &Module, f: &Function, flow: Flow, globals: Buf[bool], cap: u32) ->
     for _ in 0..<flow.len()
         ver_out.push(buf())
 
-    val mem: &Memory = Memory(nslots, escaped, part_of, parts, gl, buf_filled(flow.len(), 0), ver_out, buf(), buf(), buf(), buf(), buf(), buf(),
+    val mem: &Memory = Memory(nslots, escaped, part_of, parts, global_at, globals, buf_filled(flow.len(), 0), ver_out, buf(), buf(), buf(), buf(), buf(), buf(),
         map(), buf(), buf_filled(flow.len(), 0), 0, origins, promised)
 
     for n in 0..<flow.len()
@@ -338,8 +349,8 @@ part_of_value(mem: &Memory, m: &Module, f: &Function, v: ValueId) -> u32
 
 // The partitions operation `i` of `f` may write (D461). A store, a `copy` or a `fill` writes the
 // partition of its address. Anything else that writes, synchronises or changes what is exposed —
-// a call, an atomic, `stack.restore`, `ptr.expose` — writes partition 0 and every global's, which a
-// callee or another thread may name; a volatile access adds those to its own. No operation can
+// a call, an atomic, `stack.restore`, `ptr.expose` — writes partition 0, and that of each global a callee or
+// another thread may come to by name because of it (`GlobalReach.leads`, D2898); a volatile access adds those to its own. No operation can
 // write a slot that never escaped, or what a confined `noalias` parameter reaches, except through its
 // address, so none of these touches one. A call writes only where its callee's summary says it writes or
 // synchronises: what a callee exposes, as what a load does, changes no byte. The floating-point environment is
@@ -357,7 +368,7 @@ writes_of(mem: &Memory, m: &Module, f: &Function, i: InstId) -> u64
 
     if e & (EFF_WRITES | EFF_SYNC) == 0 && !sets && (e & EFF_EXPOSES == 0 || reads) then return 0
 
-    val shared = mem.shared()
+    val shared = mem.led_to(m, f, i, G_WRITES)
 
     x.op match
         OpStore(_, volatile) -> bit(part_of_value(mem, m, f, f.arg(i, 1))) | (if volatile then shared else 0)
@@ -878,8 +889,10 @@ private reads_same(s: *Session, i: InstId, ver: Buf[u32], q: u32) -> bool
 
     if out.is_empty() then return false
 
+    val reads = s.mem.led_to(s.m, s.f, i, G_READS)
+
     for p in 0..<s.mem.parts
-        if s.mem.shared() & bit(p) != 0 && out[usize(p)] != ver[usize(p)] then return false
+        if reads & bit(p) != 0 && out[usize(p)] != ver[usize(p)] then return false
 
     true
 

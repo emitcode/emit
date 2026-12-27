@@ -295,9 +295,10 @@ global whose address never escapes (D460: escape is any use but an access's addr
 `fill` pointer, a `ptr.add` base, `ptr.addr` or a comparison, and for a global also any such use in
 another function of the module or in an initialiser); there are no alias classes in the IR yet
 (D465). A `store`, `copy` or `fill` writes its destination's partition; anything else that writes,
-synchronises or exposes writes "everything else" **and every global's partition**, since a callee or
-another thread may name an internal global without its address escaping — the earlier reading,
-"everything else plus what escaped", missed that (D461). A join takes its dominator's version of
+synchronises or exposes writes "everything else" **and the partition of each global it may come to by name**: a callee or
+another thread may name an internal global without its address escaping (D461), and `GlobalReach` (§ (e), D2891) says
+which may. So a slot and a global are treated alike: each keeps its value past whatever cannot reach it (**Decided
+(Claude, 2026-12-26, D2898)**). A join takes its dominator's version of
 each partition no path between writes (D462). Within a partition a load walks down the versions past
 writes the alias rules say it does not touch (D463). A load in a loop is moved to the node that
 enters the loop when its partition has its version there and the program reaches it from there or
@@ -1202,6 +1203,13 @@ parameter. What it decides is about memory alone:
   the loop reads and carries already, and 4 spare. The banks are counted as the allocator splits them: only
   the registers a call keeps, where the loop calls; only those it destroys, where the function calls elsewhere.
 - **The outermost loop first** (D2451). Against LLVM and GCC: D2452. What is left out: D2453.
+- **An internal global whose address escapes nowhere** is stopped by a call only where the call may reach it (§ (e), D2891): one
+  the loop stores by a call that may read or write it, one it only loads by a call that may write it. Where neither code
+  outside the module nor another thread reaches it at all, it is loaded before the loop without further proof and stored
+  after it without a flag, since nobody could tell (**Decided (Claude, 2026-12-26, D2896)**).
+- **An operation control never comes round again from** is a way out itself: the location is stored before the first one on
+  a path that may reach it, and is memory's from there, so the loop may not touch it after that, nor meet there a path that
+  still holds it in a register. So a check that calls a function to report and stop costs the loop no memory access (**Decided (Claude, 2026-12-26, D2897)**).
 
 **Measured (`carry`):** instructions retired at `-O1` on M5 Pro, best of three, the base `970e039` and this step. The fifteen bench
 programs compile to the same object, byte for byte: nothing in them qualifies. Compiling them retires
@@ -1356,6 +1364,21 @@ initialiser holds there, and is marked `constant` unless it is thread-local (D67
 functions so changed are written again (D675), then removal runs once more. One mechanism serves
 every front end, where clang must emit `static inline` functions lazily and LLVM's GlobalDCE runs
 only in the optimising pipeline.
+
+**Decided (Claude, 2026-12-26, D2891–D2895): an internal global that is one activation's own is a slot of it**
+(`opt/globals.sysl`, `localise`), as the last step above `-O0`, when the bodies are as few and as whole as they will be.
+
+- **What a call may reach** (`GlobalReach`, D2891). A global whose address escapes nowhere is touched only by the functions
+  that name it. A call reaches it through what it calls, by name, or by leaving the module and coming back at an
+  **entry**: a function that is not `internal`, is `used`, a hook's, aliased or address-taken, or that nothing visible leads to. Another
+  thread comes in the same way, so an operation with `sync` may let it do what a call outside may. What a `once`
+  function (`ir.md` § The once promise) reaches is not reached so, unless another entry reaches it too.
+- **Which** (D2892): at most 64 bytes, used by plain loads, stores, copies and fills of known bytes alone, where every byte a load
+  reads was stored before it in the same activation, on every path, with nothing between that may reach the global. The rule is
+  per function, so a loop counter that several procedures use as a scratch variable becomes a slot in each.
+- **The initialiser** (D2893): a global one `once` function alone names may be loaded before it is stored: its slot starts
+  with what the initialiser holds. In any other function what was there at the entry is some earlier activation's.
+- A `used` global escapes (D2895): what is outside the IR may write it.
 
 **Decided (Claude, 2026-12-24, D2519, D2521):** a function an `init` or `fini` names is a root. An alias is a
 declaration, so no pass knows its body or its storage: `module_phase` keeps its target while it is
@@ -1605,8 +1628,7 @@ call escapes; partitions for `alloca`s; the recurrence facts and the scoped trut
 the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
 longer than 16 steps; moving a load out of a loop whose partition the loop writes at offsets apart
 from the load's (the stores after the load are not yet values when the load is built); moving a
-load out of a branch other than by D464 (b); per-callee summaries of partitions, so every call that writes (D2541) writes
-every global's partition; dependence across iterations.
+load out of a branch other than by D464 (b); dependence across iterations.
 
 **Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of
 the merge base `4714d57` and three of this step, alternated in one job. Run time against clang -O2
@@ -1714,7 +1736,7 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
 9. **The passes outside the e-graph are checked by translation validation** (D1380–D1387).
    **Decided (Claude, 2026-12-17, D1380):** every function a pass rewrites — `promote` with `split`'s
    decisions, `rotate`, `carry`, `inline` on the caller with its callees in the module, `constant-globals`,
-   and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
+   `localise` (but for what the globals it did away with hold at the end, D2892), and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
    on eight sampled arguments (boundary integers and floats, poison, seeded random values, fresh
    objects, an aliasing pointer, `null`, a writable global; D1381). The trace, the ending, the
    results and every byte of every global and argument object must refine the reference (D1382);

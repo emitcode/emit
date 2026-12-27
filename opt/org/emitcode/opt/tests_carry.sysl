@@ -59,7 +59,7 @@ private count(text: string, costs: Costs = unit_costs()) -> u32
     val s = manager(parsed(text))
 
     s.costs = costs
-    carry_func(s, s.m.funcs.len() - 1, escaped_globals(s.m)) match
+    carry_func(s, s.m.funcs.len() - 1, globals_of(s.m)) match
         Some((g, n)) ->
             s.m.funcs[s.m.funcs.len() - 1] = g
             assert_eq(verify_text(s.m), "")
@@ -73,7 +73,7 @@ end count
 private slotted(text: string) -> string
     val m = parsed(text)
 
-    m.funcs[m.funcs.len() - 1] = carry_func(manager(m), m.funcs.len() - 1, escaped_globals(m)).unwrap().0
+    m.funcs[m.funcs.len() - 1] = carry_func(manager(m), m.funcs.len() - 1, globals_of(m)).unwrap().0
     print_function(m, FuncId(u32(m.funcs.len() - 1)))
 
 private held(text: string) -> string = held_for(text, unit_costs())

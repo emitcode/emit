@@ -181,6 +181,36 @@ carry_no_global_used_again_after_the_call_on_the_way_out()
     // One that cannot reach it does not matter, and the store is after both.
     assert_eq(loop_count(SUM + when("call @still()\nstore i32 3, @g, align 4\nbreak 'l\n")), 1)
 
+// What makes a call a way out is that no path from it comes round, however many nodes lie after it.
+@test
+carry_a_global_past_a_call_several_nodes_before_the_end()
+    val fork = (a: string, b: string) -> "call @ext()\n%z = call @peek()\n%e = cmp.eq %z, i32 0\nif %e {\n" + a + "} else {\n" + b + "}\nunreachable\n"
+
+    assert_eq(loop_count(SUM + when(fork("unreachable\n", "call @ext()\nyield\n"))), 1)
+    assert_eq(loop_count(SUM + when(fork("break 'l\n", "call @ext()\nyield\n"))), 1)
+    assert_eq(loop_count(SUM + when(fork("ret i32 1\n", "break 'l\n"))), 1)
+    assert_eq(loop_count(SUM + when(fork("%u = load i32, @g, align 4\nstore %u, @w, align 4\nbreak 'l\n", "unreachable\n"))), 0)
+    assert_eq(loop_count(SUM + when(fork("continue 'l %i\n", "unreachable\n"))), 0)
+
+    // The one store is before the first call, and none is where the loop is left.
+    val got = held(HEAD + round(SUM + when(fork("break 'l\n", "call @ext()\nyield\n"))))
+
+    assert(got.contains("            store %y, @g, align 4\n            call @ext()\n            %z = call @peek()\n"))
+    assert(got.contains("            if %e {\n                break 'l\n"))
+
+// Where paths with the call and without it leave together, neither storing nor not storing there is right.
+@test
+carry_no_global_where_the_ways_out_meet()
+    val meet = (body: string) -> SUM + when("%e = cmp.eq %y, i32 9\nif %e {\n" + body + "yield\n}\nbreak 'l\n")
+
+    assert_eq(loop_count(meet("call @ext()\n")), 0)
+    assert_eq(loop_count(meet("call @still()\n")), 1)
+
+// A call that a loop on the way out repeats leaves what the next time must find.
+@test
+carry_no_global_past_a_call_repeated_on_the_way_out()
+    assert_eq(loop_count(SUM + when("loop 'k (%k = i32 0) {\ncall @writes()\n%m = add.wrap %k, i32 1\n%e = cmp.eq %m, i32 3\nif %e {\nbreak 'k\n}\ncontinue 'k %m\n}\nbreak 'l\n")), 0)
+
 // A call on the way round, or one that may come back to the loop, is no way out.
 @test
 carry_no_global_past_a_call_that_comes_back()

@@ -385,7 +385,7 @@ private back(params: string, result: string, lines: string, refused: string = ""
     val g = flow_of(f)
     val d = dominators(g)
     val l = Legality((ty: TypeId) -> m.int_bits(ty) == 1 || m.int_bits(ty) == 64, (op: Op, args: Buf[TypeId], amount: Option[u64]) -> !(refused == "arith" && op is OpArith(_, _)))
-    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, Some(l))
+    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), true, Some(l))
     val a = s.audit()
 
     if a != "" then return s"audit: ${a}"

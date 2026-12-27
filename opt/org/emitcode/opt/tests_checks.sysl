@@ -28,7 +28,7 @@ private priced_session(m: &Module, table: Option[MachTable] = Some(mach_table(bu
     val d = dominators(g)
     val all = Legality((ty: TypeId) -> true, (op: Op, args: Buf[TypeId], amount: Option[u64]) -> true, table)
 
-    session_on(m, f, g, d, loop_forest(g, d), rule_table(), Budget(64, 3, 1000), unit_costs(), escaped_globals(m), true, Some(all))
+    session_on(m, f, g, d, loop_forest(g, d), rule_table(), Budget(64, 3, 1000), unit_costs(), globals_of(m), true, Some(all))
 
 // Whether rule `k` of the table makes an alternative of its own left side at `widths`: each
 // variable a value of the function, each constant variable the top bit of its width, or `c`.

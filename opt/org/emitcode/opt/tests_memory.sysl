@@ -94,7 +94,7 @@ memory_a_global_is_a_partition_only_when_internal_and_never_escaping()
     assert_eq(g[4], true)
     assert_eq(g[5], true)
     assert_eq(session_of(m).mem.parts, 2)
-    assert_eq(session_of(m).mem.globals, 2)
+    assert_eq(session_of(m).mem.global_at, [NONE, 0])
 
 @test
 memory_past_the_cap_partitions_merge_into_everything_else()

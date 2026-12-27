@@ -328,7 +328,7 @@ spread_leaves_a_function_without_such_a_loop_as_it_is()
         val pm = manager(m)
 
         pm.budget = budget_of(O2)
-        assert(spread_func(pm, 0, escaped_globals(m)).is_none())
+        assert(spread_func(pm, 0, globals_of(m)).is_none())
         assert_eq(print_module(m), before)
 
     // With no budget for it nothing is looked at.
@@ -436,7 +436,7 @@ spread_leaves_the_programs_labels()
 @test
 spread_what_was_kept_goes_out_of_date()
     val text = main_of(summing("0", "%n", XORS))
-    val escaped = (pm: &Manager) -> escaped_globals(pm.m)
+    val escaped = (pm: &Manager) -> globals_of(pm.m)
     val a = spread_over(parsed(text))
 
     a.replace(0, with_forms(a.m, a.func(0), buf_filled(a.func(0).insts.len(), LfKept), false))

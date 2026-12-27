@@ -21410,3 +21410,67 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 **Question:** `__builtin_mul_overflow(u, 60, &r)` of an `unsigned` mixes signs, so it was computed at 33 or 65 bits. Must it?
 **Choice:** no. The operation is on the numbers, so a constant asks only for what holds its value: 60 fits `unsigned`, and one unsigned operation of 32 bits is exact. A negative one still asks for a sign.
 **Alternatives:** *Leave it to the optimiser* — it would have to narrow an `i65`.
+
+## D2890. `once`: a function entered at most once in a run
+*2026-12-26 · `ir.md` § The once promise · Decided (Claude, 2026-12-26, D2890)*
+
+**Question:** a Pascal program's variables are internal globals of a `@main` that calls `printf`. When may a pass take it that `printf` does not come back into `@main`?
+**Choice:** only when the front end says so: `once` on a `func`, a promise with its item in the list of undefined behaviour and its check in the interpreter. It also says that no call returns twice while it runs, so a store before C's `setjmp` need not be in memory for the second return. cmit does not write it: C lets a program call `main`, from any file.
+**Alternatives:** *Take `main` for the program's start* — a name would mean something, and C programs would break. *LLVM's `norecurse`* — says nothing of a second call after the first returned, so the initialiser is still not known. *An effect "does not call back" on each declaration* (LLVM's `nocallback`) — true of few functions for certain (`printf` runs a `funopen` stream's functions), and needed on every one; it could be added beside this.
+
+## D2891. What a call may reach of a global is read off the module's ways in
+*2026-12-26 · `opt/globals.sysl` `global_reach` · Decided (Claude, 2026-12-26, D2891)*
+
+**Question:** every call was taken to write every global. What may it touch?
+**Choice:** what the callee and its callees name, and, if any of them leaves the module or synchronises, what the module's entries lead to. Threads need no rule of their own: another thread runs this module's code only through an entry. A `once` entry adds nothing, unless a second entry reaches the same global. A function no entry leads to counts as one.
+**Alternatives:** *Effects alone* — `writes` does not say what.
+One table (`globals_of`) is made for a module and handed to every pass that had the escape table.
+
+## D2892. A global no value of which crosses an activation is a slot of each function
+*2026-12-26 · `opt/globals.sysl` `localise` · Decided (Claude, 2026-12-26, D2892)*
+
+**Question:** which globals can live in registers without knowing how often a function is entered?
+**Choice:** those where each byte loaded was stored earlier in the same activation, with nothing between that may reach the global. The search goes back from each load to the stores, by bytes. "Stored before it is loaded" is not enough alone: a call between may enter the function again, and its store is the one the load then reads. The check compares runs without what these globals hold at the end, which nothing reads.
+**Alternatives:** *Only a global one function names* (LLVM's) — the scratch variables several procedures share stay in memory. *Only through `carry`* — a load and a store round every loop, and nothing outside loops.
+
+## D2893. The initialiser is stored in the slot of a `once` function
+*2026-12-26 · `opt/globals.sysl` `starts_of` · Decided (Claude, 2026-12-26, D2893)*
+
+**Question:** when may a global that is loaded first be a slot?
+**Choice:** when the one function that names it is `once`. The slot is given, for each place and type loaded, the constant the initialiser holds there, so `promote` sees the types the function uses. One read by a `copy`, or in pieces of an address, stays a global.
+**Alternatives:** *A copy of the initialiser from a constant global* — another global, and memory `promote` must see through.
+
+## D2894. It runs last in the module phase, once
+*2026-12-26 · `opt/module.sysl` · Decided (Claude, 2026-12-26, D2894)*
+
+**Question:** where does it stand?
+**Choice:** after inlining and absorption, which bring a global's users into one function, and before the last summaries, which then see fewer writes. The passes over each function promote the slots.
+**Alternatives:** *Before inlining as well* — it would show the inliner cheaper bodies, at the price of the search over every function twice.
+
+## D2895. A `used` global escapes
+*2026-12-26 · `opt/memory.sysl` `escaped_globals` · Decided (Claude, 2026-12-26, D2895)*
+
+**Question:** a load of `static int x __attribute__((used)) = 5` that this file never writes was folded to 5. Is that right?
+**Choice:** no. `used` says something outside the IR reaches it (D671), and that may write it. clang 21 loads it too.
+**Alternatives:** *Fold it, as `used` promises only that the symbol is kept* — the attribute's own reason is that others name it.
+
+## D2896. `carry` asks what a call may reach
+*2026-12-26 · `opt/carry.sysl` `reaches` · Decided (Claude, 2026-12-26, D2896)*
+
+**Question:** a call in a loop kept every global in memory.
+**Choice:** it keeps those it may reach (D2891). A global nobody outside reaches is also free to be loaded before the loop and written after it, whatever the loop does: no other thread is there to race with.
+**Alternatives:** *The same for a global another thread may reach* — the added load or store is a race the program did not have.
+
+## D2897. A location is stored before what ends the loop, not kept from a register by it
+*2026-12-26 · `opt/carry.sysl` `ways_out` · Decided (Claude, 2026-12-26, D2897)*
+
+**Question:** a checked loop calls a function that reports and exits. The call may read any global.
+**Choice:** the call runs at most once, on the way out, so it is a way out: the location is stored before it. That holds of any memory the loop carries, not of globals alone. What makes it a way out is the flow graph alone: no path from it comes round to the loop's head. After it the location is in memory, so the loop may not touch it there, and a place that paths with and without the call both come to may not store it. At most 32 calls after which the program ends, since each is code; they are cold.
+**Alternatives:** *Only a call just before an `unreachable`* — the shape a check has today, and a rule about shapes. *Send the location's accesses after the call to memory again* — more code for what no program was seen to need.
+
+## D2898. The session asks what an operation may reach, for each global
+*2026-12-26 · `opt/memory.sysl` `led_to`, `writes_of` · Decided (Claude, 2026-12-26, D2898)*
+
+**Question:** in the session, a slot whose address stays in the function kept its value across a call, and an internal global in the same state did not.
+**Choice:** one rule for both: memory changes where something that can reach it writes. An operation writes a global's partition only where it may lead to a function that names the global (D2891), and a call that only computes depends only on those it may read. So loads are forwarded, merged and hoisted past calls that have nothing to do with them. What is constant is written by none.
+**Alternatives:** *Partitions in the function summaries* (LLVM's GlobalsModRef has them for functions that touch no other memory) — the same bits, but they do not say what outside code may come back to.

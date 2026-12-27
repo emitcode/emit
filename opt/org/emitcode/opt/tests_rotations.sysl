@@ -166,7 +166,7 @@ private priced(m: &Module, table: Option[MachTable]) -> &Session
     val d = dominators(g)
     val all = Legality((ty: TypeId) -> true, (op: Op, args: Buf[TypeId], amount: Option[u64]) -> true, table)
 
-    session_on(m, f, g, d, loop_forest(g, d), rule_table(), Budget(64, 5, 1000), unit_costs(), escaped_globals(m), true, Some(all))
+    session_on(m, f, g, d, loop_forest(g, d), rule_table(), Budget(64, 5, 1000), unit_costs(), globals_of(m), true, Some(all))
 
 private with_rules() -> Option[MachTable] = Some(mach_table(buf()))
 

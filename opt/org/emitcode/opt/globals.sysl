@@ -45,8 +45,13 @@ val G_WRITES: u8 = 2
 private outside_does(e: Effects) -> u8 =
     if e & (EFF_WRITES | EFF_SYNC) != 0 then G_READS | G_WRITES else if e & (EFF_READS | EFF_CONTROL) != 0 then G_READS else 0
 
+// The number of a global nothing writes.
+private val FIXED: u32 = 0xfffffffe
+
 struct GlobalReach
-    // By global: its number among those followed here, or `NONE` for one that escapes or is constant.
+    // By global: whether anything but the operations of this module that name it may reach it (`escaped_globals`).
+    escaped: Buf[bool]
+    // By global: its number among those followed here; `NONE` for one that escapes, `FIXED` for one that is constant.
     index: Buf[u32]
     // How many words of bits one for each of those takes.
     words: usize
@@ -65,7 +70,7 @@ struct GlobalReach
     outer(self, g: u32) -> u8
         val k = self.index[usize(g)]
 
-        if k == NONE then return G_READS | G_WRITES
+        if k >= FIXED then return if k == FIXED then G_READS else G_READS | G_WRITES
 
         (if self.has(self.outer_reads, 0, k) then G_READS else 0) | (if self.has(self.outer_writes, 0, k) then G_WRITES else 0)
 
@@ -73,7 +78,7 @@ struct GlobalReach
     call(self, c: FuncId, g: u32) -> u8
         val k = self.index[usize(g)]
 
-        if k == NONE then return G_READS | G_WRITES
+        if k >= FIXED then return if k == FIXED then G_READS else G_READS | G_WRITES
 
         val from = c.ix() * self.words
         val named = (if self.has(self.reads, from, k) then G_READS else 0) | (if self.has(self.writes, from, k) then G_WRITES else 0)
@@ -164,19 +169,24 @@ private address_named(m: &Module, c: ConstId, out: Buf[bool]) = m.const_at(c) ma
     CAddr(_, SymFunc(f), _) -> out[f.ix()] = true
     _ -> ()
 
-// What the calls of `m` may reach of its globals, `escaped` being which of them escape (`escaped_globals`).
-global_reach(m: &Module, escaped: Buf[bool]) -> GlobalReach
+// What is known of the globals of `m`: which escape, and what its calls may reach of the rest.
+globals_of(m: &Module) -> &GlobalReach
+    val escaped = escaped_globals(m)
     var index: Buf[u32] = buf_filled(m.globals.len(), NONE)
     var count: u32 = 0
 
     for g in 0..<m.globals.len()
-        if !escaped[g] && !m.globals[g].constant
+        if m.globals[g].constant
+            index[g] = FIXED
+        else if !escaped[g]
             index[g] = count
             count += 1
 
     val words = usize(count + 63) / 64
     val n = m.funcs.len()
-    var r = GlobalReach(index, words, buf_filled(n * words, 0), buf_filled(n * words, 0), buf_filled(n, 0), buf_filled(words, 0), buf_filled(words, 0))
+    val r: &GlobalReach = GlobalReach(escaped, index, words, buf_filled(n * words, 0), buf_filled(n * words, 0), buf_filled(n, 0), buf_filled(words, 0), buf_filled(words, 0))
+
+    if count == 0 then return r
 
     // What each does itself.
     for k in 0..<n
@@ -195,7 +205,7 @@ global_reach(m: &Module, escaped: Buf[bool]) -> GlobalReach
             for a in 0..<x.args_len
                 val at = alloc_key(m, f, f.arg(i, a))
 
-                if at == NONE || at < base || index[usize(at - base)] == NONE then continue
+                if at == NONE || at < base || index[usize(at - base)] >= FIXED then continue
 
                 val does = x.op match
                     OpLoad(_, _, _, _) -> G_READS
@@ -247,10 +257,10 @@ global_reach(m: &Module, escaped: Buf[bool]) -> GlobalReach
             r.outer_writes[w] = r.outer_writes[w] | (if m.funcs[k].once then both else wr)
 
     r
-end global_reach
+end globals_of
 
 // What function `from` reaches added to what `to` does.
-private join(r: GlobalReach, to: usize, from: usize)
+private join(r: &GlobalReach, to: usize, from: usize)
     if to == from then return
 
     r.lets[to] = r.lets[to] | r.lets[from]
@@ -298,7 +308,7 @@ private known_length(m: &Module, f: &Function, v: ValueId) -> Option[u64]
 // The search for the globals a function's activations keep to themselves.
 private struct Search
     m: &Module
-    reach: GlobalReach
+    reach: &GlobalReach
     // By global: whether it may still become a slot, whether some load of it may read what was there when
     // its function was entered, and how many functions name it.
     may: Buf[bool]
@@ -534,19 +544,19 @@ owned_globals(m: &Module) -> (Buf[bool], Buf[bool])
     // Most modules hold none.
     if !m.globals.any((g) -> g.linkage is LkInternal && !g.constant && !g.is_extern()) then return (may, may)
 
-    val escaped = escaped_globals(m)
+    val reach = globals_of(m)
     var some = false
 
     for g in 0..<n
         val x = m.globals[g]
 
-        may[g] = !escaped[g] && !x.constant && m.elem_size(x.object()) <= LOCAL_BYTES && x.align <= 16
+        may[g] = !reach.escaped[g] && !x.constant && m.elem_size(x.object()) <= LOCAL_BYTES && x.align <= 16
 
         if may[g] then some = true
 
     if !some then return (may, may)
 
-    var s = Search(m, global_reach(m, escaped), may, buf_filled(n, false), buf_filled(n, 0))
+    var s = Search(m, reach, may, buf_filled(n, false), buf_filled(n, 0))
 
     for k in 0..<m.funcs.len()
         if m.funcs[k].is_defined() then s.look(k)

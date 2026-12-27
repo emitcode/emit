@@ -291,8 +291,8 @@ private all_left(s: &Session, copied: Buf[InstId]) -> bool
     true
 
 // Function `k` of `pm`'s module with each `loop` this pass takes written a trip at a time, or `None` where it
-// has none. `globals` is which globals escape.
-unroll_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[&Function]
+// has none. `globals` is what is known of the module's globals.
+unroll_func(pm: &Manager, k: usize, globals: &GlobalReach) -> Option[&Function]
     val m = pm.m
     var f = pm.func(k)
     var any = false

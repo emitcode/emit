@@ -31,7 +31,7 @@ private back(params: string, result: string, text: string, legal: bool, refused:
     val g = flow_of(f)
     val d = dominators(g)
     val l: Option[Legality] = if legal then Some(table(m, refused, no_amount)) else None
-    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, l)
+    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), true, l)
     val a = s.audit()
 
     if a != "" then return s"audit: ${a}"
@@ -123,7 +123,7 @@ legality_the_loop_phase_does_not_run()
     val f = subject(m)
     val g = flow_of(f)
     val d = dominators(g)
-    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, Some(table(m, "", 99)))
+    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), true, Some(table(m, "", 99)))
     var chosen: usize = 0
 
     for x in s.x.loop_at
@@ -186,7 +186,7 @@ private node_legal_at(params: string, text: string, at: usize) -> bool
     val g = flow_of(f)
     val d = dominators(g)
     val l = table(m, "", 99)
-    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), false, Some(l))
+    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), false, Some(l))
     s.takes_node(l, s.of[f.insts[at].result(0).ix()])
 
 // The node judgment itself, on shapes no rule of the table makes today: a node of a width the table

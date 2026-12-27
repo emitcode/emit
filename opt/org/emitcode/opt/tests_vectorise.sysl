@@ -78,7 +78,7 @@ private val TRIPS: []const u64 = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32,
 // many loops were.
 private widen_all(m: &Module, costs: Costs = wide_costs()) -> u32
     val pm = manager(m)
-    val globals = escaped_globals(m)
+    val globals = globals_of(m)
     var out: u32 = 0
 
     pm.validation = validation_on()
@@ -136,7 +136,7 @@ private same_as(b: &Module, a: &Module, offs: []const u64)
 private plan(m: &Module, costs: Costs) -> Option[&Widening]
     val f = subject(m)
     val nslots = f.slots.len()
-    val globals = escaped_globals(m)
+    val globals = globals_of(m)
     var escaped = buf_filled(nslots + m.globals.len(), false)
 
     for g in 0..<globals.len()
