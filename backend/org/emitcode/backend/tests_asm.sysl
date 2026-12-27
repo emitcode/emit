@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import sysl.encoding.hex_string
 import org.emitcode.ir.{BoBig, Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, Func, new_func, SigId, LkInternal, NOWHERE, EFF_CONTROL,
     EFF_ALL, FuncId, GlobalId, SymFunc, SymGlobal, SymLabel}
-import org.emitcode.obj.{bitty8_target, k48_link_target, CodeRef, RtName, RtSym, FuncPlace, emit_reloc_type, RelocHow, BitField, FmPcRel, CkSigned,
+import org.emitcode.obj.{bitty8_target, k48_link_target, CodeRef, RtName, RtSym, FuncPlace, emit_reloc_type, RelocHow, BitField, FmPcRel, FmAbs, CkSigned, CkNone,
     TargetDesc as LinkDesc}
 
 // The function assembler (`asm.sysl`, `asm_desc.sysl`, `asm_reloc.sysl`, `asm_check.sysl`; D1490–D1499) on
@@ -940,6 +940,41 @@ asm_a_big_endian_relaxation()
     AX_DESC = None
     assert_eq(hex(c.bytes[0..<5]), "0505" + "000006")
     assert_eq(refs_text(c), "2 abs16 f 205")
+
+// The bits a relocation fills are cleared as one number in the order, and the others of its bytes kept: twelve bits of an address
+// beside four that say 1010, in a call and in a relaxation's jump.
+@test
+asm_a_big_endian_field_is_cleared_alone()
+    val f = af()
+    val p = f.block(f.body(), [], "p")
+    val to = f.block(f.body(), [], "to")
+
+    ai(f, f.entry(), AxCallS("puts", 0))
+    ai(f, f.entry(), AxBz, [], [to, p])
+    pad(f, p, 200)
+    ai(f, to, AxRet)
+
+    var t = ax_big()
+
+    for (op, code) in [(AxCall(0), "0111"), (AxJmp(0), "0110")]
+        var fd = t.forms[form_index(op)]
+
+        fd.desc = desc([imm[AxCls]("nn", 1, 4095)], "to {nn}", "1010nnnnnnnnnnnn0000" + code, [bind("n", "nn")]).with_sem(call_sem())
+        t.forms[form_index(op)] = fd
+
+    var link = bitty8_big()
+    var fields: Buf[BitField] = buf()
+
+    fields.push(BitField(0, 12, 0))
+    link.hows[0] = RelocHow("abs12", FmAbs, 2, 0, 12, CkNone, false, fields)
+    AX_DESC = Some(t)
+
+    val c = assemble_func[AxT](f, regs_of(f), link).unwrap()
+
+    AX_DESC = None
+    // The call, `bnz` past the jump, and the jump.
+    assert_eq(hex(c.bytes[0..<8]), "a00007" + "0505" + "a00006")
+end asm_a_big_endian_field_is_cleared_alone
 
 @test
 asm_a_format_of_the_other_order_is_refused()

@@ -1051,11 +1051,7 @@ impl[L: Level] DSel[L]
                     OpExt(true, _) -> signed = true
                     _ -> return MxZero
 
-        val bits = self.vbits(r)
-        val wide = self.vcls(r).map((c) -> class_desc_of(self.t, c).bits).unwrap_or(0)
-
-        // Where no form extends the sign so, the load is of zeros and the extension stays an operation.
-        if signed && self.by.mem.any((mf) -> mf.load && !mf.swap && mf.ext == MxSign && mf.bits == bits && mf.wide == wide) then MxSign else MxZero
+        if signed then MxSign else MxZero
 
     // A register whose low bits are the narrow value `v` a store writes: what a truncation narrowed, or `v`.
     private low_bits(*self, v: ValueId) -> Result[ValueId, string]
