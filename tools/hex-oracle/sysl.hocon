@@ -1,0 +1,27 @@
+// hex-oracle: the program that writes `hex/org/emitcode/hex/tests_table_data.sysl`, the table Hexagon's
+// description is held to (`docs/hexagon.md`). It writes every case `hex_cases` makes in the assembler's
+// text, assembles it with LLVM's `llvm-mc --triple=hexagon -mcpu=hexagonv68`, and records the bytes
+// `llvm-objdump` shows. The assembler's parser refuses a few instructions its encoder has (a store of an
+// extended constant); for those the description's own bytes are disassembled, and the text that comes
+// back must be the case's. It is no workspace member: it runs the LLVM tools whose directory it is given.
+//
+//     sysl run tools/hex-oracle -- /opt/homebrew/opt/llvm/bin hex/org/emitcode/hex/tests_table_data.sysl
+
+package {
+  name    = "hex-oracle"
+  version = "0.1.0"
+  sysl    = "0.20.0"
+}
+
+dependencies {
+  // The description and its cases.
+  hex { path = "../../hex" }
+  // The encoder.
+  backend { path = "../../backend" }
+}
+
+// **`os`** to run the tools and write the table; **`heap`** for the cases and the text.
+requires {
+  os   = true
+  heap = true
+}

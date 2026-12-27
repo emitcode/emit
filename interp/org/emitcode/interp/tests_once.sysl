@@ -1,0 +1,53 @@
+module org.emitcode.interp
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{parse_module, verify_text}
+
+// The promise of a `once` function (`docs/ir.md § The once promise`, D2890) as the interpreter holds a run to it: a
+// second entry is item 7, whoever makes it and whether or not the first has ended.
+
+private val AGAIN = "UB 7 (a broken promise) at 2:1 in @f: ret: @f is `once`, and is entered a second time"
+
+private val F = "func @f() once {\n    ret  #2:1\n}\n"
+
+private ran(text: string) -> string
+    assert_eq(verify_text(parse_module(text, 64).unwrap()), "")
+    run_text(text, default_options()).text()
+
+@test
+once_a_function_entered_one_time_is_defined()
+    assert_eq(ran("emit 1\n" + F + "func @main() -> i32 once {\n    call @f()\n    ret i32 0\n}\n"), "ret i32 0")
+
+@test
+once_a_second_call_is_undefined()
+    assert_eq(ran("emit 1\n" + F + "func @main() -> i32 {\n    call @f()\n    call @f()\n    ret i32 0\n}\n"), AGAIN)
+    assert_eq(ran("emit 1\n" + F + "func @main() -> i32 {\n    call @f()\n    call.indirect (), @f()\n    ret i32 0\n}\n"), AGAIN)
+    assert_eq(ran("emit 1\n" + F + "func @g() {\n    tail call @f()\n}\nfunc @main() -> i32 {\n    call @g()\n    call @g()\n    ret i32 0\n}\n"), AGAIN)
+
+// The function a run starts in was entered too.
+@test
+once_a_call_of_the_running_function_is_undefined()
+    assert_eq(ran("emit 1\nfunc @main() -> i32 once {\n    %x = call @main()  #2:1\n    ret i32 0\n}\n"),
+        "UB 7 (a broken promise) at 2:1 in @main: call: @main is `once`, and is entered a second time")
+
+@test
+once_two_functions_are_each_entered_one_time()
+    assert_eq(ran("emit 1\n" + F + "func @g() once {\n    ret\n}\nfunc @main() -> i32 {\n    call @f()\n    call @g()\n    ret i32 0\n}\n"), "ret i32 0")
+
+// By whichever thread.
+@test
+once_a_thread_that_enters_it_again_is_undefined()
+    val t = "func @f(%a: ptr) -> ptr once {\n    ret %a  #2:1\n}\n"
+
+    assert_eq(ran("emit 1\ndecl @pthread_create(ptr, ptr, ptr, ptr) -> i32\n" + t +
+        "func @main() -> i32 {\n    slot $t : 8 align 8\n    %t = addr $t\n    %x = call @f(ptr null)\n    %e = call @pthread_create(%t, ptr null, @f, ptr null)  #3:1\n    ret i32 0\n}\n"),
+        "UB 7 (a broken promise) at 3:1 in @main: call: @f is `once`, and is entered a second time")
+
+// Each run starts anew.
+@test
+once_a_run_does_not_remember_the_one_before()
+    val m = parse_module("emit 1\nfunc @main() -> i32 once {\n    ret i32 3\n}\n", 64).unwrap()
+
+    assert_eq(run_func(m, "main", buf(), default_options()).text(), "ret i32 3")
+    assert_eq(run_func(m, "main", buf(), default_options()).text(), "ret i32 3")

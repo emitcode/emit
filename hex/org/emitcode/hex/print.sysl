@@ -1,0 +1,73 @@
+module org.emitcode.hex
+
+import org.emitcode.backend.{Desc, FormDesc, TargetDesc, Seg, SHole, HoleText, OkReg, OkImm, OkLabel, parse_syntax, render_syntax, encode_form, imm_text,
+    operand_named, GdIn}
+
+// An instance of a Hexagon form in the assembler's own text, as `llvm-mc` reads it and `llvm-objdump`
+// writes it: `r2 = add(r0,#5)`, `p0 = !cmp.gt(r1,r2)`, `if (!p1) r2 = add(r3,r4)`, `memw(r1+#8) = r3`. A
+// constant that takes the extender is written `##`: a single `#` lets the assembler choose, and it
+// takes the short form of an offset that is no multiple of the access by dropping the bits below it.
+
+// A branch's target `v` bytes from the instruction.
+private rel_text(v: i64) -> string = if v < 0 then s".-${-v}" else s".+${v}"
+
+// Register `v`, a number of any class, as the assembler writes it.
+hex_reg_text(v: i64) -> string =
+    if v >= i64(PRED0) then s"p${v - i64(PRED0)}" elif v >= i64(PAIR0) then s"r${v - i64(PAIR0) + 1}:${v - i64(PAIR0)}" else s"r${v}"
+
+private operand_at(d: Desc[HxCls], name: string) -> usize
+    for i in 0..<d.operands.len()
+        if d.operands[i].name == name then return i
+
+    panic(s"no operand '${name}'")
+
+// The operand instance `vals` of `fd` holds in an extender, or "": the one bound to `e`, unless the
+// template itself writes its `##`.
+private extended_name(t: TargetDesc[HxOp, HxCls], fd: FormDesc[HxOp, HxCls], vals: []const i64) -> string
+    val e = encode_form(t, fd, vals).unwrap()
+
+    if fd.desc.encodings.len() < 2 || e.width == 32 then return ""
+
+    for o in fd.desc.operands
+        if e.index == 1 && fd.desc.encodings[0].guards.len() == 1
+            fd.desc.encodings[0].guards[0] match
+                GdIn(n, _) -> if n == o.name then return n
+                _ -> ()
+
+    ""
+
+// Instance `vals` of form `fd` in Hexagon's assembly.
+hex_text(t: TargetDesc[HxOp, HxCls], fd: FormDesc[HxOp, HxCls], vals: []const i64) -> string
+    val d = fd.desc
+    val long = extended_name(t, fd, vals)
+    val hole = (p: Seg) -> p match
+        SHole(name, f) ->
+            val i = operand_at(d, name)
+            val v = vals[i]
+
+            d.operands[i].kind match
+                OkReg(_) -> HoleText(hex_reg_text(v), true)
+                OkLabel(_) -> HoleText(rel_text(v), true)
+                _ -> HoleText((if name == long then "#" else "") + imm_text(i128(v), f), true)
+        _ -> HoleText("", false)
+    val body = render_syntax(parse_syntax(d.syntax).unwrap(), hole)
+    val whole = d.syntax.starts_with("set {d}") || d.syntax.starts_with("if (")
+    val dest = if whole then "" elif operand_named(d, "d").is_some() then "d" elif operand_named(d, "p").is_some() then "p" else ""
+
+    (if dest == "" then "" else hex_reg_text(vals[operand_at(d, dest)]) + " = ") + without_word(body)
+
+// `text` without the `set` a template of no word of its own starts with, or without the space between
+// its word and the parenthesis after it.
+private without_word(text: string) -> string
+    if text.starts_with("set ") then return text[4..<text.len]
+
+    if text.starts_with("if (") then return text
+
+    val b = text.bytes
+
+    for i in 1..<b.len
+        if b[i] == u8(' ') && b[i + 1] == u8('(') then return text[0..<i] + text[i + 1..<text.len]
+
+        if b[i] == u8(' ') then return text
+
+    text

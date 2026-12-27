@@ -4,7 +4,7 @@ module org.emitcode.a64
 import sysl.buf.{Buf, buf}
 import sysl.text.replace_all
 import org.emitcode.ir.parse_module
-import org.emitcode.opt.{OptLevel, O0, O1}
+import org.emitcode.opt.{OptLevel, O0, O1, O2}
 
 // Conditions joined in the flags (`docs/aarch64.md § Conditions`, D2598, D2599): what a `not` and a chain of
 // comparisons are selected as, what is no chain, and that each runs as the IR does.
@@ -261,3 +261,16 @@ conds_nested_chains_run_as_the_ir_does()
                 s"%r = ${f} %w, %q\nbr.if %r, ^t, ^f\n^t:\nret i64 1\n^f:\nret i64 2"
 
             agrees(func_text(FOUR, "i64", lines), fours([0, 1, 32, ~u64(0)]))
+
+// Pascal's `while prime and (d * d <= n) do begin prime := n mod d <> 0; d := d + 1 end`: one test at the bottom, of what
+// the trip found and of the next product (D2881). The remainder is still raised to 0 or more before it is compared
+// with 0 (D2887).
+@test
+conds_a_loop_that_asks_a_flag_and_a_bound_tests_both_at_once()
+    val loop_of = "%r = loop 'l (%d = i64 2, %p = i1 1) -> i1 {\n%c = if %p -> i1 {\n%s = mul.wrap %d, %d\n%q = cmp.sle %s, %n\nyield %q\n} else {\nyield i1 0\n}\n%x = xor %c, i1 1\nif %x {\nbreak 'l %p\n}\n" +
+        "%m = rem.s.poison %n, %d\n%g = cmp.slt %m, i64 0\n%t = add.wrap %m, %d\n%v = select %g, %t, %m\n%e = cmp.ne %v, i64 0\n%k = add.wrap %d, i64 1\ncontinue 'l %k, %e\n}\n%z = ext.u i32, %r\nret %z"
+
+    assert_eq(code_at("%n: i64", "i32", loop_of, O2), "cmp.x %n, 4; b.lt ^then.1, ^else; %0 = movz.x 0x2; %1 = movz.w 0x1; b ^l(%0, %1); " +
+        "%2 = sdiv.x %n, %d; %m = msub.x %2, %d, %n; %t = add.x %d, %m; cmp.x %m, 0; %v = csel.x %t, %m, lt; cmp.x %v, 0; %e = cset.w ne; " +
+        "%k = add.x %d, 1; %3 = mul.x %k, %k; ccmp.x %3, %n, 0, ne; b.gt ^then, ^endif; b ^l(%k, %e); " +
+        "b ^l.end(%e); b ^endif.1(%4); %5 = movz.w 0x1; b ^endif.1(%5); ret w0: %r")

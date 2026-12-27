@@ -328,11 +328,13 @@ private four_ops(extra: string) -> string = "emit 1\n\nfunc @main(%n: i32) -> i3
 
 // The test may take `ROTATE_PREFIX` operations and no more.
 @test
-rotate_a_test_of_four_operations_is_taken_and_one_of_five_is_not()
-    assert_eq(ROTATE_PREFIX, 4)
-    assert(is_rotated(four_ops("")))
-    assert_eq(both_rotated(four_ops(""), [[0], [3], [-9]]), "ret i32 54\nret i32 53\nret i32 81")
-    assert_eq(unrotated(four_ops("        %y = or %x, %x\n")), "")
+rotate_a_test_of_eight_operations_is_taken_and_one_of_nine_is_not()
+    val more = "        %y = or %x, %x\n        %z = or %y, %x\n        %u = or %z, %x\n        %v = or %u, %x\n"
+
+    assert_eq(ROTATE_PREFIX, 8)
+    assert(is_rotated(four_ops(more)))
+    assert_eq(both_rotated(four_ops(more), [[0], [3], [-9]]), "ret i32 54\nret i32 53\nret i32 81")
+    assert_eq(unrotated(four_ops(more + "        %w = or %v, %x\n")), "")
 
 // An operation with an effect before the `if` is no part of a test: a load, a call, a division that
 // traps.

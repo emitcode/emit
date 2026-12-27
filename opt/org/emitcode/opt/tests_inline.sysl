@@ -738,8 +738,9 @@ inline_empty_and_wide_signatures()
         "    ret %t\n" +
         "}\n"
 
-    assert_eq(inlined(text), "2 2\nemit 1\n\nglobal @g : i100 = i100 0x0, align 8\n\nfunc @main() -> i32 export {\n    inlined 1 = @bump\n    inlined 2 = @wide\n\n" +
-        "    store i100 0x7, @g, align 8\n    %b = shl.mod i100 0x1, i100 0x63\n    %v = load i100, @g, align 8\n    %t = trunc.wrap i32, %v\n    ret %t\n}\n")
+    // With `@bump` in `@main`, `@main` writes all of `@g` before it reads it, so `@g` is a slot of it (D2892).
+    assert_eq(inlined(text), "2 2\nemit 1\n\nfunc @main() -> i32 export {\n    slot $0 : 13 align 8\n\n    inlined 1 = @bump\n    inlined 2 = @wide\n\n" +
+        "    %0 = addr $0\n    store i100 0x7, %0, align 8\n    %b = shl.mod i100 0x1, i100 0x63\n    %v = load i100, %0, align 8\n    %t = trunc.wrap i32, %v\n    ret %t\n}\n")
 
 // A trap in an inlined body is reported in the function it came from, so a run says the same with and
 // without inlining.

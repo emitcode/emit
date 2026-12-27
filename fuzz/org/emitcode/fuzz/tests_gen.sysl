@@ -210,6 +210,20 @@ gen_checked_arithmetic_is_made_and_judged()
 
         assert(j.verdict != VDisagree && j.verdict != VInvalid && j.verdict != VRefused, s"seed ${seed}: ${j.first}")
 
+// Conditions that skip make an `if` that gives an `i1` with a side of 0 or 1, what is decided by it, and a loop whose
+// result says how it ended (`gen_conds.sysl`), and each program of it does at both levels what the interpreter gives.
+@test
+gen_conditions_that_skip_are_made_and_judged()
+    for w in ["yield i1 0", "yield i1 1", "-> i1 {", "-> (i1, i", "loop 'found", "break 'found", "= not ", "= xor ", "= trunc.poison.u i1", "= ext.u i32"]
+        assert(made("skips", [w]) > 0, w)
+
+    assert_eq(made("skips", ["= div.", "= rem.", "= alloca", "call", "fadd"]), 0)
+
+    for seed in 0u64..<120
+        val j = judge(print_prog(generate(seed, only("skips")), true), full_oracle(None))
+
+        assert(j.verdict != VDisagree && j.verdict != VInvalid && j.verdict != VRefused, s"seed ${seed}: ${j.first}")
+
 @test
 gen_each_memory_family_is_made()
     // A load through a pointer value of a width the checksum does not read.

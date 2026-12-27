@@ -169,8 +169,15 @@ private struct Machine
     // A pointer to the start of allocation `k`.
     start(self, k: u32) -> IVal = ptr_val(self.pb(), self.mem.at(k).base, k + 1)
 
-    // A frame for `f` with `args` as its parameters, its slots allocated; or the limit reached.
+    // A frame for `f` with `args` as its parameters, its slots allocated; or the limit reached, or the promise
+    // of a `once` function that was entered before broken.
     new_frame(*self, f: &Function, args: Buf[IVal]) -> Result[Frame, End]
+        if f.once
+            if self.mem.entered.contains(f.name)
+                return Err(EUndefined(7, s"@${f.name} is `once`, and is entered a second time", where_at(self.m, f, f.block_at(f.entry()).insts[0])))
+
+            self.mem.entered.push(f.name)
+
         var vals: Buf[IVal] = buf()
 
         for k in 0..<f.values.len()
@@ -1257,6 +1264,7 @@ private struct Machine
                 val t = self.new_thread(f, one_val(args[3]), false) match
                     Ok(t) -> t
                     Err(EInconclusive(limit)) -> return RLimit(limit)
+                    Err(EUndefined(item, detail, _)) -> return RUb(item, detail)
                     Err(_) -> return RNotYet("a thread whose thread-local globals cannot be laid out")
 
                 val _ = r.fork()

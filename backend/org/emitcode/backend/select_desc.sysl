@@ -1277,22 +1277,29 @@ impl[L: Level] DSel[L]
 
         val e = self.src.entry()
         val limb = self.by.table.limb()
+        val n = self.src.block_at(e).nparams
+        // Every register's argument first, since an argument follows nothing but arguments (`desc_check`):
+        // what narrows one or loads another from the stack comes after them all.
+        var arrived: Buf[u32] = buf_filled(usize(n), NO_VAL)
 
-        for k in 0..<self.src.block_at(e).nparams
-            val p = self.src.param(u32(k))
-            val bits = self.vbits(p)
-            val c = self.vcls(p)?
-
+        for k in 0..<n
             if k >= self.own.params.len() then return Err(s"@${self.src.name}: parameter ${k} has no place in its boundary")
 
-            val v = self.own.params[k] match
+            self.own.params[k] match
                 PsReg(r) ->
                     val op = arg_form(self.t, r) match
                         Some(x) -> x
                         None -> return Err(s"@${self.src.name}: parameter ${k} arrives in a register, and the description has no argument role")
-                    val wide = self.emit1(op, [], self.cls(limb)?)
 
-                    self.narrow(wide, limb, bits)?
+                    arrived[k] = u32(self.emit1(op, [], self.cls(limb)?))
+                _ -> ()
+
+        for k in 0..<n
+            val p = self.src.param(u32(k))
+            val bits = self.vbits(p)
+            val c = self.vcls(p)?
+            val v = self.own.params[k] match
+                PsReg(_) -> self.narrow(ValueId(arrived[k]), limb, bits)?
                 PsStack(off, _) ->
                     var got: Option[L::Op] = None
 

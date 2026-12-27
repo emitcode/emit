@@ -1,0 +1,141 @@
+module org.emitcode.hex
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{parse_long}
+import org.emitcode.backend.{Encoded, Decoded, encode_form, decode_form}
+
+// Every case `hex_cases` makes, held to the bytes LLVM's assembler wrote for its text
+// (`tests_table_data.sysl`, written by `tools/hex-oracle`). Each prints as the text the assembler read,
+// encodes to its bytes, and decodes back to its form, encoding and operands; and the table has every form
+// and every encoding in it.
+
+// One row of the table.
+private struct Row
+    form: usize
+    vals: Buf[i64]
+    text: string
+    hex: string
+
+private rows() -> Buf[Row]
+    val t = hex_cached()
+    var out: Buf[Row] = buf()
+
+    for line in HEX_TABLE.lines()
+        if line == "" then continue
+
+        // A form's name and an instruction's text may each hold a `|`: the text alone does, between the
+        // second bar and the last.
+        val cols = line.split("|")
+        var form = t.forms.len()
+
+        for f in 0..<t.forms.len()
+            if t.forms[f].form.name == cols[0] then form = f
+
+        assert(form < t.forms.len(), line)
+
+        var vals: Buf[i64] = buf()
+
+        if cols[1] != ""
+            for v in cols[1].split(",")
+                vals.push(parse_long(v).unwrap())
+
+        val head = cols[0].len + cols[1].len + 2
+        val last = cols[cols.len - 1]
+
+        out.push(Row(form, vals, line[head..<line.len - last.len - 1], last))
+
+    out
+
+private hex(e: Encoded) -> string
+    var out = ""
+
+    for x in e.le_bytes()
+        out = out + f"${x}%02x"
+
+    out
+
+private encoded(r: Row) -> Encoded
+    val t = hex_cached()
+
+    encode_form(t, t.forms[r.form], r.vals.view()).unwrap()
+
+@test
+hex_the_table_is_every_case()
+    val cs = hex_cases(hex_cached())
+    val rs = rows()
+
+    assert_eq(rs.len(), HEX_TABLE_ROWS)
+    assert_eq(cs.len(), rs.len())
+
+    for i in 0..<rs.len()
+        assert(cs[i] == HxCase(rs[i].form, rs[i].vals), rs[i].text)
+
+@test
+hex_every_case_is_written_as_the_assembler_reads_it()
+    val t = hex_cached()
+
+    for r in rows()
+        assert_eq(hex_text(t, t.forms[r.form], r.vals.view()), r.text)
+
+@test
+hex_every_case_encodes_to_the_assemblers_bytes()
+    for r in rows()
+        assert_eq((r.text, hex(encoded(r))), (r.text, r.hex))
+
+@test
+hex_every_case_decodes_to_itself()
+    val t = hex_cached()
+
+    for r in rows()
+        val e = encoded(r)
+
+        assert(decode_form(t, e.bits, e.width) == Some(Decoded(r.form, e.index, r.vals)), r.text)
+
+@test
+hex_the_table_has_every_form_and_every_encoding()
+    val t = hex_cached()
+    var seen: Buf[Buf[bool]] = buf()
+
+    for fd in t.forms
+        var b: Buf[bool] = buf()
+
+        for _ in fd.desc.encodings
+            b.push(false)
+
+        seen.push(b)
+
+    for r in rows()
+        seen[r.form][encoded(r).index] = true
+
+    var none: Buf[string] = buf()
+
+    for f in 0..<t.forms.len()
+        for k in 0..<seen[f].len()
+            if !seen[f][k] then panic(s"form '${t.forms[f].form.name}' has no case of its encoding ${k + 1}")
+
+        if seen[f].is_empty() then none.push(t.forms[f].form.name)
+
+    // The forms that are no instructions of their own.
+    assert_eq(none.join(" "), "HLoadF(LB) HLoadF(LUb) HLoadF(LH) HLoadF(LUh) HLoadF(LW) HLoadF(LD) HStoreF(SB) HStoreF(SH) HStoreF(SW) HStoreF(SD) " +
+        "HAddrF HLoadIn HArg HRetV HCallV HAddrS HHalf(false) HHalf(true)")
+
+// One instruction a packet: every word but an extender ends its packet (parse bits 11), and an extender,
+// at the lower address, does not (01).
+@test
+hex_every_instruction_is_a_packet_of_its_own()
+    for r in rows()
+        val e = encoded(r)
+        val insn = if e.width == 64 then e.bits >> 32 else e.bits
+
+        assert_eq((insn >> 14) & 3, 3)
+
+        if e.width == 64
+            assert_eq((e.bits >> 14) & 3, 1)
+            assert_eq((e.bits >> 28) & 15, 0)
+
+// A load that moves its base writes two registers, so its result is neither the base nor a pair with it.
+@test
+hex_a_load_that_moves_its_base_writes_two_registers()
+    assert(!hex_legal(HLoadI(LW, 4), [2, 2, 4]) && hex_legal(HLoadI(LW, 4), [3, 2, 4]))
+    assert(!hex_legal(HLoadI(LD, 8), [34, 2, 8]) && !hex_legal(HLoadI(LD, 8), [34, 3, 8]) && hex_legal(HLoadI(LD, 8), [34, 4, 8]))

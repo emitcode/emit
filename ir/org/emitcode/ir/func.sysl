@@ -142,6 +142,9 @@ struct Func[L: Level]
     // Kept by the module phase though nothing in the module names it (D671): something outside the IR
     // reaches it.
     used: bool = false
+    // Entered at most once in a run of the program, no call it or a function it calls makes coming back a second
+    // time: the front end's promise (`docs/ir.md § The once promise`, D2890).
+    once: bool = false
     // What the module phase's inliner is told (D871).
     inline: Inlining = InlDefault
     // The bodies inlined into it, scope `k` at index `k - 1` (D877).
@@ -409,7 +412,7 @@ struct Func[L: Level]
     drop_loc(*self, l: LocId)
         if l != NOWHERE then self.dropped.push(l)
 
-    // What `f` says beside its body, for a function written again from it: effects, file, `used`, how it
+    // What `f` says beside its body, for a function written again from it: effects, file, `used`, `once`, how it
     // is inlined, the function it is an alias of, its `noalias` parameters, its inlined scopes and its
     // locations, each at the same index, fused ones too. A function whose parameters are not `f`'s says
     // which are `noalias` itself.
@@ -419,6 +422,7 @@ struct Func[L: Level]
         self.effects = f.effects
         self.file = f.file
         self.used = f.used
+        self.once = f.once
         self.inline = f.inline
         self.scopes.extend(f.scopes.view())
         self.inherit_locs(f.locs, f.fused)

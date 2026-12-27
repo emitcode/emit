@@ -187,7 +187,9 @@ noalias_a_confined_parameter_is_a_partition_of_its_own()
     assert_eq(part("r4"), 4)
     assert_eq(part("q"), 0)
     // `@g` is one a call may write, and neither parameter is.
-    assert_eq(s.mem.globals & 0b11000, 0)
+    assert_eq(s.mem.global_at[2], 0)
+    assert_eq(s.mem.global_at[3], NONE)
+    assert_eq(s.mem.global_at[4], NONE)
 
     // Past the budget's count they are everything else's, and rule 5 keeps them apart.
     val few = session_with(parsed(text), Budget(4, 3, 4, 2))

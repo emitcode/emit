@@ -395,6 +395,7 @@ rule_query(r: Rule, widths: Buf[u32]) -> string
 
                 out = out + s"(assert (or ${x.p} ${y.p} (${cc_smt(cc)} ${x.v} ${y.v})))\n"
             CSound(k) -> out = out + s"(assert (not ${term(XVar(k), e, consts, 0).p}))\n"
+            CIll(k) -> out = out + s"(assert ${term(XVar(k), e, consts, 0).p})\n"
             CVaries(_) -> ()
             CBool(k) -> if e.of(k) != 1 then return ""
             CWraps(a, b) -> if !wraps_at(e.of(a), e.of(b)) then return ""

@@ -125,7 +125,7 @@ private within(text: string, looks: u64) -> (&Module, u32)
 
     pm.validation = validation_on()
 
-    val packed = slp_func(m, m.funcs[k], costs(), escaped_globals(m), looks) match
+    val packed = slp_func(m, m.funcs[k], costs(), globals_of(m), looks) match
         Some((g, n)) ->
             assert_eq(pm.rewrite(k, g, "slp"), "")
             n

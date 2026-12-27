@@ -1033,6 +1033,9 @@ struct Session
 
                     self.type_of(x) == self.type_of(y) && facts_say(self, cc, x, y)
                 CSound(k) -> self.x.sound[usize(b[usize(k)])]
+                CIll(k) -> self.ival(b[usize(k)]) match
+                    Some(v) -> v.poison
+                    None -> false
                 CVaries(k) -> self.const_in(b[usize(k)]) == NONE
                 CBool(k) -> self.lane_bits(self.type_of(b[usize(k)])) == 1
                 CWraps(x, y) -> wraps_at(self.lane_bits(self.slot_type(x, b)), self.lane_bits(self.slot_type(y, b)))
@@ -1334,8 +1337,10 @@ struct Session
             given = self.mem.tuple(given, self.gval(v))
 
         if e & EFF_READS != 0
+            val reads = self.mem.led_to(self.m, self.f, i, G_READS)
+
             for p in 0..<self.mem.parts
-                if self.mem.shared() & (u64(1) << u64(p)) != 0 then given = self.mem.tuple(given, ver[usize(p)])
+                if reads & (u64(1) << u64(p)) != 0 then given = self.mem.tuple(given, ver[usize(p)])
 
         val at = self.pins.get(Key(x.op, given, 0, NONE)) match
             Some(s) -> s
@@ -2554,16 +2559,16 @@ session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, 
 // The same, with the target's addressing forms as `costs` gives them. The sessions of the rounds
 // before are kept, so that `audit` and `consistent` take them too.
 session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs) -> &Session =
-    session_in(m, f, flow, dom, forest, rules, budget, costs, escaped_globals(m), true)
+    session_in(m, f, flow, dom, forest, rules, budget, costs, globals_of(m), true)
 
-// The same, with which of the module's globals escaped (`escaped_globals`) already known; with `keep`,
+// The same, with what is known of the module's globals (`globals_of`) already found; with `keep`,
 // the sessions of the rounds before are kept in `before`.
-session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], keep: bool) -> &Session =
+session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: &GlobalReach, keep: bool) -> &Session =
     session_on(m, f, flow, dom, forest, rules, budget, costs, globals, keep, None)
 
 // The same, on IR legal for the target `legal` answers for, where `legal` is given: the back session
 // (D253, D1250). Extraction picks only what the target takes, and the loop phase does not run (D1252).
-session_on(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], keep: bool,
+session_on(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: &GlobalReach, keep: bool,
         legal: Option[Legality]) -> &Session
     var s = one_session(m, f, flow, dom, forest, rules, budget, costs, globals, buf_filled(f.insts.len(), NONE), legal)
     var rounds: u32 = 1
@@ -2586,7 +2591,7 @@ end session_on
 
 // One session over `f` whose flow graph is `flow`, with the branches `choice` settles settled, on legal
 // IR where `legal` is given.
-private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], choice: Buf[u32],
+private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: &GlobalReach, choice: Buf[u32],
         legal: Option[Legality]) -> &Session
     var reach: Buf[Buf[BlockId]] = buf()
     var flat: Buf[bool] = buf_filled(f.regions.len(), false)

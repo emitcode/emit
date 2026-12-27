@@ -452,7 +452,7 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
     pm.rules = rules
     pm.validation = validation
 
-    val globals = escaped_globals(m)
+    val globals = pm.globals()
     val callers = callers_of(m)
     var bodies: Buf[Option[&Function]] = buf_filled(n, None)
     var costs_of: Buf[u64] = buf_filled(n, 0)
@@ -626,7 +626,7 @@ end tells
 // Where code may grow for speed (`budget.growth`), a caller that costs more with them may have them as well (D2590):
 // by no more than that, nor than `spare`, which it is taken from; where none of them is recursive; and where a
 // run costs less by at least as much as the code is longer.
-private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take: Buf[bool], any: bool, bodies: Buf[Option[&Function]], asked: *Buf[u32],
+private tried(pm: &Manager, k: usize, level: OptLevel, globals: &GlobalReach, take: Buf[bool], any: bool, bodies: Buf[Option[&Function]], asked: *Buf[u32],
     callers: Callers, round: Buf[bool], spare: *u64, report: *InlineReport) -> (usize, &Function, string)
     val m = pm.m
     val own = m.funcs[k]
@@ -735,7 +735,7 @@ private calls_leave(callee: &Function, f: &Function, body: &Function, g: u32) ->
 // memory takes, and the audit's refusal, or ""; the module is left as it was. The sessions are audited
 // as the phase's are, since the body may be the copy callers receive; nothing is validated by running
 // it, and the phase makes such a body again where it validates.
-private measured(pm: &Manager, k: usize, f: &Function, level: OptLevel, globals: Buf[bool]) -> (&Function, u64, u64, string)
+private measured(pm: &Manager, k: usize, f: &Function, level: OptLevel, globals: &GlobalReach) -> (&Function, u64, u64, string)
     val own = pm.func(k)
     val validation = pm.validation
     var wrong = ""
@@ -777,11 +777,11 @@ private work_in(f: &Function) -> usize
 // D2469 allows, and one whose call the optimiser takes out of a loop (D2546).
 absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation = validation_off(), rules: Buf[Rule] = rule_table()) -> (string, usize)
     val n = m.funcs.len()
-    val globals = escaped_globals(m)
     val (comps, comp) = components(call_edges(m, true))
     val edges = call_edges(m, false)
     val callers = callers_of(m)
     val pm = manager(m)
+    val globals = pm.globals()
     // The bodies taken so far: each has one call, so no other function has a call these name.
     var take: Buf[bool] = buf_filled(n, false)
     var bodies: Buf[Option[&Function]] = buf_filled(n, None)

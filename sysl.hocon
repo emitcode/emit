@@ -28,6 +28,13 @@
 //   description data — its forms' operands, syntax in `b8as`'s dialect, encodings and semantics, its
 //   register file with D made of A and B, the flags as units and SP as state — held to `b8as`'s bytes,
 //   and its semantics to `b8emu`'s steps, by tables they generated.
+// - **`ppc/`**, the library `ppc` (module `org.emitcode.ppc`): 64-bit PowerPC (`docs/ppc.md`) as
+//   description data — its integer forms' operands, syntax in the manual's dialect, encodings and
+//   semantics, its condition register as eight fields made of bits — held to `llvm-mc`'s bytes by a table
+//   it generated. It selects and does not yet allocate.
+// - **`hex/`**, the library `hex` (module `org.emitcode.hex`): the scalar core of Qualcomm's Hexagon V68
+//   (`docs/hexagon.md`) as description data — predicate registers, instructions under a predicate, constant
+//   extenders, register pairs — selected by the shared selector and held to LLVM's assembler's bytes.
 // - **`rv/`**, the library `rv` (module `org.emitcode.rv`): RISC-V (`docs/riscv.md`), RV64 and RV32 with the
 //   extensions M, Zba, Zbb, Zbs and Zicond as switches, as description data alone, selected by the shared
 //   selector — held to LLVM's assembler by tables it generated.
@@ -65,8 +72,12 @@
 //
 // - **`array/`**, the library `array` (module `org.emitcode.array`): the array layer (`docs/array.md`), a
 //   level above the IR for whole-array programs — its text, builder, verifier, plain lowering to the IR,
-//   and reference interpreter. No other member depends on it.
+//   its passes, its fast lowering, and reference interpreter. Only `arrayrun` depends on it.
+//
+// - **`arrayrun/`**, the library `arrayrun` (module `org.emitcode.arrayrun`) and the command `array-bench`:
+//   array functions compiled at -O2 and run as machine code, held to the plain lowering in the interpreter,
+//   and measured beside the same loops in C.
 //
 //     sysl test .
 
-workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "rv", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array"]
+workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "ppc", "hex", "rv", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array", "arrayrun"]

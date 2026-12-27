@@ -1,0 +1,23 @@
+// ppc-oracle: the program that writes `ppc/org/emitcode/ppc/tests_table_data.sysl`, the table PowerPC's
+// description is held to (`docs/ppc.md`). It lists every case `ppc_cases` makes, assembles them all with
+// LLVM's `llvm-mc`, reads the words back out of the object with `llvm-objdump`, and writes each case with
+// its word. It is no workspace member: it needs LLVM's tools, and nothing else builds it.
+//
+//     sysl run tools/ppc-oracle -- /opt/homebrew/opt/llvm/bin ppc/org/emitcode/ppc/tests_table_data.sysl
+
+package {
+  name    = "ppc-oracle"
+  version = "0.1.0"
+  sysl    = "0.24.2"
+}
+
+dependencies {
+  // The description and its cases.
+  ppc { path = "../../ppc" }
+}
+
+// **`os`** to run LLVM and write the table; **`heap`** for the cases and the text.
+requires {
+  os   = true
+  heap = true
+}

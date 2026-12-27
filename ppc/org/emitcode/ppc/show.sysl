@@ -1,0 +1,52 @@
+module org.emitcode.ppc
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Func, parse_module}
+import org.emitcode.opt.{OptLevel}
+import org.emitcode.backend.{MModule, pipeline_compile, checked, desc_func_text, imm_text}
+
+// Selected PowerPC code, made from a module's text, written and counted.
+
+// `text` compiled at `opt` to selected code, every checker on, or why not.
+ppc_compiled(text: string, opt: OptLevel) -> Result[MModule[PpcL], string]
+    val m = parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) -> return Err("parse: " + d.message)
+    var c = checked[PpcT]()
+
+    c.opt = opt
+    pipeline_compile[PpcT](m, c)
+
+// The functions of `mm` as text.
+ppc_written(mm: MModule[PpcL]) -> string
+    var out: Buf[string] = buf()
+
+    for f in mm.funcs
+        out.push(desc_func_text(ppc_cached(), mm.m, f, (v: i128, form: string) -> imm_text(v, form)))
+
+    out.join("\n")
+
+// How many instructions `f` is, its blocks in the order they stand: an argument's arrival and a register's
+// low word are none, a symbol's address is two, and a jump to the block that follows is none. A
+// conditional branch is one, and a jump more where neither side follows it. A copy counts, though an
+// allocator may remove it.
+ppc_count(f: &PpcFunc) -> usize
+    val order = f.region_at(f.body()).blocks
+    var n: usize = 0
+
+    for k in 0..<order.len()
+        val next = if k + 1 < order.len() then Some(order[k + 1]) else None
+
+        for i in f.block_at(order[k]).insts
+            f.inst_at(i).op match
+                PArg(_) | PLow -> ()
+                PAddrSym(_, _) -> n += 2
+                PB -> if next != Some(f.succ(i, 0).block) then n += 1
+                PBc(_) | PBcF(_, _) | PBdnz(_) ->
+                    n += 1
+
+                    if next != Some(f.succ(i, 0).block) && next != Some(f.succ(i, 1).block) then n += 1
+                _ -> n += 1
+
+    n
+end ppc_count

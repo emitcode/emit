@@ -372,7 +372,7 @@ private struct Trial
     g: &Function
 
 // Function `f`, whose loops are so labelled, as the session leaves it, or `None` where the session does not take it.
-private judged(pm: &Manager, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, globals: Buf[bool]) -> Option[Trial]
+private judged(pm: &Manager, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, globals: &GlobalReach) -> Option[Trial]
     if !session_takes(f, forest) then return None
 
     val s = session_on(pm.m, f, flow, dom, forest, pm.rules, pm.budget, pm.costs, globals, pm.audit, None)
@@ -405,8 +405,8 @@ private unmark(f: &Function, labels: Map[string, string])
 pays(was: u64, now: u64, by: u32) -> bool = now * 8 <= was * u64(by) * 7
 
 // Function `k` of `pm`'s module with the loops worth it written whole or several trips at a time, or `None` where
-// there is none. `globals` is which globals escape.
-spread_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[&Function]
+// there is none. `globals` is what is known of the module's globals.
+spread_func(pm: &Manager, k: usize, globals: &GlobalReach) -> Option[&Function]
     val m = pm.m
     val f = pm.func(k)
     var any = false

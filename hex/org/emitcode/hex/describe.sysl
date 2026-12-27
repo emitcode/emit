@@ -1,0 +1,664 @@
+module org.emitcode.hex
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Desc, OperandDesc, BankDesc, ClassDesc, StateDesc, TargetDesc, Bind, Placed, PReg, RegName, Roles, FrameDesc,
+    desc, syntax_desc, def, use, usedef, def_any, defs, uses, imm, label, preg, pregs, slot, sym, attr, bind, bind_part, within, bank_desc,
+    class_desc, sub_reg, reg_named, describe_forms, copy_role, call_role, slot_role, frame_role, access_role, OkReg, OkImm, OkLabel}
+import org.emitcode.ir.{SlotId, FuncId, SymFunc}
+
+// Hexagon's scalar core as description data (`docs/hexagon.md`): its register file, and each form's
+// operands, syntax and encodings.
+//
+// - Every instruction is written as a packet of its own, so its parse bits, 15:14, are 11.
+// - A form whose constant may have 32 bits has two encodings: the short one, guarded by the constant's
+//   range, and one after a **constant extender**, a word at the lower address with the constant's bits
+//   31:6 and parse bits 01; the instruction's own field keeps bits 5:0. An encoding's first byte in memory
+//   is its lowest, so the pattern of the pair is the instruction's 32 bits and then the extender's. An
+//   extended offset is not scaled.
+// - An operand's field in a pattern has the letter its name starts with; `e` and `f` are an extended
+//   constant's two parts.
+// - A template starts with a word, as every form's must, and Hexagon's assembly starts with the
+//   destination, so a template leaves the destination out, `add ({a},{b})`, and one that has no word of its
+//   own first begins with `set`: `set {d} += asl({s},#{n})`. `hex_text` writes the assembler's own text.
+
+// The register classes: the 32 registers; the even-numbered pairs of them; and the predicates. A
+// predicate has eight bits, and the class has one, bit 0, the one a branch and a `mux` read (D2951).
+enum HxCls derives Hash
+    HGpr
+    HPair
+    HPred
+
+// A pair `r(n+1):n` is register 32 + n, and predicate `pn` 64 + n.
+val PAIR0: PReg = 32
+val PRED0: PReg = 64
+
+// The registers the platform gives a use: the stack pointer, the frame pointer and the link register.
+val HX_SP: PReg = 29
+val HX_FP: PReg = 30
+val HX_LR: PReg = 31
+
+// A constant with an extender: 32 bits, signed or unsigned, as the form reads it.
+private val S32_LO: i64 = -2147483648
+private val S32_HI: i64 = 2147483647
+private val U32_HI: i64 = 4294967295
+
+// -- the register file -----------------------------------------------------------------------------------
+
+private span(lo: u32, hi: u32, step: u32 = 1) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+    var r = lo
+
+    while r <= hi
+        out.push(PReg(r))
+        r += step
+
+    out
+
+// Two banks: the registers with the pairs made of them, and the predicates. A call keeps r16 to r27, and
+// destroys every predicate; r28 is the linker's scratch.
+hex_banks() -> Buf[BankDesc]
+    var out: Buf[BankDesc] = buf()
+    var alloc = span(0, 28)
+    var names: Buf[RegName] = buf()
+    var preds: Buf[RegName] = buf()
+    var kept = span(16, 27)
+
+    alloc.extend(span(32, 58, 2).view())
+    kept.extend(span(48, 58, 2).view())
+
+    for r in 0..<32
+        names.push(reg_named(PReg(r), s"r${r}"))
+
+    for i in 0..<16
+        names.push(reg_named(PReg(32 + 2 * i), s"r${2 * i + 1}:${2 * i}"))
+
+    for p in 0..<4
+        preds.push(reg_named(PReg(64 + p), s"p${p}"))
+
+    var regs = bank_desc("gpr", alloc.view(), [HX_SP, HX_FP, HX_LR, 60, 62], kept.view()).with_names(names.view())
+
+    for i in 0..<16
+        val n = PReg(2 * i)
+
+        regs = regs.with_parts(PAIR0 + n, [sub_reg("hi", n + 1, 32, 32), sub_reg("lo", n, 0, 32)])
+
+    out.push(regs)
+    out.push(bank_desc("pred", span(64, 67).view(), [], []).with_names(preds.view()))
+    out
+
+hex_classes() -> Buf[ClassDesc[HxCls]]
+    var out: Buf[ClassDesc[HxCls]] = buf()
+
+    out.push(class_desc(HGpr, "gpr", 0, span(0, 31).view(), 32))
+    out.push(class_desc(HPair, "pair", 0, span(32, 62, 2).view(), 64))
+    out.push(class_desc(HPred, "pred", 1, span(64, 67).view(), 1))
+    out
+
+val HX_LOADS: []const HxLoad = [LB, LUb, LH, LUh, LW, LD]
+val HX_STORES: []const HxStore = [SB, SH, SW, SD]
+
+// The roles the forms fill (D1223, D1360, D1512): the copy; the jump; the calls, to a label and to a
+// register; the return, `jumpr r31`; a frame object's accesses and its address, each made at `[r29 + off]`;
+// and the shared selector's own forms. `combine` is what joins two halves.
+hex_roles() -> Roles[HxOp, HxCls]
+    var r: Roles[HxOp, HxCls] = Roles()
+
+    r.copies.push(copy_role(Some(HGpr), Some(HGpr), HTfr))
+    r.jump = Some(HJump)
+    r.calls.push(call_role(HCall))
+    r.calls.push(call_role(HCallReg))
+    r.returns.push(HJumpReg)
+    r.sp_moves.push(frame_role(HAluImm(IAdd, 0), "imm").on_sp(["d", "s"]))
+    r.spills.push(slot_role(Some(HGpr), HStoreF(SW, SlotId(0), 0)))
+    r.reloads.push(slot_role(Some(HGpr), HLoadF(LW, SlotId(0), 0)))
+    r.spills.push(slot_role(Some(HPair), HStoreF(SD, SlotId(0), 0)))
+    r.reloads.push(slot_role(Some(HPair), HLoadF(LD, SlotId(0), 0)))
+
+    for w in HX_LOADS
+        r.frame_access.push(access_role(HLoadF(w, SlotId(0), 0), HLoad(w, 0), "off").on_sp(["base"]))
+
+    for w in HX_STORES
+        r.frame_access.push(access_role(HStoreF(w, SlotId(0), 0), HStore(w, 0), "off").on_sp(["base"]))
+
+    r.frame_addr = Some(access_role(HAddrF(SlotId(0), 0), HAluImm(IAdd, 0), "imm").on_sp(["s"]))
+    r.arg = Some(HArg(0))
+    r.ret = Some(HRetV(buf()))
+    r.returns.push(HRetV(buf()))
+    r.call = Some(HCallV(SymFunc(FuncId(0)), buf(), buf(), 0))
+    r.calls.push(call_role(HCallV(SymFunc(FuncId(0)), buf(), buf(), 0), "stack"))
+    r.address = Some(HAddrS(SymFunc(FuncId(0)), 0))
+    r.parts.push(HHalf(true))
+    r.parts.push(HHalf(false))
+    r.join = Some(HCombine)
+    r
+
+// The scalar core: 32-bit addresses, a stack aligned to 8, no state besides the registers.
+hex_target() -> TargetDesc[HxOp, HxCls]
+    val states: Buf[StateDesc] = buf()
+    var t = TargetDesc("hexagon", hex_banks(), hex_classes(), describe_forms(op -> hex_describe(op)), states, 32, buf())
+
+    t.roles = hex_roles()
+    t.frame = FrameDesc(8, 0, false, Some(HX_FP), Some(HX_LR), None, Some(HX_SP))
+    t.conventions = hex_conventions()
+
+    for c in [HGpr, HPair, HPred]
+        t.int_classes.push(c)
+
+    t
+
+hex_describe(op: HxOp) -> Desc[HxCls] = shape(op).with_sem(hex_semantics(op))
+
+// -- building a form --------------------------------------------------------------------------------------
+
+// The number a register of class `c` has above what its field holds.
+private bias(c: HxCls) -> i64 = c match
+    HGpr -> 0
+    HPair -> i64(PAIR0)
+    HPred -> i64(PRED0)
+
+// The field of operand `o`, at the letter its name starts with.
+private field(o: OperandDesc[HxCls]) -> Bind = o.kind match
+    OkReg(c) -> if c == HGpr then bind(o.name[0..<1], o.name) else bind_part(o.name[0..<1], o.name, 0, 1, false, bias(c))
+    _ -> bind(o.name[0..<1], o.name)
+
+// A form of one encoding, each operand in its letter's field.
+private form(os: []const OperandDesc[HxCls], syntax: string, pattern: string) -> Desc[HxCls]
+    var bs: Buf[Bind] = buf()
+
+    for o in os
+        bs.push(field(o))
+
+    desc(os, syntax, pattern, bs.view())
+
+// `pattern` and its extender: of the letters `c` the last six are the constant's low bits, `f`, and any
+// above them are 0.
+private extended(pattern: string, c: string) -> string
+    val b = pattern.bytes
+    var seen = 0
+    var out = ""
+    var i = b.len
+
+    while i > 0
+        i -= 1
+
+        val ch = pattern[i..<i + 1]
+
+        if ch == c
+            seen += 1
+            out = (if seen <= 6 then "f" else "0") + out
+        else out = ch + out
+
+    out + "0000eeeeeeeeeeee01eeeeeeeeeeeeee"
+
+// A form whose constant `name` takes an extender: without one it is `lo` to `hi` in steps of `scale`, a
+// multiple of `scale` held divided by it.
+private ext(os: []const OperandDesc[HxCls], syntax: string, pattern: string, name: string, lo: i64, hi: i64, scale: i64 = 1) -> Desc[HxCls]
+    var short: Buf[Bind] = buf()
+    var long: Buf[Bind] = buf()
+
+    for o in os
+        if o.name == name then short.push(bind_part(name[0..<1], name, 0, scale))
+        else
+            short.push(field(o))
+            long.push(field(o))
+
+    long.push(bind_part("f", name, 0))
+    long.push(bind_part("e", name, 6))
+    desc(os, syntax, "", []).encoded(pattern, short.view(), [within(name, lo, hi, scale)]).encoded(extended(pattern, name[0..<1]), long.view(), [])
+
+private s32(name: string) -> OperandDesc[HxCls] = imm(name, S32_LO, S32_HI)
+private u32_of(name: string) -> OperandDesc[HxCls] = imm(name, 0, U32_HI)
+
+private rd() -> OperandDesc[HxCls] = def("d", HGpr)
+private rx() -> OperandDesc[HxCls] = usedef("d", HGpr)
+private r(name: string) -> OperandDesc[HxCls] = use(name, HGpr)
+private dd() -> OperandDesc[HxCls] = def("d", HPair)
+private rr(name: string) -> OperandDesc[HxCls] = use(name, HPair)
+private p(name: string) -> OperandDesc[HxCls] = use(name, HPred)
+private pd(name: string) -> OperandDesc[HxCls] = def(name, HPred)
+private n5(name: string) -> OperandDesc[HxCls] = imm(name, 0, 31)
+
+// `v` in `n` binary digits.
+private bin(v: u64, n: u32) -> string
+    var out = ""
+
+    for i in 0..<n
+        out = out + (if ((v >> u64(n - 1 - i)) & 1) == 1 then "1" else "0")
+
+    out
+
+private bit(b: bool) -> string = if b then "1" else "0"
+private bang(neg: bool) -> string = if neg then "!" else ""
+private sign(neg: bool) -> string = if neg then "-" else "+"
+
+// -- each form --------------------------------------------------------------------------------------------
+
+private shape(op: HxOp) -> Desc[HxCls] = op match
+    HTfr -> form([rd(), r("s")], "set {s}", "01110000011sssss11000000000ddddd")
+    HMovI(_) -> ext([rd(), s32("imm")], "set #{imm}", "01111000ii0iiiii11iiiiiiiiiddddd", "imm", -32768, 32767)
+    HAluR(o) -> form([rd(), r("a"), r("b")], alu_syntax(o), alu_pattern(o))
+    HUn(o) -> unary(o)
+    HAluImm(o, _) -> alu_imm(o)
+    HMpyI(false, _) -> ext([rd(), r("s"), u32_of("imm")], "set +mpyi({s},#{imm})", "11100000000sssss110iiiiiiiiddddd", "imm", 0, 255)
+    // The negated product's constant takes no extender.
+    HMpyI(true, _) -> form([rd(), r("s"), imm("imm", 0, 255)], "set -mpyi({s},#{imm})", "11100000100sssss110iiiiiiiiddddd")
+    HShI(k, _) -> form([rd(), r("s"), n5("n")], shift_word(k) + " ({s},#{n})", s"10001100000sssss110nnnnn0${bin(shift_code(k), 2)}ddddd")
+    HShR(k) ->
+        val (word, code) = k match
+            RAsl -> ("asl", "10")
+            RLsl -> ("lsl", "11")
+            RLsr -> ("lsr", "01")
+            RAsr -> ("asr", "00")
+
+        form([rd(), r("s"), r("t")], word + " ({s},{t})", s"11000110010sssss110ttttt${code}0ddddd")
+    HShAcc(a, k, _) -> shift_acc(a, k)
+    HShXor(k, _) ->
+        val (word, code) = k match
+            XAsl -> ("asl", "10")
+            XLsr -> ("lsr", "01")
+            XRol -> ("rol", "11")
+
+        form([rx(), r("s"), n5("n")], s"set {d} ^= ${word}({s},#{n})", s"10001110100sssss110nnnnn0${code}ddddd")
+    HAddAsl(_) -> form([rd(), r("t"), r("s"), imm("n", 0, 7)], "addasl ({t},{s},#{n})", "11000100000sssss110tttttnnnddddd")
+    HAccAdd(neg) -> form([rx(), r("s"), r("t")], s"set {d} ${sign(neg)}= add({s},{t})", s"11101111${bit(neg)}00sssss110ttttt001ddddd")
+    HAccAddI(neg, _) ->
+        ext([rx(), r("s"), s32("imm")], s"set {d} ${sign(neg)}= add({s},#{imm})", s"11100010${bit(neg)}00sssss110iiiiiiiiddddd", "imm", -128, 127)
+    HAccSub -> form([rx(), r("t"), r("s")], "set {d} += sub({t},{s})", "11101111000sssss110ttttt011ddddd")
+    HMac(neg) -> form([rx(), r("s"), r("t")], s"set {d} ${sign(neg)}= mpyi({s},{t})", s"11101111${bit(neg)}00sssss110ttttt000ddddd")
+    HMacI(neg, _) ->
+        ext([rx(), r("s"), u32_of("imm")], s"set {d} ${sign(neg)}= mpyi({s},#{imm})", s"11100001${bit(neg)}00sssss110iiiiiiiiddddd", "imm", 0, 255)
+    HAddAddI(_) -> ext([rd(), r("s"), r("t"), s32("imm")], "add ({s},add({t},#{imm}))", "110110110iisssss11idddddiiittttt", "imm", -32, 31)
+    HAddSubI(_) -> ext([rd(), r("s"), r("t"), s32("imm")], "add ({s},sub(#{imm},{t}))", "110110111iisssss11idddddiiittttt", "imm", -32, 31)
+    HLogAcc(a, b) -> logic_acc(a, b)
+    HOrAndI(_) -> ext([rx(), r("s"), s32("imm")], "set {d} |= and({s},#{imm})", "1101101000isssss11iiiiiiiiiddddd", "imm", -512, 511)
+    HOrOrI(_) -> ext([rx(), r("s"), s32("imm")], "set {d} |= or({s},#{imm})", "1101101010isssss11iiiiiiiiiddddd", "imm", -512, 511)
+    HOrAndX(_) -> ext([rx(), r("s"), s32("imm")], "or ({s},and({d},#{imm}))", "1101101001iddddd11iiiiiiiiisssss", "imm", -512, 511)
+    HImmSh(o, right, _, _) ->
+        val (word, code) = o match
+            MAdd -> ("add", "10")
+            MSub -> ("sub", "11")
+            MAnd -> ("and", "00")
+            MOr -> ("or", "01")
+
+        ext([rx(), u32_of("imm"), n5("n")], s"${word} (#{imm},${if right then "lsr" else "asl"}({d},#{n}))",
+            s"11011110iiiddddd11innnnniii${bit(right)}i${code}0", "imm", 0, 255)
+    HMpyAddIR(_) -> ext([rd(), u32_of("imm"), r("s"), r("t")], "add (#{imm},mpyi({s},{t}))", "110101110iisssss11itttttiiiddddd", "imm", 0, 63)
+    HMpyAddII(_, _) ->
+        ext([rd(), u32_of("imm"), r("s"), imm("m", 0, 63)], "add (#{imm},mpyi({s},#{m}))", "11011000miisssss11idddddiiimmmmm", "imm", 0, 63)
+    HMpyAddRI(_) -> ext([rd(), r("u"), r("s"), u32_of("m")], "add ({u},mpyi({s},#{m}))", "110111111mmsssss11mdddddmmmuuuuu", "m", 0, 63)
+    HMpyAddRI4(_) -> form([rd(), r("u"), imm("m", 0, 252, 4), r("s")], "add ({u},mpyi(#{m},{s}))", "110111110mmsssss11mdddddmmmuuuuu")
+    HMpyAddRR -> form([rx(), r("u"), r("s")], "add ({u},mpyi({d},{s}))", "11100011000sssss110ddddd000uuuuu")
+    HExt(signed, _, _) ->
+        form([rd(), r("s"), n5("w"), n5("o")], (if signed then "extract" else "extractu") + " ({s},#{w},#{o})", s"10001101${bit(signed)}oosssss110wwwwwoooddddd")
+    HIns(_, _) -> form([rx(), r("s"), n5("w"), n5("o")], "set {d} = insert({s},#{w},#{o})", "100011110oosssss110wwwwwoooddddd")
+    HBit(k, _) ->
+        val (word, code) = k match
+            BSet -> ("setbit", "00")
+            BClr -> ("clrbit", "01")
+            BToggle -> ("togglebit", "10")
+
+        form([rd(), r("s"), n5("n")], word + " ({s},#{n})", s"10001100110sssss110nnnnn0${code}ddddd")
+    _ -> shape2(op)
+end shape
+
+// The predicates' forms.
+private shape2(op: HxOp) -> Desc[HxCls] = op match
+    HCmp(neg, c) -> form([pd("p"), r("s"), r("t")], s"set ${bang(neg)}cmp.${cmp_word(c)}({s},{t})", s"111100100${bin(cmp_code(c), 2)}sssss110ttttt000${bit(neg)}00pp")
+    HCmpI(neg, c, _) ->
+        val text = s"set ${bang(neg)}cmp.${cmp_word(c)}({s},#{imm})"
+
+        if c == CGtu then ext([pd("p"), r("s"), u32_of("imm")], text, s"01110101100sssss11iiiiiiiii${bit(neg)}00pp", "imm", 0, 511)
+        else ext([pd("p"), r("s"), s32("imm")], text, s"011101010${bit(c == CGt)}isssss11iiiiiiiii${bit(neg)}00pp", "imm", -512, 511)
+    HTstBit(neg, _) -> form([pd("p"), r("s"), n5("n")], s"set ${bang(neg)}tstbit({s},#{n})", s"1000010100${bit(neg)}sssss110nnnnn000000pp")
+    HBitsClr(neg) -> form([pd("p"), r("s"), r("t")], s"set ${bang(neg)}bitsclr({s},{t})", s"1100011110${bit(neg)}sssss110ttttt000000pp")
+    HBitsClrI(neg, _) -> form([pd("p"), r("s"), imm("imm", 0, 63)], s"set ${bang(neg)}bitsclr({s},#{imm})", s"1000010110${bit(neg)}sssss11iiiiii000000pp")
+    HBitsSet(neg) -> form([pd("p"), r("s"), r("t")], s"set ${bang(neg)}bitsset({s},{t})", s"1100011101${bit(neg)}sssss110ttttt000000pp")
+    HCmpbEqI(_) -> form([pd("p"), r("s"), imm("imm", 0, 255)], "cmpb.eq ({s},#{imm})", "11011101000sssss110iiiiiiii000pp")
+    HCmpbGtuI(_) -> ext([pd("p"), r("s"), u32_of("imm")], "cmpb.gtu ({s},#{imm})", "11011101010sssss1100iiiiiii000pp", "imm", 0, 127)
+    HCmphEqI(_) -> ext([pd("p"), r("s"), s32("imm")], "cmph.eq ({s},#{imm})", "11011101000sssss110iiiiiiii010pp", "imm", -128, 127)
+    HRCmp(neg) -> form([rd(), r("s"), r("t")], s"set ${bang(neg)}cmp.eq({s},{t})", s"1111001101${bit(neg)}sssss110ttttt000ddddd")
+    HRCmpI(neg, _) -> ext([rd(), r("s"), s32("imm")], s"set ${bang(neg)}cmp.eq({s},#{imm})", s"0111001101${bit(neg)}sssss111iiiiiiiiddddd", "imm", -128, 127)
+    HPLog(o) -> pred_logic(o)
+    HPNot -> form([pd("d"), p("a")], "not ({a})", "01101011110000aa11000000000000dd")
+    HPLog3(a, b, neg) ->
+        form([pd("d"), p("a"), p("b"), p("c")], s"${and_or_word(a)} ({a},${and_or_word(b)}({b},${bang(neg)}{c}))",
+            s"01101011${bit(neg)}${bit(a == JOr)}${bit(b == JOr)}100aa110000bbcc0000dd")
+    HPToR -> form([rd(), p("a")], "set {a}", "10001001010000aa11000000000ddddd")
+    HRToP -> form([pd("d"), r("s")], "set {s}", "10000101010sssss11000000000000dd")
+    HMux -> form([rd(), p("p"), r("s"), r("t")], "mux ({p},{s},{t})", "11110100000sssss110ttttt0ppddddd")
+    HMuxRI(_) -> ext([rd(), p("p"), r("s"), s32("imm")], "mux ({p},{s},#{imm})", "011100110ppsssss110iiiiiiiiddddd", "imm", -128, 127)
+    HMuxIR(_) -> ext([rd(), p("p"), s32("imm"), r("s")], "mux ({p},#{imm},{s})", "011100111ppsssss110iiiiiiiiddddd", "imm", -128, 127)
+    HMuxII(_, _) ->
+        ext([rd(), p("p"), s32("imm"), imm("jmm", -128, 127)], "mux ({p},#{imm},#{jmm})", "0111101ppjjjjjjj11jiiiiiiiiddddd", "imm", -128, 127)
+    HPAlu(neg, o) ->
+        val (word, pattern) = o match
+            QAdd -> ("add", "11111011000aaaaa110bbbbb")
+            QSub -> ("sub", "11111011001bbbbb110aaaaa")
+            QAnd -> ("and", "11111001000aaaaa110bbbbb")
+            QOr -> ("or", "11111001001aaaaa110bbbbb")
+            QXor -> ("xor", "11111001011aaaaa110bbbbb")
+
+        form([rx(), p("p"), r("a"), r("b")], s"if (${bang(neg)}{p}) {d} = ${word}({a},{b})", s"${pattern}${bit(neg)}ppddddd")
+    HPAddI(neg, _) ->
+        ext([rx(), p("p"), r("s"), s32("imm")], s"if (${bang(neg)}{p}) {d} = add({s},#{imm})", s"01110100${bit(neg)}ppsssss110iiiiiiiiddddd", "imm", -128, 127)
+    HPMovI(neg, _) -> ext([rx(), p("p"), s32("imm")], s"if (${bang(neg)}{p}) {d} = #{imm}", s"01111110${bit(neg)}pp0iiii110iiiiiiiiddddd", "imm", -2048, 2047)
+    HPUn(neg, o) ->
+        val (word, code) = o match
+            VSxtb -> ("sxtb", "101")
+            VSxth -> ("sxth", "111")
+            VZxtb -> ("zxtb", "100")
+            VZxth -> ("zxth", "110")
+            VAslh -> ("aslh", "000")
+            VAsrh -> ("asrh", "001")
+
+        form([rx(), p("p"), r("s")], s"if (${bang(neg)}{p}) {d} = ${word}({s})", s"01110000${code}sssss1110${bit(neg)}0pp000ddddd")
+    _ -> shape3(op)
+end shape2
+
+// The register pairs' forms, and memory's.
+private shape3(op: HxOp) -> Desc[HxCls] = op match
+    HCombine -> form([dd(), r("hi"), r("lo")], "combine ({hi},{lo})", "11110101000hhhhh110lllll000ddddd")
+    HPairR(o) ->
+        val (word, pattern) = o match
+            DAdd -> ("add", "11010011000aaaaa110bbbbb111ddddd")
+            DSub -> ("sub", "11010011001bbbbb110aaaaa111ddddd")
+            DAnd -> ("and", "11010011111aaaaa110bbbbb000ddddd")
+            DOr -> ("or", "11010011111aaaaa110bbbbb010ddddd")
+            DXor -> ("xor", "11010011111aaaaa110bbbbb100ddddd")
+
+        form([dd(), rr("a"), rr("b")], word + " ({a},{b})", pattern)
+    HNegP -> form([dd(), rr("s")], "neg ({s})", "10000000100sssss11000000101ddddd")
+    HNotP -> form([dd(), rr("s")], "not ({s})", "10000000100sssss11000000100ddddd")
+    HShPI(k, _) -> form([dd(), rr("s"), imm("n", 0, 63)], shift_word(k) + " ({s},#{n})", s"10000000000sssss11nnnnnn0${bin(shift_code(k), 2)}ddddd")
+    HCmpP(c) ->
+        val code = c match
+            CEq -> "000"
+            CGt -> "010"
+            CGtu -> "100"
+
+        form([pd("p"), rr("s"), rr("t")], s"cmp.${cmp_word(c)} ({s},{t})", s"11010010100sssss110ttttt${code}000pp")
+    HSxtw -> form([dd(), r("s")], "sxtw ({s})", "10000100010sssss11000000000ddddd")
+    HPopcount -> form([rd(), rr("s")], "popcount ({s})", "10001000011sssss11000000011ddddd")
+    HMpyW(signed) -> form([dd(), r("s"), r("t")], (if signed then "mpy" else "mpyu") + " ({s},{t})", s"111001010${bit(!signed)}0sssss110ttttt000ddddd")
+    HMacW(signed) ->
+        form([usedef("d", HPair), r("s"), r("t")], s"set {d} += ${if signed then "mpy" else "mpyu"}({s},{t})", s"111001110${bit(!signed)}0sssss110ttttt000ddddd")
+    HCarry(sub) ->
+        form([dd(), rr("a"), rr("b"), usedef("x", HPred)], (if sub then "sub" else "add") + " ({a},{b},{x}):carry", s"1100001011${bit(sub)}aaaaa110bbbbb0xxddddd")
+    HLoad(w, _) ->
+        val z = load_size(w)
+
+        ext([load_dest(w), r("base"), s32("off")], load_word(w) + " ({base}+#{off})", s"10010oo1${load_code(w)}bbbbb11oooooooooddddd", "off", -1024 * z, 1023 * z, z)
+    HLoadX(w, _) -> form([load_dest(w), r("base"), r("x"), imm("n", 0, 3)], load_word(w) + " ({base}+{x}<<#{n})", s"00111010${load_code(w)}bbbbb11nxxxxxn00ddddd")
+    HLoadU(w, _, _) ->
+        absolute([load_dest(w), r("x"), imm("n", 0, 3), u32_of("addr")], load_word(w) + " ({x}<<#{n}+##{addr})", s"10011101${load_code(w)}xxxxx11n1aaaanaaddddd")
+    HLoadA(w, _) -> absolute([load_dest(w), u32_of("addr")], load_word(w) + " (##{addr})", s"01001001${load_code(w)}0000011000aaaaaaddddd")
+    HLoadI(w, _) ->
+        val z = load_size(w)
+
+        form([load_dest(w), usedef("base", HGpr), imm("inc", -8 * z, 7 * z, z)], load_word(w) + " ({base}++#{inc})", s"10011011${load_code(w)}bbbbb1100000iiiiddddd")
+    HStore(w, _) ->
+        val z = store_size(w)
+
+        ext([r("base"), s32("off"), stored(w)], store_word(w) + " ({base}+#{off}) = {v}", s"10100oo1${store_code(w)}bbbbb11ovvvvvoooooooo", "off", -1024 * z, 1023 * z, z)
+    HStoreX(w, _) -> form([r("base"), r("x"), imm("n", 0, 3), stored(w)], store_word(w) + " ({base}+{x}<<#{n}) = {v}", s"00111011${store_code(w)}bbbbb11nxxxxxn00vvvvv")
+    HStoreA(w, _) -> absolute([u32_of("addr"), stored(w)], store_word(w) + " (##{addr}) = {v}", s"01001000${store_code(w)}00000110vvvvv00aaaaaa")
+    HStoreI(w, _) ->
+        val z = store_size(w)
+
+        form([usedef("base", HGpr), imm("inc", -8 * z, 7 * z, z), stored(w)], store_word(w) + " ({base}++#{inc}) = {v}", s"10101011${store_code(w)}bbbbb110vvvvv0iiii000")
+    _ -> shape4(op)
+end shape3
+
+private shape4(op: HxOp) -> Desc[HxCls] = op match
+    HStoreK(w, _, _) ->
+        val z = mem_size(w)
+
+        ext([r("base"), imm("off", 0, 63 * z, z), s32("imm")], mem_word(w) + " ({base}+#{off}) = #{imm}", s"001111000${mem_code(w)}bbbbb11iooooooiiiiiii", "imm", -128, 127)
+    HMemOp(w, o, _) ->
+        val z = mem_size(w)
+        val (sign, code) = o match
+            OAdd -> ("+", "00")
+            OSub -> ("-", "01")
+            OAnd -> ("&", "10")
+            OOr -> ("|", "11")
+
+        form([r("base"), imm("off", 0, 63 * z, z), r("t")], s"${mem_word(w)} ({base}+#{off}) ${sign}= {t}", s"001111100${mem_code(w)}bbbbb110oooooo${code}ttttt")
+    HMemOpI(w, o, _, _) ->
+        val z = mem_size(w)
+        val (text, code) = o match
+            KAdd -> ("+= #{n}", "00")
+            KSub -> ("-= #{n}", "01")
+            KClr -> ("= clrbit(#{n})", "10")
+            KSet -> ("= setbit(#{n})", "11")
+
+        form([r("base"), imm("off", 0, 63 * z, z), n5("n")], s"${mem_word(w)} ({base}+#{off}) ${text}", s"001111110${mem_code(w)}bbbbb110oooooo${code}nnnnn")
+    HPLoad(neg, _) ->
+        ext([rx(), p("p"), r("base"), u32_of("off")], s"if (${bang(neg)}{p}) {d} = memw({base}+#{off})", s"01000${bit(neg)}01100bbbbb110ppooooooddddd", "off", 0, 252, 4)
+    HPStore(neg, _) ->
+        ext([p("p"), r("base"), u32_of("off"), r("v")], s"if (${bang(neg)}{p}) memw({base}+#{off}) = {v}", s"01000${bit(neg)}00100bbbbb11ovvvvvooooo0pp", "off", 0, 252, 4)
+    HJump -> form([label("t", -8388608, 8388604, 4)], "jump {t}", "0101100ttttttttt11ttttttttttttt0")
+    HJumpP(neg) -> form([p("p"), label("t", -65536, 65532, 4)], s"if (${bang(neg)}{p}) jump:nt {t}", s"01011100tt${bit(neg)}ttttt11t000ppttttttt0")
+    HJumpZ(c) ->
+        val (text, code) = c match
+            ZNe -> ("!=", "00")
+            ZGe -> (">=", "01")
+            ZEq -> ("==", "10")
+            ZLe -> ("<=", "11")
+
+        form([r("s"), label("t", -16384, 16380, 4)], s"if ({s}${text}#0) jump:nt {t}", s"01100001${code}tsssss11t0ttttttttttt0")
+    HJumpReg -> form([r("s")], "jumpr {s}", "01010010100sssss1100000000000000")
+    HCall -> form([label("t", -8388608, 8388604, 4)], "call {t}", "0101101ttttttttt11ttttttttttttt0")
+    HCallReg -> form([r("s")], "callr {s}", "01010000101sssss1100000000000000")
+    HLoadF(w, _, _) -> syntax_desc([load_dest(w), slot[HxCls]("slot"), s32("off")], load_word(w) + " ({slot}+#{off})")
+    HStoreF(w, _, _) -> syntax_desc([slot[HxCls]("slot"), s32("off"), stored(w)], store_word(w) + " ({slot}+#{off}) = {v}")
+    HAddrF(_, _) -> syntax_desc([rd(), slot[HxCls]("slot"), s32("imm")], "add ({slot},#{imm})")
+    HLoadIn(_) -> syntax_desc([rd(), s32("off")], "memw (args+#{off})")
+    HArg(_) -> syntax_desc([def_any[HxCls]("d"), preg("r", HGpr)], "arg {r}", [Placed("d", "r")])
+    HRetV(_) -> syntax_desc([uses[HxCls]("a"), pregs("regs", HGpr)], "ret {a@regs}", [Placed("a", "regs")])
+    HCallV(_, _, _, _) ->
+        syntax_desc([uses[HxCls]("a"), pregs("args", HGpr), defs[HxCls]("r"), pregs("results", HGpr), sym[HxCls]("f"), attr[HxCls]("stack")],
+            "call {f}({a@args}){? -> {results}}", [Placed("a", "args"), Placed("r", "results")])
+    HAddrS(_, _) -> syntax_desc([rd(), sym[HxCls]("s"), s32("off")], "set ##{s}+{off}")
+    HHalf(high) -> syntax_desc([rd(), rr("s")], (if high then "hi" else "lo") + " {s}")
+    _ -> panic("a form with no shape")
+end shape4
+
+// A form with an address `addr`, which always takes an extender: `a` holds its low six bits.
+private absolute(os: []const OperandDesc[HxCls], syntax: string, pattern: string) -> Desc[HxCls]
+    var bs: Buf[Bind] = buf()
+
+    for o in os
+        if o.name != "addr" then bs.push(field(o))
+
+    bs.push(bind_part("f", "addr", 0))
+    bs.push(bind_part("e", "addr", 6))
+    desc(os, syntax, extended(pattern, "a"), bs.view())
+
+// -- words and codes --------------------------------------------------------------------------------------
+
+private shift_word(k: HxShift) -> string = k match
+    SAsl -> "asl"
+    SLsr -> "lsr"
+    SAsr -> "asr"
+    SRol -> "rol"
+
+private shift_code(k: HxShift) -> u64 = k match
+    SAsl -> 2
+    SLsr -> 1
+    SAsr -> 0
+    SRol -> 3
+
+private cmp_word(c: HxCmp) -> string = c match
+    CEq -> "eq"
+    CGt -> "gt"
+    CGtu -> "gtu"
+
+private cmp_code(c: HxCmp) -> u64 = c match
+    CEq -> 0
+    CGt -> 2
+    CGtu -> 3
+
+private and_or_word(o: HxAndOr) -> string = if o == JAnd then "and" else "or"
+
+private alu_syntax(o: HxAlu) -> string = o match
+    AAdd -> "add ({a},{b})"
+    ASub -> "sub ({a},{b})"
+    AAnd -> "and ({a},{b})"
+    AOr -> "or ({a},{b})"
+    AXor -> "xor ({a},{b})"
+    AAndn -> "and ({a},~{b})"
+    AOrn -> "or ({a},~{b})"
+    AMin -> "min ({a},{b})"
+    AMax -> "max ({a},{b})"
+    AMinu -> "minu ({a},{b})"
+    AMaxu -> "maxu ({a},{b})"
+    AMpyi -> "mpyi ({a},{b})"
+    AMpyh -> "mpy ({a},{b})"
+    AMpyuh -> "mpyu ({a},{b})"
+end alu_syntax
+
+// `sub`, `min`, `minu` and the two that complement read their second operand from the first field.
+private alu_pattern(o: HxAlu) -> string = o match
+    AAdd -> "11110011000aaaaa110bbbbb000ddddd"
+    ASub -> "11110011001bbbbb110aaaaa000ddddd"
+    AAnd -> "11110001000aaaaa110bbbbb000ddddd"
+    AOr -> "11110001001aaaaa110bbbbb000ddddd"
+    AXor -> "11110001011aaaaa110bbbbb000ddddd"
+    AAndn -> "11110001100bbbbb110aaaaa000ddddd"
+    AOrn -> "11110001101bbbbb110aaaaa000ddddd"
+    AMin -> "11010101101bbbbb110aaaaa000ddddd"
+    AMax -> "11010101110aaaaa110bbbbb000ddddd"
+    AMinu -> "11010101101bbbbb110aaaaa100ddddd"
+    AMaxu -> "11010101110aaaaa110bbbbb100ddddd"
+    AMpyi -> "11101101000aaaaa110bbbbb000ddddd"
+    AMpyh -> "11101101000aaaaa110bbbbb001ddddd"
+    AMpyuh -> "11101101010aaaaa110bbbbb001ddddd"
+end alu_pattern
+
+private unary(o: HxUnary) -> Desc[HxCls]
+    val (word, pattern) = o match
+        USxtb -> ("sxtb", "01110000101sssss11000000000ddddd")
+        USxth -> ("sxth", "01110000111sssss11000000000ddddd")
+        UZxth -> ("zxth", "01110000110sssss11000000000ddddd")
+        UAslh -> ("aslh", "01110000000sssss11000000000ddddd")
+        UAsrh -> ("asrh", "01110000001sssss11000000000ddddd")
+        UAbs -> ("abs", "10001100100sssss11000000100ddddd")
+        UCl0 -> ("cl0", "10001100000sssss11000000101ddddd")
+        UCt0 -> ("ct0", "10001100010sssss11000000100ddddd")
+        UBrev -> ("brev", "10001100010sssss11000000110ddddd")
+        USwiz -> ("swiz", "10001100100sssss11000000111ddddd")
+
+    form([rd(), r("s")], word + " ({s})", pattern)
+
+private alu_imm(o: HxAluI) -> Desc[HxCls] = o match
+    IAdd -> ext([rd(), r("s"), s32("imm")], "add ({s},#{imm})", "1011iiiiiiisssss11iiiiiiiiiddddd", "imm", -32768, 32767)
+    IAnd -> ext([rd(), r("s"), s32("imm")], "and ({s},#{imm})", "0111011000isssss11iiiiiiiiiddddd", "imm", -512, 511)
+    IOr -> ext([rd(), r("s"), s32("imm")], "or ({s},#{imm})", "0111011010isssss11iiiiiiiiiddddd", "imm", -512, 511)
+    IRsub -> ext([rd(), s32("imm"), r("s")], "sub (#{imm},{s})", "0111011001isssss11iiiiiiiiiddddd", "imm", -512, 511)
+
+private shift_acc(a: HxAcc, k: HxShift) -> Desc[HxCls]
+    val (sign, group, high) = a match
+        CAdd -> ("+", "000", "1")
+        CSub -> ("-", "000", "0")
+        CAnd -> ("&", "010", "0")
+        COr -> ("|", "010", "1")
+
+    form([rx(), r("s"), n5("n")], s"set {d} ${sign}= ${shift_word(k)}({s},#{n})",
+        s"10001110${group}sssss110nnnnn${high}${bin(shift_code(k), 2)}ddddd")
+
+private logic_acc(a: HxLog, b: HxLogIn) -> Desc[HxCls]
+    val sign = a match
+        LAnd -> "&"
+        LOr -> "|"
+        LXor -> "^"
+    val inner = b match
+        NAnd -> "and({s},{t})"
+        NOr -> "or({s},{t})"
+        NXor -> "xor({s},{t})"
+        NAndn -> "and({s},~{t})"
+    val (group, code) = (a, b) match
+        (LAnd, NAnd) -> ("010", "000")
+        (LAnd, NOr) -> ("010", "001")
+        (LAnd, NXor) -> ("010", "010")
+        (LAnd, NAndn) -> ("001", "001")
+        (LOr, NAnd) -> ("010", "011")
+        (LOr, NOr) -> ("110", "000")
+        (LOr, NXor) -> ("110", "001")
+        (LOr, NAndn) -> ("001", "000")
+        (LXor, NAnd) -> ("110", "010")
+        (LXor, NOr) -> ("110", "011")
+        (LXor, NXor) -> ("100", "011")
+        (LXor, NAndn) -> ("001", "010")
+
+    form([rx(), r("s"), r("t")], s"set {d} ${sign}= ${inner}", s"11101111${group}sssss110ttttt${code}ddddd")
+end logic_acc
+
+private pred_logic(o: HxPLog) -> Desc[HxCls]
+    val (text, pattern) = o match
+        PAnd -> ("and ({a},{b})", "01101011000000bb110000aa000000dd")
+        POr -> ("or ({a},{b})", "01101011001000bb110000aa000000dd")
+        PXor -> ("xor ({a},{b})", "01101011010000aa110000bb000000dd")
+        PAndn -> ("and ({a},!{b})", "01101011011000bb110000aa000000dd")
+        POrn -> ("or ({a},!{b})", "01101011111000bb110000aa000000dd")
+
+    form([pd("d"), p("a"), p("b")], text, pattern)
+
+private load_word(w: HxLoad) -> string = w match
+    LB -> "memb"
+    LUb -> "memub"
+    LH -> "memh"
+    LUh -> "memuh"
+    LW -> "memw"
+    LD -> "memd"
+
+private load_code(w: HxLoad) -> string = w match
+    LB -> "000"
+    LUb -> "001"
+    LH -> "010"
+    LUh -> "011"
+    LW -> "100"
+    LD -> "110"
+
+// The bytes `w` moves.
+load_size(w: HxLoad) -> i64 = w match
+    LB | LUb -> 1
+    LH | LUh -> 2
+    LW -> 4
+    LD -> 8
+
+private load_dest(w: HxLoad) -> OperandDesc[HxCls] = if w == LD then dd() else rd()
+
+private store_word(w: HxStore) -> string = w match
+    SB -> "memb"
+    SH -> "memh"
+    SW -> "memw"
+    SD -> "memd"
+
+private store_code(w: HxStore) -> string = w match
+    SB -> "000"
+    SH -> "010"
+    SW -> "100"
+    SD -> "110"
+
+store_size(w: HxStore) -> i64 = w match
+    SB -> 1
+    SH -> 2
+    SW -> 4
+    SD -> 8
+
+private stored(w: HxStore) -> OperandDesc[HxCls] = if w == SD then rr("v") else r("v")
+
+private mem_word(w: HxMem) -> string = w match
+    MB -> "memb"
+    MH -> "memh"
+    MW -> "memw"
+
+private mem_code(w: HxMem) -> string = w match
+    MB -> "00"
+    MH -> "01"
+    MW -> "10"
+
+mem_size(w: HxMem) -> i64 = w match
+    MB -> 1
+    MH -> 2
+    MW -> 4

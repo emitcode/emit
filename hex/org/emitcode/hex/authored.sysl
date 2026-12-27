@@ -1,0 +1,10 @@
+module org.emitcode.hex
+
+// Hexagon's authored rules (D2954), one for each key of the legal table that neither derivation nor the
+// level-1 search covers though the machine has the instruction. A shift by a register takes a signed
+// amount of seven bits, and the IR's `mod` shift takes it modulo 32, so the amount is cut first.
+val HEX_AUTHORED_RULES: []const string = [
+    "shl.mod(%0:32, %1:32) := HAluImm(IAnd) [%1 =31] ; HShR(RAsl) [%0 @0.0] => @1.0",
+    "shr.u.mod(%0:32, %1:32) := HAluImm(IAnd) [%1 =31] ; HShR(RLsr) [%0 @0.0] => @1.0",
+    "shr.s.mod(%0:32, %1:32) := HAluImm(IAnd) [%1 =31] ; HShR(RAsr) [%0 @0.0] => @1.0"
+]

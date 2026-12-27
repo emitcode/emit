@@ -1,0 +1,105 @@
+module org.emitcode.ppc
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Desc, TargetDesc, OkReg, class_of, own_range, instance_error, range_error}
+
+// The instances PowerPC's description is held to `llvm-mc` with (`docs/ppc.md`): of each form that has an
+// encoding, two starting instances — one with each operand a step in from its ends, one with each at its
+// lowest — and from each, each operand at each of its boundaries in turn: a register at its class's lowest
+// and highest, a number at both ends of its range, one step in from each, at 0 and one step either side of
+// it, and at each power of 2 the range holds, so that every bit of a field split over the word is seen
+// alone.
+
+// One instance: its form's place in the target and its operands' values.
+struct PpcCase derives Eq
+    form: usize
+    vals: Buf[i64]
+
+private place(d: Desc[PpcCls], name: string) -> Option[usize]
+    for i in 0..<d.operands.len()
+        if d.operands[i].name == name then return Some(i)
+
+    None
+
+// Whether the machine defines instance `vals` of `op`: an updating load may not move the base it loads
+// into.
+ppc_legal(op: POp, d: Desc[PpcCls], vals: []const i64) -> bool = op match
+    PLoadUp(_, _) | PLoadUX(_) -> vals[place(d, "d").unwrap()] != vals[place(d, "base").unwrap()]
+    _ -> true
+
+// The values operand `i` of `d` is tried at.
+private boundaries(t: TargetDesc[POp, PpcCls], d: Desc[PpcCls], i: usize) -> Buf[i64]
+    var out: Buf[i64] = buf()
+
+    d.operands[i].kind match
+        OkReg(c) ->
+            val rs = class_of(t, c).unwrap().regs
+
+            out.push(i64(rs[0]))
+
+            if rs.len() > 1 then out.push(i64(rs[rs.len() - 1]))
+        _ ->
+            val r = own_range(d.operands[i].kind)
+            val ends: [7]i64 = [r.lo, r.lo + r.scale, -r.scale, 0, r.scale, r.hi - r.scale, r.hi]
+
+            for v in ends
+                if range_error(r, v) == "" && !out.contains(v) then out.push(v)
+
+            var p: i64 = 1
+
+            while p <= r.hi
+                if range_error(r, p) == "" && !out.contains(p) then out.push(p)
+
+                p = p * 2
+
+    out
+
+// The value operand `i` of `d` starts at: a register some way into its class, so that operands differ; one
+// step of a number, or its range's top.
+private start(t: TargetDesc[POp, PpcCls], d: Desc[PpcCls], i: usize) -> i64 = d.operands[i].kind match
+    OkReg(c) ->
+        val rs = class_of(t, c).unwrap().regs
+
+        i64(rs[(2 * i + 3) % rs.len()])
+    _ ->
+        val r = own_range(d.operands[i].kind)
+
+        if range_error(r, r.scale) == "" then r.scale else r.hi
+
+// Every case of target `t`, in the order of its forms.
+ppc_cases(t: TargetDesc[POp, PpcCls]) -> Buf[PpcCase]
+    var out: Buf[PpcCase] = buf()
+
+    for f in 0..<t.forms.len()
+        val d = t.forms[f].desc
+
+        if d.encodings.is_empty() then continue
+
+        for lowest in [false, true]
+            var base: Buf[i64] = buf()
+
+            for i in 0..<d.operands.len()
+                base.push(if lowest then boundaries(t, d, i)[0] else start(t, d, i))
+
+            add_case(t, f, base, out)
+
+            for i in 0..<d.operands.len()
+                for v in boundaries(t, d, i)
+                    var vals: Buf[i64] = buf()
+
+                    vals.extend(base.view())
+                    vals[i] = v
+                    add_case(t, f, vals, out)
+
+    out
+end ppc_cases
+
+// Instance `vals` of form `f` as a case, where the form takes it and the machine defines it; each case once.
+private add_case(t: TargetDesc[POp, PpcCls], f: usize, vals: Buf[i64], out: Buf[PpcCase])
+    val fd = t.forms[f]
+
+    if instance_error(t, fd, vals.view()) != "" || !ppc_legal(fd.form.op, fd.desc, vals.view()) then return
+
+    val c = PpcCase(f, vals)
+
+    if !out.contains(c) then out.push(c)
