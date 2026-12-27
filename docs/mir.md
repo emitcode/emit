@@ -264,7 +264,9 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   multiplication, `clz` the `popcnt` of the zeros a smear leaves, `ctz` the `popcnt` of the trailing
   zeros made ones, or the width less the `clz` of them where `clz` is an instruction (D1207). A
   product that overflows (`trap`, `flag`) is the full product at twice the width, by an instruction or
-  a routine there, judged against its own extension; with nothing there it is refused (D1205). A raise
+  a routine there, judged against its own extension; with nothing there it is refused (D1205). An `i8` or
+  `i16` operation in `flag.s` or `flag.u` is made on extended operands where the register holds the exact
+  result, and the flag is whether that is its own low bits extended (D2858). A raise
   — a `trap` operation whose results are unused — stays at its width, and selection owes its
   test-and-trap form (D1204). A shift's amount below its width must fit the one limb it is held in
   (D1214). `legal_errors` checks that every such operation left is an instruction's, or a raise.

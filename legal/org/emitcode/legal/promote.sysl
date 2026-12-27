@@ -89,7 +89,8 @@ end Legaliser
 
 // `add`, `sub`, `mul` in every mode. `wrap` needs no extension; the other modes move the operands to
 // the top of the register (a product only its first, the second extended by the sign judged), so the
-// register's overflow is the narrow one, and bring the result back down. `mul` in an `su` mode needs
+// register's overflow is the narrow one, and bring the result back down; but a `flag` mode compares, where the
+// exact result fits the register, as it does but for a product of more than half its bits. `mul` in an `su` mode needs
 // a signed and an unsigned product, so it computes both flags and raises the trap itself.
 core_arith(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
     val (n, w, xs) = (p.n, p.w, p.xs)
@@ -101,6 +102,15 @@ core_arith(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
     if mode == OvWrap then return one_of(c.b.arith(k, OvWrap, c.signed_constant(xs[0], n, w), c.signed_constant(xs[1], n, w)))
 
     val s = ovf_sign(mode).unwrap()
+
+    // Where the register holds every sum, difference or product of the two extended operands, a flag is that the
+    // exact result is not the extension of its low bits (D2858). An operand a load extended needs nothing, and
+    // the result is where the wrapping operation has it.
+    if mode is OvFlag(_) && s != SgSU && (if k == ArMul then 2 * n <= w else n < w)
+        val r = c.b.arith(k, OvWrap, c.ext_low(xs[0], n, w, s == SgS), c.ext_low(xs[1], n, w, s == SgS))
+
+        return two_of(r, c.b.cmp(CcNe, r, c.ext_low(r, n, w, s == SgS)))
+
     val ta = c.up(xs[0], n, w)
 
     if k == ArMul && s is SgSU

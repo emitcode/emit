@@ -186,6 +186,8 @@ level_extended_operands_are_checked()
 
     assert_eq(one(MCmpX(false, 4), [RcGpr64, RcGpr32], []), "")
     assert_eq(one(MCmpX(false, 5), [RcGpr64, RcGpr32], []), "@t: cmp.x: shifts an extended register by 5, not 0 to 4")
+    assert_eq(one(MCmpFit, [RcGpr64], []), "")
+    assert_eq(one(MCmpFit, [RcGpr32], []), "@t: cmp.fit: operand 0 is `gpr32` where `cmp.fit` wants `gpr64`")
     assert_eq(one(MCmpX(true, 0), [RcGpr32, RcGpr32], []), "@t: cmp.x: operand 0 is `gpr32` where `cmp.x` wants `gpr64`")
 
 // What only some operations owe: `copy`'s classes, `arg`'s place, a return's and a call's counts,

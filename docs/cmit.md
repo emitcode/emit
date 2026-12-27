@@ -330,7 +330,8 @@ overflow, and converting back wraps (implementation-defined, and wrapping on eve
 `++` and `--` on a bit-field narrower than `int` count in the field's own width (`add.wrap i13`),
 which is exactly C's result; a `_Bool` one goes through `int`, as its conversion back is a test
 against zero (D2314). `__builtin_add_overflow`, `sub` and `mul` compute in the narrowest
-integer holding every value of their three types, as clang does — signed if any is, one bit wider
+integer holding every value of their three types, as clang does (a constant operand asks only for the
+bits of its value, D2859) — signed if any is, one bit wider
 for an unsigned type beside a signed one — so `long long` and `unsigned long long` meet in `i65`:
 `add.flag.s`, the result wrapped to `*r`'s type, and the answer true when either the flag or the
 wrapping lost something (D106).

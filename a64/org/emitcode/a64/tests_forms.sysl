@@ -109,6 +109,7 @@ forms_mop_lists_each_variants_operands()
         MMvn:
         MCmp: amount byte imm
         MCmpX: amount byte imm
+        MCmpFit:
         MCmpI: imm ulong imm
         MCmnI: imm ulong imm
         MTstI: imm ulong imm

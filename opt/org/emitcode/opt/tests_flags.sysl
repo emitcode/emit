@@ -1,0 +1,532 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import org.emitcode.ir.*
+import org.emitcode.interp.{run_func, default_options, IVal}
+
+// Operations with a flag (`flags.sysl`, D2850 to D2854): what settles one, each way it does not, that every program
+// gives what the interpreter gives it as written, and what the checks refuse.
+
+private val SIGNS: [3]string = ["s", "u", "su"]
+private val WIDTHS: [6]u32 = [1, 2, 8, 33, 64, 100]
+
+// The numbers of `n` bits an overflow turns on: 0, 1, 2, -1, -2, and the least and the greatest with the one beside
+// each. Of a width that has not that many, some are one number.
+private edges(n: u32) -> Buf[string]
+    var out: Buf[string] = buf()
+    val top = if n > 64 then "633825300114114700748351602688" else s"${u64(1) << u64(n - 1)}"
+    val under = if n > 64 then "633825300114114700748351602687" else s"${(u64(1) << u64(n - 1)) - 1}"
+    val under2 = if n > 64 then "633825300114114700748351602686" else s"${if n < 3 then u64(0) else (u64(1) << u64(n - 1)) - 2}"
+
+    if n == 1
+        out.extend(["0", "-1"])
+        return out
+
+    out.extend(["0", "1", "-1", "-2", s"-${top}", under, under2])
+
+    if n > 2 then out.extend(["2", s"-${under}"])
+
+    out
+end edges
+
+// `text` after a session, audited and sampled, run as `text` does on each of `cases`: what it is, on one line and
+// without its header; or what is wrong.
+private kept_with(text: string, cases: []const i64) -> string
+    val got = rewritten(text)
+
+    if !got.starts_with("emit 1") then return got
+
+    val m = parsed(text)
+    val om = parsed(got)
+
+    for c in cases
+        var args: Buf[IVal] = buf()
+
+        for _ in 0..<m.sig_at(subject(m).sig).params.len()
+            args.push(value_of(c))
+
+        val a = run_func(m, "main", args, default_options()).text()
+        val b = run_func(om, "main", args, default_options()).text()
+
+        if a != b then return s"${c}: ${a} ≠ ${b}: ${got}"
+
+    got
+end kept_with
+
+private on_line(text: string) -> string = replace_all(replace_all(text, "\n", "; "), "    ", "")
+
+// The lines of `@main(params) -> result` with body `lines`, after a session.
+private of(params: string, result: string, lines: string) -> string
+    val head = s"emit 1; ; func @main(${params}) -> ${result} {; "
+    val got = on_line(rewritten(s"emit 1\n\nfunc @main(${params}) -> ${result} {\n${lines}}\n"))
+
+    if got.starts_with(head) && got.ends_with("; }; ") then got[head.len..<got.len - 5] else got
+
+private both(line: string, ty: string = "i32") -> string = of(s"%a: ${ty}, %b: ${ty}", s"(${ty}, i1)", s"%v, %o = ${line}\nret %v, %o\n")
+
+// -- over constants -----------------------------------------------------------------------------------------
+
+// Each operation over each pair of edge values, by each sign, at widths of less than a byte and more than a word:
+// nothing is left but the results, and they are the interpreter's.
+@test
+flags_of_constants_are_the_interpreters()
+    for n in WIDTHS
+        val es = edges(n)
+
+        for op in ["add", "sub", "mul", "neg", "abs"]
+            for s in SIGNS
+                if (op == "neg" && s == "su") || (op == "abs" && s != "s") then continue
+
+                var lines = ""
+                var rets: Buf[string] = buf()
+                var types: Buf[string] = buf()
+
+                for x in 0..<es.len()
+                    for y in 0..<(if op == "neg" || op == "abs" then usize(1) else es.len())
+                        val second = if op == "neg" || op == "abs" then "" else s", i${n} ${es[y]}"
+
+                        lines = lines + s"%v${x}_${y}, %o${x}_${y} = ${op}.flag.${s} i${n} ${es[x]}${second}\n"
+                        rets.push(s"%v${x}_${y}, %o${x}_${y}")
+                        types.push(s"i${n}, i1")
+
+                val got = kept_with(s"emit 1\n\nfunc @main() -> (${types.join(", ")}) {\n${lines}ret ${rets.join(", ")}\n}\n", [0])
+
+                assert(got.starts_with("emit 1"), got)
+                assert(!got.contains("flag") && !got.contains("%"), got)
+end flags_of_constants_are_the_interpreters
+
+// So are the links of a chain and the comparison with a borrow, for either carry in and in every mode but `trap`.
+@test
+flags_links_of_constants_are_the_interpreters()
+    for n in WIDTHS
+        val es = edges(n)
+
+        for op in ["add.carry.flag.s", "add.carry.flag.u", "add.carry.flag.su", "sub.borrow.flag.s", "sub.borrow.flag.u", "sub.borrow.flag.su", "add.carry.wrap",
+                "sub.borrow.wrap", "cmp.borrow.slt", "cmp.borrow.sge", "cmp.borrow.ult", "cmp.borrow.uge"]
+            var lines = ""
+            var rets: Buf[string] = buf()
+            var types: Buf[string] = buf()
+            val flag = op.contains("flag")
+            val ty = if op.starts_with("cmp") then "i1" else s"i${n}"
+
+            for x in 0..<es.len()
+                for y in 0..<es.len()
+                    for c in [0, 1]
+                        val r = if flag then s"%v${x}_${y}_${c}, %o${x}_${y}_${c}" else s"%v${x}_${y}_${c}"
+
+                        lines = lines + s"${r} = ${op} i${n} ${es[x]}, i${n} ${es[y]}, i1 ${c}\n"
+                        rets.push(r)
+                        types.push(if flag then ty + ", i1" else ty)
+
+            val got = kept_with(s"emit 1\n\nfunc @main() -> (${types.join(", ")}) {\n${lines}ret ${rets.join(", ")}\n}\n", [0])
+
+            assert(got.starts_with("emit 1"), got)
+            assert(!got.contains("flag") && !got.contains("borrow") && !got.contains("%"), got)
+end flags_links_of_constants_are_the_interpreters
+
+// A poison operand makes both results poison, and a link that would be poison where its result does not fit gives
+// the wrapped one, as every folded operation does (D2725).
+@test
+flags_of_poison_are_poison()
+    assert_eq(both("add.flag.s poison i32, i32 1"), "ret poison i32, poison i1")
+    assert_eq(both("add.carry.flag.u i32 1, i32 1, poison i1"), "ret poison i32, poison i1")
+    assert_eq(of("", "i8", "%v = add.carry.poison.s i8 127, i8 0, i1 1\nret %v\n"), "ret i8 -128")
+
+// The branch a folded flag decides goes with what it guards, and what follows folds in turn.
+@test
+flags_a_checked_computation_of_constants_is_its_answer()
+    val stop = "call @stop()\nunreachable\n}\n"
+    val text = s"emit 1\n\ndecl @stop() noreturn\n\nfunc @main() -> i64 {\n%v, %o = mul.flag.s i64 6, i64 7\nif %o {\n${stop}%w, %p = add.flag.s %v, i64 3\nif %p {\n${stop}ret %w\n}\n"
+
+    assert_eq(on_line(rewritten(text)), "emit 1; ; decl @stop() noreturn; ; func @main() -> i64 {; ret i64 45; }; ")
+
+    // One that overflows goes where it says.
+    val over = s"emit 1\n\ndecl @stop() noreturn\n\nfunc @main() -> i8 {\n%v, %o = mul.flag.s i8 16, i8 8\nif %o {\n${stop}ret %v\n}\n"
+
+    assert_eq(on_line(rewritten(over)), "emit 1; ; decl @stop() noreturn; ; func @main() -> i8 {; call @stop(); unreachable; }; ")
+
+// -- the rules ---------------------------------------------------------------------------------------------
+
+// Every rule of the flags is proved over every value of every type to eight bits, and a recast's first results too.
+@test
+flags_every_rule_is_proved()
+    var bad = ""
+    var recasts = 0
+
+    for r in flag_table()
+        bad = bad + prove(r.rule).refusal
+
+        assert_eq(r.rule.solver, 64)
+        assert(!r.rule.generic)
+        assert(r.rule.lhs match
+            XOp(op, _) -> flag_mode(op).is_some()
+            _ -> false)
+
+        if r.when == FwRecast
+            recasts += 1
+            bad = bad + prove(first_results(r.rule)).refusal
+
+    assert_eq(bad, "")
+    assert_eq(flag_table().len(), 25)
+    assert_eq(recasts, 6)
+
+private two(op: Op, a: Term, b: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    ts.push(b)
+    XOp(op, ts)
+
+private neg(op: Op, a: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    XOp(op, ts)
+
+// The proof is of the flag and not of the value, by the sign the mode names; and a rule without what keeps it to
+// widths that hold its constant is refused where they do not.
+@test
+flags_a_wrong_rule_is_refused()
+    val add = (s: Sign) -> OpArith(ArAdd, OvFlag(s))
+    val mul = (s: Sign) -> OpArith(ArMul, OvFlag(s))
+
+    assert_eq(prove(rule("bad", two(add(SgS), XVar(0), XLit(1)), XLit(0), 1)).refusal, "rule 'bad' is no refinement at %0 = i1 1: the left side is i1 1 and the right side is i1 0")
+    assert_eq(prove(rule("bad", two(add(SgU), XVar(0), XVar(1)), two(add(SgS), XVar(0), XVar(1)), 2)).refusal,
+        "rule 'bad' is no refinement at %0 = i2 1, %1 = i2 1: the left side is i1 0 and the right side is i1 1")
+    // -1 times -1 in an `i1`.
+    assert_eq(prove(rule("bad", two(mul(SgS), XVar(0), XLit(1)), XLit(0), 1)).refusal, "rule 'bad' is no refinement at %0 = i1 1: the left side is i1 1 and the right side is i1 0")
+    // 2 is 0 in an `i1` and -2 in an `i2`.
+    assert(prove(rule("bad", two(mul(SgU), XVar(0), XLit(2)), two(add(SgU), XVar(0), XVar(0)), 1)).refusal.starts_with("rule 'bad' is no refinement at %0 = i1 1"))
+    assert(prove(rule("bad", two(mul(SgS), XVar(0), XLit(2)), two(add(SgS), XVar(0), XVar(0)), 1)).refusal.starts_with("rule 'bad' is no refinement at %0 = i1 1"))
+    // `x * -1` read unsigned is no negation.
+    assert(prove(rule("bad", two(mul(SgU), XVar(0), XLit(-1)), neg(OpNeg(OvFlag(SgU)), XVar(0)), 1)).refusal.starts_with("rule 'bad' is no refinement"))
+    // A flag right for the wrong value.
+    assert_eq(prove(rule("r", two(add(SgS), XVar(0), XLit(0)), two(add(SgS), XVar(0), XVar(0)), 1)).refusal == "", false)
+    assert(prove(first_results(rule("r", two(add(SgS), XVar(0), XVar(1)), two(OpArith(ArSub, OvFlag(SgS)), XVar(0), XVar(1)), 2))).refusal.starts_with("rule 'r, the value' is no refinement"))
+end flags_a_wrong_rule_is_refused
+
+// Adding or subtracting 0, multiplying by 0 or 1, and subtracting a value from itself, by every sign.
+@test
+flags_the_algebra_that_cannot_overflow()
+    for s in SIGNS
+        for ty in ["i8", "i32", "i64"]
+            assert_eq(both(s"add.flag.${s} %a, ${ty} 0", ty), "ret %a, i1 0")
+            assert_eq(both(s"add.flag.${s} ${ty} 0, %a", ty), "ret %a, i1 0")
+            assert_eq(both(s"sub.flag.${s} %a, ${ty} 0", ty), "ret %a, i1 0")
+            assert_eq(both(s"sub.flag.${s} %a, %a", ty), s"ret ${ty} 0, i1 0")
+            assert_eq(both(s"mul.flag.${s} %a, ${ty} 0", ty), s"ret ${ty} 0, i1 0")
+            assert_eq(both(s"mul.flag.${s} %a, ${ty} 1", ty), "ret %a, i1 0")
+            assert_eq(both(s"mul.flag.${s} ${ty} 1, %a", ty), "ret %a, i1 0")
+
+    // An `i1`'s 1 is -1 read signed, so its square does not fit; read unsigned it does.
+    assert_eq(both("mul.flag.s %a, i1 1", "i1"), "%v, %o = neg.flag.s %a; ret %v, %o")
+    assert_eq(both("mul.flag.u %a, i1 1", "i1"), "ret %a, i1 0")
+
+// A subtraction from 0 is a negation, which may overflow.
+@test
+flags_a_subtraction_from_0_is_a_negation()
+    assert_eq(both("sub.flag.s i32 0, %a"), "%v, %o = neg.flag.s %a; ret %v, %o")
+    assert_eq(both("sub.flag.u i32 0, %a"), "%v, %o = neg.flag.u %a; ret %v, %o")
+    assert_eq(both("sub.flag.su i32 0, %a"), "%v, %o = sub.flag.su i32 0, %a; ret %v, %o")
+    assert_eq(both("mul.flag.s %a, i32 -1"), "%v, %o = neg.flag.s %a; ret %v, %o")
+    assert_eq(both("mul.flag.u %a, i32 -1"), "%v, %o = mul.flag.u %a, i32 -1; ret %v, %o")
+
+// Doubling is an addition, and a greater power of two a shift.
+@test
+flags_a_product_by_a_power_of_two()
+    for s in SIGNS
+        assert_eq(both(s"mul.flag.${s} %a, i32 2"), s"%v, %o = add.flag.${s} %a, %a; ret %v, %o")
+
+    assert_eq(both("mul.flag.u %a, i32 8"), "%0 = shr.u.mod %a, i32 29; %o = cmp.ne %0, i32 0; %v = shl.mod %a, i32 3; ret %v, %o")
+    assert_eq(both("mul.flag.s %a, i32 8"), "%v = shl.mod %a, i32 3; %0 = shr.s.mod %v, i32 3; %o = cmp.ne %a, %0; ret %v, %o")
+    assert_eq(both("mul.flag.su %a, i32 8"), "%v, %o = mul.flag.su %a, i32 8; ret %v, %o")
+    // The least number is a power of two and is below 0; read unsigned it is one like another.
+    assert_eq(both("mul.flag.s %a, i32 -2147483648"), "%v, %o = mul.flag.s %a, i32 -2147483648; ret %v, %o")
+    assert(both("mul.flag.u %a, i32 -2147483648").contains("shr.u.mod %a, i32 1"))
+    assert_eq(both("mul.flag.s %a, i32 60"), "%v, %o = mul.flag.s %a, i32 60; ret %v, %o")
+    // Neither tier has a proof at 33 bits.
+    assert_eq(both("mul.flag.s %a, i33 8", "i33"), "%v, %o = mul.flag.s %a, i33 8; ret %v, %o")
+
+// Every operation with a constant on either side, at every value of a type of eight bits and a few of the widest:
+// both results are what the interpreter gives the program as written.
+@test
+flags_with_one_constant_run_as_written()
+    for n in [u32(1), 2, 3, 8, 32, 64]
+        var cases: Buf[i64] = buf()
+
+        if n <= 8
+            for k in 0..<(i64(1) << i64(n))
+                cases.push(k)
+        else cases.extend([0, 1, 2, 3, -1, -2, 2147483647, -2147483647, 1073741824, 536870912, 268435455, -268435456])
+
+        for op in ["add", "sub", "mul"]
+            for s in SIGNS
+                for k in edges(n)
+                    val lines = s"%x = ${if n < 32 then s"trunc.wrap i${n}, %a" else if n == 64 then "ext.s i64, %a" else "add.wrap %a, i32 0"}\n" +
+                        s"%v, %o = ${op}.flag.${s} %x, i${n} ${k}\n%w, %p = ${op}.flag.${s} i${n} ${k}, %x\n"
+                    val got = kept_with(s"emit 1\n\nfunc @main(%a: i32) -> (i${n}, i1, i${n}, i1) {\n${lines}ret %v, %o, %w, %p\n}\n", cases.view())
+
+                    assert(got.starts_with("emit 1"), got)
+end flags_with_one_constant_run_as_written
+
+// -- what cannot overflow -----------------------------------------------------------------------------------
+
+private ends(got: string, want: string) = assert(got.ends_with(want), got)
+
+// Known bits and ranges: the flag is 0 and the value the operation that may be taken not to overflow; one more bit
+// and the flag stays.
+@test
+flags_facts_say_an_operation_fits()
+    val low = (bits: i64, line: string) -> of("%a: i8, %b: i8", "(i8, i1)", s"%x = and %a, i8 ${bits}\n%y = and %b, i8 ${bits}\n%v, %o = ${line}\nret %v, %o\n")
+
+    ends(low(63, "add.flag.s %x, %y"), "%v = add.poison.s %x, %y; ret %v, i1 0")
+    ends(low(127, "add.flag.s %x, %y"), "%v, %o = add.flag.s %x, %y; ret %v, %o")
+    ends(low(127, "add.flag.u %x, %y"), "%v = add.poison.u %x, %y; ret %v, i1 0")
+    ends(low(63, "add.flag.su %x, %y"), "%v = add.poison.su %x, %y; ret %v, i1 0")
+    ends(low(127, "sub.flag.s %x, %y"), "%v = sub.poison.s %x, %y; ret %v, i1 0")
+    ends(low(127, "sub.flag.u %x, %y"), "%v, %o = sub.flag.u %x, %y; ret %v, %o")
+    ends(low(7, "mul.flag.s %x, %y"), "%v = mul.poison.s %x, %y; ret %v, i1 0")
+    ends(low(15, "mul.flag.s %x, %y"), "%v, %o = mul.flag.s %x, %y; ret %v, %o")
+    ends(low(15, "mul.flag.u %x, %y"), "%v = mul.poison.u %x, %y; ret %v, i1 0")
+    ends(low(127, "neg.flag.s %x"), "%v = neg.poison.s %x; ret %v, i1 0")
+    ends(low(127, "abs.flag.s %x"), "ret %x, i1 0")
+    assert_eq(low(-1, "neg.flag.s %x"), "%v, %o = neg.flag.s %a; ret %v, %o")
+
+// A condition that holds where the operation stands: `x + 1` below a bound, and not after the arm it guards.
+@test
+flags_a_condition_says_a_step_fits()
+    val at = (inside: bool) ->
+        val step = "%v, %o = add.flag.s %a, i32 1\n%w = select %o, i32 7, %v\nret %w\n"
+
+        of("%a: i32, %b: i32", "i32", if inside then s"%c = cmp.slt %a, %b\nif %c {\n${step}}\nret i32 0\n" else s"%c = cmp.slt %a, %b\nif %c {\nret %b\n}\n${step}")
+
+    assert_eq(at(true), "%c = cmp.slt %a, %b; if %c {; %v = add.poison.s %a, i32 1; ret %v; }; ret i32 0")
+    assert(at(false).contains("%v, %o = add.flag.s %a, i32 1"))
+
+// -- what nothing reads ------------------------------------------------------------------------------------
+
+// Nothing reads the flag: the wrapping operation, which the graph then shares with any other.
+@test
+flags_an_unread_flag_is_the_wrapping_operation()
+    for (line, want) in [("add.flag.s %a, %b", "add.wrap %a, %b"), ("sub.flag.u %a, %b", "sub.wrap %a, %b"), ("mul.flag.su %a, %b", "mul.wrap %a, %b"),
+            ("neg.flag.s %a", "neg.wrap %a"), ("abs.flag.s %a", "abs.wrap %a")]
+        for ty in ["i8", "i100", "<4 x i32>"]
+            assert_eq(of(s"%a: ${ty}, %b: ${ty}", ty, s"%v, %o = ${line}\nret %v\n"), s"%v = ${want}; ret %v")
+
+    // A link has its carry in still, and gives one result.
+    assert_eq(of("%a: i64, %c: i1", "i64", "%v, %o = add.carry.flag.u %a, %a, %c\nret %v\n"), "%v = add.carry.wrap %a, %a, %c; ret %v")
+    assert_eq(of("%a: i64, %b: i64", "i64", "%v, %o = add.flag.s %a, %b\n%w = add.wrap %a, %b\n%r = xor %v, %w\nret %r\n"), "ret i64 0")
+    // Nothing reads either.
+    assert_eq(of("%a: i64, %b: i64", "i64", "%v, %o = mul.flag.s %a, %b\nret %a\n"), "ret %a")
+    // A branch passing it reads it.
+    assert(of("%a: i64, %b: i64", "i1", "%v, %o = mul.flag.s %a, %b\nbr ^t(%o)\n^t(%p: i1):\nret %p\n").contains("mul.flag.s"))
+
+// Nothing reads the value: an unsigned borrow is a comparison, and any other keeps the operation, whose instruction
+// gives the flag alone.
+@test
+flags_an_unread_value_leaves_the_borrow()
+    val alone = (line: string) -> of("%a: i64, %b: i64", "i1", s"%v, %o = ${line}\nret %o\n")
+
+    assert_eq(alone("sub.flag.u %a, %b"), "%o = cmp.ult %a, %b; ret %o")
+    assert_eq(alone("neg.flag.u %a"), "%o = cmp.ne %a, i64 0; ret %o")
+
+    for line in ["add.flag.u %a, %b", "add.flag.s %a, %b", "sub.flag.s %a, %b", "mul.flag.u %a, %b", "neg.flag.s %a", "abs.flag.s %a"]
+        assert_eq(alone(line), s"%v, %o = ${line}; ret %o")
+
+    // Both are read: one instruction gives both.
+    assert_eq(both("sub.flag.u %a, %b"), "%v, %o = sub.flag.u %a, %b; ret %v, %o")
+    assert_eq(both("neg.flag.u %a"), "%v, %o = neg.flag.u %a; ret %v, %o")
+
+// -- the same twice ----------------------------------------------------------------------------------------
+
+// A second operation of one key takes both results of the first where the first dominates it, the operands of an
+// `add` in either order; of two in two arms neither does.
+@test
+flags_the_same_operation_twice_is_one()
+    assert_eq(of("%a: i32, %b: i32", "(i32, i1, i1)", "%v, %o = add.flag.s %a, %b\n%w, %p = add.flag.s %b, %a\n%r = mul.wrap %v, %w\nret %r, %o, %p\n"),
+        "%v, %o = add.flag.s %a, %b; %r = mul.wrap %v, %v; ret %r, %o, %o")
+    // Another sign, another operation or another order is another key.
+    for second in ["add.flag.u %a, %b", "sub.flag.s %a, %b"]
+        assert(of("%a: i32, %b: i32", "(i32, i1, i1)", s"%v, %o = add.flag.s %a, %b\n%w, %p = ${second}\n%r = mul.wrap %v, %w\nret %r, %o, %p\n").contains(second))
+
+    assert(of("%a: i32, %b: i32", "(i32, i1, i1)", "%v, %o = sub.flag.s %a, %b\n%w, %p = sub.flag.s %b, %a\n%r = mul.wrap %v, %w\nret %r, %o, %p\n").contains("sub.flag.s %b, %a"))
+
+    val arms = of("%a: i32, %b: i32, %c: i1", "(i32, i1)", "if %c {\n%v, %o = add.flag.s %a, %b\nret %v, %o\n}\n%w, %p = add.flag.s %a, %b\nret %w, %p\n")
+
+    assert_eq(arms.split("add.flag.s").len, 3)
+
+// -- on legal IR -------------------------------------------------------------------------------------------
+
+// A machine that holds 64 bits and an `i1`, and refuses each operation whose name is `refused`.
+private back(params: string, result: string, lines: string, refused: string = "") -> string
+    val m = parsed(s"emit 1\n\nfunc @main(${params}) -> ${result} {\n${lines}}\n")
+    val f = subject(m)
+    val g = flow_of(f)
+    val d = dominators(g)
+    val l = Legality((ty: TypeId) -> m.int_bits(ty) == 1 || m.int_bits(ty) == 64, (op: Op, args: Buf[TypeId], amount: Option[u64]) -> !(refused == "arith" && op is OpArith(_, _)))
+    val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, Some(l))
+    val a = s.audit()
+
+    if a != "" then return s"audit: ${a}"
+
+    val c = s.consistent(24)
+
+    if c != "" then return s"consistency: ${c}"
+
+    m.funcs[0] = s.elaborate()
+
+    val v = verify_text(m)
+
+    if v != "" then return s"verify: ${v}"
+
+    val inner = on_line(print_module(m))
+    val head = s"emit 1; ; func @main(${params}) -> ${result} {; "
+
+    inner[head.len..<inner.len - 5]
+end back
+
+// A limb known 0 makes no carry, so the next link is the plain operation, all the way up a chain.
+@test
+flags_a_link_with_no_carry_in_is_the_plain_operation()
+    val lines = "%l, %c = add.flag.u %a, i64 0\n%m, %d = add.carry.flag.u %b, %a, %c\n%h = add.carry.wrap %a, %b, %d\nret %l, %m, %h\n"
+
+    for got in [back("%a: i64, %b: i64", "(i64, i64, i64)", lines), of("%a: i64, %b: i64", "(i64, i64, i64)", lines)]
+        assert_eq(got, "%m, %d = add.flag.u %b, %a; %h = add.carry.wrap %a, %b, %d; ret %a, %m, %h")
+
+    assert_eq(back("%a: i64, %b: i64", "(i64, i1)", "%v, %o = sub.borrow.flag.s %a, %b, i1 0\nret %v, %o\n"), "%v, %o = sub.flag.s %a, %b; ret %v, %o")
+    assert_eq(back("%a: i64, %b: i64", "i64", "%v = sub.borrow.wrap %a, %b, i1 0\nret %v\n"), "%v = sub.wrap %a, %b; ret %v")
+    assert_eq(back("%a: i64, %b: i64", "i64", "%v = add.carry.poison.s %a, %b, i1 0\nret %v\n"), "%v = add.poison.s %a, %b; ret %v")
+    assert_eq(back("%a: i64, %b: i64", "(i64, i1)", "%v, %o = add.carry.flag.u %a, %b, i1 1\nret %v, %o\n"), "%v, %o = add.carry.flag.u %a, %b, i1 1; ret %v, %o")
+    // A `trap` keeps its place and its form.
+    assert_eq(back("%a: i64, %b: i64", "i64", "%v = add.carry.trap.s %a, %b, i1 0\nret %v\n"), "%v = add.carry.trap.s %a, %b, i1 0; ret %v")
+    // Where the target has no such plain operation the link stays.
+    assert_eq(back("%a: i64, %b: i64", "(i64, i1)", "%v, %o = sub.borrow.flag.s %a, %b, i1 0\nret %v, %o\n", "arith"), "%v, %o = sub.borrow.flag.s %a, %b, i1 0; ret %v, %o")
+
+// A comparison with a borrow known is one without: `x < y + 1` is `x <= y`.
+@test
+flags_a_comparison_with_a_known_borrow_is_plain()
+    for (cc, none, one) in [("slt", "slt", "sle"), ("ult", "ult", "ule"), ("sge", "sge", "sgt"), ("uge", "uge", "ugt")]
+        for (c, to) in [(0, none), (1, one)]
+            assert_eq(back("%a: i64, %b: i64", "i1", s"%v = cmp.borrow.${cc} %a, %b, i1 ${c}\nret %v\n"), s"%v = cmp.${to} %a, %b; ret %v")
+
+    assert_eq(back("%a: i64, %b: i64, %c: i1", "i1", "%v = cmp.borrow.slt %a, %b, %c\nret %v\n"), "%v = cmp.borrow.slt %a, %b, %c; ret %v")
+
+// On legal IR a second operation of one key stays, since its flag is then where its reader wants it; and a borrow
+// whose value nobody reads stays, which the next link reads from the flags.
+@test
+flags_on_legal_ir_a_chain_keeps_its_links()
+    assert_eq(back("%a: i64, %b: i64", "(i64, i64, i64)", "%v, %o = add.flag.u %a, %b\n%w = add.carry.wrap %a, %a, %o\n%x, %p = add.flag.u %a, %b\n%y = add.carry.wrap %b, %b, %p\nret %v, %w, %y\n"),
+        "%v, %o = add.flag.u %a, %b; %w = add.carry.wrap %a, %a, %o; %x, %p = add.flag.u %a, %b; %y = add.carry.wrap %b, %b, %p; ret %v, %w, %y")
+    assert_eq(back("%a: i64, %b: i64", "i64", "%v, %o = sub.flag.u %a, %b\n%w = sub.borrow.wrap %a, %a, %o\nret %w\n"),
+        "%v, %o = sub.flag.u %a, %b; %w = sub.borrow.wrap %a, %a, %o; ret %w")
+
+// A type the target does not hold is never made a constant of: that the sum fits is still seen, and it stays a sum.
+@test
+flags_a_result_the_target_does_not_hold_is_no_constant()
+    assert_eq(back("%a: i64", "i32", "%v, %o = add.flag.u i32 1, i32 1\n%r = select %o, i32 5, %v\nret %r\n"), "%v = add.poison.u i32 1, i32 1; %r = select i1 0, i32 5, %v; ret %r")
+
+// -- vectors -----------------------------------------------------------------------------------------------
+
+// The rules are of scalars: an operation on vectors whose flags are read stays.
+@test
+flags_of_vectors_stay()
+    for line in ["add.flag.s %a, %b", "sub.flag.u %a, %a", "mul.flag.s %a, <4 x i32> [1, 1, 1, 1]"]
+        assert(of("%a: <4 x i32>, %b: <4 x i32>", "(<4 x i32>, <4 x i1>)", s"%v, %o = ${line}\nret %v, %o\n").starts_with(s"%v, %o = ${line}; "))
+
+// -- the checks --------------------------------------------------------------------------------------------
+
+private one_flag(line: string, more: string = "") -> &Session =
+    session_of(parsed(s"emit 1\n\nfunc @main(%a: i32, %b: i32) -> (i32, i1) {\n${more}%v, %o = ${line}\nret %v, %o\n}\n"))
+
+private how_of(s: &Session) -> string
+    var out = ""
+
+    for t in s.flagged
+        out = out + (t.how match
+            FlFolded -> "folded "
+            FlUnread -> "unread "
+            FlRule -> "rule "
+            FlScope -> "scope "
+            FlSame -> "same "
+            FlRecast -> "recast ")
+
+    out
+
+// Each way is recorded with its reason.
+@test
+flags_each_way_is_recorded()
+    assert_eq(how_of(one_flag("add.flag.s i32 1, i32 2")), "folded ")
+    assert_eq(how_of(one_flag("add.flag.s %a, i32 0")), "rule ")
+    assert_eq(how_of(one_flag("add.flag.s %x, i32 1", "%x = and %a, i32 7\n")), "scope ")
+    assert_eq(how_of(one_flag("mul.flag.s %a, i32 2")), "recast ")
+    assert_eq(how_of(one_flag("add.flag.s %b, %a", "%x, %y = add.flag.s %a, %b\n")), "unread ")
+    assert_eq(how_of(one_flag("add.flag.s %b, %y", "%x, %y0 = add.flag.s %a, %b\n%y = select %y0, %a, %x\n")), "")
+    assert_eq(how_of(one_flag("add.flag.s %a, %b")), "")
+
+// The audit works each out again, and names one that is not what it finds; the samples run each, and name one that
+// gives another number.
+@test
+flags_a_wrong_result_is_caught()
+    // A flag said to be 1.
+    val s = one_flag("add.flag.s %a, i32 0")
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+    var t = s.flagged[0]
+
+    t.flag = s.const_int(s.m.bool_type(), 1)
+    s.flagged[0] = t
+    assert_eq(s.audit(), s"operation ${t.inst}: its flag is not what it was settled to")
+    s.of[s.f.inst_at(InstId(t.inst)).result(1).ix()] = t.flag
+    assert_eq(s.audit(), s"operation ${t.inst}: its flag is not what it was settled to")
+    assert(s.consistent(24).starts_with(s"operation ${t.inst}: result 1 of add.flag.s is not what it became on sample "))
+
+    // Another operation.
+    val r = one_flag("mul.flag.s %a, i32 2")
+    var q = r.flagged[0]
+
+    assert_eq(r.audit(), "")
+    assert_eq(r.consistent(24), "")
+    q.op = OpArith(ArSub, OvFlag(SgS))
+    r.flagged[0] = q
+    assert_eq(r.audit(), s"operation ${q.inst}: sub.flag.s is not what it may be written as")
+    assert(r.consistent(24).starts_with(s"operation ${q.inst}: result 0 of mul.flag.s is not what it became on sample "))
+
+    // No reason at all, and one for an operation that is written.
+    val u = one_flag("add.flag.s %a, i32 0")
+    val i = u.flagged[0].inst
+
+    u.flagged.pop()
+    assert_eq(u.audit(), s"operation ${i}: its flag was settled with no reason")
+
+    val w = one_flag("mul.flag.s %a, i32 2")
+
+    w.dropped[usize(w.flagged[0].inst)] = true
+    assert_eq(w.audit(), s"operation ${w.flagged[0].inst}: it was recast and is not written")
+end flags_a_wrong_result_is_caught
+
+// One that cannot overflow is held to its judgment: a flag of 0, and samples where what it relies on holds.
+@test
+flags_a_wrong_judgment_is_caught()
+    val s = one_flag("add.flag.s %x, i32 1", "%x = and %a, i32 7\n")
+    val i = s.flagged[0].inst
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+    s.of[s.f.inst_at(InstId(i)).result(1).ix()] = s.const_int(s.m.bool_type(), 1)
+    s.flagged[0].flag = s.const_int(s.m.bool_type(), 1)
+    assert_eq(s.audit(), s"operation ${i}: it cannot overflow, and its flag is not 0")
+
+    val t = one_flag("add.flag.s %x, i32 1", "%x = and %a, i32 7\n")
+
+    t.x.claims.pop()
+    assert_eq(t.audit(), s"operation ${i}: it cannot overflow, with no judgment")
+
+    val u = one_flag("add.flag.s %x, i32 1", "%x = and %a, i32 7\n")
+
+    u.flagged[0].how = FlUnread
+    assert(u.audit() != "")
+end flags_a_wrong_judgment_is_caught

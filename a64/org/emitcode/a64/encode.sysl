@@ -931,6 +931,7 @@ encode_op(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, out:
             if amount > 4 then return Err(s"shift amount ${amount} is not below 5")
 
             word(out, P_ADDX, [fl("x", 1), fl("y", 1), fl("m", uz(u, 1)?), fl("e", extend_code(signed)), fl("i", u64(amount)), fl("n", us(u, 0)?), fl("d", 31)])
+        MCmpFit -> word(out, P_ADDX, [fl("x", 1), fl("y", 1), fl("m", uz(u, 0)?), fl("e", extend_code(true)), fl("i", 0), fl("n", us(u, 0)?), fl("d", 31)])
         MCmpI(sz, imm) ->
             val (h, i) = arith_fields(imm)?
 

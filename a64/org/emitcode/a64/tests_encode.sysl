@@ -330,6 +330,8 @@ encode_extended_registers()
     assert_eq(enc(MAluX(true, true, 4), [0], [1, 2]), "cb22d020")    // sub x0, x1, w2, sxtw #4
     assert_eq(enc(MCmpX(false, 0), [], [1, 2]), "eb22403f")          // cmp x1, w2, uxtw
     assert_eq(enc(MCmpX(true, 3), [], [1, 2]), "eb22cc3f")
+    assert_eq(enc(MCmpFit, [], [8]), "eb28c11f")                   // cmp x8, w8, sxtw
+    assert_eq(enc(MCmpFit, [], [0]), "eb20c01f")
     assert_eq(enc(MAluX(false, true, 5), [0], [1, 2]), "shift amount 5 is not below 5")
     assert_eq(enc(MCmpX(true, 5), [], [1, 2]), "shift amount 5 is not below 5")
     assert_eq(enc(MAluX(false, true, 0), [0], [XZR, 2]), "operand 0 cannot be xzr")

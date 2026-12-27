@@ -412,6 +412,7 @@ semantics(op: MOp) -> Sem
             s.set_state(NZCV, subs(s, s.r("n", w), shifted_by(s, sh, s.r("m", w), s.r("amount", w))).1)
         MCmpX(signed, _) ->
             s.set_state(NZCV, subs(s, s.r("n", 64), s.shl(fit(s, s.r("m", 32), 64, signed), s.r("amount", 64))).1)
+        MCmpFit -> s.set_state(NZCV, subs(s, s.r("n", 64), fit(s, fit(s, s.r("n", 64), 32, false), 64, true)).1)
         MCmpI(sz, _) -> s.set_state(NZCV, subs(s, s.r("n", sz_bits(sz)), s.r("imm", sz_bits(sz))).1)
         MCmnI(sz, _) -> s.set_state(NZCV, adds(s, s.r("n", sz_bits(sz)), s.r("imm", sz_bits(sz))).1)
         MTstI(sz, _) ->

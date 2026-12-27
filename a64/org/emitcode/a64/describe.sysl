@@ -219,6 +219,7 @@ private shape(op: MOp) -> Desc[RegClass] = op match
             .sets(NZCV)
     MCmpX(signed, _) ->
         syntax_desc([use("n", RcGpr64), use("m", RcGpr32), im("amount", 0, 4)], "cmp.x {n}, {m}, " + extend_name(signed) + "{? {amount}}").sets(NZCV)
+    MCmpFit -> syntax_desc([use("n", RcGpr64)], "cmp.fit {n}, sxtw").sets(NZCV)
     MCmpI(sz, _) -> syntax_desc([use("n", class_of(sz)), pr("imm", "arith")], "cmp" + sz_suffix(sz) + " {n}, {imm}").sets(NZCV)
     MCmnI(sz, _) -> syntax_desc([use("n", class_of(sz)), pr("imm", "arith")], "cmn" + sz_suffix(sz) + " {n}, {imm}").sets(NZCV)
     MTstI(sz, _) -> syntax_desc([use("n", class_of(sz)), pr("imm", "logical")], "tst" + sz_suffix(sz) + " {n}, {imm:hex}").sets(NZCV)
