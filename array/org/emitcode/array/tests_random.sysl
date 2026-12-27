@@ -90,7 +90,14 @@ private struct Maker
                         else
                             self.line(s"    ${j} = add.wrap ${i}, i64 0")
 
-                        self.line(s"    ${g} = get ${self.some(self.ints)}[${j}]")
+                        // Of a place what is there when the map runs, and of `%z` perhaps nothing: it may be shorter.
+                        val from = self.r.below(8) match
+                            0 -> "%p"
+                            1 -> "%q"
+                            2 -> "%z"
+                            _ -> self.some(self.ints)
+
+                        self.line(s"    ${g} = get ${from}[${j}]")
                         self.line(s"    ${t} = xor ${last}, ${g}")
                     else
                         self.line(s"    ${t} = xor ${last}, ${other}")
