@@ -117,8 +117,9 @@ check_movers[F, C: Eq](t: TargetDesc[F, C], mvs: Buf[Mover[F]]) -> (Buf[string],
 end check_movers
 
 // The maps `mvs` can make that are not read back: of each mover, at every combination of its immediates' numbers where every
-// register it reads gives some bit, the immediates found for the map it makes there, which need not be the ones it was made
-// with but must make the same. A line each, and how many were asked.
+// register it reads gives some bit, the immediates found for the map it makes there, or another mover's that costs no more;
+// they need not be the ones it was made with but must make the same. Each is asked for whole, and then for its lower half alone, which is what a reader of a
+// narrower value wants. A line each, and how many maps were asked for.
 unread_maps[F](mvs: Buf[Mover[F]]) -> (Buf[string], u64)
     var missed: Buf[string] = buf()
     var asked: u64 = 0
@@ -156,7 +157,144 @@ unread_maps[F](mvs: Buf[Mover[F]]) -> (Buf[string], u64)
 
             asked += 1
 
-            if filled(mv, m, umax_of(mv.w), from, mv.regs).is_none() then missed.push(s"${mv.name} ${xs.view()}: ${map_text(m)}")
+            for on in [umax_of(mv.w), umax_of(mv.w / 2)]
+                if filled(mv, m, on, from, mv.regs).is_some() then continue
+
+                // Another form that makes it for no more is as good.
+                var had = false
+
+                for o in mvs
+                    if o.cost <= mv.cost && o.w == mv.w && o.regs == mv.regs then had = had || filled(o, m, on, from, mv.regs).is_some()
+
+                if !had then missed.push(s"${mv.name} ${xs.view()}${if on == umax_of(mv.w) then "" else ", its low half"}: ${map_text(m)}")
 
     (missed, asked)
 end unread_maps
+
+// -- functions to check a selector with -------------------------------------------------------------------------
+
+// Numbers drawn one after another from a seed.
+private struct Draw
+    x: u64
+
+    below(*self, n: u64) -> u64
+        self.x = self.x *% 6364136223846793005 +% 1442695040888963407
+        (self.x >> 33) % n
+
+    // A number of `w` bits of a kind a map is made with: a run of 1s, all but one, a single bit, a byte's or a half's bound, or any.
+    number(*self, w: u32) -> u64
+        val lo = self.below(u64(w))
+        val run = (umax_of(1 + u32(self.below(u64(w) - lo))) << lo) & umax_of(w)
+
+        self.below(6) match
+            0 | 1 -> run
+            2 -> ~run & umax_of(w)
+            3 -> (u64(1) << lo) & umax_of(w)
+            4 -> [255u64, 127, 128, 65535, 0xffffffff, 0xff00ff][usize(self.below(6))] & umax_of(w)
+            _ -> (self.x ^ (self.x << 29)) & umax_of(w)
+
+// One bit-moving instruction defining `%v<n>` over the values `had`, each a name and a width, and what it is `n` bits wide.
+private move_line(d: *Draw, n: usize, had: Buf[(string, u32)], widths: []const u32, conds: bool) -> (string, u32)
+    val (a, w) = had[usize(d.below(u64(had.len())))]
+    var b = s"i${w} ${d.number(w)}"
+
+    // A second value, where one has the width.
+    if d.below(3) == 0
+        for (x, y) in had
+            if y == w then b = x
+
+    val by = 1 + d.below(u64(w) - 1)
+    val to = widths[usize(d.below(u64(widths.len)))]
+
+    d.below(if conds then 12 else 11) match
+        0 | 1 -> (s"and ${a}, ${b}", w)
+        2 -> (s"or ${a}, ${b}", w)
+        3 -> (s"xor ${a}, ${b}", w)
+        4 -> (s"shl.mod ${a}, i${w} ${by}", w)
+        5 -> (s"shr.u.mod ${a}, i${w} ${by}", w)
+        6 -> (s"shr.s.mod ${a}, i${w} ${by}", w)
+        7 -> (s"add.wrap ${a}, ${b}", w)
+        11 -> (s"cmp.${["eq", "ne", "slt", "ult", "sge", "ugt"][usize(d.below(6))]} ${a}, ${b}", 1)
+        _ ->
+            if to > w then (s"ext.${if d.below(2) == 0 then "s" else "u"} i${to}, ${a}", to)
+            else if to < w then (s"trunc.wrap i${to}, ${a}", to)
+            else (s"not ${a}", w)
+
+// A function made from `seed` that moves bits about between values of `widths`, the widest last: the text of its parameters, of its
+// result and of its body's lines. Its parameters and its result are marked extended or not, its instructions are
+// masks, shifts, extensions, truncations, additions and, with `conds`, comparisons read as numbers, and half
+// of them have a join whose parameter comes from two such chains. Every one of them is defined for every input, so
+// selected code either agrees with it everywhere or is wrong (`check_selected`).
+moving_func(seed: u64, widths: []const u32, conds: bool) -> (string, string, string)
+    var d = Draw(seed *% 0x9e3779b97f4a7c15 +% 77)
+    val marks = ["", " sext", " zext"]
+    val top = widths[widths.len - 1]
+    val mark = (w: u32, k: u64) -> if w == top then "" else marks[usize(k)]
+    var ps: Buf[string] = buf()
+    var had: Buf[(string, u32)] = buf()
+    var out: Buf[string] = buf()
+    var n: usize = 0
+
+    for k in 0..<2usize
+        val w = widths[usize(d.below(u64(widths.len)))]
+
+        ps.push(s"%p${k}: i${w}${mark(w, d.below(3))}")
+        had.push((s"%p${k}", w))
+
+    // A chain of `len` more instructions, each most often over the last, and the name of its last at `w` bits.
+    val chain = (d: *Draw, n: *usize, had: Buf[(string, u32)], out: Buf[string], len: u64, w: u32) ->
+        for _ in 0..<len
+            var from = had
+
+            if d.below(4) != 0
+                from = buf()
+                from.push(had[had.len() - 1])
+
+            val (line, v) = move_line(d, *n, from, widths, conds)
+
+            out.push(s"%v${*n} = ${line}")
+
+            if v == 1
+                out.push(s"%b${*n} = ext.u i${top}, %v${*n}")
+                had.push((s"%b${*n}", top))
+            else had.push((s"%v${*n}", v))
+
+            *n += 1
+
+        val (x, v) = had[had.len() - 1]
+
+        if v == w then return x
+
+        out.push(s"%v${*n} = ${if v > w then "trunc.wrap" else if d.below(2) == 0 then "ext.s" else "ext.u"} i${w}, ${x}")
+        *n += 1
+        s"%v${*n - 1}"
+    val to = widths[usize(d.below(u64(widths.len)))]
+    val ext = mark(to, d.below(3))
+
+    if d.below(2) == 0
+        val len = 2 + d.below(5)
+
+        out.push(s"ret ${chain(&d, &n, had, out, len, to)}")
+    else
+        val mid = widths[usize(d.below(u64(widths.len)))]
+        val (a, w) = had[0]
+
+        out.push(s"%c = cmp.slt ${a}, i${w} 5")
+        out.push("br.if %c, ^yes, ^no")
+
+        for l in ["^yes:", "^no:"]
+            out.push(l)
+
+            val len = 1 + d.below(3)
+
+            out.push(s"br ^on(${chain(&d, &n, had.copy(), out, len, mid)})")
+
+        out.push(s"^on(%j: i${mid}):")
+        had.push(("%j", mid))
+
+        val len = 1 + d.below(4)
+
+        out.push(s"ret ${chain(&d, &n, had, out, len, to)}")
+
+    (ps.join(", "), s"i${to}${ext}", out.join("\n"))
+end moving_func

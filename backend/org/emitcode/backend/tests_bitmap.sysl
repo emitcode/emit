@@ -197,3 +197,29 @@ sources_are_renamed()
     names.push(9)
     names.push(4)
     assert_eq(map_text(map_renamed(m, names)), "%9<<0 & 0xff00 | %4<<0 & 0xff :32")
+
+// A field extended by its sign with no shift: its top bit turned over, and then taken away.
+@test
+a_field_s_top_bit_taken_away_is_its_sign()
+    for w in [8u32, 32, 64]
+        for top in 0..<w
+            val m = u64(1) << u64(top)
+            val field = map_and(map_source(0, w), map_const(m | (m - 1), w)).unwrap()
+            val turned = map_xor(field, map_const(m, w)).unwrap()
+            val out = map_sub(turned, map_const(m, w)).unwrap()
+
+            assert_eq((top, map_text(out)), (top, map_text(map_ext(map_low(map_source(0, w), top + 1), w, true))))
+
+            for x in INPUTS
+                assert_eq(map_value(out, one(x)), (map_value(turned, one(x)) -% m) & umax_of(w))
+                // And added as the negative number it is, from either side.
+                assert_eq(map_value(map_add(map_const((0 -% m) & umax_of(w), w), turned).unwrap(), one(x)), map_value(out, one(x)))
+
+    // Not with a bit above the one taken away, nor with two taken away, nor with a source.
+    val byte = map_and(map_source(0, 32), map_const(0xff, 32)).unwrap()
+
+    assert(map_sub(byte, map_const(0x40, 32)).is_none() && map_sub(byte, map_const(0xc0, 32)).is_none())
+    assert(map_sub(byte, map_and(map_source(1, 32), map_const(0xff, 32)).unwrap()).is_none())
+    // Nothing taken away is the map itself, and a bit nothing above reaches is a borrow from all of them.
+    assert_eq(map_text(map_sub(byte, map_const(0, 32)).unwrap()), map_text(byte))
+    assert_eq(map_text(map_sub(byte, map_const(0x100, 32)).unwrap()), "%0<<0 & 0xff ^ 0xffffff00 :32")

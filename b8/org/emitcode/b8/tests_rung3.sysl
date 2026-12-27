@@ -3,7 +3,7 @@ module org.emitcode.b8
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Module, Func, parse_module}
-import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleReport}
+import org.emitcode.backend.{pipeline_compile, checked, check_selected, moving_func, RuleReport}
 
 // Rung 3 for Bitty8 (`docs/retro-targets.md` § 5, D1518): functions covering every key of the legal
 // table, compiled to selected MIR and run by the forms' semantics against the IR interpreter running the
@@ -155,3 +155,19 @@ b8_rung3_a_loop()
 
     assert_eq(r.errors.join("\n"), "")
     assert_eq((r.exhaustive, r.boundary, r.refused), (1, 0, 0))
+
+// Functions that move bits about at random between bytes and words, each right whatever stands in the bits nobody was
+// promised.
+@test
+b8_rung3_functions_made_at_random()
+    var texts: Buf[string] = buf()
+
+    for seed in 0..<100u64
+        val (ps, to, lines) = moving_func(seed, [8, 16], true)
+
+        texts.push(b8_func(ps, to, lines))
+
+    val r = b8_rung3(texts)
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq((r.exhaustive + r.boundary, r.refused), (100, 0))

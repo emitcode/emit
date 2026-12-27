@@ -44,10 +44,22 @@ ppc_gap_a_comparison_takes_no_immediate()
     assert_eq(body("%a: i64, %x: i64, %y: i64", "i64", "%p = cmp.slt %a, i64 100\n%r = select %p, %x, %y\nret %r"),
         "    %a:g64 = arg r3\n    %x:g64 = arg r4\n    %y:g64 = arg r5\n    %0:g64 = li %0, 100\n    %1:crf = cmpd %1, %a, %0\n    %p:crbit = crmove %p, 4*%1+lt\n    %r:g64 = isel %r, %x, %y, %p\n    blr r3: %r\n")
 
+// A shift, a field, a rotate and an insertion are each the one instruction whose map it is (D3031), and a word that comes
+// back with zeros above it is returned as it is (D3032, D3040).
 @test
-ppc_gap_a_shift_by_a_constant_is_a_shift_by_a_register()
+ppc_what_only_moves_bits_is_one_instruction()
     assert_eq(body("%a: i32", "i32", "%r = shl.mod %a, i32 5\nret %r"),
-        "    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g32 = li %1, 5\n    %2:g32 = rlwinm %2, %1, 0, 0x1f\n    %r:g32 = slw %r, %a, %2\n    %3:g64 = rlwinm %3, %r, 0, 0xffffffff\n    blr r3: %3\n")
+        "    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g64 = rlwinm %1, %a, 5, 0, 26\n    %r:g32 = low %r, %1\n    blr r3: %1\n")
+    assert_eq(body("%a: i32", "i32", "%x = shl.mod %a, i32 7\n%y = shr.u.mod %a, i32 25\n%r = or %x, %y\nret %r"),
+        "    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g64 = rlwinm %1, %a, 7, 0, 31\n    %r:g32 = low %r, %1\n    blr r3: %1\n")
+    assert_eq(body("%a: i64", "i64", "%x = shl.mod %a, i64 7\n%y = shr.u.mod %a, i64 57\n%r = or %x, %y\nret %r"),
+        "    %a:g64 = arg r3\n    %r:g64 = rldicl %r, %a, 7, 0xffffffffffffffff\n    blr r3: %r\n")
+    // An insertion, over a register its sender extended and over one of which nothing is known above the word.
+    val insert = (ext: string) -> body(s"%d: i32${ext}, %x: i32", "i32", "%k = and %d, i32 -16711681\n%y = and %x, i32 255\n%z = shl.mod %y, i32 16\n%r = or %k, %z\nret %r")
+    val over = "    %0:g64 = arg r3\n    %1:g64 = arg r4\n    %d:g32 = low %d, %0\n    %x:g32 = low %x, %1\n    %2:g64 = rlwimi %0, %x, 16, 8, 15\n    %r:g32 = low %r, %2\n"
+
+    assert_eq(insert(" zext"), over + "    blr r3: %2\n")
+    assert_eq(insert(""), over + "    %3:g64 = rlwinm %3, %r, 0, 0xffffffff\n    blr r3: %3\n")
 
 @test
 ppc_a_constant_wider_than_an_immediate()
@@ -67,10 +79,11 @@ ppc_gap_no_carry_between_two_additions()
         "@main: add: selection has no rule for it on i64")
 
 @test
-ppc_gap_no_load_that_extends()
-    assert_eq(body("%p: ptr", "i64", "%v = load i8, %p, align 1\n%r = ext.u i64, %v\nret %r"), "@main: ext: selection has no rule for it on i8")
+ppc_a_load_extends_as_it_is_read()
+    assert_eq(body("%p: ptr", "i64", "%v = load i8, %p, align 1\n%r = ext.u i64, %v\nret %r"),
+        "    %p:g64 = arg r3\n    %r:g64 = lbz %r, 0(%p)\n    %0:g32 = low %0, %r\n    blr r3: %r\n")
     assert_eq(body("%p: ptr", "i64", "%v = load i32, %p, align 4\n%r = ext.s i64, %v\nret %r"),
-        "    %p:g64 = arg r3\n    %v:g32 = lwz %v, 0(%p)\n    %r:g64 = extsw %r, %v\n    blr r3: %r\n")
+        "    %p:g64 = arg r3\n    %r:g64 = lwa %r, 0(%p)\n    %v:g32 = low %v, %r\n    blr r3: %r\n")
 
 @test
 ppc_gap_no_index_in_an_address()
@@ -93,9 +106,9 @@ ppc_gap_an_addition_and_its_comparison_with_zero()
         "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %x:g64 = arg r5\n    %s:g64 = add %s, %a, %b\n    %0:g64 = li %0, 0\n    %1:g64, %2:crf = subf. %1, %0, %s\n    %p:crbit = crmove %p, 4*%2+eq\n    %r:g64 = isel %r, %x, %s, %p\n    blr r3: %r\n")
 
 @test
-ppc_a_byte_is_stored_as_one_and_masked_first()
+ppc_a_byte_is_stored_as_one_and_not_masked()
     assert_eq(body("%p: ptr", "", "store i8 5, %p, align 1\nret"), "    %p:g64 = arg r3\n    %0:g32 = li %0, 5\n    stb %0, 0(%p)\n    blr\n")
-    assert_eq(body("%p: ptr, %v: i8", "", "store %v, %p, align 1\nret"), "    %p:g64 = arg r3\n    %0:g64 = arg r4\n    %v:g32 = low %v, %0\n    %1:g32 = rlwinm %1, %v, 0, 0xff\n    stb %1, 0(%p)\n    blr\n")
+    assert_eq(body("%p: ptr, %v: i8", "", "store %v, %p, align 1\nret"), "    %p:g64 = arg r3\n    %0:g64 = arg r4\n    %v:g32 = low %v, %0\n    stb %v, 0(%p)\n    blr\n")
 
 // A byte copied by the shared selector alone, from IR the legal table takes as it stands.
 private byte_copy() -> string

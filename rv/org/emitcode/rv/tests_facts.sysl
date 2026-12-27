@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import org.emitcode.opt.{umax_of}
 import org.emitcode.ir.{Module, SlotId, parse_module}
 import org.emitcode.backend.{pipeline_compile, checked, desc_func_text, TargetDesc, SelectBy, select_by, select_desc, kept_bits, through_moves, slot_role, check_selected,
-    mark_crossings}
+    mark_crossings, moving_func}
 
 // What lets an extension or a mask go on RV64 (`docs/bitmaps.md`, D3032–D3037), and each way the fact it goes by can
 // fail to hold, where it stays. Every function here that calls nothing is run as well, with the bits nobody promised
@@ -81,7 +81,7 @@ facts_a_block_parameter_extended_on_one_edge_only_is_extended_after()
     // One reader and one edge that would pay: nothing is gained by asking the edges, and the reader extends.
     val one = says("%a: i64, %b: i64", "i64", JOIN + "br ^on(%b)\n^on(%p: i64):\n%t = trunc.wrap i32, %p\n%r = ext.s i64, %t\nret %r")
 
-    assert(one.contains("ret a0: %r") && one.contains("sext.w %r, %p") || one.contains("addiw %r, %p, 0"), one)
+    assert(one.contains("ret a0: %r") && (one.contains("sext.w %r, %p") || one.contains("addiw %r, %p, 0")), one)
 
     // Extended on both, the parameter is declared so and the reader does nothing.
     val both = says("%a: i64, %b: i64", "i64", JOIN + "%u = trunc.wrap i32, %b\n%y = ext.s i64, %u\nbr ^on(%y)\n^on(%p: i64):\n%t = trunc.wrap i32, %p\n%r = ext.s i64, %t\nret %r")
@@ -209,3 +209,18 @@ facts_what_the_roles_of_the_real_description_keep()
 
         for x in [0u64, 0xffffffffffffffff, 0x0123456789abcdef, 0xfedcba9876543210, 0x80000000]
             assert_eq((through_moves(rv_desc(), c.class, x) ^ x) & umax_of(n), 0)
+
+// Functions that move bits about at random, every value of them read or left out as the selector sees fit: each agrees with
+// the interpreter whatever stands in the bits nobody was promised.
+@test
+facts_functions_made_at_random_are_right()
+    var texts: Buf[string] = buf()
+
+    for seed in 0..<150u64
+        val (ps, to, lines) = moving_func(seed, [8, 16, 32, 64], true)
+
+        texts.push(rv_func(ps, to, lines))
+
+    val r = rv_run(RV64, 64, texts)
+
+    assert_eq((r.errors.join("\n"), r.refused, r.exhaustive + r.boundary), ("", 0, 150))

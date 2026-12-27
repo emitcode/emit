@@ -60,8 +60,8 @@ private counted(body: string) -> int
     n
 
 private val COUNTS: []const (string, int, int) = [
-    ("satu", 6, 3), ("mid", 7, 6), ("field", 4, 2), ("rgb", 7, 4), ("isdig", 11, 2), ("low1", 2, 2), ("clamp", 4, 3), ("avgu", 4, 4), ("hash", 6, 4),
-    ("i32mix", 5, 4), ("abs", 5, 2), ("max", 1, 1), ("rot", 3, 1), ("bseti", 3, 1), ("divw", 1, 1), ("x3", 2, 1), ("div10", 10, 6)
+    ("satu", 6, 3), ("mid", 6, 6), ("field", 2, 2), ("rgb", 4, 4), ("isdig", 8, 2), ("low1", 2, 2), ("clamp", 4, 3), ("avgu", 4, 4), ("hash", 5, 4),
+    ("i32mix", 4, 4), ("abs", 5, 2), ("max", 1, 1), ("rot", 1, 1), ("bseti", 1, 1), ("divw", 1, 1), ("x3", 2, 1), ("div10", 10, 6)
 ]
 
 @test
@@ -86,9 +86,3 @@ one_instruction_functions()
         val (_, p, r, b) = COMPARED[at]
 
         assert(optimised_body(EVERY, rv_func(p, r, b)).contains(s" = ${want} "))
-
-show_all()
-    for (n, p, r, b) in COMPARED
-        val t = optimised_body(EVERY, rv_func(p, r, b))
-
-        println(s"## ${n} ${counted(t)}\n${t}")

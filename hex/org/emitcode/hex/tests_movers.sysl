@@ -11,23 +11,11 @@ import org.emitcode.backend.{movers_of, check_movers, unread_maps}
 every_mover_s_map_is_its_semantics()
     val t = hex_cached()
     val mvs = movers_of(t)
-
-    for m in mvs
-        var is: Buf[string] = buf()
-
-        for i in m.imms
-            is.push(i.name)
-
-        println(s"${m.name} ${m.names.view()} ${m.regs.view()} -> ${m.w} [${is.join(" ")}]")
-
     val (errors, run) = check_movers(t, mvs)
 
     assert_eq(errors.join("\n"), "")
-    println(s"${mvs.len()} movers, ${run} maps")
+    assert_eq((mvs.len(), run), (34, 3193))
 
     val (missed, asked) = unread_maps(mvs)
 
-    println(s"${asked} asked, ${missed.len()} missed")
-
-    for k in 0..<missed.len()
-        if k % 97 == 0 then println(missed[k])
+    assert_eq((missed.join("\n"), asked), ("", 2967))

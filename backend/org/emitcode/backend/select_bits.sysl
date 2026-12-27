@@ -173,6 +173,7 @@ private map_op(op: Op, w: u32, ms: Buf[BitMap]) -> Option[BitMap]
 
     op match
         OpArith(ArAdd, _) | OpPtrAdd(_) -> map_add(ms[0], ms[1])
+        OpArith(ArSub, _) -> map_sub(ms[0], ms[1])
         OpBit(BwAnd) -> map_and(ms[0], ms[1])
         OpBit(BwOr) -> map_or(ms[0], ms[1])
         OpBit(BwXor) -> map_xor(ms[0], ms[1])
@@ -207,7 +208,7 @@ known_written(s: Sem, args: Buf[Known], nresults: usize) -> Buf[Known]
 
 // Whether any map may come of `op`, before its operands are looked at.
 private moves(op: Op) -> bool = op match
-    OpArith(ArAdd, _) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpTrunc(_, _) | OpCmp(_) | OpFreeze | OpPtrAdd(_) -> true
+    OpArith(ArAdd, _) | OpArith(ArSub, _) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpTrunc(_, _) | OpCmp(_) | OpFreeze | OpPtrAdd(_) -> true
     OpCount(k) -> k is CtRotl || k is CtRotr || k is CtBswap
     _ -> false
 
@@ -293,10 +294,10 @@ impl[L: Level] DSel[L]
         self.hopes[i.ix()] = Some(k)
         k
 
-    // What choice `c` leaves known of its register of `w` bits.
     // What is known of the register `r` IR value `v` was had in.
     known_in(*self, v: ValueId, r: ValueId) -> Known = if self.vbits(v) == 1 then self.expected(v) else self.known_of(r)
 
+    // What choice `c` leaves known of its register of `w` bits.
     private known_by(*self, c: Choice, w: u32) -> Known = c.way match
         WyIs(s, _) -> if self.class_bits(ValueId(s)) == w then self.expected(ValueId(s)) else known_any(w)
         WyMove(p, _, _) -> known_low(known_map(p.map), w)

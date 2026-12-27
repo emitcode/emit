@@ -1,0 +1,29 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.opt.{mpat_text}
+import org.emitcode.backend.{check_low, kept_bits, through_moves}
+
+// What the shared selector reads out of PowerPC's description of rules right on their low bits, and of how much of a
+// register its moves keep (`docs/bitmaps.md`, D3036, D3043).
+
+@test
+ppc_every_rule_right_on_its_low_bits_is()
+    val lows = ppc_select_by().lows
+    val r = check_low(ppc_cached(), lows)
+
+    for l in lows
+        println(s"${l.name}: ${mpat_text(l.pat)}")
+
+    assert_eq((r.errors.join("\n"), r.refused), ("", 0))
+
+@test
+ppc_what_the_moves_of_each_class_keep()
+    for c in ppc_cached().classes
+        val n = kept_bits(ppc_cached(), c.class)
+
+        println(s"${c.name} ${c.bits} ${n}")
+
+        for x in [0u64, 0xffffffffffffffff, 0x0123456789abcdef, 0xfedcba9876543210, 0x80000000]
+            assert_eq((through_moves(ppc_cached(), c.class, x) ^ x) & (if n == 64 then 0xffffffffffffffff else (u64(1) << u64(n)) - 1), 0)

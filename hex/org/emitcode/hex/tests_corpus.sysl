@@ -124,10 +124,10 @@ hex_corpus_counts()
 
     assert_eq(out.join("; "), "add_shl 2 2 2; mla 2 2 2; logic 2 2 2; choose 3 3 3; smin 2 2 2; joined 5 5 5; joined3 6 6 6; cond_add 4 4 4; cond_mov " +
         "3 3 3; two_ways 6 6 6; br_joined refused refused refused; is_less refused refused refused; is_equal refused refused " +
-        "refused; bit_test 4 4 4; field 2 2 2; sfield 3 3 3; insert 4 4 4; absolute 2 2 2; element 3 3 3; sum 11 11 11; add_to 4 " +
-        "4 4; store_k 3 3 3; byte 3 2 2; add64 refused refused refused; mulhi 24 20 20; big 2 2 2; mask 2 2 2; minus 3 3 3; " +
+        "refused; bit_test 4 4 4; field 2 2 2; sfield 3 3 3; insert 2 2 2; absolute 2 2 2; element 3 3 3; sum 11 11 11; add_to 4 " +
+        "4 4; store_k 3 3 3; byte 2 2 2; add64 refused refused refused; mulhi 21 20 20; big 2 2 2; mask 2 2 2; minus 3 3 3; " +
         "var_shift 3 3 3; leading 2 2 2; in_range 4 4 4; cond_store 6 6 6; global_load 3 3 3; call_it 3 3 3; maclast 2 2 2; " +
-        "neg_const 2 2 2; ret_neg 2 2 2; param_bool 3 3 3; br_param refused refused refused; not_bool refused 4 4; misaligned 2 " +
+        "neg_const 2 2 2; ret_neg 2 2 2; param_bool 3 3 3; br_param refused refused refused; not_bool 4 4 4; misaligned 2 " +
         "2 2; sel_const 3 3 3; sel_and 3 3 3")
 
 @test
@@ -320,9 +320,7 @@ hex_corpus_insert()
         func @main {
             %d:gpr = arg r0
             %x:gpr = arg r1
-            %h:gpr = and (%d,#-2017)
-            %l:gpr = and (%x,#63)
-            %r:gpr = set %h |= asl(%l,#5)
+            %r:gpr = set %d = insert(%x,#6,#5)
             ret r0: %r
         }
         """)
@@ -398,7 +396,7 @@ hex_corpus_store_k()
 
 @test
 hex_corpus_byte()
-    assert_eq(hex_selected(byte()), "func @main {\n    %p:gpr = arg r0\n    %b:gpr = memub (%p+#3)\n    %r:gpr = and (%b,#255)\n    ret r0: %r\n}\n")
+    assert_eq(hex_selected(byte()), "func @main {\n    %p:gpr = arg r0\n    %b:gpr = memub (%p+#3)\n    ret r0: %b\n}\n")
 
 @test
 hex_corpus_add64()
@@ -549,7 +547,18 @@ hex_corpus_br_param()
 
 @test
 hex_corpus_not_bool()
-    assert_eq(hex_selected(not_bool()), "refused: @main: no form makes the constant 1 of 1 bits")
+    assert_eq(hex_selected(not_bool()), raw"""
+        func @main {
+            %a:gpr = arg r0
+            %b:gpr = arg r1
+            %c:gpr = arg r2
+            %d:gpr = arg r3
+            %k:pred = set cmp.gt(%b,%a)
+            %n:pred = not (%k)
+            %r:gpr = mux (%n,%c,%d)
+            ret r0: %r
+        }
+        """)
 
 @test
 hex_corpus_misaligned()

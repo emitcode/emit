@@ -140,9 +140,24 @@ map_and(a: BitMap, b: BitMap) -> Option[BitMap]
 
 map_or(a: BitMap, b: BitMap) -> Option[BitMap] = map_and(map_not(a), map_not(b)).map(m -> map_not(m))
 
-// `a` plus `b` where no bit can be 1 in both, so that nothing is carried.
-map_add(a: BitMap, b: BitMap) -> Option[BitMap] =
-    if (umax_of(a.w) & ~a.zeros() & ~b.zeros()) != 0 then None else map_or(a, b)
+// `a` plus `b` where no bit can be 1 in both, so that nothing is carried; and where one takes the top bit away from a value
+// that ends at it, which spreads what the bit is not: `(v ^ top) − top` is how a field is extended by its sign without a shift.
+map_add(a: BitMap, b: BitMap) -> Option[BitMap]
+    if (umax_of(a.w) & ~a.zeros() & ~b.zeros()) == 0 then return map_or(a, b)
+
+    if a.pieces.is_empty() then field_sign(b, a.flip) else if b.pieces.is_empty() then field_sign(a, b.flip) else None
+
+// `a` minus `b`, where it is a map: `b` a constant.
+map_sub(a: BitMap, b: BitMap) -> Option[BitMap] =
+    if b.pieces.is_empty() then map_add(a, map_const((0 -% b.flip) & umax_of(a.w), a.w)) else None
+
+// `m` plus `n`, the negative of a power of two, where `m` has nothing above that bit.
+private field_sign(m: BitMap, n: u64) -> Option[BitMap]
+    val top = (0 -% n) & umax_of(m.w)
+
+    if top.count_ones() != 1 || (umax_of(m.w) & ~m.zeros() & ~(top | (top -% 1))) != 0 then return None
+
+    Some(map_ext(map_low(map_xor(m, map_const(top, m.w))?, u32(top.trailing_zeros()) + 1), m.w, true))
 
 // `m` rotated left by `n`, below its width; and its bytes reversed, its width whole bytes.
 map_rotl(m: BitMap, n: u32) -> BitMap = if n == 0 then m else map_or(map_shl(m, n), map_lshr(m, m.w - n)).unwrap()

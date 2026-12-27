@@ -56,7 +56,7 @@ private val EXTENDED: []const (string, string, string, string, string, string) =
         "%0:x = slli %0, %a, 32\n%s:x = srli %s, %0, 32\n%r:x = add %r, %s, %b\nret a0: %r"),
     ("zba", "%a: i32, %b: i64", "i64", "%s = ext.u i64, %a\n%t = shl.mod %s, i64 2\n%r = add.wrap %t, %b\nret %r",
         "%r:x = sh2add.uw %r, %a, %b\nret a0: %r",
-        "%0:x = slli %0, %a, 32\n%s:x = srli %s, %0, 32\n%t:x = slli %t, %s, 2\n%r:x = add %r, %t, %b\nret a0: %r"),
+        "%0:x = slli %0, %a, 32\n%t:x = srli %t, %0, 30\n%r:x = add %r, %t, %b\nret a0: %r"),
     ("zba", "%a: i64", "i64", "%r = and %a, i64 4294967295\nret %r",
         "%r:x = slli.uw %r, %a, 0\nret a0: %r",
         "%0:x = slli %0, %a, 32\n%r:x = srli %r, %0, 32\nret a0: %r"),
@@ -186,7 +186,7 @@ private val PLAIN: []const (string, string, string, string) = [
     ("%a: i64", "i64", "%t = trunc.wrap i32, %a\n%r = ext.s i64, %t\nret %r",
         "%r:x = addiw %r, %a, 0\nret a0: %r"),
     ("%a: i32, %b: i32", "i32", "%r = add.wrap %a, %b\nret %r",
-        "%0:x = addw %0, %a, %b\nret a0: %0"),
+        "%r:x = addw %r, %a, %b\nret a0: %r"),
     ("%a: i32", "i32", "%r = add.wrap %a, i32 5\nret %r",
         "%0:x = addiw %0, %a, 5\nret a0: %0"),
     ("%a: i32, %b: i32", "i32", "%r = sub.wrap %a, %b\nret %r",
@@ -243,8 +243,8 @@ c_changes_no_selection()
 @test
 nothing_is_selected_that_nothing_reads()
     assert_eq(rv_body(["m"], rv_func("%a: i32, %b: i32", "i32", "%r = div.s.poison %a, %b\nret %r")),
-        "%0:x = divw %0, %a, %b\nret a0: %0")
-    assert_eq(rv_body(["m"], rv_func("%a: i32, %b: i32", "i32", "%r = rem.u.poison %a, %b\nret %r")), "%0:x = remuw %0, %a, %b\nret a0: %0")
+        "%r:x = divw %r, %a, %b\nret a0: %r")
+    assert_eq(rv_body(["m"], rv_func("%a: i32, %b: i32", "i32", "%r = rem.u.poison %a, %b\nret %r")), "%r:x = remuw %r, %a, %b\nret a0: %r")
     assert_eq(rv_body(["m"], rv_func("%a: i64, %b: i64", "i64", "%x = mul.wrap %a, %b\n%c = cmp.eq i64 3, i64 3\n%r = select %c, %a, %x\nret %r")), "ret a0: %a")
     assert_eq(rv_body(["rv64"], rv_func("%a: i64, %b: i64", "i64", "%x = add.wrap %a, %b\nret %a")), "ret a0: %a")
 

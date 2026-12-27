@@ -3,7 +3,8 @@ module org.emitcode.b8
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{parse_module}
-import org.emitcode.backend.{pipeline_final, checked, desc_alloc_text}
+import org.emitcode.backend.{pipeline_final, checked, desc_alloc_text, kept_bits, through_moves}
+import org.emitcode.opt.{umax_of}
 
 // Bitty8 allocated and framed (rung 4, D1571–D1576): legal IR through the shared selector, the local
 // allocator and the frame pass, each stage checked, printed with each value's register.
@@ -62,3 +63,28 @@ b8_alloc_an_argument_at_256_bytes_is_refused()
 b8_alloc_a_call()
     assert_eq(b8_final("emit 1\nfunc @g(%x: i16) -> i16 {\n    ret %x\n}\nfunc @main(%a: i16, %b: i16) -> i16 {\n    %c = call @g(%a)\n    %r = add.wrap %c, %b\n    ret %r\n}\n"), 
         "func @g {\n    D = LD D, [SP+2]\n    RET\n}\n\nfunc @main {\n    slot $spill1 : 2 align 1\n\n    Y = ARG Y\n    PUSH Y\n    ADD SP, #0xFFFC\n    D = LD D, [SP+8]\n    X = LD X, [SP+10]\n    ST [SP+0], D\n    ST [SP+2], X\n    D = CALL @g() -> D\n    X = MOV X, D\n    Y = LD Y, [SP+2]\n    X = ADD X, Y\n    D = MOV D, X\n    ADD SP, #0x0004\n    Y = POP Y\n    RET\n}\n")
+
+// A value whose extension was left out, since its register holds zeros above the byte already (D3032), kept across a call
+// that destroys every register: it is spilled and loaded back at the width of its class, both bytes, so the zeros are
+// still there (D3043).
+@test
+b8_alloc_an_extension_left_out_survives_a_spill()
+    val kept = (body: string) -> b8_final("emit 1\nfunc @g(%x: i16) -> i16 {\n    ret %x\n}\nfunc @main(%b: i8) -> i16 {\n    %w = ext.u i16, %b\n    %c = call @g(%w)\n" + body + "}\n")
+    val plain = kept("    %r = add.wrap %w, %c\n    ret %r\n")
+
+    assert_eq(plain, "")
+    // Extended again after the call, it is the same code.
+    assert_eq(kept("    %t = trunc.wrap i8, %w\n    %x = ext.u i16, %t\n    %r = add.wrap %x, %c\n    ret %r\n"), plain)
+
+@test
+b8_alloc_what_every_class_s_moves_keep()
+    val t = b8_cached()
+
+    for c in t.classes
+        val n = kept_bits(t, c.class)
+
+        // Bitty8 moves each class whole.
+        assert_eq((c.name, n), (c.name, c.bits))
+
+        for x in [0u64, 0xffff, 0x1234, 0xfedc, 0x80]
+            assert_eq((c.name, (through_moves(t, c.class, x & umax_of(c.bits)) ^ x) & umax_of(n)), (c.name, 0))

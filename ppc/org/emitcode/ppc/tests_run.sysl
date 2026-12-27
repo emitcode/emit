@@ -4,7 +4,7 @@ module org.emitcode.ppc
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Module, Func, parse_module}
 import org.emitcode.opt.{OptLevel, O0, O2}
-import org.emitcode.backend.{check_selected, RuleReport}
+import org.emitcode.backend.{check_selected, moving_func, RuleReport}
 
 // Selected PowerPC code run by the forms' semantics against the IR interpreter running the same text, at the
 // boundary tier: every operation of the legal table the engine selects today, at both widths.
@@ -156,5 +156,18 @@ ppc_run_the_corpus()
 
     assert_eq(r.errors.join("\n"), "")
     assert_eq(r.refused, 0)
-    assert_eq(refused.join(" "), "both-conditions condition-as-a-number is-zero insert-a-field add-two-doublewords load-a-byte")
-    assert_eq(texts.len(), 14)
+    assert_eq(refused.join(" "), "both-conditions condition-as-a-number is-zero add-two-doublewords")
+    assert_eq(texts.len(), 15)
+
+// Functions that move bits about at random between words and doublewords, bytes and halves among them, each right whatever
+// stands in the bits nobody was promised.
+@test
+ppc_run_functions_made_at_random()
+    var texts: Buf[string] = buf()
+
+    for seed in 0..<150u64
+        val (ps, to, lines) = moving_func(seed, [8, 16, 32, 64], false)
+
+        texts.push(ppc_func(ps, to, lines))
+
+    all_right(texts)
