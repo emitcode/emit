@@ -449,6 +449,8 @@ impl[L: Level] DSel[L]
         val n = self.src.inst_at(i)
         val iop = match_op(n.op)
 
+        if op is OpMinMax(k) && iop == OpSelect && self.vbits(n.result(0)) == bits then return self.fits_min_max(r, k, args, i, mt)
+
         if !mach_like(op, iop) || n.nresults < 1 || self.vbits(n.result(0)) != bits then return None
 
         val xs = self.src.args(i)
@@ -481,6 +483,32 @@ impl[L: Level] DSel[L]
         m = copy_match(mt)
         m = self.fits(r, args[0], xs[1], m)?
         self.fits(r, args[1], xs[0], m)
+
+    // `mt` with the `select` `i` matched to the minimum or maximum `k` of `args`, where it picks between the two values
+    // its condition compares (D2927).
+    private fits_min_max(*self, r: Derived[L::Op], k: MinMax, args: Buf[MPat], i: InstId, mt: Match) -> Option[Match]
+        val xs = self.src.args(i)
+        val j = self.def_of(xs[0])?
+        val cc = self.src.inst_at(j).op match
+            OpCmp(cc) -> cc
+            _ -> return None
+        val ys = self.src.args(j)
+        val is_ = (a: ValueId, b: ValueId) -> a == b || (self.konst(a).is_some() && self.konst(a) == self.konst(b) && self.vbits(a) == self.vbits(b))
+        val same = is_(ys[0], xs[1]) && is_(ys[1], xs[2])
+
+        if !same && !(is_(ys[0], xs[2]) && is_(ys[1], xs[1])) then return None
+
+        if picks(cc, same) != Some(k) then return None
+
+        var m = copy_match(mt)
+
+        m = self.fits(r, args[0], xs[1], m)?
+        m = self.fits(r, args[1], xs[2], m)?
+
+        // The comparison has no other reader, so it is not made.
+        if self.covered[j.ix()] then m.covered.push(j)
+
+        Some(m)
 
     // The cheapest rule matching operation `i`: a branch rule (`branch`) or a value rule; `None` where none
     // does.
@@ -1300,10 +1328,40 @@ imms_in_range[F, C](t: TargetDesc[F, C], op: F) -> bool
 
     true
 
+// The operands of operation `i` its selection reads: all of them, but of a `select` that is one of its values, as the
+// other is poison or its condition a number, that value alone.
+private reads(m: &Module, f: &Function, i: InstId, known: Buf[Option[u64]]) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+    val xs = f.args(i)
+
+    if f.inst_at(i).op == OpSelect
+        val poison = (v: ValueId) -> f.value_at(v).def match
+            DConst(c) -> m.const_at(c) is CPoison(_)
+            _ -> false
+        val condition = f.value_at(xs[0]).def match
+            DConst(c) -> m.const_at(c) match
+                CInt(_, ws) -> Some(ws[0])
+                _ -> None
+            _ -> known[xs[0].ix()]
+
+        if poison(xs[1]) || condition == Some(0)
+            out.push(xs[2])
+            return out
+
+        if poison(xs[2]) || condition.is_some()
+            out.push(xs[1])
+            return out
+
+    for v in xs
+        out.push(v)
+
+    out
+end reads
+
 // What an operation legalisation left over constants or for nobody comes to (D2937): by value, the number an integer
 // operation over constants gives, as the interpreter gives it; and by operation, whether it is dead: such a
-// number's, or a pure operation whose result nothing live reads. `uses` loses the uses of the dead.
-private settle(m: &Module, f: &Function, order: Buf[BlockId], uses: Buf[u32]) -> (Buf[Option[u64]], Buf[bool])
+// number's, or a pure operation whose result nothing live reads; and by value, how many times the live read it.
+private settle(m: &Module, f: &Function, order: Buf[BlockId]) -> (Buf[Option[u64]], Buf[bool], Buf[u32])
     var known: Buf[Option[u64]] = buf_filled(f.values.len(), None)
     var dead: Buf[bool] = buf_filled(f.insts.len(), false)
     val width = (v: ValueId) -> m.type_at(f.type_of(v)) match
@@ -1343,6 +1401,17 @@ private settle(m: &Module, f: &Function, order: Buf[BlockId], uses: Buf[u32]) ->
                         dead[i.ix()] = true
                 _ -> ()
 
+    var uses: Buf[u32] = buf_filled(f.values.len(), u32(0))
+
+    for b in order
+        for i in f.block_at(b).insts
+            for v in reads(m, f, i, known)
+                uses[v.ix()] += 1
+
+            for k in 0..<f.inst_at(i).succ_len
+                for v in f.succ_args(f.succ(i, k))
+                    uses[v.ix()] += 1
+
     for bk in 0..<order.len()
         val is = f.block_at(order[order.len() - 1 - bk]).insts
 
@@ -1353,10 +1422,10 @@ private settle(m: &Module, f: &Function, order: Buf[BlockId], uses: Buf[u32]) ->
 
             dead[i.ix()] = true
 
-            for v in f.args(i)
+            for v in reads(m, f, i, known)
                 uses[v.ix()] -= 1
 
-    (known, dead)
+    (known, dead, uses)
 end settle
 
 // Operation `i` of `f` as the selector folds it into its users, where it may: a comparison whose one use is
@@ -1441,7 +1510,6 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
         Ok(b) -> b
         Err(e) -> return Err(s"@${f.name}: its signature ${e}")
     val order = rpo(f, f.body())
-    var uses: Buf[u32] = buf_filled(f.values.len(), u32(0))
 
     for b in order
         for i in f.block_at(b).insts
@@ -1449,14 +1517,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
 
             if n.nregions > 0 then return Err(s"@${f.name}: ${IrLevel.word(n.op)}: selection takes flattened IR, and this operation owns regions")
 
-            for v in f.args(i)
-                uses[v.ix()] += 1
-
-            for k in 0..<n.succ_len
-                for v in f.succ_args(f.succ(i, k))
-                    uses[v.ix()] += 1
-
-    val (known, dead) = settle(m, f, order, uses)
+    val (known, dead, uses) = settle(m, f, order)
     var c = DSel[L](t, by, m, f, g, buf_filled(f.values.len(), NO_VAL), uses, buf_filled(f.insts.len(), false), buf_filled(f.blocks.len(), NO_VAL),
         g.entry(), f.entry(), NOWHERE, own, counts, buf_filled(f.values.len(), MxNone),
         known, buf_filled(f.insts.len(), NO_COST), buf_filled(by.rules.len(), NO_COST), map())

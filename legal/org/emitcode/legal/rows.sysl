@@ -121,6 +121,8 @@ private is_raise(f: &Function, i: InstId, used: Buf[bool]) -> bool
     val n = f.inst_at(i)
     val trapping = n.op match
         OpArith(_, OvTrap(_)) -> true
+        OpNeg(OvTrap(_)) -> true
+        OpAbs(OvTrap(_)) -> true
         OpCarry(_, OvTrap(_)) -> true
         OpDiv(_, DmTrap) -> true
         _ -> false
@@ -468,9 +470,6 @@ impl Legaliser
     // of at least `2n` (where the full product fits), as pieces of that width; refused when the row has
     // no instruction or routine that wide.
     full_product(*self, a: ValueId, b: ValueId, n: u32, signed: bool) -> Result[Buf[ValueId], string]
-        // The two halves, each an instruction.
-        if self.t.covers(FmMul, n) && self.t.covers(FmMulHigh, n) then return Ok(two_values(self.b.mul(OvWrap, a, b), self.b.mul_high(signed, a, b)))
-
         self.t.choose(FmMul, 2 * n) match
             WInsn(w) ->
                 var out: Buf[ValueId] = buf()
@@ -484,6 +483,8 @@ impl Legaliser
                     args.extend(self.routine_operand(x, w, signed)?.view())
 
                 self.call_routine(self.t.routine_at(FmMul, at).names[0], self.pieces_of(w, 2, false), args, self.pieces(w), w)
+            // The two halves: the high one an instruction, or made of the products of the operands' halves.
+            _ if n == self.t.limb() && self.t.covers(FmMul, n) -> Ok(two_values(self.b.mul(OvWrap, a, b), self.limb_high(signed, a, b)))
             _ -> Err(s"a product of ${n} bits that overflows is judged at ${2 * n} bits, and ${self.t.name} has no instruction or routine for mul on i${2 * n}")
     end full_product
 
@@ -788,7 +789,7 @@ private bind_ovf(c: *Legaliser, i: InstId, r: ValueId, f: ValueId, n: u32)
     c.bind_result(i, 0, one_value(r))
 
 // `add`, `sub` and `neg` whose overflow is asked for, at a register width with no instruction that says it
-// (D2935). An unsigned sum overflows when it is below an operand, a difference when it borrows; signed, when the
+// (D2939). An unsigned sum overflows when it is below an operand, a difference when it borrows; signed, when the
 // result's sign is not the exact one's, which is where it differs from both operands' of a sum, and from the
 // first of two that differ.
 r_flag(c: *Legaliser, i: InstId) -> string
@@ -812,7 +813,7 @@ r_flag(c: *Legaliser, i: InstId) -> string
     bind_ovf(c, i, r, f, n)
     ""
 
-// `abs` at a register width with no instruction for it (D2935): the sign spread over the word, the value turned over
+// `abs` at a register width with no instruction for it (D2939): the sign spread over the word, the value turned over
 // by it and one more taken off. The one value it overflows for is MIN.
 r_abs(c: *Legaliser, i: InstId) -> string
     if stays(c, i) then return copy_plain(c, i)
@@ -832,7 +833,7 @@ r_abs(c: *Legaliser, i: InstId) -> string
     bind_ovf(c, i, r, c.b.cmp(CcSlt, r, c.int(n, 0)), n)
     ""
 
-// `min` and `max` at a register width with no instruction for them (D2935): the comparison, and a `select` by it.
+// `min` and `max` at a register width with no instruction for them (D2939): the comparison, and a `select` by it.
 r_min_max(c: *Legaliser, i: InstId) -> string
     if stays(c, i) then return copy_plain(c, i)
 
@@ -847,7 +848,7 @@ r_min_max(c: *Legaliser, i: InstId) -> string
     c.bind_result(i, 0, one_value(c.b.select(c.b.cmp(cc, x, y), x, y)))
     ""
 
-// `rotl` and `rotr` at a register width with no instruction for them (D2935): a shift each way, by the amount and by
+// `rotl` and `rotr` at a register width with no instruction for them (D2939): a shift each way, by the amount and by
 // its negative, both taken modulo the width, so that an amount of 0 leaves the value ored with itself.
 r_rotate(c: *Legaliser, i: InstId) -> string
     if stays(c, i) then return copy_plain(c, i)
@@ -887,7 +888,7 @@ r_rotate(c: *Legaliser, i: InstId) -> string
     ""
 end r_rotate
 
-// `bswap` and `bitrev` at a register width with no instruction for them (D2935): neighbouring halves of ever larger
+// `bswap` and `bitrev` at a register width with no instruction for them (D2939): neighbouring halves of ever larger
 // parts exchanged, from bytes or bits up. A width that is no power of two is shifted down from the reversal of the
 // next above, which a register's never is.
 private r_reverse(c: *Legaliser, i: InstId, k: Count) -> string

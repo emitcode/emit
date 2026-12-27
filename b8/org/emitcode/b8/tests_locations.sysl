@@ -84,10 +84,9 @@ b8_an_unreached_block_is_deleted()
 b8_an_address_made_after_all_keeps_its_own_place()
     assert_eq(b8_located("emit 1\nfunc @main(%p: ptr, %a: i8) -> i8 {\n    %q = ptr.add %p, i16 1000  #2:5\n    store %a, %q, align 1  #3:5\n    ret %a  #4:5\n}\n"), "LD -\nLD -\nADD 2:5\nST 3:5\nLD 4:5\nLD 4:5\nPAIR 4:5\nRET 4:5\ndropped ")
 
-// A compare whose one user sits in a block never reached is not set aside for it: it is selected where it
-// stands, and only the unreached branch is declared deleted.
+// A compare whose one user sits in a block never reached is read by nothing: it is deleted with the branch (D2937).
 @test
-b8_a_compare_for_an_unreached_branch_is_selected_where_it_stands()
+b8_a_compare_for_an_unreached_branch_is_deleted_with_it()
     val m = parse_module("emit 1\nfunc @main(%a: i8, %b: i8) -> i8 {\n    %k = cmp.eq %a, %b  #2:5\n    ret %a  #3:5\n^dead:\n    br.if %k, ^dead, ^dead  #5:5\n}\n", 16).unwrap()
     val f = b8_select(m).unwrap().funcs[0]
     var gone: Buf[string] = buf()
@@ -95,7 +94,7 @@ b8_a_compare_for_an_unreached_branch_is_selected_where_it_stands()
     for d in f.dropped
         gone.push(places_text(f, d))
 
-    assert_eq(gone.join(" "), "5:5")
+    assert_eq(gone.join(" "), "2:5 5:5")
 
 // A rule whose pattern covers its operands' operations (the sign spread `select(trunc(shr(x, 7)), -1, 0)`)
 // fuses their places into its instructions.

@@ -21513,5 +21513,47 @@ Each buffer has a cell in the frame; an operation run again releases its last on
 *2026-12-26 · `rv/…/compressed.sysl`, `backend/…/verify.sysl` · Decided (Claude, 2026-12-26, D2934)*
 
 **Question:** the C extension writes about thirty instructions in sixteen bits: where the destination is a source, where the immediate is small, where the registers are x8 to x15.
-**Choice:** every one is an encoding of a form that exists (D1000), and no form is added: selection, the rules and the semantics do not know. The only thing missing was a guard that a register is in a run, so `within` takes a register operand too, each number of the run in its class. `add` and `addi` share one encoding, `mv`; it decodes as whichever the target lists first.
+**Choice:** every one is an encoding of a form that exists (D1000), and no form is added: selection, the rules and the semantics do not know. The only thing missing was a guard that a register is in a run, so `within` takes a register operand too, each number of the run in its class. `mv` is `addi`'s alone, the copy: one word is one form's (D1052), and selection never writes an `add` with x0. LLVM shortens that `add` too; here it stays four bytes, a difference the table test names.
 **Alternatives:** *Forms of their own, and a pass that shrinks* — LLVM's way: the instructions twice, and a table between them.
+
+## D2935. A match costs its whole tree
+*2026-12-27 · `backend/…/select_desc.sysl` · Decided (Claude, 2026-12-27, D2935)*
+
+**Question:** the selector took the cheapest rule for an operation by the rule's own cost, plus 1 for a constant. `add(shl(a, 2), b)` matched `add` and `sh2add` at one cost each, and the shift the first leaves was in neither, so which instruction a program got hung on the order of the rules.
+**Choice:** a match costs its rule, the constants its steps read, and what each operand still costs: nothing where it is selected already, the forms that make it where it is a constant, and where it is an operation waiting for this use, that operation's own cheapest match, worked out once. This is optimal tiling of the block's trees; `sh2add`, `andn`, `bset`, `sext.b` and the shift pairs of the base all follow, and no rule has a priority.
+**Alternatives:** *Largest pattern first* — LLVM's `AddedComplexity`, a number written by hand on hundreds of patterns to repair what a missing cost says. *Extraction over a graph* — the back session does it for A64; a target with rules alone gets most of it here at linear cost.
+
+## D2936. A truth value is a register holding 0 or 1, to a pattern too
+*2026-12-27 · `backend/…/select_desc.sysl` `fits_truth`, `on_truths` · Decided (Claude, 2026-12-27, D2936)*
+
+**Question:** `czero.eqz`'s pattern tests a register against 0, and the condition of a `select` is an `i1`; and `and` of two `i1`s had no rule at all.
+**Choice:** where a pattern compares a register with 0 for difference, any `i1` matches with its own register, since D1325 holds it as 0 or 1; the opposite comparison is reached by exchanging the values. `and`, `or`, `xor` and `not` (as `xor` with 1) of `i1`s use the cheapest rule for the operation at the register's width, whose answer over 0 and 1 is 0 or 1.
+**Alternatives:** *A rule at `i1` in each target* — the same fact written per target. *`i1` promoted by legalisation* — loses that it is one bit, which a branch and a flag register want.
+
+## D2937. Selection reads what is live, and folds what legalisation left constant
+*2026-12-27 · `backend/…/select_desc.sysl` `settle` · Decided (Claude, 2026-12-27, D2937)*
+
+**Question:** legalisation writes checks nothing reads (a division's MIN by −1, where the answer is poison) and arithmetic on constants (an amount masked by the width). Both were selected.
+**Choice:** before selection an integer operation over constants is the number the interpreter gives, and a pure operation nothing live reads is dead; a `select` with a poison side or a known condition reads one operand. No instruction is made for either, and a location held only by the dead is declared deleted.
+**Alternatives:** *A cleaning pass after legalisation* — a second copy of the function at `-O0`; the walk here is the one selection already makes to count uses. *Every expansion written not to leave any* — each would test for constants on its own.
+
+## D2938. Encodings may share a pattern their guards divide
+*2026-12-27 · `backend/…/verify.sysl` `shared_word` · Decided (Claude, 2026-12-27, D2938)*
+
+**Question:** `c.jr` and `c.mv` are one pattern of fixed bits, told apart by a register that may not be x0; the check for overlaps read fixed bits and classes alone and refused them.
+**Choice:** where one of two encodings of one width has a guard and at most 16 bits are free, every word both match is decoded as each, and the lowest that is an instance of both is the fault reported. So the check is exact for 16-bit instruction sets, and as strict as it was for wider ones.
+**Alternatives:** *An order between encodings* — decoding would hang on it, and a mistake would hide. *Reasoning on guards as sets* — more code, and no more exact.
+
+## D2939. The legal table may say what no instruction does
+*2026-12-27 · `legal/…/table.sysl` `fam_optional`, `rows.sysl` · Decided (Claude, 2026-12-27, D2939)*
+
+**Question:** `min`, the rotates, `bswap`, `bitrev`, `abs` and an addition that answers its overflow had no family in the legal table, so they always reached selection as they were. A64 has rules or code for each; a target without them refused a program using one.
+**Choice:** six families, each optional: a table with no row for one leaves the operation, as before, and a table with a row has it where the row has an instruction and has it written out elsewhere. `min` is a comparison and a `select`, a rotate two shifts and an `or`, a reversal exchanged halves, `abs` the sign spread, an overflow the comparison that shows it. Coverage asks for a rule wherever a row says an instruction is. Bitty8 and the 48K take five of the six; RISC-V takes all.
+**Alternatives:** *Required rows* — every table would answer for operations its selector already handles its own way. *Expansion in the selector when no rule matches* — a second legaliser, and the optimiser could not see what an operation costs.
+
+## D2940. A minimum is read from the `select` that writes it
+*2026-12-27 · `backend/…/select_desc.sysl` `fits_min_max` · Decided (Claude, 2026-12-27, D2940)*
+
+**Question:** a front end writes `a < b ? a : b`; only the optimiser makes it `min`, so without it a target with the instruction did not use it.
+**Choice:** a rule for `min` or `max` matches a `select` between the two values its condition compares, by the same table that reads a form's semantics as a minimum (D2927).
+**Alternatives:** *One canonical form in legalisation* — a target without the instruction would have it written out again.

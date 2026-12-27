@@ -705,7 +705,15 @@ private tidy(op: Op, bits: u32, xs: Buf[MPat]) -> MPat
         OpExt(_, _) -> if pat_bits(xs[0]) == bits then return xs[0]
         OpSelect ->
             min_max_of(xs) match
-                Some(k) -> return MpOp(OpMinMax(k), bits, pair(xs[1], xs[2]))
+                Some(k) ->
+                    // The two are one either way round: the lower operand first, as a pattern is spelled.
+                    val later = xs[1] match
+                        MpReg(a, _) -> xs[2] match
+                            MpReg(b, _) -> a > b
+                            _ -> false
+                        _ -> false
+
+                    return MpOp(OpMinMax(k), bits, if later then pair(xs[2], xs[1]) else pair(xs[1], xs[2]))
                 None -> ()
         OpArith(ArAdd, _) ->
             if is_lit(xs[1], 0) then return xs[0]
@@ -770,6 +778,14 @@ private high_product(s: Sem, ix: u32) -> Option[(u32, u32, bool)]
                 _ -> None
         _ -> None
 
+// Which of two values comparison `c` picks, the first where it holds (`first`) or the second.
+picks(c: Cc, first: bool) -> Option[MinMax] = c match
+    CcSlt | CcSle -> Some(if first then MmMinS else MmMaxS)
+    CcUlt | CcUle -> Some(if first then MmMinU else MmMaxU)
+    CcSgt | CcSge -> Some(if first then MmMaxS else MmMinS)
+    CcUgt | CcUge -> Some(if first then MmMaxU else MmMinU)
+    _ -> None
+
 // The minimum or maximum a select of one of the two values its condition compares is (D2927): `select(x < y, x,
 // y)` is `min`, `select(x < y, y, x)` is `max`, whichever of the two is taken where they are equal.
 private min_max_of(xs: Buf[MPat]) -> Option[MinMax] = xs[0] match
@@ -780,12 +796,7 @@ private min_max_of(xs: Buf[MPat]) -> Option[MinMax] = xs[0] match
 
         if !same && !crossed then return None
 
-        c match
-            CcSlt | CcSle -> Some(if same then MmMinS else MmMaxS)
-            CcUlt | CcUle -> Some(if same then MmMinU else MmMaxU)
-            CcSgt | CcSge -> Some(if same then MmMaxS else MmMinS)
-            CcUgt | CcUge -> Some(if same then MmMaxU else MmMinU)
-            _ -> None
+        picks(c, same)
     _ -> None
 
 // Whether the low `n` bits of `k`'s value depend only on the low `n` bits of its operands.

@@ -29,6 +29,7 @@ rv_table(fs: FeatureSet) -> LegalTable
 
     if !fs.has("m")
         mul.push(routine(x, [muls], "c"))
+        mul.push(if x == 64 then routine(128, ["__multi3"], "c") else routine(64, ["__muldi3"], "c"))
         div.push(if x == 64 then routine(64, ["__divdi3", "__udivdi3", "__moddi3", "__umoddi3"], "c")
             else routine(32, ["__divsi3", "__udivsi3", "__modsi3", "__umodsi3"], "c"))
 
@@ -36,7 +37,6 @@ rv_table(fs: FeatureSet) -> LegalTable
         else routine(64, ["__divdi3", "__udivdi3", "__moddi3", "__umoddi3"], "c"))
     rows.push(Row(FmMul, if fs.has("m") then widths(here) else buf(), mul, true, buf()))
     rows.push(Row(FmDiv, if fs.has("m") then widths(here) else buf(), div, true, buf()))
-
 
     if fs.has("m") then rows.push(native(FmMulHigh, here))
 

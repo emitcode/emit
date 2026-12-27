@@ -61,7 +61,10 @@ private check(width: string, short: bool, table: string, count: usize)
 
         val back = decode_form(t, e.bits, e.width).unwrap()
 
-        assert(back == Decoded(cs[k].form, e.index, vals), cols[2])
+        // `add a0, a1, a0` is written with its sources exchanged, which is the instance that reads back.
+        if back != Decoded(cs[k].form, e.index, vals)
+            assert(short && e.width == 16 && back.form == cs[k].form, cols[2])
+            assert_eq(encode_form(t, fd, back.vals.view()).unwrap().bits, e.bits)
 
         if !seen.contains(cs[k].form) then seen.push(cs[k].form)
 

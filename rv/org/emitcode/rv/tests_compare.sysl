@@ -1,0 +1,56 @@
+module org.emitcode.rv
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{parse_module}
+import org.emitcode.opt.{optimise, O2}
+import org.emitcode.backend.{pipeline_compile, checked, desc_func_text}
+import sysl.fs.write_text
+
+private val COMPARED: []const (string, string, string, string) = [
+    ("satu", "%a: i64, %b: i64", "i64", "%s = add.wrap %a, %b\n%c = cmp.ult %s, %a\n%r = select %c, i64 -1, %s\nret %r"),
+    ("mid", "%p: ptr, %i: i64, %j: i64", "i64", "%s = add.poison.s %i, %j\n%h = div.s.poison %s, i64 2\n%o = mul.wrap %h, i64 8\n%q = ptr.add %p, %o\n%x = load i64, %q, align 8\nret %x"),
+    ("field", "%p: ptr, %i: i32", "i32", "%w = ext.s i64, %i\n%o = mul.wrap %w, i64 4\n%q = ptr.add %p, %o\n%x = load i32, %q, align 4\nret %x"),
+    ("rgb", "%r: i8, %g: i8, %b: i8", "i32", "%x = ext.u i32, %r\n%y = ext.u i32, %g\n%z = ext.u i32, %b\n%u = shl.poison %x, i32 16\n%v = shl.poison %y, i32 8\n%w = or %u, %v\n%t = or %w, %z\nret %t"),
+    ("isdig", "%c: i8", "i1", "%x = ext.u i32, %c\n%l = cmp.sge %x, i32 48\n%h = cmp.sle %x, i32 57\n%r = select %l, %h, i1 0\nret %r"),
+    ("low1", "%a: i64", "i64", "%n = neg.wrap %a\n%r = and %a, %n\nret %r"),
+    ("clamp", "%a: i64", "i64", "%c = cmp.slt %a, i64 0\n%d = cmp.sgt %a, i64 255\n%s = select %d, i64 255, %a\n%r = select %c, i64 0, %s\nret %r"),
+    ("avgu", "%a: i32, %b: i32", "i32", "%x = ext.u i64, %a\n%y = ext.u i64, %b\n%s = add.wrap %x, %y\n%h = shr.u.poison %s, i64 1\n%r = trunc.wrap i32, %h\nret %r"),
+    ("hash", "%h: i64, %c: i8", "i64", "%x = ext.u i64, %c\n%y = xor %h, %x\n%r = mul.wrap %y, i64 1099511628211\nret %r"),
+    ("i32mix", "%a: i32, %b: i32, %c: i32", "i32", "%s = add.wrap %a, %b\n%t = mul.wrap %s, i32 4\n%u = sub.wrap %t, %c\n%r = xor %u, %b\nret %r"),
+    ("abs", "%a: i64", "i64", "%n = neg.wrap %a\n%c = cmp.slt %a, i64 0\n%r = select %c, %n, %a\nret %r"),
+    ("max", "%a: i64, %b: i64", "i64", "%c = cmp.slt %a, %b\n%r = select %c, %b, %a\nret %r"),
+    ("rot", "%a: i64", "i64", "%x = shl.poison %a, i64 13\n%y = shr.u.poison %a, i64 51\n%r = or %x, %y\nret %r"),
+    ("bseti", "%a: i64", "i64", "%r = or %a, i64 1099511627776\nret %r"),
+    ("divw", "%a: i32, %b: i32", "i32", "%r = div.s.poison %a, %b\nret %r"),
+    ("x3", "%a: i64", "i64", "%r = mul.wrap %a, i64 3\nret %r"),
+    ("div10", "%a: i64", "i64", "%r = div.u.poison %a, i64 10\nret %r")
+]
+
+private val EVERY = ["m", "zba", "zbb", "zbs", "zicond"]
+
+// The function at `-O2`: the optimiser's passes, then selection. Its lines, or why not.
+private optimised_body(asked: []const string, text: string) -> string
+    rv_use(asked).unwrap()
+
+    val m = parse_module(text, xlen(rv_desc().features)).unwrap()
+    val why = optimise(m, O2, name -> "")
+
+    if why != "" then return "optimise: " + why
+
+    pipeline_compile[RvT](m, checked[RvT]()) match
+        Ok(mm) -> desc_func_text(rv_desc(), mm.m, mm.funcs[0], (v: i128, f: string) -> rv_imm_text(i64(v), f))
+        Err(e) -> "refused: " + e
+
+@test(timeout: 1700)
+compare_probe()
+    var out: Buf[string] = buf()
+
+    for (n, p, r, b) in COMPARED
+        for on in [true, false]
+            out.push(s"PS ${n} ${if on then "all" else "base"}")
+
+            for l in optimised_body((if on then EVERY else ["rv64"]), rv_func(p, r, b)).lines()
+                out.push(s"PS     ${l.trim()}")
+
+    write_text("/Users/ed/.claude/tmp/claude-501/s/613184937183/scratchpad/riscv/cmp.txt", out.join("\n")).unwrap()

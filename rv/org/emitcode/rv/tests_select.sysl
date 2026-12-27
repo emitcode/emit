@@ -34,6 +34,226 @@ rv_body(asked: []const string, text: string) -> string
     for l in rv_selected_text(asked, text).lines()
         val s = l.trim()
 
-        if s != "" && s != "}" && !s.starts_with("func ") && !s.starts_with("ARG") then out.push(s)
+        if s != "" && s != "}" && !s.starts_with("func ") && !s.contains(" = arg ") then out.push(s)
 
     out.join("\n")
+
+// An operation an extension has an instruction for: the extension, a function's parameters, result and body, what is
+// selected with that extension alone, and what with none (empty where that is long: then only that the instruction
+// is not in it). Nothing outside the description names these instructions.
+private val EXTENDED: []const (string, string, string, string, string, string) = [
+    ("zba", "%a: i64, %b: i64", "i64", "%s = shl.mod %a, i64 1\n%r = add.wrap %b, %s\nret %r",
+        "%r:x = sh1add %r, %a, %b\nret a0: %r",
+        "%s:x = slli %s, %a, 1\n%r:x = add %r, %b, %s\nret a0: %r"),
+    ("zba", "%a: i64, %b: i64", "i64", "%s = shl.mod %a, i64 2\n%r = add.wrap %s, %b\nret %r",
+        "%r:x = sh2add %r, %a, %b\nret a0: %r",
+        "%s:x = slli %s, %a, 2\n%r:x = add %r, %s, %b\nret a0: %r"),
+    ("zba", "%a: i64, %b: i64", "i64", "%s = shl.mod %a, i64 3\n%r = add.wrap %b, %s\nret %r",
+        "%r:x = sh3add %r, %a, %b\nret a0: %r",
+        "%s:x = slli %s, %a, 3\n%r:x = add %r, %b, %s\nret a0: %r"),
+    ("zba", "%a: i32, %b: i64", "i64", "%s = ext.u i64, %a\n%r = add.wrap %s, %b\nret %r",
+        "%r:x = add.uw %r, %a, %b\nret a0: %r",
+        "%0:x = slli %0, %a, 32\n%s:x = srli %s, %0, 32\n%r:x = add %r, %s, %b\nret a0: %r"),
+    ("zba", "%a: i32, %b: i64", "i64", "%s = ext.u i64, %a\n%t = shl.mod %s, i64 2\n%r = add.wrap %t, %b\nret %r",
+        "%r:x = sh2add.uw %r, %a, %b\nret a0: %r",
+        "%0:x = slli %0, %a, 32\n%s:x = srli %s, %0, 32\n%t:x = slli %t, %s, 2\n%r:x = add %r, %t, %b\nret a0: %r"),
+    ("zba", "%a: i64", "i64", "%r = and %a, i64 4294967295\nret %r",
+        "%r:x = slli.uw %r, %a, 0\nret a0: %r",
+        "%0:x = slli %0, %a, 32\n%r:x = srli %r, %0, 32\nret a0: %r"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%n = not %b\n%r = and %a, %n\nret %r",
+        "%r:x = andn %r, %a, %b\nret a0: %r",
+        "%n:x = xori %n, %b, -1\n%r:x = and %r, %a, %n\nret a0: %r"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%n = not %b\n%r = or %a, %n\nret %r",
+        "%r:x = orn %r, %a, %b\nret a0: %r",
+        "%n:x = xori %n, %b, -1\n%r:x = or %r, %a, %n\nret a0: %r"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%n = xor %a, %b\n%r = not %n\nret %r",
+        "%r:x = xnor %r, %a, %b\nret a0: %r",
+        "%n:x = xor %n, %a, %b\n%r:x = xori %r, %n, -1\nret a0: %r"),
+    ("zbb", "%a: i64", "i64", "%r = clz %a\nret %r",
+        "%r:x = clz %r, %a\nret a0: %r",
+        ""),
+    ("zbb", "%a: i64", "i64", "%r = ctz %a\nret %r",
+        "%r:x = ctz %r, %a\nret a0: %r",
+        ""),
+    ("zbb", "%a: i64", "i64", "%r = popcnt %a\nret %r",
+        "%r:x = cpop %r, %a\nret a0: %r",
+        ""),
+    ("zbb", "%a: i64, %b: i64", "i64", "%c = cmp.slt %a, %b\n%r = select %c, %a, %b\nret %r",
+        "%r:x = min %r, %a, %b\nret a0: %r",
+        "blt %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%a)\n^2:\nj ^0(%b)"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%c = cmp.sgt %a, %b\n%r = select %c, %a, %b\nret %r",
+        "%r:x = max %r, %a, %b\nret a0: %r",
+        "blt %b, %a, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%a)\n^2:\nj ^0(%b)"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%c = cmp.ult %a, %b\n%r = select %c, %a, %b\nret %r",
+        "%r:x = minu %r, %a, %b\nret a0: %r",
+        "bltu %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%a)\n^2:\nj ^0(%b)"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%c = cmp.ult %a, %b\n%r = select %c, %b, %a\nret %r",
+        "%r:x = maxu %r, %a, %b\nret a0: %r",
+        "bltu %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%b)\n^2:\nj ^0(%a)"),
+    ("zbb", "%a: i64, %b: i64", "i64", "%r = rotl %a, %b\nret %r",
+        "%r:x = rol %r, %a, %b\nret a0: %r",
+        "%0:x = andi %0, %b, 63\n%1:x = sll %1, %a, %0\n%2:x0 = zero\n%3:x = sub %3, %2, %b\n%4:x = andi %4, %3, 63\n%5:x = srl %5, %a, %4\n%r:x = or %r, %1, %5\nret a0: %r"),
+    ("zbb", "%a: i64", "i64", "%r = bswap %a\nret %r",
+        "%r:x = rev8 %r, %a\nret a0: %r",
+        ""),
+    ("zbb", "%a: i64", "i64", "%t = trunc.wrap i8, %a\n%r = ext.s i64, %t\nret %r",
+        "%r:x = sext.b %r, %a\nret a0: %r",
+        "%0:x = slli %0, %a, 56\n%r:x = srai %r, %0, 56\nret a0: %r"),
+    ("zbb", "%a: i64", "i64", "%t = trunc.wrap i16, %a\n%r = ext.s i64, %t\nret %r",
+        "%r:x = sext.h %r, %a\nret a0: %r",
+        "%0:x = slli %0, %a, 48\n%r:x = srai %r, %0, 48\nret a0: %r"),
+    ("zbb", "%a: i64", "i64", "%t = trunc.wrap i16, %a\n%r = ext.u i64, %t\nret %r",
+        "%r:x = zext.h %r, %a\nret a0: %r",
+        "%0:x = slli %0, %a, 48\n%r:x = srli %r, %0, 48\nret a0: %r"),
+    ("zbs", "%a: i64, %b: i64", "i64", "%s = shr.u.mod %a, %b\n%r = and %s, i64 1\nret %r",
+        "%r:x = bext %r, %a, %b\nret a0: %r",
+        "%s:x = srl %s, %a, %b\n%r:x = andi %r, %s, 1\nret a0: %r"),
+    ("zbs", "%a: i64", "i64", "%s = shr.u.mod %a, i64 40\n%r = and %s, i64 1\nret %r",
+        "%r:x = bexti %r, %a, 40\nret a0: %r",
+        "%s:x = srli %s, %a, 40\n%r:x = andi %r, %s, 1\nret a0: %r"),
+    ("zbs", "%a: i64, %b: i64", "i64", "%s = shl.mod i64 1, %b\n%r = or %a, %s\nret %r",
+        "%r:x = bset %r, %a, %b\nret a0: %r",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 1\n%s:x = sll %s, %1, %b\n%r:x = or %r, %a, %s\nret a0: %r"),
+    ("zbs", "%a: i64, %b: i64", "i64", "%s = shl.mod i64 1, %b\n%n = not %s\n%r = and %a, %n\nret %r",
+        "%r:x = bclr %r, %a, %b\nret a0: %r",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 1\n%s:x = sll %s, %1, %b\n%n:x = xori %n, %s, -1\n%r:x = and %r, %a, %n\nret a0: %r"),
+    ("zbs", "%a: i64, %b: i64", "i64", "%s = shl.mod i64 1, %b\n%r = xor %a, %s\nret %r",
+        "%r:x = binv %r, %a, %b\nret a0: %r",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 1\n%s:x = sll %s, %1, %b\n%r:x = xor %r, %a, %s\nret a0: %r"),
+    ("zicond", "%a: i64, %b: i64", "i64", "%c = cmp.eq %b, i64 0\n%r = select %c, i64 0, %a\nret %r",
+        "%r:x = czero.eqz %r, %a, %b\nret a0: %r",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 0\n%2:x0 = zero\nbeq %2, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%1)\n^2:\nj ^0(%a)"),
+    ("zicond", "%a: i64, %b: i64", "i64", "%c = cmp.ne %b, i64 0\n%r = select %c, i64 0, %a\nret %r",
+        "%r:x = czero.nez %r, %a, %b\nret a0: %r",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 0\n%2:x0 = zero\nbeq %2, %b, ^2, else ^1\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%1)\n^2:\nj ^0(%a)"),
+    ("zicond", "%a: i64, %b: i64", "i64", "%c = cmp.slt %a, %b\n%r = select %c, %a, i64 0\nret %r",
+        "%c:x = slt %c, %a, %b\n%r:x = czero.eqz %r, %a, %c\nret a0: %r",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 0\nblt %a, %b, ^1, else ^2\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%a)\n^2:\nj ^0(%1)"),
+    ("zicond", "%c: i1, %a: i64, %b: i64", "i64", "%r = select %c, %a, %b\nret %r",
+        "%0:x = czero.eqz %0, %a, %c\n%1:x = czero.nez %1, %b, %c\n%r:x = or %r, %0, %1\nret a0: %r",
+        "%0:x0 = zero\nbeq %0, %c, ^2, else ^1\n^0(%r:x):\nret a0: %r\n^1:\nj ^0(%a)\n^2:\nj ^0(%b)"),
+    ("m", "%a: i64, %b: i64", "i64", "%r = mul.wrap %a, %b\nret %r",
+        "%r:x = mul %r, %a, %b\nret a0: %r",
+        "%r:x = call @__muldi3(a0: %a, a1: %b) -> a0\nret a0: %r"),
+    ("m", "%a: i32, %b: i32", "i32", "%r = mul.wrap %a, %b\nret %r",
+        "%0:x = mulw %0, %a, %b\nret a0: %0",
+        "%r:x = call @__muldi3(a0: %a, a1: %b) -> a0\n%0:x = addiw %0, %r, 0\nret a0: %0"),
+    ("m", "%a: i64, %b: i64", "i64", "%r = mul.high.s %a, %b\nret %r",
+        "%r:x = mulh %r, %a, %b\nret a0: %r",
+        "refused: @main: mul.high.s: riscv has no instruction for a product of 128 bits, nor for one of i64"),
+    ("m", "%a: i64, %b: i64", "i64", "%r = mul.high.u %a, %b\nret %r",
+        "%r:x = mulhu %r, %a, %b\nret a0: %r",
+        "refused: @main: mul.high.u: riscv has no instruction for a product of 128 bits, nor for one of i64")
+]
+
+@test
+an_extension_s_instruction_is_selected_where_it_is_on_and_only_there()
+    for (ext, params, result, body, on, off) in EXTENDED
+        val text = rv_func(params, result, body)
+        val word = on.split(" ")[2]
+        val got = rv_body([ext], text)
+
+        assert_eq(s"${ext} ${body}\n${got}", s"${ext} ${body}\n${on}")
+
+        val plain = rv_body(["rv64"], text)
+
+        if off != "" then assert_eq(s"${body}\n${plain}", s"${body}\n${off}")
+
+        // Neither the base nor all the other extensions together have it.
+        assert(!mentions(plain, word), plain)
+
+        var others: Buf[string] = buf()
+
+        for x in RV_EXTENSIONS
+            if x != ext && x != "c" then others.push(x)
+
+        val rest = rv_body(others.view(), text)
+
+        assert(!mentions(rest, word), rest)
+
+// Whether an instruction of `text` is `word`.
+private mentions(text: string, word: string) -> bool
+    for l in text.lines()
+        for w in l.split(" ")
+            if w == word then return true
+
+    false
+
+// What the base selects: a function's parameters, result and body, and its instructions.
+private val PLAIN: []const (string, string, string, string) = [
+    ("%a: i64, %b: i64", "i64", "%s = shl.mod %a, i64 4\n%r = add.wrap %b, %s\nret %r",
+        "%s:x = slli %s, %a, 4\n%r:x = add %r, %b, %s\nret a0: %r"),
+    ("%a: i64", "i64", "%t = trunc.wrap i32, %a\n%r = ext.s i64, %t\nret %r",
+        "%r:x = addiw %r, %a, 0\nret a0: %r"),
+    ("%a: i32, %b: i32", "i32", "%r = add.wrap %a, %b\nret %r",
+        "%0:x = addw %0, %a, %b\nret a0: %0"),
+    ("%a: i32", "i32", "%r = add.wrap %a, i32 5\nret %r",
+        "%0:x = addiw %0, %a, 5\nret a0: %0"),
+    ("%a: i32, %b: i32", "i32", "%r = sub.wrap %a, %b\nret %r",
+        "%0:x = subw %0, %a, %b\nret a0: %0"),
+    ("%a: i32, %b: i32", "i32", "%r = shl.mod %a, %b\nret %r",
+        "%0:x = sllw %0, %a, %b\nret a0: %0"),
+    ("%a: i32, %b: i32", "i32", "%r = shr.u.mod %a, %b\nret %r",
+        "%0:x = srlw %0, %a, %b\nret a0: %0"),
+    ("%a: i32", "i32", "%r = shr.s.mod %a, i32 3\nret %r",
+        "%0:x = sraiw %0, %a, 3\nret a0: %0"),
+    ("%a: i32", "i32", "%r = shr.u.mod %a, i32 3\nret %r",
+        "%0:x = srliw %0, %a, 3\nret a0: %0"),
+    ("%a: i64, %b: i64", "i1", "%r = cmp.eq %a, %b\nret %r",
+        "%0:x = sub %0, %b, %a\n%r:x = sltiu %r, %0, 1\nret a0: %r"),
+    ("%a: i64", "i1", "%r = cmp.ne %a, i64 0\nret %r",
+        "%0:x0 = zero\n%r:x = sltu %r, %0, %a\nret a0: %r"),
+    ("%a: i64, %b: i64", "i1", "%r = cmp.sle %a, %b\nret %r",
+        "%0:x = slt %0, %b, %a\n%r:x = slti %r, %0, 1\nret a0: %r"),
+    ("%a: i32, %b: i32", "i1", "%r = cmp.slt %a, %b\nret %r",
+        "%0:x = addiw %0, %a, 0\n%1:x = addiw %1, %b, 0\n%r:x = slt %r, %0, %1\nret a0: %r"),
+    ("%a: i64", "i64", "%c = cmp.sgt %a, i64 0\nbr.if %c, ^y, ^n\n^y:\nret i64 1\n^n:\nret %a",
+        "%0:x0 = zero\nblt %0, %a, ^y, else ^n\n^n:\nret a0: %a\n^y:\n%1:x0 = zero\n%2:x = addi %2, %1, 1\nret a0: %2"),
+    ("%a: i64", "i64", "%x = and %a, i64 4\n%c = cmp.ne %x, i64 0\nbr.if %c, ^y, ^n\n^y:\nret i64 1\n^n:\nret %a",
+        "%x:x = andi %x, %a, 4\n%0:x0 = zero\nbeq %0, %x, ^n, else ^y\n^n:\nret a0: %a\n^y:\n%1:x0 = zero\n%2:x = addi %2, %1, 1\nret a0: %2"),
+    ("%p: ptr", "i64", "%q = ptr.add %p, i64 8\nstore i32 0, %q, align 4\nret i64 0",
+        "%0:x0 = zero\n%1:x = addi %1, %0, 0\nsw %1, 8(%p)\n%2:x0 = zero\n%3:x = addi %3, %2, 0\nret a0: %3"),
+    ("%a: i64", "i64", "ret i64 2048",
+        "%0:x = lui %0, 1\n%1:x = addi %1, %0, -2048\nret a0: %1"),
+    ("%a: i64", "i64", "ret i64 4294967295",
+        "%0:x0 = zero\n%1:x = addi %1, %0, -1\n%2:x = srli %2, %1, 32\nret a0: %2"),
+    ("%a: i64", "i64", "ret i64 -9223372036854775808",
+        "%0:x0 = zero\n%1:x = addi %1, %0, -1\n%2:x = slli %2, %1, 63\nret a0: %2"),
+    ("%a: i64", "i64", "%r = add.wrap %a, i64 5000\nret %r",
+        "%0:x = lui %0, 1\n%1:x = addi %1, %0, 904\n%r:x = add %r, %a, %1\nret a0: %r"),
+    ("%a: i128, %b: i128", "i128", "%r = add.wrap %a, %b\nret %r",
+        "%r:x = add %r, %a, %b\n%0:x = sltu %0, %r, %a\n%1:x = add %1, %a.1, %b.1\n%r.1:x = add %r.1, %1, %0\nret a0: %r, a1: %r.1"),
+    ("%a: i8, %b: i8", "i8", "%r = add.wrap %a, %b\nret %r",
+        "%r:x = add %r, %a, %b\n%0:x = andi %0, %r, 255\nret a0: %0")
+]
+
+@test
+the_base_s_selection()
+    for (params, result, body, want) in PLAIN
+        assert_eq(s"${body}\n${rv_body(["rv64"], rv_func(params, result, body))}", s"${body}\n${want}")
+
+// The C extension changes how an instruction is written, never which is selected.
+@test
+c_changes_no_selection()
+    for (_, params, result, body, _, _) in EXTENDED
+        assert_eq(rv_body(["c"], rv_func(params, result, body)), rv_body(["rv64"], rv_func(params, result, body)))
+
+// What legalisation leaves over constants or for nobody is not selected (D2937): the division's check for MIN by
+// -1, whose answer is poison, and a `select` on a constant.
+@test
+nothing_is_selected_that_nothing_reads()
+    assert_eq(rv_body(["m"], rv_func("%a: i32, %b: i32", "i32", "%r = div.s.poison %a, %b\nret %r")),
+        "%0:x = addiw %0, %a, 0\n%1:x = addiw %1, %b, 0\n%r:x = div %r, %0, %1\n%2:x = addiw %2, %r, 0\nret a0: %2")
+    assert_eq(rv_body(["rv64"], rv_func("%a: i64, %b: i64", "i64", "%x = mul.wrap %a, %b\n%c = cmp.eq i64 3, i64 3\n%r = select %c, %a, %x\nret %r")), "ret a0: %a")
+    assert_eq(rv_body(["rv64"], rv_func("%a: i64, %b: i64", "i64", "%x = add.wrap %a, %b\nret %a")), "ret a0: %a")
+
+// `and`, `or`, `xor` and `not` of truth values work on the registers holding them (D2936).
+@test
+truth_values_are_worked_on_in_their_registers()
+    val two = (op: string) -> rv_body(["rv64"], rv_func("%c: i1, %d: i1", "i1", op + "\nret %r"))
+
+    assert_eq(two("%r = and %c, %d"), "%r:x = and %r, %c, %d\nret a0: %r")
+    assert_eq(two("%r = or %c, %d"), "%r:x = or %r, %c, %d\nret a0: %r")
+    assert_eq(two("%r = xor %c, %d"), "%r:x = xor %r, %c, %d\nret a0: %r")
+    assert_eq(two("%r = not %c"), "%r:x = xori %r, %c, 1\nret a0: %r")
+    assert_eq(two("%r = xor i1 1, %d"), "%r:x = xori %r, %d, 1\nret a0: %r")

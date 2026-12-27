@@ -299,8 +299,8 @@ ls_a_select_of_what_it_compares_is_a_minimum_or_a_maximum()
     val d = derive_rules(ls_target([]))
 
     assert_eq(pattern_of_form(d, "LsMin"), "min.s(%0:16, %1:16)")
-    // The value picked where the first is less is the second.
-    assert_eq(pattern_of_form(d, "LsMaxU"), "max.u(%1:16, %0:16)")
+    // The value picked where the first is less is the second, and the lower operand is written first.
+    assert_eq(pattern_of_form(d, "LsMaxU"), "max.u(%0:16, %1:16)")
     // `a >= b` picking `b` is a minimum too.
     assert_eq(pattern_of_form(d, "LsMinGe"), "min.u(%0:16, %1:16)")
     // Unequal, or not, says nothing of which is less.
