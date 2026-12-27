@@ -261,10 +261,13 @@ truth_values_are_worked_on_in_their_registers()
 
 // The base has every implementation make an aligned access and lets one trap on another, so a word at an odd address
 // is bytes, as clang writes it for `rv64gc` (D3014); and what is known of an address is used.
+// The pieces of the `i16` are joined in a whole register, of which legalisation says nothing about the upper bits, so its
+// extension is made though they are clear: two instructions that clang does not write.
 @test
 an_access_is_made_of_ones_its_address_allows()
     assert_eq(rv_body(["rv64"], rv_func("%p: ptr", "i64", "%x = load i16, %p, align 1\n%r = ext.u i64, %x\nret %r")),
-        "%0:x = lbu %0, 0(%p)\n%1:x = lbu %1, 1(%p)\n%2:x = slli %2, %1, 8\n%r:x = or %r, %0, %2\nret a0: %r")
+        "%0:x = lbu %0, 0(%p)\n%1:x = lbu %1, 1(%p)\n%2:x = slli %2, %1, 8\n%x:x = or %x, %0, %2\n" +
+            "%3:x = slli %3, %x, 48\n%r:x = srli %r, %3, 48\nret a0: %r")
     assert_eq(rv_body(["rv64"], rv_func("%p: ptr, %v: i64", "i64", "store %v, %p, align 4\nret %v")),
         "sw %v, 0(%p)\n%0:x = srli %0, %v, 32\nsw %0, 4(%p)\nret a0: %v")
     assert(rv_body(["rv64"], rv_func("%p: ptr", "i32", "%r = load i32, %p, align 4\nret %r")).starts_with("%r:x = lw"))
