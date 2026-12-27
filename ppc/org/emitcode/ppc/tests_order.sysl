@@ -3,9 +3,9 @@ module org.emitcode.ppc
 
 import sysl.buf.{Buf, buf}
 import sysl.encoding.{hex_string}
-import org.emitcode.ir.{Module, Func, FloatOp, SlotId, BoBig, BoLittle, parse_module}
+import org.emitcode.ir.{Module, Func, SlotId, BoBig, BoLittle, parse_module}
 import org.emitcode.opt.{OptLevel, O0, O2}
-import org.emitcode.backend.{MModule, RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleOut, RoValue, TrapKind, check_rules, check_selected, encode_form,
+import org.emitcode.backend.{FloatOp, MModule, RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleOut, RoValue, TrapKind, check_rules, check_selected, encode_form,
     form_index, mem_forms, swap_widths}
 
 // Memory with its most significant byte first (`docs/ppc.md § What big-endian memory found`, D3020–D3026): what the rule checks
@@ -121,54 +121,71 @@ private code_of(params: string, result: string, lines: string, opt: OptLevel = O
 // ELFv2: the high doubleword of an `i128` is at the lower address and in the lower register.
 @test
 ppc_order_a_quadword_in_memory_and_in_registers()
-    assert_eq(code_of("%p: ptr", "i128", "%x = load i128, %p, align 16\nret %x"), "")
-    assert_eq(code_of("%p: ptr, %x: i128", "", "store %x, %p, align 16\nret"), "")
+    assert_eq(code_of("%p: ptr", "i128", "%x = load i128, %p, align 16\nret %x"),
+        "    %p:g64 = arg r3\n    %x:g64 = ld %x, 0(%p)\n    %x.1:g64 = ld %x.1, 8(%p)\n    blr r3: %x, r4: %x.1\n")
+    assert_eq(code_of("%p: ptr, %x: i128", "", "store %x, %p, align 16\nret"),
+        "    %p:g64 = arg r3\n    %x:g64 = arg r4\n    %x.1:g64 = arg r5\n    std %x, 0(%p)\n    std %x.1, 8(%p)\n    blr\n")
     // The low doubleword is the second register.
-    assert_eq(code_of("%x: i128", "i64", "%r = trunc.wrap i64, %x\nret %r"), "")
+    assert_eq(code_of("%x: i128", "i64", "%r = trunc.wrap i64, %x\nret %r"),
+        "    %x:g64 = arg r3\n    %x.1:g64 = arg r4\n    blr r3: %x.1\n")
 
 // A value narrower than its doubleword on the stack is at its end, and an `i128` there lies as in memory.
 @test
 ppc_order_arguments_on_the_stack()
     val eight = "%a: i64, %b: i64, %c: i64, %d: i64, %e: i64, %f: i64, %g: i64, %h: i64"
 
-    assert_eq(code_of(eight + ", %w: i32", "i32", "ret %w"), "")
-    assert_eq(code_of(eight + ", %x: i128", "i128", "ret %x"), "")
+    assert_eq(code_of(eight + ", %w: i32", "i32", "ret %w"),
+        "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %c:g64 = arg r5\n    %d:g64 = arg r6\n    %e:g64 = arg r7\n    %f:g64 = arg r8\n    %g:g64 = arg r9\n    %h:g64 = arg r10\n    %w:g32 = lwz %w, 4(args)\n    %0:g64 = rlwinm %0, %w, 0, 0xffffffff\n    blr r3: %0\n")
+    assert_eq(code_of(eight + ", %x: i128", "i128", "ret %x"),
+        "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %c:g64 = arg r5\n    %d:g64 = arg r6\n    %e:g64 = arg r7\n    %f:g64 = arg r8\n    %g:g64 = arg r9\n    %h:g64 = arg r10\n    %x:g64 = ld %x, 0(args)\n    %x.1:g64 = ld %x.1, 8(args)\n    blr r3: %x, r4: %x.1\n")
 
 // -- accesses that swap ----------------------------------------------------------------------------------
 
 @test
 ppc_order_a_swapped_load_is_one_instruction()
-    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\nret %r"), "")
-    assert_eq(code_of("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r"), "")
+    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\nret %r"),
+        "    %p:g64 = arg r3\n    %r:g32 = lwbrx %r, 0, %p\n    %0:g64 = rlwinm %0, %r, 0, 0xffffffff\n    blr r3: %0\n")
+    assert_eq(code_of("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r"),
+        "    %p:g64 = arg r3\n    %r:g64 = ldbrx %r, 0, %p\n    blr r3: %r\n")
     // The loaded number is read as well: each load is made.
-    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\n%s = xor %x, %r\nret %s"), "")
+    assert_eq(code_of("%p: ptr", "i32", "%x = load i32, %p, align 4\n%r = bswap %x\n%s = xor %x, %r\nret %s"),
+        "    %p:g64 = arg r3\n    %r:g32 = lwbrx %r, 0, %p\n    %x:g32 = lwz %x, 0(%p)\n    %s:g32 = xor %s, %x, %r\n    %0:g64 = rlwinm %0, %s, 0, 0xffffffff\n    blr r3: %0\n")
     // At an address the reversed forms do not reach by an offset.
-    assert_eq(code_of("%p: ptr", "i32", "%q = ptr.add %p, i64 8\n%x = load i32, %q, align 4\n%r = bswap %x\nret %r"), "")
+    assert_eq(code_of("%p: ptr", "i32", "%q = ptr.add %p, i64 8\n%x = load i32, %q, align 4\n%r = bswap %x\nret %r"),
+        "    %p:g64 = arg r3\n    %q:g64 = addi %q, %p, 8\n    %r:g32 = lwbrx %r, 0, %q\n    %0:g64 = rlwinm %0, %r, 0, 0xffffffff\n    blr r3: %0\n")
 
 @test
 ppc_order_a_swapped_store_is_one_instruction()
-    assert_eq(code_of("%p: ptr, %a: i32", "", "%r = bswap %a\nstore %r, %p, align 4\nret"), "")
-    assert_eq(code_of("%p: ptr, %a: i64", "", "%r = bswap %a\nstore %r, %p, align 8\nret"), "")
+    assert_eq(code_of("%p: ptr, %a: i32", "", "%r = bswap %a\nstore %r, %p, align 4\nret"),
+        "    %p:g64 = arg r3\n    %0:g64 = arg r4\n    %a:g32 = low %a, %0\n    stwbrx %a, 0, %p\n    blr\n")
+    assert_eq(code_of("%p: ptr, %a: i64", "", "%r = bswap %a\nstore %r, %p, align 8\nret"),
+        "    %p:g64 = arg r3\n    %a:g64 = arg r4\n    stdbrx %a, 0, %p\n    blr\n")
 
-// Beside no access the bytes are moved by shifts and masks, and an access of a halfword is not swapped yet.
+// Beside no access the number goes through a frame object: a register's, a volatile load's, which is made once, and a halfword's,
+// which is a word by then.
 @test
-ppc_order_what_is_not_an_access_is_written_out()
-    for (p, r, body) in [("%a: i32", "i32", "%r = bswap %a\nret %r"), ("%p: ptr", "i32", "%x = load.volatile i32, %p, align 4\n%r = bswap %x\nret %r"),
-            ("%p: ptr", "i16", "%x = load i16, %p, align 2\n%r = bswap %x\nret %r")]
+ppc_order_what_is_beside_no_access_goes_through_memory()
+    for (p, r, body, loads) in [("%a: i32", "i32", "%r = bswap %a\nret %r", 0), ("%p: ptr", "i32", "%x = load.volatile i32, %p, align 4\n%r = bswap %x\nret %r", 1),
+            ("%p: ptr", "i16", "%x = load i16, %p, align 2\n%r = bswap %x\nret %r", 0)]
         val text = code_of(p, r, body)
 
-        assert(!text.contains("brx") && text.contains("rlwinm"), text)
+        assert(text.contains("    slot $0 : 4 align 4\n") && text.split(" = lwbrx ").len == 2 && text.split("    stw ").len == 2, text)
+        assert_eq(text.split(" = lwz ").len, usize(loads + 1))
 
-// A `bswap` parted from its access after legalisation goes through a frame object, so nothing is refused.
+// The whole of it, at both widths, from IR the selector is given as it is.
 @test
 ppc_order_a_swap_alone_goes_through_the_frame()
-    for (w, st, ld) in [("i32", "stw", "lwbrx"), ("i64", "std", "ldbrx")]
+    val alone = (w: string) ->
         val m = parse_module(ppc_func(s"%a: ${w}", w, "%r = bswap %a\nret %r"), 64).unwrap()
-        val text = ppc_select(m) match
+
+        ppc_select(m) match
             Ok(s) -> ppc_written(MModule[PpcL](m, s.funcs))
             Err(e) -> e
 
-        assert_eq((w, text), (w, st + ld))
+    assert_eq(alone("i32"), "func @main {\n    slot $0 : 4 align 4\n\n    %0:g64 = arg r3\n    %a:g32 = low %a, %0\n    %1:g64 = addi %1, $0, 0\n    stw %a, 0(%1)\n" +
+        "    %r:g32 = lwbrx %r, 0, %1\n    %2:g64 = rlwinm %2, %r, 0, 0xffffffff\n    blr r3: %2\n}\n")
+    assert_eq(alone("i64"), "func @main {\n    slot $0 : 8 align 8\n\n    %a:g64 = arg r3\n    %0:g64 = addi %0, $0, 0\n    std %a, 0(%0)\n    %r:g64 = ldbrx %r, 0, %0\n" +
+        "    blr r3: %r\n}\n")
 
 // The table's widths are the ones the forms' own meanings give.
 @test
@@ -193,7 +210,7 @@ ppc_order_run_through_the_frame()
         texts.push(slot(s"    store %a, %p, align 8\n    %x = load ${w}, %p, align 8\n    %r = bswap %x\n    %y = xor %r, %x\n    ret %y\n"))
         texts.push(slot(s"    %r = bswap %a\n    store %r, %p, align 8\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
         texts.push(slot(s"    store %a, %p, align 8\n    %q = ptr.add %p, i64 1\n    %b = load i8, %q, align 1\n    %x = ext.u ${w}, %b\n    ret %x\n"))
-        texts.push(slot(s"    store %a, %p, align 8\n    store i8 7, %p, align 1\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
+        texts.push(slot(s"    store %a, %p, align 8\n    store i8 0, %p, align 1\n    %x = load ${w}, %p, align 8\n    ret %x\n"))
         texts.push(s"emit 1\nmemory big\nfunc @main(%a: ${w}) -> ${w} {\n    %r = bswap %a\n    ret %r\n}\n")
 
     for opt in [O0, O2]
@@ -213,3 +230,13 @@ ppc_order_run_through_the_frame()
         assert_eq(r.errors.join("\n"), "")
         assert_eq((r.exhaustive + r.boundary, r.refused), (u32(texts.len()), 0))
 end ppc_order_run_through_the_frame
+
+// A byte read into a word is the word's form, and one whose sign is wanted, which no form gives, is extended after.
+@test
+ppc_order_a_narrow_load_fills_its_own_class()
+    assert_eq(code_of("%p: ptr", "i32", "%b = load i8, %p, align 1\n%x = ext.u i32, %b\nret %x"),
+        "    %p:g64 = arg r3\n    %b:g32 = lbz %b, 0(%p)\n    %0:g64 = rlwinm %0, %b, 0, 0xffffffff\n    blr r3: %0\n")
+
+    val signed = code_of("%p: ptr", "i32", "%b = load i8, %p, align 1\n%x = ext.s i32, %b\nret %x")
+
+    assert(signed.contains(" = lbz ") && signed.contains(" = sraw"), signed)

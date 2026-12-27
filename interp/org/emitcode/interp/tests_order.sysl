@@ -1,7 +1,8 @@
 module org.emitcode.interp
 @tests
 
-import org.emitcode.ir.{BoLittle, BoBig}
+import sysl.buf.buf
+import org.emitcode.ir.{BoLittle, BoBig, parse_module}
 
 // The byte order of memory as the interpreter runs it (`docs/interpreter.md § Memory`, D3020): each access read at one width of
 // what was written at another, in a module of either order, which is where the order shows. What is written and read at one
@@ -105,3 +106,17 @@ order_a_copy_moves_bytes()
 
     assert_eq(both("(i32, i8)", "    store i32 0x01020304, %s, align 4\n    %t = ptr.add %s, i64 8\n    %u = call @memcpy(%t, %s, i64 4)\n    %a = load i32, %t, align 4\n    %b = load i8, %t, align 1\n    ret %a, %b", c),
         "ret i32 16909060, i8 4 | ret i32 16909060, i8 1")
+
+// A poison byte that is chosen has a value for each it may hold: four in the most significant of an `i10`, which has two of
+// its bits, and that is the byte at the lowest address in a big-endian module.
+@test
+order_a_chosen_byte_holds_the_bits_it_has()
+    val runs = (head: string, at: u32) ->
+        val m = parse_module(s"emit 1\n${head}func @main() -> i10 {\n    slot $$s : 2 align 1\n\n    %s = addr $$s\n    %p = ptr.add %s, i64 ${at}\n    store i8 5, %p, align 1\n" +
+            "    %x = load.indet i10, %s, align 1\n    ret %x\n}\n", 64).unwrap()
+
+        enumerate(m, "main", buf(), default_options(), 1000)
+
+    assert_eq(runs("", 0).text(), "ret i10 5\nret i10 261\nret i10 -507\nret i10 -251")
+    assert_eq(runs("memory big\n", 1).text(), "ret i10 5\nret i10 261\nret i10 -507\nret i10 -251")
+    assert_eq((runs("", 1).runs.len(), runs("memory big\n", 0).runs.len()), (256, 256))

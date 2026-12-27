@@ -32,7 +32,7 @@ ppc_table() -> LegalTable
     var t = LegalTable("ppc", widths([32, 64]), widths([8, 16, 32, 64]), true, rows, buf(), buf(), 8, buf())
 
     t.soft = ppc_soft()
-    // `lwbrx`, `stwbrx`, `ldbrx` and `stdbrx`.
+    // `lwbrx`, `stwbrx`, `ldbrx` and `stdbrx`. No instruction reverses a register's bytes, and no row says to write that out.
     t.swap_mem = widths([32, 64])
     t
 end ppc_table

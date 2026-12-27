@@ -5,11 +5,10 @@ import sysl.container.{Map, map}
 import sysl.fmt
 import sysl.math.max
 import sysl.slices.align_up
-import org.emitcode.ir.{BoLittle, order_name}
 import org.emitcode.obj.{EmitFile, Object, Section, Symbol, Reloc, SecKind, SkText, SkConst, SkConstRel, SkCString, SkData,
                          SkZero, SkTData, SkTZero, SkTlv, SkInit, SkFini, sec_label, section_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, DfAbs, TargetDesc,
                          RelocHow, RelocAt, Role, RlStub, RlIsland, Template, FmAbs, FmGotPage, FmGotPageOff, uses_got,
-                         apply_how, how_range}
+                         apply_how, how_range, little_only}
 
 // EMIT's linker (`docs/toolchain.md § The linker`, D566–D571): EMIT objects resolved against each other
 // and against a dylib's exports, laid out, and relocated by their target's table, ready for an
@@ -440,7 +439,9 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
 
     val t = inputs[0].file.target
 
-    if t.order != BoLittle then return Err(one(s"a Mach-O image is little-endian, and target ${quote(t.name)} is ${order_name(t.order)}"))
+    val other = little_only(t.order, "a Mach-O image", s"target ${quote(t.name)} is")
+
+    if other != "" then return Err(one(other))
 
     for i in 1..<inputs.len()
         val u = inputs[i].file.target

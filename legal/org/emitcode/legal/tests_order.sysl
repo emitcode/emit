@@ -151,7 +151,7 @@ order_atomics()
     assert_eq(pair, "emit 1\nmemory big\n\nfunc @main(%p: ptr, %a: i64 limb 1 of i128, %a.1: i64 limb 0 of i128) {\n    store.atomic.pair release %a, %a.1, %p, align 16\n    ret\n}\n")
 end order_atomics
 
-// A `va.arg` of two limbs reads first the one at the lower address, the high one.
+// A `va.arg` of two limbs reads first the one at the lower address, the high one, whose place is rounded up to the pair's.
 @test
 order_a_variadic_argument_of_two_limbs()
     var t = wide64_table()
@@ -159,7 +159,7 @@ order_a_variadic_argument_of_two_limbs()
     t.va_pair_align = 16
 
     val b = Bench(t, "", 64)
-    val prog = "emit 1\nfunc @take(%n: i32, ...) -> i128 {\n    slot $ap : 8 align 8\n    %ap = addr $ap\n    va.start %ap\n    %r = va.arg i128, %ap\n    ret %r\n}\nfunc @main(%a: i128) -> i128 {\n    %r = call @take(i32 1, %a)\n    ret %r\n}\n"
+    val prog = "emit 1\nfunc @take(%n: i32, ...) -> i128 {\n    slot $ap : 8 align 8\n    %ap = addr $ap\n    va.start %ap\n    %z = va.arg i64, %ap\n    %r = va.arg i128, %ap\n    ret %r\n}\nfunc @main(%a: i128) -> i128 {\n    %r = call @take(i32 1, i64 7, %a)\n    ret %r\n}\n"
     val text = legalised_on(b, big("emit 1\nfunc @main(%ap: ptr) -> i128 {\n    %r = va.arg i128, %ap\n    ret %r\n}\n"))
 
     assert(text.contains("    ret %r, %r.1\n"), text)

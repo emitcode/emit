@@ -274,7 +274,8 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   to selection; a table with a row has them written out at each width with no instruction. `legal_errors` checks that every such operation left is an instruction's, or a raise.
 - **A `bswap` beside an access** stays where the table's `swap_mem` names its width and the machine has no `bswap` of
   registers: its operand is what a `load` gave, or its one reader is the `store` of it. Selection makes the two one access
-  that swaps (`lwbrx`). Any other is written out. **Decided (Claude, 2026-12-27, D3026).**
+  that swaps (`lwbrx`). Any other is written out where the table has a row for `bswap`, and
+  where it has none goes through a frame object, stored as it is and loaded swapped. **Decided (Claude, 2026-12-27, D3026).**
 - **Promotion** leaves the bits above the width unspecified; an operation that reads them extends
   first, and a narrow overflow is checked with the operands at the top of the register. **Decided
   (Claude, 2026-12-10, D96).** Expansion uses limbs of the widest register (64 bits on AArch64, 16 on

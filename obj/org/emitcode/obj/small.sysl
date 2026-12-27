@@ -419,7 +419,7 @@ write_small(f: SmallFormat, o: Object) -> Result[Buf[u8], string]
     var body: Buf[u8] = buf()
     val wmax = f.wide_max()
     val where = s"a ${f.name} object"
-    val wrong = little_only(o, where)
+    val wrong = little_only(o.order, where)
 
     if wrong != "" then return Err(wrong)
 

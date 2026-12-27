@@ -212,8 +212,9 @@ struct Object
 
 new_object(order: ByteOrder = BoLittle) -> Object = Object(buf(), buf(), order)
 
-// Why object `o` cannot be written in `format`, which holds little-endian numbers alone, or "".
-little_only(o: Object, format: string) -> string =
-    if o.order == BoLittle then "" else s"${format} is little-endian, and the object's bytes are ${order_name(o.order)}"
+// Why numbers in `order` cannot be written in `format`, which holds little-endian ones alone, or "": `whose` says what they
+// are, as `the object's bytes are`.
+little_only(order: ByteOrder, format: string, whose: string = "the object's bytes are") -> string =
+    if order == BoLittle then "" else s"${format} is little-endian, and ${whose} ${order_name(order)}"
 
 new_section(kind: SecKind, align: u64) -> Section = Section(kind, buf(), 0, align, buf())

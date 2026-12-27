@@ -167,9 +167,10 @@ ppc's is big-endian".
 - **The checks refuse the wrong instruction.** `lbz` at offset 0 is the low byte of a stored word in little-endian memory
   only; here the check wants offset 3, and 7 for a doubleword. `lwbrx` as a plain `load i32` is refused, and `lwz` is right.
 - **`lwbrx`, `stwbrx`, `ldbrx` and `stdbrx` are what a `bswap` beside an access selects** (D3026), as one instruction each. The
-  legal table says which widths, and the shared selector does the rest. A `bswap` of a register is still written out in shifts
-  and masks: the machine has no such instruction. `lhbrx` and `sthbrx` are described and not selected, since a halfword is
-  held in a word by then.
+  legal table says which widths, and the shared selector does the rest. A `bswap` of a register is stored
+  and loaded back through the frame, since the machine has no such instruction and the constants to write it out with cannot
+  be made yet (gap 6); clang makes three rotates of it. `lhbrx` and `sthbrx` are described and not selected, since a halfword
+  is held in a word by then, and goes through the frame as one.
 - **An `i128` lies as ELFv2 says**: its high half at the lower address and in the lower register (D3024). A value narrower
   than its stack slot is at the slot's end.
 - **A word's first byte is its most significant** (`Encoded.bytes(order)`, D3025).
