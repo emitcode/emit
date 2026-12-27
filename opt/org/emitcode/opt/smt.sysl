@@ -333,6 +333,30 @@ private term(t: Term, e: Widths, consts: u32, want: u32) -> Sm = t match
         encoded(op, xs, if slot == NONE then 0 else e.of(slot))
 end term
 
+private magnitude(v: string, w: u32) -> string = s"(ite (bvslt ${v} ${bv(0, w)}) (bvneg ${v}) ${v})"
+
+// What division makes true of each signed remainder that another operation of `t` reads: it is nearer to 0 than its
+// divisor. The solver would find it from the circuit of the division, at 64 bits with most of its allowance (D2887).
+private remainders(t: Term, e: Widths, consts: u32, out: *Buf[string])
+    val ts = t match
+        XOp(_, ts) -> ts
+        _ -> return ()
+
+    for a in ts
+        remainders(a, e, consts, out)
+
+        a match
+            XOp(OpDiv(DvRemS, _), xs) ->
+                val r = term(a, e, consts, 0)
+                val y = if r.bad then no() else term(xs[1], e, consts, r.w)
+
+                if !y.bad && y.w == r.w
+                    val line = s"(assert (or (= ${y.v} ${bv(0, r.w)}) (bvult ${magnitude(r.v, r.w)} ${magnitude(y.v, r.w)})))\n"
+
+                    if !out.contains(line) then out.push(line)
+            _ -> ()
+end remainders
+
 // The query for rule `r` with its variables and then its `SLOT_TO` slots at `widths`, between `(push)`
 // and `(pop)`, or "" where the rule's types do not fit at those widths or an operation of it has no
 // encoding. `unsat` is a proof at those widths.
@@ -399,6 +423,13 @@ rule_query(r: Rule, widths: Buf[u32]) -> string
             CVaries(_) -> ()
             CBool(k) -> if e.of(k) != 1 then return ""
             CWraps(a, b) -> if !wraps_at(e.of(a), e.of(b)) then return ""
+
+    var known: Buf[string] = buf()
+
+    remainders(r.lhs, e, consts, &known)
+
+    for line in known
+        out = out + line
 
     out + s"(assert (not ${l.p}))\n(assert (or ${x.p} (distinct ${l.v} ${x.v})))\n(check-sat)\n(pop)\n"
 end rule_query

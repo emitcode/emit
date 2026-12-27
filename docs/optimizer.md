@@ -84,7 +84,7 @@ saturating one, extended in the five places Cranelift stopped: memory, scoped fa
 refinement, and selection. A function is optimised in a **session**:
 
 ```
-skeleton passes   promote · sccp · simplify-cfg · rotate loops        (conventional, short list)
+skeleton passes   promote · sccp · simplify-cfg · thread · rotate     (conventional, short list)
 build             one walk of the skeleton in dominance order:
                     effectful operations stay in place, pure ones are hash-consed;
                     every rule that matches a new node adds an alternative
@@ -373,7 +373,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 179 others, the table has 239.
+  Sixty rules read facts (D699, D2727); with 185 others, the table has 245.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -408,6 +408,8 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `promote` | slots to SSA values (§ Promotion); again while it splits a slot, and after a session that freed one (D2649, D2650) | `-O1` |
 | `sccp` | sparse conditional constant propagation: the one optimistic analysis, which an acyclic graph cannot do across a back edge | `-O1` |
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
+| `thread` | a condition that skips its second side becomes one `select`, or branches straight to where each side leads (§ Conditions that skip, D2880) | `-O1` |
+| `exits` | the same after `rotate`, for what a loop's ways out settle (D2884) | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
 | `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
 | `share` | makes slots that are never live together one slot, on legal IR (§ Slot sharing, D2556) | `-O1` |
@@ -652,7 +654,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 239 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 245 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -974,7 +976,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 179 of them (239 with the rules that read facts, D699), each proved by the exhaustive tier in every
+- rules as one term language (D342), 185 of them (245 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
@@ -1117,6 +1119,42 @@ D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose ste
 anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400), though the order of the blocks still ends such a loop in its test (D2616).
+
+#### Conditions that skip
+
+**Decided and built (Claude, 2026-12-26, D2880–D2886), in `opt/`'s `thread.sysl`.** A front end writes `a && b` as an
+`if` whose result is an `i1`, and reads that in another `if` or a loop's test. The skeleton pass `thread`, between
+`selfcalls` and `rotate`, leaves no such `i1`:
+
+- **A second side that is cheap and pure is computed always** (D2881), and the `if` is a `select`, which selection chains in the
+  flags. At most three operations a side and eight conditions, on a target that has a `select`.
+- **Any other is jumped over** (D2880). Each way out of the first `if` that settles the second goes to the arm it takes.
+
+```
+%c = if %a -> i1 {                    if (not %a) {
+    …B…                                   break 'l
+    yield %b                          }
+} else {                              …B…
+    yield i1 0                   =>   if (not %b) {
+}                                         break 'l
+if (not %c) {                         }
+    break 'l
+}
+```
+
+Up to six pure operations may stand between the two, such as `xor` with 1, `not`, an extension, a comparison or a
+`select`. A way settles the condition by the constants it passes and by the branches it stands under (D2882). An arm that does more than two pure
+operations is written once, whatever ways lead to it (D2883), so nothing with an effect is ever copied. Every jump made is a `break` outwards, so
+no loop gains an entry. A run of such `if`s is written at once (D2886).
+
+The pass runs again after `rotate`, as `exits`, for an `if` after a loop that says how the loop ended (D2884). The way out by the test at
+the bottom stays a plain `break`. `rotate` takes a test of eight operations (D2885), so a loop that tests two joined conditions
+has its test at the bottom, and one that tests a call second has the first condition there.
+
+Not threaded: a `switch`, whose cases are plain blocks no other region can jump to; an `if` that something with an
+effect stands before; a condition only the session's facts settle.
+
+#### Copies of trips and of calls
 
 **Calls that differ only from trip to trip. Decided and built (Claude, 2026-12-24, D2543), in `opt/`'s
 `unroll.sysl`.** The skeleton pass `unroll` runs between `carry` and `egraph`. A counted loop inside another, whose body does
