@@ -1,0 +1,663 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// What programs do, against values worked by hand. An array of an argument is its address, then its extents, then
+// its strides in bytes.
+
+// axpy, the first example of `docs/array.md § 2`. `%mx` is the memory `%x` may be the middle of.
+private val AXPY: string = raw"""
+    (%mx: ptr, %a: f64, %x: [f64; %n], %y: inout [f64; %n] noalias) order first {
+        %y0 = read %y
+        %r = map (%xe = %x, %ye = %y0) -> f64 {
+            %p = fmul %a, %xe
+            %s = fadd %p, %ye
+            yield %s
+        }
+        write %y, %r
+        ret
+    }
+    """
+
+@test
+run_axpy()
+    val x = f64s([1.0, 2.0, 3.0])
+
+    assert_eq(reals(AXPY, [x, real(2.0), RaAlias(0, 0), long(3), long(8), f64s([10.0, 20.0, 30.0]), long(8)]), "ret | 1 2 3 | 12 24 36")
+    // Backwards over `x` from its last, and every second element of `y`.
+    assert_eq(reals(AXPY, [x, real(2.0), RaAlias(0, 16), long(3), long(-8), f64s([10.0, 20.0, 30.0, 40.0, 50.0]), long(16)]), "ret | 1 2 3 | 16 20 34 40 52")
+    // One element of `x` for all: a stride of 0.
+    assert_eq(reals(AXPY, [x, real(2.0), RaAlias(0, 8), long(3), long(0), f64s([10.0, 20.0, 30.0]), long(8)]), "ret | 1 2 3 | 14 24 34")
+    // Of nothing, at no address.
+    assert_eq(reals(AXPY, [x, real(2.0), nowhere(), long(0), long(8), nowhere(), long(8)]), "ret | 1 2 3")
+end run_axpy
+
+// A stride that is no multiple of the element: the `f64` of records of 12 bytes, `{i32, f64}` packed.
+@test
+run_a_stride_that_is_no_multiple_of_the_element()
+    val text = "(%x: [f64; %n], %y: out [f64; %n]) order first {\n    write %y, %x\n    ret\n}"
+    var bs: Buf[u8] = buf()
+
+    for v in [1.5, 2.5, 3.5]
+        push_word(bs, 7, 4)
+        push_word(bs, v.bits(), 8)
+
+    val shifted: Buf[u8] = buf()
+
+    shifted.extend(bs.view()[4..<bs.len()])
+    assert_eq(ran(s"emit 1\narray func @f${text}\n", [RaObject(shifted, 4), long(3), long(12), f64s([0.0, 0.0, 0.0]), long(8)], 8, true).split("|")[2], " 1.5 2.5 3.5")
+
+// Squared distances of points `(x, y)` from the first, an array of records: `{f64, f64}` is 16 bytes.
+@test
+run_point_distance()
+    val text = raw"""
+        (%p: [{f64, f64}; %n], %d: out [f64; %n]) order first {
+            %x0 = get %p[0].0
+            %y0 = get %p[0].1
+            %r = map ({%x, %y} = %p) -> f64 {
+                %dx = fsub %x, %x0
+                %dy = fsub %y, %y0
+                %xx = fmul %dx, %dx
+                %yy = fmul %dy, %dy
+                %s = fadd %xx, %yy
+                yield %s
+            }
+            write %d, %r
+            ret
+        }
+        """
+
+    assert_eq(reals(text, [f64s([1.0, 1.0, 4.0, 5.0, 1.0, -1.0]), long(3), long(16), f64s([0.0, 0.0, 0.0]), long(8)]), "ret | 1 1 4 5 1 -1 | 0 25 4")
+
+// The three-point stencil: the inside of `u` from its neighbours, through three views.
+@test
+run_stencil()
+    val text = raw"""
+        (%u: inout [f64; %n]) order first {
+            %m = sub.wrap %n, i64 2
+            %a = read %u
+            %l = view %a (%i: %m) = [%i]
+            %c = view %a (%i: %m) = [%i + 1]
+            %r = view %a (%i: %m) = [%i + 2]
+            %v = map (%x = %l, %y = %c, %z = %r) -> f64 {
+                %s = fadd %x, %z
+                %t = fmul %y, f64 2
+                %w = fsub %s, %t
+                yield %w
+            }
+            %in = view %u (%i: %m) = [%i + 1]
+            write %in, %v
+            ret
+        }
+        """
+
+    // Second differences, each from the old values; the ends stay.
+    assert_eq(reals(text, [f64s([0.0, 1.0, 4.0, 9.0, 17.0]), long(5), long(8)]), "ret | 0 2 2 3 17")
+    // Just the ends, so nothing inside.
+    assert_eq(reals(text, [f64s([5.0, 6.0]), long(2), long(8)]), "ret | 5 6")
+    // One element has an inside of -1.
+    assert_eq(reals(text, [f64s([5.0]), long(1), long(8)]), s"${BROKEN} | 5")
+end run_stencil
+
+// -- moving ---------------------------------------------------------------------------------------
+
+// Runs `body`, which makes an array `%v` of `i64`s, and shows its elements in element order, `_` for poison; `n` is how
+// many there are at most, and the count of them follows.
+private show_in(order: string, params: string, body: string, n: usize, xs: []const RunArg) -> string
+    var zeros: Buf[i64] = buf()
+    var all: Args = buf()
+
+    for _ in 0..<n
+        zeros.push(0)
+
+    for x in [i64s(zeros.view()), long(8), i64s([0]), long(8)]
+        all.push(x)
+
+    all.extend(xs)
+    longs(s"(%o: out [i64; ${n}], %count: inout [i64; 1]${params}) order ${order} {\n${body}\n" +
+        "    %shown = map inorder (%el = %v) -> i64 {\n        %c0 = get %count[0]\n        put %el, %o[%c0]\n        %c1 = add.wrap %c0, i64 1\n        put %c1, %count[0]\n        yield %el\n    }\n    ret\n}", all.view())
+
+private show(params: string, body: string, n: usize, xs: []const RunArg) -> string = show_in("first", params, body, n, xs)
+
+// `%v` as a view of `%a`, which is 2 by 3 and has `10 * i + j` at `[i, j]`, its first axis fastest in memory.
+private view_of(view: string, n: usize) -> string
+    val r = show(", %a: [i64; 2, 3], %k: i64", s"    %v = view %a ${view}", n, [i64s([0, 10, 1, 11, 2, 12]), long(8), long(16), long(2)])
+
+    // Without the memory of `%a`, the last image.
+    r[0..<r.len - " | 0 10 1 11 2 12".len]
+
+@test
+run_views()
+    // Whole, transposed, a column, a row, a row backwards, and a part of each axis.
+    assert_eq(view_of("(%i: 2, %j: 3) = [%i, %j]", 6), "ret | 0 10 1 11 2 12 | 6")
+    assert_eq(view_of("(%i: 3, %j: 2) = [%j, %i]", 6), "ret | 0 1 2 10 11 12 | 6")
+    assert_eq(view_of("(%i: 2) = [%i, 1]", 2), "ret | 1 11 | 2")
+    assert_eq(view_of("(%i: 3) = [1, %i]", 3), "ret | 10 11 12 | 3")
+    assert_eq(view_of("(%i: 3) = [1, -1 * %i + 2]", 3), "ret | 12 11 10 | 3")
+    assert_eq(view_of("(%i: 1, %j: 2) = [%i + 1, %j + 1]", 2), "ret | 11 12 | 2")
+    // Every second column, a step from a value, and an offset from one.
+    assert_eq(view_of("(%j: 2) = [0, 2 * %j]", 2), "ret | 0 2 | 2")
+    assert_eq(view_of("(%j: 2) = [0, %k * %j]", 2), "ret | 0 2 | 2")
+    assert_eq(view_of("(%j: 2) = [%j, %k]", 2), "ret | 2 12 | 2")
+    // The diagonal: one new axis for both. An axis no subscript follows repeats the rest.
+    assert_eq(view_of("(%i: 2) = [%i, %i]", 2), "ret | 0 11 | 2")
+    assert_eq(view_of("(%i: 2) = [%i, 2 * %i]", 2), "ret | 0 12 | 2")
+    assert_eq(view_of("(%r: 2, %i: 2) = [%i, 0]", 4), "ret | 0 0 10 10 | 4")
+    assert_eq(view_of("(%i: 3) = [1, 0 * %i + 2]", 3), "ret | 12 12 12 | 3")
+    // Of nothing, wherever it is.
+    assert_eq(view_of("(%i: 0) = [%i + 100, -7]", 1), "ret | _ | 0")
+    assert_eq(view_of("(%i: 0, %j: 9) = [%i, %j]", 1), "ret | _ | 0")
+end run_views
+
+// Each end of each axis, one past and the last inside.
+@test
+run_a_views_subscripts_are_inside_their_axes()
+    assert_eq(view_of("(%i: 3) = [0, %i + 1]", 3), s"${BROKEN} | _ _ _ | 0")
+    assert_eq(view_of("(%i: 3) = [0, %i + -1]", 3), s"${BROKEN} | _ _ _ | 0")
+    assert_eq(view_of("(%i: 3) = [0, -1 * %i + 1]", 3), s"${BROKEN} | _ _ _ | 0")
+    assert_eq(view_of("(%i: 3) = [0, -1 * %i + 3]", 3), s"${BROKEN} | _ _ _ | 0")
+    assert_eq(view_of("(%i: 1) = [2, %i]", 1), s"${BROKEN} | _ | 0")
+    assert_eq(view_of("(%i: 1) = [-1, %i]", 1), s"${BROKEN} | _ | 0")
+    // One element at an end.
+    assert_eq(view_of("(%i: 1) = [1, 100 * %i + 2]", 1), "ret | 12 | 1")
+    // A last subscript that is right only when it is worked out in 64 bits: 2 * 2^63 is 0 there.
+    assert_eq(view_of("(%i: 3) = [0, -9223372036854775808 * %i]", 3), s"${BROKEN} | _ _ _ | 0")
+    // Poison in an offset and in a step.
+    assert_eq(view_of("(%i: 1) = [poison i64, %i]", 1), s"${POISONED} | _ | 0")
+    assert_eq(view_of("(%i: 1) = [0, poison i64 * %i]", 1), s"${POISONED} | _ | 0")
+end run_a_views_subscripts_are_inside_their_axes
+
+// A view of a view, and views under the other element order.
+@test
+run_views_of_views()
+    assert_eq(view_of("(%i: 3, %j: 2) = [%j, -1 * %i + 2]\n    %w = freeze %v", 6), "ret | 2 1 0 12 11 10 | 6")
+
+    val both = "    %t = view %a (%i: 3, %j: 2) = [%j, %i]\n    %v = view %t (%i: 2, %j: 2) = [2 * %i, -1 * %j + 1]"
+    val a = [i64s([0, 10, 1, 11, 2, 12]), long(8), long(16)]
+
+    // `%v[i, j]` is `%a[1 - j, 2 * i]`.
+    assert_eq(show(", %a: [i64; 2, 3]", both, 4, a), "ret | 10 12 0 2 | 4 | 0 10 1 11 2 12")
+    assert_eq(show_in("last", ", %a: [i64; 2, 3]", both, 4, a), "ret | 10 0 12 2 | 4 | 0 10 1 11 2 12")
+end run_views_of_views
+
+// Fills `%o`, of 2 by 3, with `10 * i + j`: where each element goes is the caller's strides' to say.
+@test
+run_a_write_follows_the_strides_of_its_place()
+    val text = (order: string) -> s"(%o: out [i64; 2, 3]) order ${order} {\n    %r = map at (%i: 2, %j: 3) -> i64 {\n        %t = mul.wrap %i, i64 10\n        %s = add.wrap %t, %j\n        yield %s\n    }\n    write %o, %r\n    ret\n}"
+    val six = i64s([0, 0, 0, 0, 0, 0])
+
+    for order in ["first", "last"]
+        assert_eq(longs(text(order), [six, long(8), long(16)]), "ret | 0 10 1 11 2 12")
+        assert_eq(longs(text(order), [six, long(24), long(8)]), "ret | 0 1 2 10 11 12")
+end run_a_write_follows_the_strides_of_its_place
+
+// Element order seen: an ordered map counts its elements as it runs.
+@test
+run_element_order_of_a_map()
+    val text = (order: string) -> s"(%c: inout [i64; 1], %o: out [i64; 2, 3]) order ${order} {\n    %r = map inorder at (%i: 2, %j: 3) -> i64 {\n        %t = get %c[0]\n        %s = add.wrap %t, i64 1\n        put %s, %c[0]\n        yield %s\n    }\n    write %o, %r\n    ret\n}"
+    val run = (order: string) -> longs(text(order), [i64s([0]), long(8), i64s([0, 0, 0, 0, 0, 0]), long(24), long(8)])
+
+    // Rows of 3, as the caller lays them out.
+    assert_eq(run("first"), "ret | 6 | 1 3 5 2 4 6")
+    assert_eq(run("last"), "ret | 6 | 1 2 3 4 5 6")
+
+// A place whose own elements share memory keeps the last written, in element order.
+@test
+run_a_place_that_holds_an_element_twice_keeps_the_last()
+    val text = (order: string) -> s"(%o: inout [i64; 2, 2]) order ${order} {\n    %r = map at (%i: 2, %j: 2) -> i64 {\n        %t = mul.wrap %i, i64 10\n        %s = add.wrap %t, %j\n        yield %s\n    }\n    write %o, %r\n    ret\n}"
+
+    // `[1, 0]` and `[0, 1]` are both the second word.
+    assert_eq(longs(text("first"), [i64s([7, 7, 7]), long(8), long(8)]), "ret | 0 1 11")
+    assert_eq(longs(text("last"), [i64s([7, 7, 7]), long(8), long(8)]), "ret | 0 10 11")
+
+// -- making ---------------------------------------------------------------------------------------
+
+@test
+run_makes_arrays()
+    assert_eq(show("", "    %v = splat i64 7, [3]", 3, []), "ret | 7 7 7 | 3")
+    assert_eq(show("", "    %v = splat i64 7, [2, 2]", 5, []), "ret | 7 7 7 7 _ | 4")
+    assert_eq(show("", "    %v = splat i64 7, [0]", 1, []), "ret | _ | 0")
+    assert_eq(show("", "    %v = splat i64 7, [4, 0, 4]", 1, []), "ret | _ | 0")
+    // Of nothing, and at once, however long the other axis is.
+    for order in ["first", "last"]
+        assert_eq(show_in(order, "", "    %v = splat i64 7, [0, 9223372036854775807]", 1, []), "ret | _ | 0")
+        assert_eq(show_in(order, "", "    %v = splat i64 7, [9223372036854775807, 0]", 1, []), "ret | _ | 0")
+
+    assert_eq(show(", %k: i64", "    %v = elements i64 5, %k, i64 -1", 3, [long(6)]), "ret | 5 6 -1 | 3")
+    assert_eq(show("", "    %v = elements i64 5", 1, []), "ret | 5 | 1")
+    assert_eq(show("", "    %v = unwritten [i64; 2]", 2, []), "ret | _ _ | 2")
+    // Of records, a part at a time.
+    assert_eq(show("", "    %r = elements {i32 5, i64 6}, {i32 7, i64 8}\n    %v = map ({%x, %y} = %r) -> i64 {\n        %w = ext.s i64, %x\n        %z = mul.wrap %w, i64 100\n        %u = add.wrap %z, %y\n        yield %u\n    }", 2, []), "ret | 506 708 | 2")
+    assert_eq(show("", "    %r = splat {i64 5, i64 6}, [2]\n    %v = map at (%k) ({%x, %y} = %r) -> i64 {\n        %z = mul.wrap %k, %y\n        %u = add.wrap %z, %x\n        yield %u\n    }", 2, []), "ret | 5 11 | 2")
+end run_makes_arrays
+
+// Several results, one of them of records, and indices with arrays.
+@test
+run_a_map_gives_several_arrays()
+    val text = raw"""
+        (%x: [i64; %n], %s: out [i64; %n], %p: out [{i64, i64}; %n]) order first {
+            %u, %w = map at (%k) (%e = %x) -> (i64, {i64, i64}) {
+                %q = mul.wrap %e, %e
+                yield %q, %k, %e
+            }
+            write %s, %u
+            write %p, %w
+            ret
+        }
+        """
+
+    assert_eq(longs(text, [i64s([3, 4]), long(2), long(8), i64s([0, 0]), long(8), i64s([0, 0, 0, 0]), long(16)]), "ret | 3 4 | 9 16 | 0 3 1 4")
+
+// The parts of a record lie as C lays out a struct: `{i8, i32, i16}` is 12 bytes, its parts at 0, 4 and 8.
+@test
+run_a_record_is_laid_out_as_c_does()
+    val m = new_module(64)
+    val laid = (ts: []const TypeId) ->
+        val l = elem_layout(m, record(ts))
+
+        s"${l.offsets.view().join(" ")} | ${l.size} ${l.align}"
+
+    assert_eq(laid([m.int(8), m.int(32), m.int(16)]), "0 4 8 | 12 4")
+    assert_eq(laid([m.float(F64), m.float(F64)]), "0 8 | 16 8")
+    assert_eq(laid([m.int(8), m.int(8)]), "0 1 | 2 1")
+    assert_eq(laid([m.int(1), m.ptr()]), "0 8 | 16 8")
+    // An `i24` is 3 bytes, aligned to 4; an `i100` is 13, and one of 32 is aligned to 16 at most.
+    assert_eq(laid([m.int(8), m.int(24), m.int(8)]), "0 4 7 | 8 4")
+    assert_eq(laid([m.int(8), m.int(100)]), "0 16 | 32 16")
+    assert_eq(laid([m.int(8), m.int(256)]), "0 16 | 48 16")
+    assert_eq(laid([m.int(24)]), "0 | 4 4")
+
+    val text = "(%o: inout [{i8, i32, i16}; 2]) order first {\n    %r = splat {i8 1, i32 2, i16 3}, [2]\n    write %o, %r\n    ret\n}"
+
+    // The holes keep what they had.
+    assert_eq(ints(text, [i32s([-1, -1, -1, -1, -1, -1]), long(12)]), "ret | -255 2 -65533 -255 2 -65533")
+end run_a_record_is_laid_out_as_c_does
+
+// -- places ---------------------------------------------------------------------------------------
+
+@test
+run_get_and_put()
+    val text = raw"""
+        (%a: inout [i64; %m, %n], %i: i64, %j: i64) -> i64 order first {
+            %x = get %a[%i, %j]
+            %y = add.wrap %x, i64 100
+            put %y, %a[%i, %j]
+            ret %x
+        }
+        """
+    val a = i64s([0, 10, 1, 11, 2, 12])
+    val run = (i: i64, j: i64) -> longs(text, [a, long(2), long(3), long(8), long(16), long(i), long(j)])
+
+    assert_eq(run(0, 0), "ret i64 0 | 100 10 1 11 2 12")
+    assert_eq(run(1, 2), "ret i64 12 | 0 10 1 11 2 112")
+
+    // One past each end of each axis; the memory is there, and the subscript is still wrong.
+    for (i, j) in [(2, 0), (-1, 1), (0, 3), (0, -1)]
+        assert_eq(run(i, j), s"${BROKEN} | 0 10 1 11 2 12")
+end run_get_and_put
+
+@test
+run_records_a_part_at_a_time()
+    val text = raw"""
+        (%a: inout [{i64, i64}; 2]) -> i64 order first {
+            %x = get %a[1].0
+            put %x, %a[0].1
+            %y = get %a[1].1
+            ret %y
+        }
+        """
+
+    assert_eq(longs(text, [i64s([1, 2, 3, 4]), long(16)]), "ret i64 4 | 1 3 3 4")
+
+// A place over a pointer, its strides those said, and the pointer again.
+@test
+run_places()
+    val text = raw"""
+        (%q: ptr, %k: i64) -> i1 order first {
+            %p = place %q, [i64; 2, %k], strides [8, 16]
+            %v = map at (%i: 2, %j: %k) -> i64 {
+                %t = mul.wrap %i, i64 10
+                %s = add.wrap %t, %j
+                yield %s
+            }
+            write %p, %v
+            %w = view %p (%x: %k) = [1, %x]
+            %b = pointer %w
+            %d = ptr.add %q, i64 8
+            %e = cmp.eq %b, %d
+            ret %e
+        }
+        """
+
+    assert_eq(longs(text, [i64s([9, 9, 9, 9, 9, 9, 9]), long(3)]), "ret i1 1 | 0 10 1 11 2 12 9")
+    assert_eq(longs(text, [i64s([9]), long(0)]), "ret i1 1 | 9")
+    assert_eq(longs(text, [i64s([9]), long(-1)]), s"${BROKEN} | 9")
+
+// What is written is read first, whole, so a shift by one either way is right.
+@test
+run_overlapping_places()
+    val shift = (from: i64, to: i64) -> longs(raw"""
+        (%a: inout [i64; 5], %f: i64, %t: i64) order first {
+            %s = view %a (%i: 4) = [%i + %f]
+            %d = view %a (%i: 4) = [%i + %t]
+            %v = read %s
+            write %d, %v
+            ret
+        }
+        """, [i64s([1, 2, 3, 4, 5]), long(8), long(from), long(to)])
+
+    assert_eq(shift(0, 1), "ret | 1 1 2 3 4")
+    assert_eq(shift(1, 0), "ret | 2 3 4 5 5")
+
+    // Reversal in place, and two parameters that are one memory.
+    assert_eq(longs("(%a: inout [i64; %n]) order first {\n    %e = sub.wrap %n, i64 1\n    %r = view %a (%i: %n) = [-1 * %i + %e]\n    %v = read %r\n    write %a, %v\n    ret\n}",
+        [i64s([1, 2, 3, 4, 5]), long(5), long(8)]), "ret | 5 4 3 2 1")
+    assert_eq(longs("(%a: inout [i64; %n], %b: inout [i64; %n]) order first {\n    %v = read %a\n    write %b, %v\n    %w = read %a\n    write %b, %w\n    ret\n}",
+        [i64s([1, 2, 3]), long(2), long(8), RaAlias(0, 8), long(8)]), "ret | 1 1 1")
+end run_overlapping_places
+
+// A promise that memory is reached one way only is the caller's to keep.
+@test
+run_a_broken_noalias_is_reported()
+    val put = (mode: string, promise: string, more: string) -> longs(s"(%a: ${mode} [i64; 2]${promise}, %b: inout [i64; 2]) -> i64 order first {\n    put i64 1, %b[0]\n${more}  %x = get %a[0]\n    ret %x\n}",
+        [i64s([5, 6]), long(8), RaAlias(0, 0), long(8)])
+
+    // A read of what was written another way is poison, and a second write there is undefined.
+    assert_eq(put("inout", "", ""), "ret i64 1 | 1 6")
+    assert_eq(put("inout", " noalias", ""), "ret poison i64 | 1 6")
+    assert_eq(put("inout", "", "    put i64 2, %a[0]\n"), "ret i64 2 | 2 6")
+    assert(put("inout", " noalias", "    put i64 2, %a[0]\n").starts_with("UB 7 (a broken promise) at nowhere in @f: store: "))
+    // A value lent for the call is so promised whether it says so or not.
+    assert_eq(put("read", "", ""), "ret poison i64 | 1 6")
+
+    // Two values may share memory that nobody writes.
+    assert_eq(longs("(%a: [i64; 2], %b: [i64; 2]) -> i64 order first {\n    %x = get %a[0]\n    %y = get %b[0]\n    %z = add.wrap %x, %y\n    ret %z\n}",
+        [i64s([5, 6]), long(8), RaAlias(0, 0), long(8)]), "ret i64 10 | 5 6")
+end run_a_broken_noalias_is_reported
+
+// -- poison ---------------------------------------------------------------------------------------
+
+@test
+run_unwritten_elements_are_poison()
+    // An `out` place is unwritten as the function begins, whatever the memory holds.
+    assert_eq(longs("(%o: out [i64; 3]) order first {\n    put i64 5, %o[1]\n    ret\n}", [i64s([1, 2, 3]), long(8)]), "ret | _ 5 _")
+    assert_eq(longs("(%o: out [i64; 3]) order first {\n    put i64 5, %o[1]\n    ret\n}", [i64s([1, 2, 3, 4, 5]), long(16)]), "ret | _ 2 5 4 _")
+    // Only its elements are, and not the holes between their parts.
+    assert_eq(ints("(%o: out [{i8, i32}; 1]) order first {\n    ret\n}", [i32s([0, 0]), long(8)]), "ret | _ _")
+    // Read, moved and written they are poison still, and a decision on one is undefined.
+    assert_eq(show("", "    %u = unwritten [i64; 2]\n    %v = view %u (%i: 2) = [-1 * %i + 1]", 2, []), "ret | _ _ | 2")
+    assert_eq(longs("() -> i64 order first {\n    %u = unwritten [i64; 2]\n    %x = get %u[1]\n    ret %x\n}", []), "ret poison i64")
+    assert(longs("() -> i64 order first {\n    %u = unwritten [i1; 2]\n    %x = get %u[1]\n    if %x {\n        yield\n    }\n    ret i64 1\n}", []).contains("UB 3 (poison at a decision)"))
+end run_unwritten_elements_are_poison
+
+// Poison is an element's own: the others are as they were.
+@test
+run_poison_elements()
+    assert_eq(show(", %k: i64", "    %a = elements i64 1, poison i64, i64 3\n    %v = map (%x = %a) -> i64 {\n        %y = add.wrap %x, %k\n        yield %y\n    }", 3, [long(10)]), "ret | 11 _ 13 | 3")
+    // `freeze` gives each some value, and the same one each time it is read.
+    assert_eq(show("", "    %a = elements i64 1, poison i64, i64 3\n    %b = freeze %a\n    %v = map (%x = %b, %y = %b) -> i64 {\n        %z = sub.wrap %x, %y\n        yield %z\n    }", 3, []), "ret | 0 0 0 | 3")
+    assert_eq(show("", "    %a = elements i64 1, i64 2\n    %v = freeze %a", 2, []), "ret | 1 2 | 2")
+
+    // A frozen element is one value however it is chosen, each part by itself.
+    var o = default_options()
+
+    o.freeze_random = true
+
+    val frozen = "emit 1\narray func @f() -> i1 order first {\n    %a = unwritten [{i64, i64}; 1]\n    %b = freeze %a\n    %x = get %b[0].0\n    %y = get %b[0].1\n    %z = get %b[0].0\n    %p = cmp.eq %x, %z\n    %q = cmp.ne %x, %y\n    %r = and %p, %q\n    ret %r\n}\n"
+
+    assert_eq(interpret(read_array(frozen).unwrap(), "f", buf(), o).text(), "ret i1 1")
+    // One part of a record.
+    assert_eq(show("", "    %a = splat {i64 4, poison i64}, [1]\n    %v = map ({%x, %y} = %a) -> i64 {\n        yield %x\n    }", 1, []), "ret | 4 | 1")
+    // A fold of one is poison, unless it is not used.
+    assert_eq(longs("() -> i64 order first {\n    %a = elements i64 1, poison i64\n    %r = fold (%x = %a) -> i64 over(all) order(seq) init i64 0 {\n        yield %x\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}", []), "ret poison i64")
+    assert_eq(longs("() -> i64 order first {\n    %a = elements i64 1, poison i64\n    %r = fold (%x = %a) -> i64 over(all) order(seq) init i64 0 {\n        yield %x\n    } with (%s, %t) {\n        yield %s\n    }\n    ret %r\n}", []), "ret i64 0")
+end run_poison_elements
+
+@test
+run_poison_at_a_decision_is_undefined()
+    assert_eq(show("", "    %v = splat i64 1, [poison i64]", 1, []), s"${POISONED} | _ | 0")
+    assert_eq(show("", "    %a = splat i64 1, [2]\n    %x = get %a[poison i64]\n    %v = splat %x, [1]", 1, []), s"${POISONED} | _ | 0")
+    assert(show("", "    fail.if poison i1, 3\n    %v = splat i64 1, [1]", 1, []).contains("UB 3 (poison at a decision)"))
+    // An array has no poison but its elements'.
+    assert_eq(show("", "    %a = splat i64 1, [1]\n    %v = select poison i1, %a, %a", 1, []), s"${POISONED} | _ | 0")
+end run_poison_at_a_decision_is_undefined
+
+@test
+run_a_negative_extent_is_undefined()
+    assert_eq(show("", "    %v = splat i64 1, [-1]", 1, []), s"${BROKEN} | _ | 0")
+    assert_eq(show("", "    %v = splat i64 1, [0, -1]", 1, []), s"${BROKEN} | _ | 0")
+    assert_eq(show("", "    %v = unwritten [i64; -1]", 1, []), s"${BROKEN} | _ | 0")
+    assert_eq(show("", "    %v = map at (%i: -1) -> i64 {\n        yield %i\n    }", 1, []), s"${BROKEN} | _ | 0")
+    assert_eq(show("", "    %a = splat i64 1, [1]\n    %v = view %a (%i: -1) = [%i]", 1, []), s"${BROKEN} | _ | 0")
+    assert_eq(show("", "    %a = fold at (%i: -1) -> i64 over(all) order(seq) init i64 0 {\n        yield %i\n    } with (%s, %t) {\n        yield %t\n    }\n    %v = splat %a, [1]", 1, []), s"${BROKEN} | _ | 0")
+    // Of a parameter, as the function begins.
+    assert_eq(longs("(%a: [i64; %n]) order first {\n    ret\n}", [nowhere(), long(-1), long(8)]), BROKEN)
+    assert_eq(longs("(%n: i64, %a: [i64; 3, %n]) order first {\n    ret\n}", [long(-1), nowhere(), long(8), long(8)]), BROKEN)
+    assert_eq(longs("(%a: [i64; -1]) order first {\n    ret\n}", [nowhere(), long(8)]), BROKEN)
+end run_a_negative_extent_is_undefined
+
+// -- control --------------------------------------------------------------------------------------
+
+@test
+run_an_array_chosen()
+    for (c, want) in [(0, "8 8"), (1, "7 7")]
+        val cond = RaValue(int_val(1, of_u64(1, u64(c))))
+
+        assert_eq(show(", %c: i1", "    %a = splat i64 7, [2]\n    %b = splat i64 8, [2]\n    %v = select %c, %a, %b", 2, [cond]), s"ret | ${want} | 2")
+        assert_eq(show(", %c: i1", "    %v = if %c -> [i64; 2] {\n        %a = splat i64 7, [2]\n        yield %a\n    } else {\n        %b = splat i64 8, [2]\n        yield %b\n    }", 2, [cond]), s"ret | ${want} | 2")
+        // A place: the one not chosen is not written.
+        assert_eq(longs("(%c: i1, %a: inout [i64; 1], %b: inout [i64; 1]) order first {\n    %p = select %c, %a, %b\n    put i64 5, %p[0]\n    ret\n}",
+            [cond, i64s([1]), long(8), i64s([2]), long(8)]), if c == 1 then "ret | 5 | 2" else "ret | 1 | 5")
+end run_an_array_chosen
+
+// An array carried round a loop: each trip makes a new one from the last, in the buffer of the trip before that.
+@test
+run_an_array_carried_round_a_loop()
+    val body = raw"""
+            %z = splat i64 1, [2]
+            %v = loop 'top (%u = %z, %k = i64 0) -> [i64; 2] {
+                %done = cmp.eq %k, %times
+                if %done {
+                    break 'top %u
+                }
+                %w = map at (%i) (%x = %u) -> i64 {
+                    %d = add.wrap %x, %x
+                    %e = add.wrap %d, %i
+                    yield %e
+                }
+                %j = add.wrap %k, i64 1
+                continue 'top %w, %j
+            }
+        """
+
+    // x becomes 2x + i.
+    assert_eq(show(", %times: i64", body, 2, [long(0)]), "ret | 1 1 | 2")
+    assert_eq(show(", %times: i64", body, 2, [long(1)]), "ret | 2 3 | 2")
+    assert_eq(show(", %times: i64", body, 2, [long(4)]), "ret | 16 31 | 2")
+end run_an_array_carried_round_a_loop
+
+// Two arrays change places every trip, and one is kept from the trip before while it is made again.
+@test
+run_arrays_change_places()
+    val swap = raw"""
+            %a0 = splat i64 1, [2]
+            %b0 = splat i64 2, [2]
+            %r, %s = loop 'top (%a = %a0, %b = %b0, %k = i64 0) -> ([i64; 2], [i64; 2]) {
+                %done = cmp.eq %k, %times
+                if %done {
+                    break 'top %a, %b
+                }
+                %j = add.wrap %k, i64 1
+                continue 'top %b, %a, %j
+            }
+            %v = map (%x = %r, %y = %s) -> i64 {
+                %t = mul.wrap %x, i64 10
+                %u = add.wrap %t, %y
+                yield %u
+            }
+        """
+
+    assert_eq(show(", %times: i64", swap, 2, [long(2)]), "ret | 12 12 | 2")
+    assert_eq(show(", %times: i64", swap, 2, [long(3)]), "ret | 21 21 | 2")
+
+    // The Fibonacci numbers, an array at a time: `%new` is made again while `%b` still has its last value.
+    val fib = raw"""
+            %a0 = splat i64 0, [2]
+            %b0 = splat i64 1, [2]
+            %v = loop 'top (%a = %a0, %b = %b0, %k = i64 0) -> [i64; 2] {
+                %done = cmp.eq %k, %times
+                if %done {
+                    break 'top %a
+                }
+                %new = map (%x = %a, %y = %b) -> i64 {
+                    %t = add.wrap %x, %y
+                    yield %t
+                }
+                %j = add.wrap %k, i64 1
+                continue 'top %b, %new, %j
+            }
+        """
+
+    assert_eq(show(", %times: i64", fib, 2, [long(10)]), "ret | 55 55 | 2")
+end run_arrays_change_places
+
+// The same through the blocks of one region, with a parameter that outlives the operation its value came from.
+@test
+run_an_array_carried_by_blocks()
+    val body = raw"""
+            %z = splat i64 1, [2]
+            br ^head(%z, i64 0)
+        ^head(%u: [i64; 2], %k: i64):
+            %w = map (%x = %u) -> i64 {
+                %d = mul.wrap %x, i64 3
+                yield %d
+            }
+            %v = map (%p = %u, %q = %w) -> i64 {
+                %h = mul.wrap %p, i64 100
+                %e = add.wrap %h, %q
+                yield %e
+            }
+            %j = add.wrap %k, i64 1
+            %more = cmp.ult %j, %times
+            br.if %more, ^head(%w, %j), ^out
+        ^out:
+        """
+
+    assert_eq(show(", %times: i64", body, 2, [long(1)]), "ret | 103 103 | 2")
+    assert_eq(show(", %times: i64", body, 2, [long(3)]), "ret | 927 927 | 2")
+end run_an_array_carried_by_blocks
+
+// A block nothing leads to is not lowered, whatever it says.
+@test
+run_a_block_nothing_reaches()
+    assert_eq(show("", "    br ^b\n^c:\n    %w = splat i64 1, [-1]\n    br ^b\n^b:\n    %v = splat i64 7, [1]", 1, []), "ret | 7 | 1")
+
+// -- calls ----------------------------------------------------------------------------------------
+
+@test
+run_calls()
+    val text = raw"""
+        emit 1
+
+        func @twice(%x: i64) -> i64 effects() {
+            %y = add.wrap %x, %x
+            ret %y
+        }
+
+        array func @f(%a: [i64; %n], %b: out [i64; %n]) -> i64 order first {
+            %l = sub.wrap %n, i64 1
+            %r = view %a (%i: %n) = [-1 * %i + %l]
+            %s = call @add(%n, %r, %a, %b)
+            ret %s
+        }
+
+        array func @add(%m: i64, %x: [i64; %m], %y: [i64; %m], %z: out [i64; %m]) -> i64 order first {
+            %r = map (%p = %x, %q = %y) -> i64 {
+                %t = call @twice(%p)
+                %u = call @arr(%t, %q)
+                yield %u
+            }
+            write %z, %r
+            %z0 = get %z[0]
+            ret %z0
+        }
+
+        array func @arr(%p: i64, %q: i64) -> i64 order last effects() {
+            %u = add.wrap %p, %q
+            ret %u
+        }
+        """
+
+    // 2 * a reversed + a.
+    assert_eq(ran(text, [i64s([1, 2, 3]), long(3), long(8), i64s([0, 0, 0]), long(8)], 8, false), "ret i64 7 | 1 2 3 | 7 6 5")
+
+// The extents only the callee's types name are passed as what the arguments' are.
+@test
+run_a_call_passes_the_extents_of_its_arguments()
+    val text = raw"""
+        emit 1
+
+        array func @f() -> i64 order first {
+            %a = splat i64 1, [2, 5]
+            %r = call @size(%a)
+            ret %r
+        }
+
+        array func @size(%x: [i64; %p, %q]) -> i64 order first {
+            %t = mul.wrap %p, i64 10
+            %r = add.wrap %t, %q
+            ret %r
+        }
+        """
+
+    assert_eq(ran(text, [], 8, false), "ret i64 25")
+
+// The module beside keeps its globals, whose images come first, and the program is left as it was.
+@test
+run_leaves_the_program_as_it_was()
+    val text = raw"""
+        emit 1
+
+        global @g : i64 = i64 3, align 8
+
+        array func @f(%a: [i64; 1]) order first {
+            %x = load i64, @g, align 8
+            %y = get %a[0]
+            %z = add.wrap %x, %y
+            store %z, @g, align 8
+            ret
+        }
+        """
+    val env = read_array(text).unwrap()
+    val before = print_layer[ArrayLevel](env)
+
+    for _ in 0..<2
+        val r = interpret(env, "f", args([i64s([4]), long(8)]), default_options())
+
+        assert_eq(r.text(), "ret")
+        assert_eq(r.images.len(), 2)
+        assert_eq(image_as(r.images[0], 8, false), "7")
+        assert_eq(image_as(r.images[1], 8, false), "4")
+
+    assert_eq(print_layer[ArrayLevel](env), before)
+    assert_eq(env.m.funcs.len(), 0)
+    assert_eq(env.m.globals.len(), 1)
+end run_leaves_the_program_as_it_was
+
+@test
+run_refuses_what_is_not_a_program()
+    assert_eq(longs("(%a: [i64; 1]) order first {\n    %x = get %a[0, 1]\n    ret\n}", [i64s([4]), long(8)]), "@f: get: has 2 subscripts, and %a has 1 axis")
+    assert_eq(ran("emit 1\n\narray func @g() order first {\n    ret\n}\n", [], 8, false), "error: there is no function @f")
+
+    for clash in ["func @malloc() {\n    ret\n}", "decl @free(i64)", "global @malloc : i8 = i8 1, align 1", "array func @free() order first {\n    ret\n}"]
+        assert_eq(ran(s"emit 1\n\n${clash}\n\narray func @f() order first {\n    ret\n}\n", [], 1, false), "the program has a `malloc` or a `free` that is not the host's")
+
+    // The host's own may be declared, and be used.
+    assert_eq(ran("emit 1\n\ndecl @malloc(i64) -> ptr\n\ndecl @free(ptr)\n\narray func @f() order first {\n    %p = call @malloc(i64 8)\n    call @free(%p)\n    ret\n}\n", [], 1, false), "ret")
+    // A name the run would use for itself is left to the program.
+    assert_eq(ran("emit 1\n\nglobal @array.failure : i8 = i8 1, align 1\n\nglobal @array.operand : i8 = i8 2, align 1\n\narray func @f() order first {\n    fail.if i1 1, 3 (i64 4)\n    ret\n}\n", [], 1, false), "fail 3 (i64 4) at nowhere in @f | 1 | 2")
+end run_refuses_what_is_not_a_program

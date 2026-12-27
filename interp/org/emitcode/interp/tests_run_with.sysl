@@ -150,6 +150,22 @@ run_with_a_poison_store_is_poison_in_the_image()
 
     assert_eq(images_text(with(text, one(RaObject(bytes([4, 5]), 1))), 2), "the object of argument 0: pp 05")
 
+// What the host's functions allocated and nobody freed, however the run ended; a slot is not counted.
+@test
+run_with_counts_what_is_left_of_the_heap()
+    val left = (body: string) ->
+        with(s"emit 1\n\ndecl @malloc(i64) -> ptr\ndecl @free(ptr)\n\nfunc @f() {\n    slot $$s : 4 align 4\n\n${body}}\n", buf()).left
+    val a = "    %a = call @malloc(i64 4)\n"
+    val b = "    %b = call @malloc(i64 0)\n"
+
+    assert_eq(left("    ret\n"), 0)
+    assert_eq(left(a + "    ret\n"), 1)
+    assert_eq(left(a + b + "    ret\n"), 2)
+    assert_eq(left(a + b + "    call @free(%a)\n    ret\n"), 1)
+    assert_eq(left(a + b + "    call @free(%a)\n    call @free(%b)\n    ret\n"), 0)
+    assert_eq(left(a + b + "    trap\n"), 2)
+end run_with_counts_what_is_left_of_the_heap
+
 // `pad` moves each allocation the run makes, and nothing made before its call.
 @test
 run_with_a_pad_moves_only_what_the_run_makes()

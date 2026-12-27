@@ -1,0 +1,410 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// Failures (`docs/array.md § 3`): which one a program ends with, what it reports, and what is left behind. The elements
+// that fail are arranged so that every wrong order would give another answer.
+
+// A map of `%a` whose body is `lines`, giving `%x`; its result is written over `%o`.
+private mapped(kind: string, lines: string, xs: []const i64) -> string =
+    longs(s"(%a: [i64; %n], %o: inout [i64; %n]) order first {\n    %r = map ${kind}at (%i) (%x = %a) -> i64 {\n${lines}        yield %x\n    }\n    write %o, %r\n    ret\n}",
+        [i64s(xs), long(i64(xs.len)), long(8), i64s(xs), long(8)])
+
+// `code` fails for elements equal to `v`, reporting the element's index.
+private point(name: string, v: i64, code: u32) -> string = s"        %${name} = cmp.eq %x, i64 ${v}\n        fail.if %${name}, ${code} (%i)\n"
+
+@test
+fail_the_earliest_point_wins_and_then_the_first_element()
+    val two = point("p", 7, 1) + point("q", 8, 2)
+
+    assert_eq(mapped("", two, [1, 2, 3]), "ret | 1 2 3 | 1 2 3")
+    // The second point fails first as the elements run, at 0; the first point fails at 2 and at 3.
+    assert_eq(mapped("", two, [8, 1, 7, 7]), "fail 1 (i64 2) at nowhere in @f | 8 1 7 7 | 8 1 7 7")
+    assert_eq(mapped("", two, [7, 8, 7]), "fail 1 (i64 0) at nowhere in @f | 7 8 7 | 7 8 7")
+    assert_eq(mapped("", two, [1, 8, 8]), "fail 2 (i64 1) at nowhere in @f | 1 8 8 | 1 8 8")
+    assert_eq(mapped("par ", two, [8, 1, 7, 7]), "fail 1 (i64 2) at nowhere in @f | 8 1 7 7 | 8 1 7 7")
+    // Three, the least of them last to fail.
+    assert_eq(mapped("", two + point("s", 9, 3), [9, 8, 7]), "fail 1 (i64 2) at nowhere in @f | 9 8 7 | 9 8 7")
+    assert_eq(mapped("", two + point("s", 9, 3), [9, 8, 1]), "fail 2 (i64 1) at nowhere in @f | 9 8 1 | 9 8 1")
+    // The code is no part of the order.
+    assert_eq(mapped("", point("p", 7, 9) + point("q", 8, 2), [8, 7]), "fail 9 (i64 1) at nowhere in @f | 8 7 | 8 7")
+end fail_the_earliest_point_wins_and_then_the_first_element
+
+// A poison condition decides nothing, in any order: the element may fail or not. In order it is a branch like any other.
+@test
+fail_on_poison_is_not_undefined_in_any_order()
+    val lines = "        %p = add.poison.s %x, i64 1\n        %q = cmp.eq %p, i64 0\n        fail.if %q, 1\n"
+    val xs = [9223372036854775807i64, 1]
+
+    assert(!mapped("", lines, xs).contains("UB "))
+    assert(!mapped("par ", lines, xs).contains("UB "))
+    assert(mapped("inorder ", lines, xs).contains("UB "))
+
+// In order, the first element that fails ends the function where it stands.
+@test
+fail_in_an_ordered_map_is_at_once()
+    val two = point("p", 7, 1) + point("q", 8, 2)
+
+    assert_eq(mapped("inorder ", two, [8, 1, 7]), "fail 2 (i64 0) at nowhere in @f | 8 1 7 | 8 1 7")
+    // What it did before stays.
+    assert_eq(mapped("inorder ", point("p", 7, 1) + "        put i64 0, %o[%i]\n", [1, 2, 7, 4]), "fail 1 (i64 2) at nowhere in @f | 1 2 7 4 | 0 0 7 4")
+    // And nothing after it runs.
+    assert_eq(mapped("inorder ", "        put i64 0, %o[%i]\n" + point("p", 7, 1) + "        put i64 5, %o[%i]\n", [1, 7, 3]), "fail 1 (i64 1) at nowhere in @f | 1 7 3 | 5 0 3")
+
+// The first element is the first in element order, and two axes tell the orders apart.
+@test
+fail_the_first_element_is_in_element_order()
+    val text = (order: string, kind: string) -> s"() order ${order} {\n    %r = map ${kind}at (%i: 2, %j: 3) -> i64 {\n        %s = add.wrap %i, %j\n        %t = cmp.eq %s, i64 2\n        fail.if %t, 4 (%i, %j)\n        yield %s\n    }\n    ret\n}"
+
+    // `[1, 1]` and `[0, 2]` both fail.
+    for kind in ["", "inorder "]
+        assert_eq(longs(text("first", kind), []), "fail 4 (i64 1, i64 1) at nowhere in @f")
+        assert_eq(longs(text("last", kind), []), "fail 4 (i64 0, i64 2) at nowhere in @f")
+
+// A failed element does no more, and the others do everything.
+@test
+fail_an_element_that_fails_runs_no_more()
+    val guarded = (lines: string) -> longs(s"(%a: [i64; %n], %k: i64) order first {\n    %r = map at (%i: %k) -> i64 {\n${lines}        yield %x\n    }\n    ret\n}", [i64s([5, 6]), long(2), long(8), long(3)])
+    val check = "        %p = cmp.sge %i, %n\n        fail.if %p, 1 (%i)\n"
+
+    // The third element is outside `%a`; after its own check it does not look.
+    assert_eq(guarded(check + "        %x = get %a[%i]\n"), "fail 1 (i64 2) at nowhere in @f | 5 6")
+    assert_eq(guarded("        %x = get %a[%i]\n" + check), s"${BROKEN} | 5 6")
+    // The first element has failed, and the third still runs.
+    assert_eq(guarded("        %q = cmp.eq %i, i64 0\n        fail.if %q, 2\n        %x = get %a[%i]\n"), s"${BROKEN} | 5 6")
+end fail_an_element_that_fails_runs_no_more
+
+// The order of the points is the text's: not of the blocks as they run, and through whatever holds them.
+@test
+fail_points_are_in_the_order_of_the_text()
+    // Every element passes `^late` and then `^early`, which is written first.
+    val blocks = "        br ^late\n    ^early:\n" + point("p", 7, 1) + "        br ^out\n    ^late:\n" + point("q", 8, 2) + "        br ^early\n    ^out:\n"
+
+    assert_eq(mapped("", blocks, [8, 7]), "fail 1 (i64 1) at nowhere in @f | 8 7 | 8 7")
+    assert_eq(mapped("", blocks, [7, 8]), "fail 1 (i64 0) at nowhere in @f | 7 8 | 7 8")
+
+    // One inside an `if` between two others.
+    val nested = point("p", 7, 1) + "        %big = cmp.sge %x, i64 8\n        if %big {\n    " + "        fail.if i1 1, 2 (%i, %x)\n            yield\n        }\n" + point("q", 9, 3)
+
+    assert_eq(mapped("", nested, [9, 7]), "fail 1 (i64 1) at nowhere in @f | 9 7 | 9 7")
+    assert_eq(mapped("", nested, [1, 9]), "fail 2 (i64 1, i64 9) at nowhere in @f | 1 9 | 1 9")
+
+    // One in a loop of the body's fails on the trip it does, and the element ends there.
+    val looped = "        loop 'l (%k = i64 0) {\n            %e = cmp.eq %k, %x\n            fail.if %e, 5 (%i, %k)\n            %d = cmp.eq %k, i64 3\n            if %d {\n                break 'l\n            }\n            %k2 = add.wrap %k, i64 1\n            continue 'l %k2\n        }\n"
+
+    assert_eq(mapped("", looped, [9, 3, 1]), "fail 5 (i64 1, i64 3) at nowhere in @f | 9 3 1 | 9 3 1")
+    assert_eq(mapped("", looped, [9, 4]), "ret | 9 4 | 9 4")
+end fail_points_are_in_the_order_of_the_text
+
+// One map's failures come before all that is written after it.
+@test
+fail_operations_are_in_the_order_written()
+    val text = raw"""
+        (%a: [i64; %n], %o: inout [i64; %n]) order first {
+            %u = map (%x = %a) -> i64 {
+                %p = cmp.eq %x, i64 7
+                fail.if %p, 1
+                yield %x
+            }
+            %c = cmp.sgt %n, i64 2
+            fail.if %c, 2 (%n)
+            write %o, %u
+            %v = map (%y = %a) -> i64 {
+                %q = cmp.eq %y, i64 8
+                fail.if %q, 3
+                yield %y
+            }
+            ret
+        }
+        """
+    val run = (xs: []const i64) -> longs(text, [i64s(xs), long(i64(xs.len)), long(8), i64s([0, 0, 0]), long(8)])
+
+    assert_eq(run([8, 1, 7]), "fail 1 at nowhere in @f | 8 1 7 | 0 0 0")
+    assert_eq(run([8, 1, 1]), "fail 2 (i64 3) at nowhere in @f | 8 1 1 | 0 0 0")
+    assert_eq(run([8, 1]), "fail 3 at nowhere in @f | 8 1 | 8 1 0")
+    assert_eq(run([1, 1]), "ret | 1 1 | 1 1 0")
+end fail_operations_are_in_the_order_written
+
+// -- folds ----------------------------------------------------------------------------------------
+
+// Fails in the body for 7, and where it combines a `%s` or a `%t` that is `bad`.
+private combined(order: string, bad: i64, xs: []const i64) -> string =
+    longs(s"(%a: [i64; %n]) -> i64 order first {\n    %r = fold at (%i) (%x = %a) -> i64 over(all) order(${order}) init i64 0 {\n" + point("p", 7, 1) +
+        s"        yield %x\n    } with (%s, %t) {\n        %q = cmp.eq %t, i64 ${bad}\n        fail.if %q, 2 (%s, %t)\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}", [i64s(xs), long(i64(xs.len)), long(8)])
+
+// Every contribution is made before any is combined.
+@test
+fail_in_a_fold()
+    assert_eq(combined("seq", 9, [1, 9, 7]), "fail 1 (i64 2) at nowhere in @f | 1 9 7")
+    // Then the steps in their order: the first that fails.
+    assert_eq(combined("seq", 9, [1, 9, 2, 9]), "fail 2 (i64 1, i64 9) at nowhere in @f | 1 9 2 9")
+    // A tree does all its blocks, then its pairs, then `init`. Blocks of 2 of 1, 2, 3, 9 add 9 to 3 in the second block.
+    assert_eq(combined("tree 2 i64 0", 9, [1, 2, 3, 9]), "fail 2 (i64 3, i64 9) at nowhere in @f | 1 2 3 9")
+    // 5 is made by the pairing of 1 with 4 + 1, and by the last block of all: the block is earlier.
+    assert_eq(combined("tree 2 i64 0", 5, [1, 0, 4, 1, 0, 5]), "fail 2 (i64 0, i64 5) at nowhere in @f | 1 0 4 1 0 5")
+    assert_eq(combined("tree 2 i64 0", 5, [1, 0, 4, 1]), "fail 2 (i64 1, i64 5) at nowhere in @f | 1 0 4 1")
+    // Only the last step, of `init` and the whole, meets 6.
+    assert_eq(combined("tree 2 i64 0", 6, [1, 0, 4, 1]), "fail 2 (i64 0, i64 6) at nowhere in @f | 1 0 4 1")
+end fail_in_a_fold
+
+// Over some axes, the elements of the result are made in element order.
+@test
+fail_in_a_fold_over_some_axes()
+    val text = (order: string) -> s"() order ${order} {\n    %r = fold at (%i: 2, %j: 2, %k: 2) -> i64 over(2) order(seq) init i64 0 {\n        %p = mul.wrap %i, i64 10\n        %q = add.wrap %p, %j\n        yield %q\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        %v = cmp.eq %t, i64 1\n        %w = cmp.eq %t, i64 10\n        %x = or %v, %w\n        fail.if %x, 2 (%t)\n        yield %u\n    }\n    ret\n}"
+
+    // `[1, 0]` gives 10 and `[0, 1]` gives 1.
+    assert_eq(longs(text("first"), []), "fail 2 (i64 10) at nowhere in @f")
+    assert_eq(longs(text("last"), []), "fail 2 (i64 1) at nowhere in @f")
+
+// -- what is reported -----------------------------------------------------------------------------
+
+@test
+fail_reports_values_of_every_type()
+    val all = "i64 -5, i1 1, f64 0.5, f32 -1.5, ptr null, i100 0x7, <2 x i32> [1, 2], poison i8, i8 -1"
+
+    assert_eq(longs(s"() order first {\n    fail.if i1 1, 4294967295 (${all})\n    ret\n}", []), s"fail 4294967295 (${all}) at nowhere in @f")
+    // The same from an element, kept while the others run.
+    assert_eq(longs(s"() order first {\n    %r = map at (%i: 3) -> i64 {\n        fail.if i1 1, 0 (%i, ${all})\n        yield %i\n    }\n    ret\n}", []), s"fail 0 (i64 0, ${all}) at nowhere in @f")
+
+// Where it is written, whether it fails at once or when the map is done.
+@test
+fail_says_where()
+    assert_eq(longs("() order first {\n    fail.if i1 1, 3  #4:5\n    ret\n}", []), "fail 3 at 4:5 in @f")
+    assert_eq(longs("() order first {\n    %r = map at (%i: 3) -> i64 {\n        fail.if i1 1, 3  #6:7\n        yield %i\n    }  #2:1\n    ret\n}", []), "fail 3 at 6:7 in @f")
+
+// In a function called, by its name. What the caller held is the host's to find as it unwinds (D2827).
+@test
+fail_in_a_callee()
+    val text = raw"""
+        emit 1
+
+        array func @f(%x: i64) order first {
+            %a = splat %x, [4]
+            call @g(%a)
+            ret
+        }
+
+        array func @g(%a: [i64; %n]) order first {
+            %b = map at (%i) (%x = %a) -> i64 {
+                %c = cmp.eq %x, i64 7
+                fail.if %c, 3 (%i)
+                yield %x
+            }
+            ret
+        }
+        """
+
+    assert_eq(ran(text, [long(7)], 8, false), "fail 3 (i64 0) at nowhere in @g | 1 left")
+    assert_eq(ran(text, [long(6)], 8, false), "ret")
+end fail_in_a_callee
+
+// -- buffers --------------------------------------------------------------------------------------
+
+// A host that checks what it is given back: each buffer has its size before it, a release must say it, and one of more
+// than 1000 bytes is refused with a null. A failure leaves its reason in `@why`: its code, -1 for too large, -2 for no
+// memory. `@most` counts the buffers ever made.
+private val HOST = raw"""
+    global @why : i64 = i64 0, align 8
+
+    global @most : i64 = i64 0, align 8
+
+    decl @malloc(i64) -> ptr
+
+    decl @free(ptr)
+
+    func @take(%n: i64, %align: i64) -> ptr {
+        %none = cmp.eq %n, i64 0
+        %some = xor %none, i1 1
+        assume %some
+        %big = cmp.sgt %n, i64 1000
+        if %big {
+            ret ptr null
+        }
+        %k = load i64, @most, align 8
+        %k2 = add.wrap %k, i64 1
+        store %k2, @most, align 8
+        %all = add.wrap %n, i64 16
+        %p = call @malloc(%all)
+        store %n, %p, align 8
+        %q = ptr.add %p, i64 16
+        ret %q
+    }
+
+    func @back(%q: ptr, %n: i64) {
+        %p = ptr.add %q, i64 -16
+        %had = load i64, %p, align 8
+        %same = cmp.eq %had, %n
+        assume %same
+        call @free(%p)
+        ret
+    }
+    """
+
+private struct TestHost
+    // Whether a failure ends the block itself.
+    ends: bool = false
+end TestHost
+
+private func_named(m: &Module, name: string) -> FuncId
+    for k in 0..<m.funcs.len()
+        if m.funcs[k].name == name then return FuncId(u32(k))
+
+    panic(s"no @${name}")
+
+impl ArrayHost for TestHost
+    override allocate(self, b: *Builder, size: ValueId, align: u32) -> Option[ValueId] =
+        Some(b.result(b.call(func_named(b.m, "take"), [size, b.int(64, i64(align))]), 0))
+
+    override release(self, b: *Builder, p: ValueId, size: ValueId)
+        b.call(func_named(b.m, "back"), [p, size])
+
+    override fail(self, b: *Builder, why: Failure, operands: []const ValueId)
+        val code = why match
+            FaCode(c) -> i64(c)
+            FaTooLarge -> -1
+            FaNoMemory -> -2
+
+        b.store(b.int(64, code), b.constant(b.m.address(SymGlobal(GlobalId(0)), 0)), 8, false)
+
+        if self.ends then b.trap() else b.call(b.m.func("exit", b.m.sig([b.m.int(32)], [], false, CvC), LkInternal), [b.int(32, 1)])
+    end fail
+end ArrayHost
+
+// `ret`, or why it failed, then how many buffers were made and how many are left.
+private hosted(func: string, xs: []const RunArg, ends: bool) -> string
+    val env = read_array(s"emit 1\n\n${HOST}\narray func @f${func}\n").unwrap()
+
+    assert_eq(verify_array_text(env), "")
+    assert_eq(lower_plain(env, env.m, TestHost(ends)).len(), 0)
+
+    var wrong: Buf[string] = buf()
+
+    for e in verify_module(env.m)
+        wrong.push(error_text(e))
+
+    assert_eq(wrong.join("\n"), "")
+
+    val r = run_func_with(env.m, "f", args(xs), default_options())
+    val why = image_as(r.images[0], 8, false)
+    val end = r.outcome.text()
+
+    s"${if why == "0" then end else s"fail ${why}"} | ${image_as(r.images[1], 8, false)} made | ${r.left} left"
+end hosted
+
+@test
+buffers_are_given_back()
+    // One for each array made, none for a view, a place or a choice.
+    assert_eq(hosted("() order first {\n    %a = splat i64 1, [3]\n    ret\n}", [], true), "ret | 1 made | 0 left")
+    assert_eq(hosted("() order first {\n    ret\n}", [], true), "ret | 0 made | 0 left")
+    assert_eq(hosted("() order first {\n    %a = splat i64 1, [3]\n    %b = view %a (%i: 2) = [%i]\n    %c = select i1 1, %b, %b\n    ret\n}", [], true), "ret | 1 made | 0 left")
+    // Every operation that makes one.
+    assert_eq(hosted("(%q: ptr) order first {\n    %p = place %q, [i64; 1], strides [8]\n    %a = read %p\n    %b = freeze %a\n    %c = elements i64 1, i64 2\n    %d = unwritten [i8; 5]\n    %e, %g = map (%x = %a) -> (i64, i8) {\n        yield %x, i8 1\n    }\n    ret\n}",
+        [i64s([1])], true), "ret | 6 made | 0 left")
+    // None of no size, which the host is never asked for.
+    assert_eq(hosted("() order first {\n    %a = splat i64 1, [0]\n    %b = splat i64 1, [3, 0]\n    ret\n}", [], true), "ret | 0 made | 0 left")
+end buffers_are_given_back
+
+@test
+buffers_of_a_fold_are_given_back()
+    val fold = (over: string, order: string) -> hosted(s"() order first {\n    %r = fold at (%i: 2, %j: 3) -> i64 over(${over}) order(${order}) init i64 0 {\n        yield %j\n    } with (%s, %t) {\n        yield %t\n    }\n    ret\n}", [], true)
+
+    // The contributions; with an array for a result, that; for a tree, the sums of its blocks.
+    assert_eq(fold("all", "seq"), "ret | 1 made | 0 left")
+    assert_eq(fold("1", "seq"), "ret | 2 made | 0 left")
+    assert_eq(fold("all", "tree 2 i64 0"), "ret | 2 made | 0 left")
+    assert_eq(fold("1", "tree 2 i64 0"), "ret | 3 made | 0 left")
+
+    // All but the result as soon as the fold is done: what is left when the program breaks off after it.
+    val cut_off = (over: string, order: string) -> hosted(s"() order first {\n    %r = fold at (%i: 2, %j: 3) -> i64 over(${over}) order(${order}) init i64 0 {\n        yield %j\n    } with (%s, %t) {\n        yield %t\n    }\n    unreachable\n}", [], true).split(" | ")[2]
+
+    assert_eq(cut_off("all", "seq"), "0 left")
+    assert_eq(cut_off("1", "seq"), "1 left")
+    assert_eq(cut_off("all", "tree 2 i64 0"), "0 left")
+    assert_eq(cut_off("1", "tree 2 i64 0"), "1 left")
+
+// The contributions fail as a map does: at the point written first, though the second fails for an element before it.
+@test
+fail_the_contributions_of_a_fold_are_a_map()
+    for order in ["seq", "any", "tree 2 i64 0"]
+        val text = s"emit 1\narray func @f(%a: [i64; %n]) -> i64 order first {\n    %r = fold at (%i) (%x = %a) -> i64 over(all) order(${order}) init i64 0 {\n${point("p", 7, 1)}${point("q", 8, 2)}        yield %x\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}\n"
+
+        assert_eq(ran(text, [i64s([8, 1, 7, 7]), long(4), long(8)], 8, false), "fail 1 (i64 2) at nowhere in @f | 8 1 7 7")
+        assert_eq(ran(text, [i64s([1, 8, 8]), long(3), long(8)], 8, false), "fail 2 (i64 1) at nowhere in @f | 1 8 8")
+        assert_eq(ran(text, [i64s([1, 2, 3]), long(3), long(8)], 8, false), "ret i64 6 | 1 2 3")
+
+// Each trip gives back what the one before made: an operation's own, and a copy for each array a block receives.
+@test
+buffers_in_a_loop()
+    val text = "(%times: i64) order first {\n    %z = splat i64 1, [2]\n    loop 'top (%u = %z, %k = i64 0) {\n        %done = cmp.eq %k, %times\n        if %done {\n            break 'top\n        }\n        %w = map (%x = %u) -> i64 {\n            yield %x\n        }\n        %j = add.wrap %k, i64 1\n        continue 'top %w, %j\n    }\n    ret\n}"
+
+    // `%z`, a copy a trip and one for the last, and a map a trip.
+    assert_eq(hosted(text, [long(0)], true), "ret | 2 made | 0 left")
+    assert_eq(hosted(text, [long(3)], true), "ret | 8 made | 0 left")
+
+// At every way out: a return inside a region, a tail call, and a failure of each kind.
+@test
+buffers_are_given_back_on_every_way_out()
+    val lines = "    %a = splat i64 1, [2]\n    %b = splat i64 1, [2]\n"
+    val yes = RaValue(int_val(1, of_u64(1, 1)))
+
+    assert_eq(hosted(s"(%c: i1) order first {\n${lines}    if %c {\n        ret\n    }\n    ret\n}", [yes], true), "ret | 2 made | 0 left")
+    assert_eq(hosted(s"() order first {\n${lines}    tail call @g()\n}\n\nfunc @g() {\n    ret\n}", [], true), "ret | 2 made | 0 left")
+
+    for ends in [true, false]
+        assert_eq(hosted(s"() order first {\n${lines}    fail.if i1 1, 3\n    ret\n}", [], ends), "fail 3 | 2 made | 0 left")
+        assert_eq(hosted(s"() order first {\n${lines}    %d = map (%x = %a) -> i64 {\n        fail.if i1 1, 4\n        yield %x\n    }\n    ret\n}", [], ends), "fail 4 | 3 made | 0 left")
+        assert_eq(hosted(s"() order first {\n${lines}    %d = map inorder (%x = %a) -> i64 {\n        fail.if i1 1, 5\n        yield %x\n    }\n    ret\n}", [], ends), "fail 5 | 3 made | 0 left")
+        assert_eq(hosted(s"() order first {\n${lines}    %d = fold (%x = %a) -> i64 over(all) order(tree 1 i64 0) init i64 0 {\n        yield %x\n    } with (%s, %t) {\n        fail.if i1 1, 6\n        yield %t\n    }\n    ret\n}", [], ends), "fail 6 | 4 made | 0 left")
+        assert_eq(hosted(s"() order first {\n${lines}    %d = splat i64 1, [126]\n    ret\n}", [], ends), "fail -2 | 2 made | 0 left")
+        assert_eq(hosted(s"() order first {\n${lines}    %d = splat i64 1, [1152921504606846976]\n    ret\n}", [], ends), "fail -1 | 2 made | 0 left")
+end buffers_are_given_back_on_every_way_out
+
+// A size is counted in bytes, and one that an `i64` does not hold is a failure of its own. The host refuses the rest.
+@test
+buffers_too_large()
+    val made = (e: string, by: string) -> hosted(s"() order first {\n    %a = unwritten [${e}; ${by}]\n    ret\n}", [], true)
+    val large = "fail -1 | 0 made | 0 left"
+    val refused = "fail -2 | 0 made | 0 left"
+
+    assert_eq(made("i8", "1000"), "ret | 1 made | 0 left")
+    assert_eq(made("i8", "1001"), refused)
+    assert_eq(made("i8", "9223372036854775807"), refused)
+    assert_eq(made("i64", "1152921504606846975"), refused)
+    assert_eq(made("i64", "1152921504606846976"), large)
+    assert_eq(made("{i64, i8}", "576460752303423487"), refused)
+    assert_eq(made("{i64, i8}", "576460752303423488"), large)
+    // Past 2^64, where the product is small again: 2^33 * 2^31 is 2^64, which is 0.
+    assert_eq(made("i8", "8589934592, 2147483648"), large)
+    assert_eq(made("i8", "4611686018427387904, 2"), large)
+    assert_eq(made("i8", "4611686018427387904, 2, 2"), large)
+    // Too large by an extent before the last, and then 0 bytes by the wrapped product.
+    assert_eq(made("i8", "4611686018427387904, 4, 2"), large)
+    // Of nothing, however long the other axes are.
+    assert_eq(made("i64", "9223372036854775807, 9223372036854775807, 0"), "ret | 0 made | 0 left")
+    assert_eq(made("i64", "0, 9223372036854775807, 9223372036854775807"), "ret | 0 made | 0 left")
+end buffers_too_large
+
+// A host with no memory takes what needs none.
+@test
+buffers_without_a_host_for_them()
+    val refusals = (func: string) ->
+        val env = read_array(s"emit 1\narray func @f${func}\n").unwrap()
+        var lines: Buf[string] = buf()
+
+        for e in lower_plain(env, env.m, BareHost())
+            lines.push(error_text(e))
+
+        lines.join("\n")
+
+    assert_eq(refusals("(%a: [i64; %n]) order first {\n    %x = get %a[0]\n    fail.if i1 0, 1\n    ret\n}"), "")
+    assert_eq(refusals("(%p: inout [i64; %n]) order first {\n    %a = read %p  #3:4\n    %b = read %p\n    ret\n}"), "@f: read #3:4: needs a buffer, and the host has no memory to give")
+    // A failure is then a trap.
+    val env = read_array("emit 1\narray func @f() order first {\n    fail.if i1 1, 1  #1:2\n    ret\n}\n").unwrap()
+
+    assert_eq(lower_plain(env, env.m, BareHost()).len(), 0)
+    assert_eq(run_func_with(env.m, "f", buf(), default_options()).outcome.text(), "trap (trap) at 1:2 in @f: trap")
+end buffers_without_a_host_for_them

@@ -2,7 +2,7 @@ module org.emitcode.ir
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map}
-import sysl.text.{from_utf8_lossy, parse_f32, parse_real, parse_ulong_base}
+import sysl.text.{from_utf8_lossy, parse_f32, parse_long, parse_real, parse_ulong_base}
 import sh.sysl.parsing.{Diagnostic, Span, error, is_alpha, is_digit, is_hex_digit, point, scanner_of}
 
 // Reading the text form back (`docs/ir.md § Text form`): `parse_module` turns what `print_module`
@@ -1503,6 +1503,28 @@ struct BodyReader[L: Layer]
     // A count or size written in decimal, of 64 bits and of 32.
     number(*self, what: string) -> Result[u64, Diagnostic] = self.r.number(what)
     small(*self, what: string) -> Result[u32, Diagnostic] = self.r.small(what)
+
+    // A whole number with a sign or without, that a signed integer of 64 bits holds.
+    integer(*self, what: string) -> Result[i64, Diagnostic]
+        val sp = self.span()
+
+        self.tok() match
+            TkNum(t) ->
+                parse_long(t) match
+                    Ok(v) ->
+                        self.skip()
+
+                        return Ok(i64(v))
+                    Err(_) -> return Err(error(sp, s"${what} must be a whole number that fits 64 bits"))
+            _ -> ()
+
+        Err(self.fail(what))
+    end integer
+
+    // The name the text is at, without its sigil, else "": for a layer whose names are not all values.
+    named(self) -> string = self.tok() match
+        TkName(_, n) -> n
+        _ -> ""
 
     // -- types -----------------------------------------------------------------------------------
 

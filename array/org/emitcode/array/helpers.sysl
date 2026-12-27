@@ -1,0 +1,167 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// What the member's tests share.
+
+read_array(text: string) -> Result[&ArrayEnv, string]
+    val env = array_env(new_module(64))
+
+    parse_layer[ArrayLevel](text, env) match
+        Ok(_) -> Ok(env)
+        Err(d) -> Err(s"${d.message} | ${text[d.span.start..<d.span.end]}")
+
+// The text of the program `text` says, or why it says none.
+reprint(text: string) -> string = read_array(text) match
+    Err(e) -> s"error: ${e}"
+    Ok(env) ->
+        val errors = verify_array_text(env)
+
+        if errors == "" then print_layer[ArrayLevel](env) else s"verify: ${errors}"
+
+// `text` is well formed and is how its program is written.
+same(text: string)
+    assert_eq(reprint(text), text)
+
+// Why the text is refused as it is read, and the text of the place.
+refusal(text: string) -> string = read_array(text) match
+    Err(e) -> e
+    Ok(_) -> "read"
+
+errors_of(text: string) -> string = read_array(text) match
+    Err(e) -> s"error: ${e}"
+    Ok(env) -> verify_array_text(env)
+
+// A function whose body is `lines`, with a parameter of each kind.
+in_body(lines: string) -> string =
+    s"emit 1\n\narray func @f(%a: [f64; %n], %b: [f64; %n], %c: [{f64, f64}; %m, %n], %p: inout [f64; %n], %x: f64, %i: i64, %q: ptr) order first {\n${lines}    ret\n}\n"
+
+same_body(lines: string)
+    same(in_body(lines))
+
+// -- running ---------------------------------------------------------------------------------------
+
+// What the interpreter says of a rule of the layer's that a program broke, and of one it could not decide.
+val BROKEN = "UB 7 (a broken promise) at nowhere in @f: assume: its condition is 0"
+val POISONED = "UB 3 (poison at a decision) at nowhere in @f: assume: its condition is poison"
+
+type Args = Buf[RunArg]
+
+// Bytes of memory holding `vs` one after another.
+f64s(vs: []const f64) -> RunArg
+    var bs: Buf[u8] = buf()
+
+    for v in vs
+        push_word(bs, v.bits(), 8)
+
+    RaObject(bs, 8)
+
+i32s(vs: []const i32) -> RunArg
+    var bs: Buf[u8] = buf()
+
+    for v in vs
+        push_word(bs, u64(u32.wrap(v)), 4)
+
+    RaObject(bs, 4)
+
+i64s(vs: []const i64) -> RunArg
+    var bs: Buf[u8] = buf()
+
+    for v in vs
+        push_word(bs, u64.wrap(v), 8)
+
+    RaObject(bs, 8)
+
+push_word(bs: Buf[u8], w: u64, n: u32)
+    for k in 0..<n
+        bs.push(u8.wrap(w >> u64(k * 8)))
+
+long(n: i64) -> RunArg = RaValue(int_val(64, of_u64(64, u64.wrap(n))))
+real(x: f64) -> RunArg = RaValue(float_val(64, of_u64(64, x.bits())))
+nowhere() -> RunArg = RaValue(ptr_val(64, 0, 0))
+
+args(xs: []const RunArg) -> Args
+    var out: Args = buf()
+
+    out.extend(xs)
+    out
+
+// The elements of an image, `size` bytes each, as signed integers, or as numbers of 64 bits where `real`; one with a
+// poison byte is `_`.
+image_as(im: MemImage, size: usize, real: bool) -> string
+    var out: Buf[string] = buf()
+
+    for k in 0..<im.data.len() / size
+        var w: u64 = 0
+        var bad = false
+
+        for j in 0..<size
+            w |= u64(im.data[k * size + j]) << u64(j * 8)
+
+            if im.poisoned[k * size + j] then bad = true
+
+        out.push(if bad then "_" else if real then float_text(F64, of_u64(64, w)) else int_text(u32(size) * 8, of_u64(u32(size) * 8, w)))
+
+    out.join(" ")
+end image_as
+
+// A run of `@f` of the program `text`: how it ended, then the images as `size`-byte integers or numbers, a line each.
+// Buffers left over are said, so a test that says nothing of them says there are none.
+ran(text: string, xs: []const RunArg, size: usize, real: bool) -> string = read_array(text) match
+    Err(e) -> s"error: ${e}"
+    Ok(env) ->
+        val r = interpret(env, "f", args(xs), default_options())
+        var lines: Buf[string] = buf()
+
+        lines.push(r.text())
+
+        // Undefined behaviour stops where it is.
+        if r.left > 0 && !r.text().starts_with("UB") then lines.push(s"${r.left} left")
+
+        for im in r.images
+            lines.push(image_as(im, size, real))
+
+        lines.join(" | ")
+
+// The same for a program of one array function `@f`, given from its parameters on, whose memory holds `f64`s, `i64`s
+// or `i32`s.
+reals(func: string, xs: []const RunArg) -> string = ran(s"emit 1\narray func @f${func}\n", xs, 8, true)
+longs(func: string, xs: []const RunArg) -> string = ran(s"emit 1\narray func @f${func}\n", xs, 8, false)
+ints(func: string, xs: []const RunArg) -> string = ran(s"emit 1\narray func @f${func}\n", xs, 4, false)
+
+// -- passes ----------------------------------------------------------------------------------------
+
+// What `pass` makes of the program of one array function `@f`, given from its parameters on, written the same way, once it
+// has been held to what the program did (`validated`); or what is wrong.
+passed(func: string, name: string, pass: &Fn(&ArrayEnv) -> &ArrayEnv) -> string
+    val head = "emit 1\n\narray func @f"
+
+    read_array(s"emit 1\n\narray func @f${func}\n") match
+        Err(e) -> s"error: ${e}"
+        Ok(env) ->
+            val errors = verify_array_text(env)
+
+            if errors != "" then return s"verify: ${errors}"
+
+            val text = print_layer[ArrayLevel](env)
+
+            validated(env, name, pass) match
+                Err(e) -> e
+                Ok(after) ->
+                    val out = print_layer[ArrayLevel](after)
+
+                    // The pass changed its own copy, and what it made can be read back.
+                    assert_eq(print_layer[ArrayLevel](env), text)
+                    assert_eq(reprint(out), out)
+                    out[head.len..]
+end passed
+
+tidy_text(func: string) -> string = passed(func, "tidy", tidy)
+fuse_text(func: string) -> string = passed(func, "fuse", env -> fuse(env, a64_machine()))
+
+body_refusal(lines: string) -> string = refusal(in_body(lines))
+body_errors(lines: string) -> string = errors_of(in_body(lines))

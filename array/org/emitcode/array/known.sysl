@@ -1,0 +1,469 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// What a pass may take as true of an array function: what the checks before an operation prove, what an operation
+// does beside computing, and whether running it could be undefined (`docs/array.md § 4`).
+
+// -- what a check proves --------------------------------------------------------------------------
+
+enum Fact
+    // The `i1` `v` is `holds`.
+    FcTruth(v: ValueId, holds: bool)
+    // The integers `a` and `b` are equal, and neither is poison.
+    FcEqual(a: ValueId, b: ValueId)
+
+// What follows where the condition `v` is `holds`, and is not poison: of itself, and of the parts it is made of.
+learn(env: &ArrayEnv, f: &ArrayFunc, v: ValueId, holds: bool, out: Buf[Fact])
+    out.push(FcTruth(v, holds))
+
+    f.value_at(v).def match
+        DResult(i, _) ->
+            val a = f.args(i)
+
+            f.inst_at(i).op match
+                AoIr(OpCmp(cc)) -> if cc == (if holds then CcEq else CcNe) && is_integer(env, f, a[0]) then out.push(FcEqual(a[0], a[1]))
+                AoIr(OpNot) -> learn(env, f, a[0], !holds, out)
+                AoIr(OpBit(k)) ->
+                    if k == (if holds then BwAnd else BwOr)
+                        learn(env, f, a[0], holds, out)
+                        learn(env, f, a[1], holds, out)
+                _ -> ()
+        _ -> ()
+end learn
+
+private is_integer(env: &ArrayEnv, f: &ArrayFunc, v: ValueId) -> bool = f.type_of(v) match
+    AtIr(t) -> env.m.type_at(t) is TInt(_)
+    _ -> false
+
+// What is known just before one operation: the extents the checks before it make equal, and those of arrays made
+// before it, which are neither negative nor poison.
+struct Known
+    env: &ArrayEnv
+    f: &ArrayFunc
+    pairs: Buf[(Extent, Extent)]
+    sound: Buf[Extent]
+
+    // Whether extents `x` and `y` are one number: the same, or joined by checks.
+    equal(self, x: Extent, y: Extent) -> bool
+        var seen: Buf[Extent] = buf()
+        var k: usize = 0
+
+        seen.push(x)
+
+        while k < seen.len()
+            if seen[k] == y then return true
+
+            for (a, b) in self.pairs
+                if a == seen[k] && !seen.contains(b) then seen.push(b)
+
+                if b == seen[k] && !seen.contains(a) then seen.push(a)
+
+            k += 1
+
+        false
+    end equal
+
+    // Whether two shapes are the same.
+    alike(self, x: Buf[Extent], y: Buf[Extent]) -> bool
+        if x.len() != y.len() then return false
+
+        for k in 0..<x.len()
+            if !self.equal(x[k], y[k]) then return false
+
+        true
+
+    // Whether an array of extent `x` may be made: it is a number, and not negative.
+    is_sound(self, x: Extent) -> bool
+        x match
+            ExNumber(n) -> return n >= 0
+            _ -> ()
+
+        for y in self.sound
+            if self.equal(x, y) then return true
+
+        false
+
+    // Whether `v` is an integer that is never poison.
+    is_defined(self, v: ValueId) -> bool
+        val x = extent(self.env.m, self.f, v)
+
+        x match
+            ExNumber(_) -> return true
+            ExPoison -> return false
+            _ -> ()
+
+        if self.f.constant_at(v) is Some(_) then return false
+
+        if self.sound.contains(x) then return true
+
+        self.f.value_at(v).def match
+            // The indices of a map's or a fold's body.
+            DParam(b, k) ->
+                val p = holder_of(self.f, b) match
+                    Some(p) -> p
+                    None -> return false
+
+                self.f.region_at(self.f.block_at(b).region).entry() == b && self.f.inst_at(p).region(0) == self.f.block_at(b).region &&
+                    k < axes_named(self.f.inst_at(p).op)
+            DResult(i, _) ->
+                if !keeps_defined(self.f.inst_at(i).op) then return false
+
+                for a in self.f.args(i)
+                    if !self.is_defined(a) then return false
+
+                true
+            _ -> false
+    end is_defined
+
+    // Whether every subscript of view `i` is inside its axis, and its extents are ones an array may have. It is so where
+    // each subscript is a new index as it is, on an axis as long, or a number that can be compared with another.
+    view_inside(self, i: InstId) -> bool
+        val by = extents_of(self.f.type_of(self.f.inst_at(i).result(0)))
+
+        for x in by
+            if !self.is_sound(x) then return false
+
+        val from = extents_of(self.f.type_of(self.f.arg(i, 0)))
+        val subs = subscripts(self.f, i)
+
+        for k in 0..<subs.len()
+            if !self.subscript_inside(subs[k], by, from[k]) then return false
+
+        true
+
+    // Whether subscript `s`, with as many indices as its axis is long, names each of the axis's elements: forwards, or
+    // backwards from the last.
+    is_whole(self, s: Subscript, end: Extent) -> bool = self.number(s.step.unwrap()) match
+        Some(1) -> self.number(s.offset) == Some(0)
+        Some(-1) -> self.is_last(s.offset, end)
+        _ -> false
+
+    // Whether `v` is `end - 1`.
+    private is_last(self, v: ValueId, end: Extent) -> bool
+        (self.number(v), end) match
+            (Some(n), ExNumber(m)) -> return m > 0 && n == m - 1
+            _ -> ()
+
+        self.f.value_at(v).def match
+            DResult(i, _) ->
+                val a = self.f.args(i)
+
+                self.f.inst_at(i).op match
+                    AoIr(OpArith(ArSub, _)) -> self.number(a[1]) == Some(1) && self.equal(extent(self.env.m, self.f, a[0]), end)
+                    AoIr(OpArith(ArAdd, _)) -> self.number(a[1]) == Some(-1) && self.equal(extent(self.env.m, self.f, a[0]), end)
+                    _ -> false
+            _ -> false
+    end is_last
+
+    private subscript_inside(self, s: Subscript, by: Buf[Extent], end: Extent) -> bool
+        s.axis match
+            Some(axis) -> if self.equal(by[usize(axis)], end) && self.is_whole(s, end) then return true
+            None -> ()
+
+        val offset = self.number(s.offset) match
+            Some(n) -> n
+            None -> return false
+
+        s.axis match
+            None -> end match
+                ExNumber(n) -> offset >= 0 && offset < n
+                _ -> false
+            Some(axis) ->
+                val step = self.number(s.step.unwrap()) match
+                    Some(n) -> n
+                    None -> return false
+
+                (by[usize(axis)], end) match
+                    (ExNumber(0), _) -> true
+                    (ExNumber(m), ExNumber(n)) ->
+                        val last = i128(offset) + i128(step) * i128(m - 1)
+
+                        offset >= 0 && offset < n && last >= 0 && last < i128(n)
+                    _ -> false
+    end subscript_inside
+
+    // Whether element `i`, a `get`, asks for is inside its array whatever the element that asks: each subscript is an
+    // index of the body's, on an axis as long, or a number inside.
+    get_inside(self, i: InstId) -> bool
+        val a = self.f.args(i)
+        val by = extents_of(self.f.type_of(a[0]))
+
+        for k in 0..<by.len()
+            val ok = self.number(a[1 + k]) match
+                Some(n) -> by[k] match
+                    ExNumber(m) -> n >= 0 && n < m
+                    _ -> false
+                None -> index_of_body(self.f, a[1 + k]) match
+                    Some((p, axis)) -> self.equal(extents_run(self.env, self.f, p)[usize(axis)], by[k])
+                    None -> false
+
+            if !ok then return false
+
+        true
+    end get_inside
+
+    number(self, v: ValueId) -> Option[i64] = extent(self.env.m, self.f, v) match
+        ExNumber(n) -> Some(n)
+        _ -> None
+
+    // Whether the operations of region `r`, a map's or a fold's body, can do nothing undefined, whatever the elements they
+    // are given: poison may be among them. A `fail.if` in a body decides even by poison (D2835).
+    body_harmless(self, r: RegionId) -> bool
+        var ops: Buf[InstId] = buf()
+
+        ops_in(self.f, r, ops)
+
+        for i in ops
+            val a = self.f.args(i)
+            val ok = self.f.inst_at(i).op match
+                AoFail(_) -> true
+                AoGet(_) -> self.get_inside(i) && is_lasting(self.f, a[0])
+                AoIr(op) -> self.ir_harmless(op, a)
+                _ -> false
+
+            if !ok then return false
+
+        true
+    end body_harmless
+
+    // Whether the IR's `op` over `a` can do nothing undefined. What it holds is not asked about.
+    private ir_harmless(self, op: Op, a: []const ValueId) -> bool = op match
+        OpAssume -> false
+        OpIf -> self.is_defined(a[0])
+        OpBrIf -> self.is_defined(a[0])
+        OpSwitch -> self.is_defined(a[0])
+        OpBlock -> true
+        OpBr -> true
+        OpYield -> true
+        OpBreak(_) -> true
+        _ -> desc(op).effects == 0
+
+    // Whether operation `i`, outside every body, neither fails, nor does anything that is seen, nor could be undefined, and
+    // ends. Then one that fails may be moved from before it to after.
+    is_quiet(self, i: InstId) -> bool
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+
+        n.op match
+            AoIr(op) ->
+                if !self.ir_harmless(op, a) || !acts_of(self.env, self.f, i).ends then return false
+
+                var ops: Buf[InstId] = buf()
+
+                for k in 0..<n.nregions
+                    for b in self.f.region_at(n.region(k)).blocks
+                        ops.extend(self.f.block_at(b).insts.view())
+
+                for j in ops
+                    if !self.is_quiet(j) then return false
+
+                true
+            AoSplat(_) -> self.all_sound(extents_of(self.f.type_of(n.result(0))))
+            AoUnwritten(_) -> self.all_sound(extents_of(self.f.type_of(n.result(0))))
+            AoElements(_) -> true
+            AoView(_, _) -> self.view_inside(i)
+            AoRead -> is_lasting(self.f, a[0])
+            AoGet(_) -> self.get_inside(i) && is_lasting(self.f, a[0])
+            AoPointer -> true
+            op ->
+                val does = acts_of(self.env, self.f, i)
+
+                if !has_body(op) || does.fails || !does.ends || does.changes || !self.all_sound(extents_run(self.env, self.f, i)) then return false
+
+                for k in 0..<n.nregions
+                    if !self.body_harmless(n.region(k)) then return false
+
+                true
+    end is_quiet
+
+    private all_sound(self, by: Buf[Extent]) -> bool
+        for x in by
+            if !self.is_sound(x) then return false
+
+        true
+end Known
+
+// An operation whose results are defined wherever its operands are.
+private keeps_defined(op: ArrayOp) -> bool = op match
+    AoIr(OpArith(_, m)) -> m is OvWrap || m is OvFlag(_)
+    AoIr(OpBit(_)) -> true
+    AoIr(OpNot) -> true
+    AoIr(OpCmp(_)) -> true
+    AoIr(OpMinMax(_)) -> true
+    AoIr(OpSelect) -> true
+    _ -> false
+
+// How many indices the body of `op` is given.
+axes_named(op: ArrayOp) -> u32 = op match
+    AoMap(_, _, axes, _, _) -> axes
+    AoFold(_, _, _, _, axes, _, _) -> axes
+    _ -> 0
+
+// The extents map or fold `i` runs over.
+extents_run(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Buf[Extent]
+    val own = f.inst_at(i).op match
+        AoMap(_, _, _, _, own) -> own
+        AoFold(_, _, _, _, _, _, own) -> own
+        _ -> 0
+    val a = f.args(i)
+
+    if own > 0 then extents(env.m, f, a[0..<usize(own)]) else extents_of(f.type_of(a[0]))
+
+// The map or fold `v` is an index of, and of which axis.
+index_of_body(f: &ArrayFunc, v: ValueId) -> Option[(InstId, u32)] = f.value_at(v).def match
+    DParam(b, k) -> holder_of(f, b) match
+        Some(p) ->
+            val r = f.block_at(b).region
+
+            if k < axes_named(f.inst_at(p).op) && f.inst_at(p).region(0) == r && f.region_at(r).entry() == b then Some((p, k)) else None
+        None -> None
+    _ -> None
+
+// The array or place `v` is a view of, or itself.
+source_of(f: &ArrayFunc, v: ValueId) -> ValueId = f.value_at(v).def match
+    DResult(i, _) -> if f.inst_at(i).op is AoView(_, _) then source_of(f, f.arg(i, 0)) else v
+    _ -> v
+
+// The parameter of the function `v` is a view of, or is.
+private param_of(f: &ArrayFunc, v: ValueId) -> Option[u32] = f.value_at(source_of(f, v)).def match
+    DParam(b, k) -> if b == f.entry() then Some(k) else None
+    _ -> None
+
+// Whether the memory of `v` may be read whenever the function runs: that of an array may, and that of a place the function
+// was given (D2836). A place made here over a pointer is as good as the pointer.
+private is_lasting(f: &ArrayFunc, v: ValueId) -> bool = is_array(f.type_of(v)) || param_of(f, v) is Some(_)
+
+// What is known just before `i` runs.
+known_at(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Known
+    var facts: Buf[Fact] = buf()
+    val k = Known(env, f, buf(), buf())
+    val entry = f.block_at(f.entry())
+    var at = i
+
+    for p in 0..<entry.nparams
+        add_sound(k, f.type_of(entry.param(p)))
+
+    loop
+        val b = f.inst_at(at).block
+        val upto = index_in_block(f, at)
+
+        for q in 0..<upto
+            before(k, f.block_at(b).insts[q], facts)
+
+        for c in f.region_at(f.block_at(b).region).blocks
+            if c != b && block_dominates(f, c, b)
+                for j in f.block_at(c).insts
+                    before(k, j, facts)
+
+        holder_of(f, b) match
+            Some(p) -> at = p
+            None -> break
+
+    for x in facts
+        x match
+            FcEqual(a, b) -> k.pairs.push((extent(env.m, f, a), extent(env.m, f, b)))
+            _ -> ()
+
+    k
+end known_at
+
+// What the running of `j` proves.
+private before(k: Known, j: InstId, facts: Buf[Fact])
+    val n = k.f.inst_at(j)
+
+    if n.op is AoFail(_) then learn(k.env, k.f, k.f.arg(j, 0), false, facts)
+
+    for q in 0..<n.nresults
+        add_sound(k, k.f.type_of(n.result(q)))
+
+private add_sound(k: Known, t: ArrayTy)
+    for x in extents_of(t)
+        if !k.sound.contains(x) then k.sound.push(x)
+
+// -- what an operation does -----------------------------------------------------------------------
+
+// What an operation does beside computing its results, with all it holds.
+struct Acts
+    // It may end the program or the function, at a `fail.if` or otherwise.
+    fails: bool = false
+    // It ends: it holds no loop, and no call that may not return.
+    ends: bool = true
+    // It writes memory, or does something else that is seen or that what follows may depend on.
+    changes: bool = false
+    // It reads memory that may be written while the function runs. What the array operations made is not: each has
+    // memory of its own, written before it is read.
+    sees: bool = false
+
+acts_of(env: &ArrayEnv, f: &ArrayFunc, i: InstId) -> Acts
+    var ops: Buf[InstId] = buf()
+
+    ops.push(i)
+    ops_within(f, i, ops)
+    acts(env, f, ops)
+
+// The same of all the operations of region `r`.
+acts_in(env: &ArrayEnv, f: &ArrayFunc, r: RegionId) -> Acts
+    var ops: Buf[InstId] = buf()
+
+    ops_in(f, r, ops)
+    acts(env, f, ops)
+
+private acts(env: &ArrayEnv, f: &ArrayFunc, ops: Buf[InstId]) -> Acts
+    var out = Acts()
+
+    for j in ops
+        act(env, f, j, &out)
+
+    out
+
+private act(env: &ArrayEnv, f: &ArrayFunc, j: InstId, out: *Acts)
+    val n = f.inst_at(j)
+    val a = f.args(j)
+
+    // A branch to a block that is not after it in the text may be a loop.
+    if n.succ_len > 0
+        val blocks = f.region_at(f.block_at(n.block).region).blocks
+        val here = blocks.index_of(n.block).unwrap()
+
+        for k in 0..<n.succ_len
+            if blocks.index_of(f.succ(j, k).block).unwrap() <= here then out.ends = false
+
+    // The elements of an array lent for the call are read where they lie.
+    for v in a
+        if is_array(f.type_of(v)) && !(n.op is AoView(_, _)) && !is_made(f, v) then out.sees = true
+
+    n.op match
+        AoFail(_) -> out.fails = true
+        AoGet(_) -> if is_place(f.type_of(a[0])) then out.sees = true
+        AoRead -> out.sees = true
+        AoWrite -> out.changes = true
+        AoPut(_) -> out.changes = true
+        AoCall(g) -> effects_act(env.func_at(g).effects, out)
+        AoIr(OpCall(g)) -> effects_act(env.m.func_at(g).effects, out)
+        AoIr(OpLoop) -> out.ends = false
+        AoIr(op) ->
+            // The structure of control is no effect.
+            val e = desc(op).effects
+
+            effects_act(if desc(op).structured() || desc(op).terminator then e & ~EFF_CONTROL else e, out)
+        _ -> ()
+end act
+
+private effects_act(e: Effects, out: *Acts)
+    if (e & (EFF_TRAPS | EFF_CONTROL)) != 0 then out.fails = true
+
+    if (e & EFF_CONTROL) != 0 then out.ends = false
+
+    if (e & EFF_READS) != 0 then out.sees = true
+
+    // To expose an allocation is seen by nothing but a pointer made from a number.
+    if (e & ~(EFF_READS | EFF_TRAPS | EFF_CONTROL | EFF_EXPOSES)) != 0 then out.changes = true
+
+// Whether the memory of array `v` is that of an operation that made it, or a block's own copy. An array the function was
+// lent is not, nor is one an `if` or a `select` chose, which may be that.
+private is_made(f: &ArrayFunc, v: ValueId) -> bool = f.value_at(source_of(f, v)).def match
+    DParam(b, _) -> b != f.entry()
+    DResult(i, _) -> !(f.inst_at(i).op is AoIr(_))
+    DConst(_) -> false

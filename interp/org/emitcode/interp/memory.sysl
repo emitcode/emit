@@ -146,6 +146,15 @@ struct Memory
 
     at(self, k: u32) -> Alloc = self.allocs[usize(k)]
 
+    // How many allocations of the host's are live.
+    heap_left(self) -> u32
+        var n: u32 = 0
+
+        for a in self.allocs
+            if a.live && a.kind == AkHeap then n += 1
+
+        n
+
     // Ends allocation `k`'s life, for the reason `death`, and gives its bytes back.
     kill(*self, k: u32, death: string)
         var a = self.allocs[usize(k)]

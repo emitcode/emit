@@ -488,7 +488,8 @@ function `run_text` (`interp/`): parse, verify, run the entry with no arguments,
 outside has no provenance). `run_func_with` (D1384) also takes arguments that are memory: a fresh
 object of given bytes, an offset into an earlier argument's object, or an offset into a global. It
 answers the outcome, the count of allocations made before the call, and the final bytes, poison and
-provenance of every global and object. `Options.pad` moves each allocation the run makes, which is
+provenance of every global and object, and how many of the host's allocations were never freed
+(`FuncRun.left`). `Options.pad` moves each allocation the run makes, which is
 how translation validation finds an outcome that depends on where an allocation lands (D1382).
 
 ### The whole program

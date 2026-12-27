@@ -1,0 +1,235 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import sysl.math.min
+import org.emitcode.ir.*
+
+// The types, operations and function heads of the array layer (`docs/array.md § 2`). Every value an operation
+// uses is an operand, the extents and subscripts among them, and a constant one is a constant value of type
+// `i64`; so an operation says only how many operands of each kind it has.
+
+// -- types ----------------------------------------------------------------------------------------
+
+// How long an array is along one axis: a value of the function, or a number. A constant is always its number,
+// so a length is said in one way and two extents are one length exactly when they are equal (D2820).
+enum Extent derives Eq
+    ExValue(v: ValueId)
+    ExNumber(n: i64)
+    // The constant poison: undefined behaviour wherever it is reached.
+    ExPoison
+
+// What one element holds: a value type of the IR's, or the parts of a record, two or more.
+type Elem = Buf[TypeId]
+
+enum ArrayTy derives Eq
+    AtIr(t: TypeId)
+    // `[f64; %m, 3]`: a value, which has no address and never changes.
+    AtArray(elem: Elem, by: Buf[Extent])
+    // `place [f64; %m, 3]`: memory that holds an array.
+    AtPlace(elem: Elem, by: Buf[Extent])
+
+// The element of a scalar type.
+scalar(t: TypeId) -> Elem
+    var e: Elem = buf()
+
+    e.push(t)
+    e
+
+// The element with parts `ts`.
+record(ts: []const TypeId) -> Elem
+    var e: Elem = buf()
+
+    e.extend(ts)
+    e
+
+// The extents of an array or a place; none for a type of the IR's.
+extents_of(t: ArrayTy) -> Buf[Extent] = t match
+    AtArray(_, by) -> by
+    AtPlace(_, by) -> by
+    AtIr(_) -> buf()
+
+// The element of an array or a place; a type of the IR's is its own.
+elem_of(t: ArrayTy) -> Elem = t match
+    AtArray(e, _) -> e
+    AtPlace(e, _) -> e
+    AtIr(x) -> scalar(x)
+
+is_array(t: ArrayTy) -> bool = t is AtArray(_, _)
+is_place(t: ArrayTy) -> bool = t is AtPlace(_, _)
+
+// Where the parts of an element lie: each at the first multiple of its alignment that is free, the whole a
+// multiple of the greatest. A part is aligned to the least power of two that is not below its size, 16 at
+// most. This is C's layout of a struct of the same members.
+struct ElemLayout
+    offsets: Buf[u64]
+    size: u64
+    align: u32
+
+elem_layout(m: &Module, e: Elem) -> ElemLayout
+    var offsets: Buf[u64] = buf()
+    var at: u64 = 0
+    var most: u64 = 1
+
+    for t in e
+        val size = m.store_size(t)
+        var align: u64 = 1
+
+        while align < min(size, 16)
+            align *= 2
+
+        at = (at + align - 1) / align * align
+        offsets.push(at)
+        at += size
+
+        if align > most then most = align
+
+    ElemLayout(offsets, (at + most - 1) / most * most, u32(most))
+end elem_layout
+
+// -- operations -----------------------------------------------------------------------------------
+
+// How a map's elements may run.
+enum MapKind derives Hash
+    // In any order; the body only computes, reads and fails.
+    MkAny
+    // One after another in element order; the body may do anything.
+    MkInOrder
+    // In any order, on threads.
+    MkPar
+
+// In which order a fold combines (`docs/array.md § 2`).
+enum FoldOrder derives Eq, Hash
+    FoSeq
+    FoAny
+    FoTree(block: u64)
+
+// One of the layer's functions, by its place in `ArrayEnv.fs`.
+type ArrayFuncId = Id[Func[ArrayLevel]]
+
+// A `parts` that counts names or operands is 1 for a scalar element.
+enum ArrayOp derives Eq
+    // An operation of the IR's.
+    AoIr(op: Op)
+    // `splat %x, [%m, %n]`: the element's parts, then the extents.
+    AoSplat(parts: u32)
+    // `elements %a, %b`: the parts of each element in turn.
+    AoElements(parts: u32)
+    // `unwritten [f64; %n]`: the extents.
+    AoUnwritten(elem: Elem)
+    // `view %a (%i: %m) = [2 * %i + 1, %k]`: the source, the `rank` new extents, and for each axis of the
+    // source its subscript: the step and then the offset where `axes` says which new axis it follows, and
+    // the offset alone where it says none.
+    AoView(rank: u32, axes: Buf[Option[u32]])
+    // `map at (%i) (%x = %a) -> f64 { … }`: arrays, `parts[k]` names for the parts of the `k`th's elements;
+    // or, with no array, the `own` extents. The region's parameters are `axes` indices, then the elements.
+    // One array of each of `to`.
+    AoMap(to: Buf[Elem], kind: MapKind, axes: u32, parts: Buf[u32], own: u32)
+    // `fold (%x = %a) -> f64 over(1) order(seq) init %z { … } with (%acc, %t) { … }`: operands as a map's,
+    // then for a tree the parts of its identity, and the parts of `init`. `over` holds axes, ascending; none
+    // means all of them, and then the results are the parts of `to` and not an array (D2824).
+    AoFold(to: Elem, over: Buf[u32], order: FoldOrder, par: bool, axes: u32, parts: Buf[u32], own: u32)
+    // `get %a[%i, %j].1`: the array or place, then a subscript for each axis. One part of the element.
+    AoGet(part: Option[u32])
+    // `put %x, %p[%i, %j].1`: the value, the place, the subscripts.
+    AoPut(part: Option[u32])
+    AoRead
+    // `write %p, %v`.
+    AoWrite
+    // `place %ptr, [f64; %m], strides [%s]`: the pointer, the extents, the strides in bytes.
+    AoPlace(elem: Elem)
+    AoPointer
+    // `fail.if %c, 3 (%v)`: the condition, then what the failure reports.
+    AoFail(code: u32)
+    AoCall(f: ArrayFuncId)
+end ArrayOp
+
+// A subscript of a view: `step * index + offset`, the index that of new axis `axis`, or `offset` alone.
+struct Subscript
+    axis: Option[u32]
+    step: Option[ValueId]
+    offset: ValueId
+
+// The subscripts of view `i`, one for each axis of its source.
+subscripts(f: &Func[ArrayLevel], i: InstId) -> Buf[Subscript]
+    var out: Buf[Subscript] = buf()
+
+    f.inst_at(i).op match
+        AoView(rank, axes) ->
+            var k = 1 + rank
+
+            for axis in axes
+                if axis is Some(_)
+                    out.push(Subscript(axis, Some(f.arg(i, k)), f.arg(i, k + 1)))
+                    k += 2
+                else
+                    out.push(Subscript(None, None, f.arg(i, k)))
+                    k += 1
+        _ -> ()
+
+    out
+end subscripts
+
+// How many operands a view of `rank` new axes with subscripts of `axes` has.
+view_operands(rank: u32, axes: Buf[Option[u32]]) -> usize
+    var n = 1 + usize(rank)
+
+    for axis in axes
+        n += if axis is Some(_) then 2 else 1
+
+    n
+
+// The operands of a fold after its arrays or extents: how many there are of its identity, and of `init`.
+fold_tail(to: Elem, order: FoldOrder) -> (usize, usize) = (if order is FoTree(_) then to.len() else 0, to.len())
+
+// Whether the regions of `op` compute elements.
+has_body(op: ArrayOp) -> bool = op is AoMap(_, _, _, _, _) || op is AoFold(_, _, _, _, _, _, _)
+
+// The map or fold whose body holds block `b`, the innermost, or none.
+body_holder(f: &Func[ArrayLevel], b: BlockId) -> Option[InstId]
+    var r = f.block_at(b).region
+
+    loop
+        f.region_at(r).parent match
+            Some(p) ->
+                if has_body(f.inst_at(p).op) then return Some(p)
+
+                r = f.block_at(f.inst_at(p).block).region
+            None -> return None
+
+// -- functions ------------------------------------------------------------------------------------
+
+// What a function does with an array it is given. A parameter of the IR's types is `PmRead`.
+enum Mode derives Hash
+    // `[f64; %n]`: a value lent for the call. Nothing writes its memory before the call ends (D2822).
+    PmRead
+    // `inout [f64; %n]`: a place.
+    PmInOut
+    // `out [f64; %n]`: a place whose elements are unwritten when the call begins.
+    PmOut
+
+// What a function's head says beyond its parameters' types: how many of them its text lists, the rest being
+// extents that only types name; the mode of each it lists; its results, of the IR's types; and which axis
+// varies fastest, the first or the last.
+struct ArrayHead
+    listed: u32
+    modes: Buf[Mode]
+    results: Buf[ArrayTy]
+    first: bool
+
+// The array functions of a program and the module beside them, which holds their types and constants and
+// the IR functions they call. A function's `sig` is its place in `heads`.
+struct ArrayEnv
+    m: &Module
+    fs: Buf[&Func[ArrayLevel]]
+    heads: Buf[ArrayHead]
+
+    head(self, f: &Func[ArrayLevel]) -> ArrayHead = self.heads[f.sig.ix()]
+    func_at(self, f: ArrayFuncId) -> &Func[ArrayLevel] = self.fs[f.ix()]
+
+array_env(m: &Module) -> &ArrayEnv = ArrayEnv(m, buf(), buf())
+
+// The array layer's level (`docs/ir.md § Layers`).
+struct ArrayLevel
+end ArrayLevel
+
+type ArrayFunc = Func[ArrayLevel]

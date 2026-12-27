@@ -1,0 +1,197 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// The same computations in Fortran, bit for bit. The numbers expected are gfortran's, at `-O0 -ffp-contract=off`, for
+// `integer, parameter :: n = 7, m = 5` and these arrays:
+//
+//     x(i) = 1 / (3 * i + 1)          y(i) = i * i / 7 - 2          z(i) = cmplx(x(i), y(i))
+//     a(i, j) = 1 / (i + 10 * j)      b(j, i) = (i - j) / 3         with a(m, n) and b(n, m)
+
+private val N: usize = 7
+private val M: usize = 5
+
+private xs() -> Buf[f64]
+    var out: Buf[f64] = buf()
+
+    for i in 1..N
+        out.push(1.0 / f64(3 * i + 1))
+
+    out
+
+private ys() -> Buf[f64]
+    var out: Buf[f64] = buf()
+
+    for i in 1..N
+        out.push(f64(i * i) / 7.0 - 2.0)
+
+    out
+
+private zs() -> Buf[f64]
+    var out: Buf[f64] = buf()
+
+    for i in 0..<N
+        out.push(xs()[i])
+        out.push(ys()[i])
+
+    out
+
+// `a`, 5 by 7, and `b`, 7 by 5, their first axes fastest.
+private as_() -> Buf[f64]
+    var out: Buf[f64] = buf()
+
+    for j in 1..N
+        for i in 1..M
+            out.push(1.0 / f64(i + 10 * j))
+
+    out
+
+private bs() -> Buf[f64]
+    var out: Buf[f64] = buf()
+
+    for i in 1..M
+        for j in 1..N
+            out.push((f64(i) - f64(j)) / 3.0)
+
+    out
+
+private zeros(n: usize) -> RunArg
+    var out: Buf[f64] = buf()
+
+    for _ in 0..<n
+        out.push(0.0)
+
+    f64s(out.view())
+
+// The bits of each number of image `k` of a run of `@f`.
+private bits_of(func: string, xs: []const RunArg, k: usize) -> string
+    val r = interpret(read_array(s"emit 1\narray func @f${func}\n").unwrap(), "f", args(xs), default_options())
+    var out: Buf[string] = buf()
+
+    assert_eq((r.text(), r.left), ("ret", u32(0)))
+
+    for q in 0..<r.images[k].data.len() / 8
+        var w: u64 = 0
+
+        for j in 0..<8
+            assert(!r.images[k].poisoned[q * 8 + j])
+            w |= u64(r.images[k].data[q * 8 + j]) << u64(j * 8)
+
+        out.push(f"$w%016X")
+
+    out.join(" ")
+end bits_of
+
+private val AXPY = "    %r = map (%xe = %x, %ye = %y0) -> f64 {\n        %p = fmul f64 0x3fb999999999999a, %xe\n        %s = fadd %p, %ye\n        yield %s\n    }\n"
+
+// `u = 0.1 * x + u`, and `u(n:1:-1) = 0.1 * x + u`.
+@test
+fortran_axpy()
+    val both = [f64s(xs().view()), long(7), long(8), f64s(ys().view()), long(8)]
+
+    assert_eq(bits_of("(%x: [f64; %n], %y: inout [f64; %n]) order first {\n    %y0 = read %y\n" + AXPY + "    write %y, %r\n    ret\n}", both, 1),
+        "BFFD507507507508 BFF6A0EA0EA0EA0F BFE6898231BCB564 3FD2C72C72C72C70 3FF93E2BE2BE2BE4 40092F59B23CD2F6 401404A7904A7905")
+    assert_eq(bits_of("(%x: [f64; %n], %y: inout [f64; %n]) order first {\n    %y0 = read %y\n    %l = sub.wrap %n, i64 1\n    %w = view %y (%i: %n) = [-1 * %i + %l]\n" + AXPY + "    write %w, %r\n    ret\n}", both, 1),
+        "401404A7904A7905 40092F59B23CD2F6 3FF93E2BE2BE2BE4 3FD2C72C72C72C70 BFE6898231BCB564 BFF6A0EA0EA0EA0F BFFD507507507508")
+end fortran_axpy
+
+// `u(2:n-1) = u(1:n-2) - 2 * u(2:n-1) + u(3:n)`.
+@test
+fortran_stencil()
+    val text = raw"""
+        (%u: inout [f64; %n]) order first {
+            %m = sub.wrap %n, i64 2
+            %a = read %u
+            %l = view %a (%i: %m) = [%i]
+            %c = view %a (%i: %m) = [%i + 1]
+            %r = view %a (%i: %m) = [%i + 2]
+            %v = map (%x = %l, %y = %c, %z = %r) -> f64 {
+                %t = fmul f64 2, %y
+                %s = fsub %x, %t
+                %w = fadd %s, %z
+                yield %w
+            }
+            %in = view %u (%i: %m) = [%i + 1]
+            write %in, %v
+            ret
+        }
+        """
+
+    assert_eq(bits_of(text, [f64s(ys().view()), long(7), long(8)], 0),
+        "BFFDB6DB6DB6DB6E 3FD2492492492494 3FD249249249248C 3FD249249249249C 3FD2492492492490 3FD2492492492480 4014000000000000")
+end fortran_stencil
+
+// A sum of products, and `sum(a, dim=1)`, and `maxval(b, dim=2)`.
+@test
+fortran_reductions()
+    assert_eq(bits_of("(%x: [f64; %n], %y: [f64; %n], %o: out [f64; 1]) order first {\n    %s = fold (%p = %x, %q = %y) -> f64 over(all) order(seq) init f64 0 {\n        %t = fmul %p, %q\n        yield %t\n    } with (%g, %h) {\n        %k = fadd %g, %h\n        yield %k\n    }\n    put %s, %o[0]\n    ret\n}",
+        [f64s(xs().view()), long(7), long(8), f64s(ys().view()), long(8), zeros(1), long(8)], 2), "BFCD0BA0B1A4E9A8")
+    assert_eq(bits_of("(%a: [f64; %m, %n], %o: out [f64; %n]) order first {\n    %s = fold (%p = %a) -> f64 over(0) order(seq) init f64 0 {\n        yield %p\n    } with (%g, %h) {\n        %k = fadd %g, %h\n        yield %k\n    }\n    write %o, %s\n    ret\n}",
+        [f64s(as_().view()), long(5), long(7), long(8), long(40), zeros(7), long(8)], 1),
+        "3FD8E9A5E02F7754 3FCBEE95A0B34A24 3FC36DFEC78C064A 3FBDCCB91D264A1A 3FB82B0C829D827C 3FB453E49E003AB8 3FB18A73EE541F25")
+    assert_eq(bits_of("(%a: [f64; %n, %m], %o: out [f64; %n]) order first {\n    %s = fold (%p = %a) -> f64 over(1) order(any) init f64 0xfff0000000000000 {\n        yield %p\n    } with (%g, %h) {\n        %k = fmaxnum %g, %h\n        yield %k\n    }\n    write %o, %s\n    ret\n}",
+        [f64s(bs().view()), long(7), long(5), long(8), long(56), zeros(7), long(8)], 1),
+        "3FF5555555555555 3FF0000000000000 3FE5555555555555 3FD5555555555555 0000000000000000 BFD5555555555555 BFE5555555555555")
+end fortran_reductions
+
+// `a` times `b`: a fold over the middle axis of the product of two views that repeat along the axis they lack.
+@test
+fortran_matrix_product()
+    val text = raw"""
+        (%a: [f64; %m, %n], %b: [f64; %n, %m], %o: out [f64; %m, %m]) order first {
+            %u = view %a (%i: %m, %k: %n, %j: %m) = [%i, %k]
+            %v = view %b (%i: %m, %k: %n, %j: %m) = [%k, %j]
+            %s = fold (%p = %u, %q = %v) -> f64 over(1) order(seq) init f64 0 {
+                %t = fmul %p, %q
+                yield %t
+            } with (%g, %h) {
+                %w = fadd %g, %h
+                yield %w
+            }
+            write %o, %s
+            ret
+        }
+        """
+
+    assert_eq(bits_of(text, [f64s(as_().view()), long(5), long(7), long(8), long(40), f64s(bs().view()), long(8), long(56), zeros(25), long(8), long(40)], 2),
+        "BFC25B0EA51C753D BFC1EEA12AA2CE36 BFC187E8A6AA9332 BFC12663BA5DABC8 BFC0C9A18C221141 BFAF908EDD556FC6 BFAFF264FFC659FD BFB0156BBD550247 BFB02218F8DFA24E BFB022F2AB49BC5E 3F949639B38DEAD2 3F8F56EAABFA1378 3F8727CE95590EA8 3F8044AC17E097AE 3F74D5DC1B0A9C84 3FBA13644871AD4C 3FB7CEED2AE1B1DC 3FB5DF5F62AB45F1 3FB43343FED7C839 3FB2BDAE2EAB0FEC 3FC7809D11FFEFF2 3FC5D97E802210A6 3FC46CE27955B506 3FC32EF93D59BEBE 3FC216FF4DD2BB09")
+end fortran_matrix_product
+
+// `w(i) = z(i) * z(n + 1 - i)`, complex, and the sum of `w`: records in memory as Fortran has them.
+@test
+fortran_complex()
+    val text = raw"""
+        (%z: [{f64, f64}; %n], %o: out [{f64, f64}; %n], %p: out [{f64, f64}; 1]) order first {
+            %l = sub.wrap %n, i64 1
+            %y = view %z (%i: %n) = [-1 * %i + %l]
+            %w = map ({%a, %b} = %z, {%c, %d} = %y) -> {f64, f64} {
+                %ac = fmul %a, %c
+                %bd = fmul %b, %d
+                %re = fsub %ac, %bd
+                %ad = fmul %a, %d
+                %bc = fmul %b, %c
+                %im = fadd %ad, %bc
+                yield %re, %im
+            }
+            write %o, %w
+            %s, %t = fold ({%e, %f} = %w) -> {f64, f64} over(all) order(seq) init {f64 0, f64 0} {
+                yield %e, %f
+            } with ({%g0, %g1}, {%h0, %h1}) {
+                %k0 = fadd %g0, %h0
+                %k1 = fadd %g1, %h1
+                yield %k0, %k1
+            }
+            put %s, %p[0].0
+            put %t, %p[0].1
+            ret
+        }
+        """
+    val all = [f64s(zs().view()), long(7), long(16), zeros(14), long(16), zeros(2), long(16)]
+
+    assert_eq(bits_of(text, all, 1), "4022981A98EF606B 3FF2A63BD81A98EF 4011FD40119928F9 3FD7EC33B1E85A32 3FF20F26A9460217 3FBCCCCCCCCCCCCF BFB362172F83D946 3FA6816816816814 3FF20F26A9460217 3FBCCCCCCCCCCCCF 4011FD40119928F9 3FD7EC33B1E85A32 4022981A98EF606B 3FF2A63BD81A98EF")
+    assert_eq(bits_of(text, all, 2), "403DC53D5FB53152 400AC81B31BB81EA")
+end fortran_complex

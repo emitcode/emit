@@ -712,6 +712,37 @@ func_last_is_none_for_an_empty_block_and_the_newest_operation_otherwise()
     assert(f.last(f.entry()) == Some(i))
     assert(f.is_defined())
 
+// A copy says the same and holds the same IDs, and what is added to it the first does not have.
+@test
+mod_a_copy_says_the_same_and_grows_alone()
+    val text = "emit 1\n\nlayout %pt = struct { i32 @0, i32 @4 } size 8 align 4\n\nglobal @g : i32 = i32 3, align 4\n\ninit @f\n\nfunc @f() file \"a.c\" {\n    %0 = add.wrap i64 1, i64 2  #1:2\n    ret\n}\n"
+    val m = parse_module(text, 32).unwrap()
+    val printed = print_module(m)
+    val n = m.copy()
+
+    assert_eq(print_module(n), printed)
+    assert_eq(n.ptr_bits, 32)
+
+    for t in 0..<m.types.len()
+        assert_eq(n.ty(m.types[t]), TypeId(u32(t)))
+
+    for c in 0..<m.consts.len()
+        assert_eq(n.constant(m.consts[c]), ConstId(u32(c)))
+
+    for s in 0..<m.sigs.len()
+        assert_eq(n.sig_with(m.sigs[s].params.view(), [], m.sigs[s].results.view(), [], false, CvC), SigId(u32(s)))
+
+    n.int(77)
+    n.const_int(n.int(77), 5)
+    n.func("h", n.sig([n.int(77)], [], false, CvC), LkInternal)
+    n.global(scalar_global("k", n.int(8), None, 1, false, LkInternal))
+    n.file("b.c")
+    assert_eq(print_module(m), printed)
+    assert_eq(m.files.len(), 1)
+    assert_eq((m.types.len() + 1, m.sigs.len() + 1), (n.types.len(), n.sigs.len()))
+    assert_eq(m.consts.len() + 1, n.consts.len())
+end mod_a_copy_says_the_same_and_grows_alone
+
 // A function is defined by its entry block alone: an operation elsewhere does not define it.
 @test
 func_an_operation_outside_the_entry_does_not_define_a_function()

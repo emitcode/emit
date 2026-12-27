@@ -1,0 +1,340 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.rand.{Rng, rng}
+import sysl.text.parse_int
+import org.emitcode.ir.*
+
+// Small array functions made at random, each held to `refines` through `tidy`, `fuse`, and the two one after the other.
+//
+// A function has arrays of `i32` and of `f64` with extents `%n` and `%m`, and lines that each make an array of the
+// extent `%n` out of those before: maps of one or two, with failure points, `get`s and indices in them; views of every
+// kind; checks that the extents agree; reads and writes of two places that may share memory; and folds. It ends by
+// writing some of what it made.
+
+private struct Maker
+    r: Rng
+    out: Buf[string]
+    // The arrays with extent `%n` made so far, of integers and of floats.
+    ints: Buf[string]
+    floats: Buf[string]
+    // Integers to return.
+    sums: Buf[string]
+    next: u32 = 0
+    codes: u32 = 0
+    checked: bool = false
+
+    private name(*self) -> string
+        self.next += 1
+        s"%t${self.next}"
+
+    private code(*self) -> u32
+        self.codes += 1
+        self.codes
+
+    private line(self, text: string)
+        self.out.push(s"    ${text}")
+
+    // One of `xs`, more often one made lately.
+    private some(*self, xs: Buf[string]) -> string
+        val back = usize(self.r.below(if self.r.boolean() then 2 else 6))
+
+        xs[xs.len() - 1 - (if back < xs.len() then back else usize(self.r.below(u64(xs.len()))))]
+
+    // A map of integers.
+    private map_of_ints(*self)
+        val v = self.name()
+        val a = self.name()
+        val kind = if self.r.below(8) == 0 then " par" elif self.r.below(8) == 0 then " inorder" else ""
+        val two = self.r.boolean()
+        val b = self.name()
+        val i = self.name()
+        val indexed = self.r.below(3) == 0
+        val at = if indexed then s" at (${i})" else ""
+        val more = if two then s", ${b} = ${self.some(self.ints)}" else ""
+
+        self.line(s"${v} = map${kind}${at} (${a} = ${self.some(self.ints)}${more}) -> i32 {")
+
+        var last = a
+        val other = if two then b else a
+
+        for _ in 0..<1 + self.r.below(3)
+            val t = self.name()
+
+            self.r.below(6) match
+                0 ->
+                    val o = self.name()
+
+                    self.line(s"    ${t}, ${o} = mul.flag.s ${last}, i32 3")
+                    self.line(s"    fail.if ${o}, ${self.code()} (${last})")
+                1 ->
+                    val o = self.name()
+
+                    self.line(s"    ${o} = cmp.eq ${last}, ${other}")
+                    self.line(s"    fail.if ${o}, ${self.code()}")
+                    self.line(s"    ${t} = sub.wrap ${last}, ${other}")
+                2 -> self.line(s"    ${t} = add.poison.s ${last}, ${other}")
+                3 ->
+                    if indexed
+                        val j = self.name()
+                        val g = self.name()
+                        val l = self.name()
+
+                        // Backwards or as it is: always inside.
+                        if self.r.boolean()
+                            self.line(s"    ${l} = sub.wrap %n, i64 1")
+                            self.line(s"    ${j} = sub.wrap ${l}, ${i}")
+                        else
+                            self.line(s"    ${j} = add.wrap ${i}, i64 0")
+
+                        // Of a place what is there when the map runs, and of `%z` perhaps nothing: it may be shorter.
+                        val from = self.r.below(8) match
+                            0 -> "%p"
+                            1 -> "%q"
+                            2 -> "%z"
+                            _ -> self.some(self.ints)
+
+                        self.line(s"    ${g} = get ${from}[${j}]")
+                        self.line(s"    ${t} = xor ${last}, ${g}")
+                    else
+                        self.line(s"    ${t} = xor ${last}, ${other}")
+                4 ->
+                    if indexed
+                        val j = self.name()
+
+                        self.line(s"    ${j} = trunc.wrap i32, ${i}")
+                        self.line(s"    ${t} = add.wrap ${last}, ${j}")
+                    else
+                        self.line(s"    ${t} = add.wrap ${last}, %k")
+                _ -> self.line(s"    ${t} = add.wrap ${last}, ${other}")
+
+            last = t
+        end for
+
+        self.line(s"    yield ${last}")
+        self.line("}")
+        self.ints.push(v)
+    end map_of_ints
+
+    // A map of floats, or from integers.
+    private map_of_floats(*self)
+        val v = self.name()
+        val a = self.name()
+        val t = self.name()
+
+        if self.r.below(4) == 0
+            self.line(s"${v} = map (${a} = ${self.some(self.ints)}) -> f64 {")
+            self.line(s"    ${t} = itof.s f64, ${a}")
+        else
+            val b = self.name()
+
+            self.line(s"${v} = map (${a} = ${self.some(self.floats)}, ${b} = ${self.some(self.floats)}) -> f64 {")
+            self.line(s"    ${t} = ${["fadd", "fsub", "fmul"][usize(self.r.below(3))]} ${a}, ${b}")
+
+            if self.r.below(4) == 0
+                val o = self.name()
+
+                self.line(s"    ${o} = fcmp.olt ${t}, ${a}")
+                self.line(s"    fail.if ${o}, ${self.code()} (${b})")
+
+        self.line(s"    yield ${t}")
+        self.line("}")
+        self.floats.push(v)
+    end map_of_floats
+
+    // A map of nothing but its index.
+    private map_of_none(*self)
+        val v = self.name()
+        val i = self.name()
+        val t = self.name()
+
+        self.line(s"${v} = map at (${i}: %n) -> i32 {")
+        self.line(s"    ${t} = trunc.wrap i32, ${i}")
+        self.line(s"    yield ${t}")
+        self.line("}")
+        self.ints.push(v)
+
+    private view(*self)
+        val v = self.name()
+        val i = self.name()
+        val whole = self.r.boolean()
+        val from = self.some(if whole then self.ints else self.floats)
+
+        self.r.below(5) match
+            0 -> self.line(s"${v} = view ${from} (${i}: %n) = [${i}]")
+            1 ->
+                // The first for all, which asks for one where there is one.
+                self.line(s"${v} = view ${from} (${i}: %n) = [0]")
+            _ ->
+                val l = self.name()
+
+                self.line(s"${l} = sub.wrap %n, i64 1")
+                self.line(s"${v} = view ${from} (${i}: %n) = [-1 * ${i} + ${l}]")
+
+        if whole then self.ints.push(v) else self.floats.push(v)
+    end view
+
+    // A check that `%n` is `%m`, and after it `%z`, of extent `%m`, as an array of `%n`.
+    private check(*self)
+        val c = self.name()
+        val v = self.name()
+        val i = self.name()
+
+        self.line(s"${c} = cmp.ne ${if self.r.boolean() then "%n, %m" else "%m, %n"}")
+        self.line(s"fail.if ${c}, ${self.code()} (%n, %m)")
+        self.line(s"${v} = view %z (${i}: %n) = [${i}]")
+        self.ints.push(v)
+        self.checked = true
+
+    private place(*self)
+        val p = if self.r.boolean() then "%p" else "%q"
+
+        if self.r.boolean()
+            val v = self.name()
+
+            self.line(s"${v} = read ${p}")
+            self.ints.push(v)
+        else
+            self.line(s"write ${p}, ${self.some(self.ints)}")
+
+    private fold(*self)
+        val v = self.name()
+        val a = self.name()
+        val x = self.name()
+        val y = self.name()
+        val z = self.name()
+        val order = ["seq", "any", "tree 2 i32 0"][usize(self.r.below(3))]
+
+        self.line(s"${v} = fold (${a} = ${self.some(self.ints)}) -> i32 over(all) order(${order}) init i32 0 {")
+
+        if self.r.below(3) == 0
+            val o = self.name()
+
+            self.line(s"    ${o} = cmp.eq ${a}, i32 5")
+            self.line(s"    fail.if ${o}, ${self.code()} (${a})")
+
+        self.line(s"    yield ${a}")
+        self.line(s"} with (${x}, ${y}) {")
+        self.line(s"    ${z} = add.wrap ${x}, ${y}")
+        self.line(s"    yield ${z}")
+        self.line("}")
+        self.sums.push(v)
+    end fold
+
+    make(*self) -> string
+        self.out.push("emit 1")
+        self.out.push("")
+        self.out.push("array func @f(%a: [i32; %n], %b: [i32; %n], %z: [i32; %m], %x: [f64; %n], %p: inout [i32; %n], %q: inout [i32; %n], %o: inout [f64; %n], %k: i32) -> i32 order first {")
+
+        for _ in 0..<3 + self.r.below(6)
+            self.r.below(16) match
+                0 -> self.view()
+                1 -> self.view()
+                2 -> self.view()
+                3 -> self.check()
+                4 -> self.check()
+                5 -> self.place()
+                6 -> self.place()
+                7 -> self.fold()
+                8 -> self.map_of_none()
+                9 -> self.map_of_floats()
+                10 -> self.map_of_floats()
+                _ -> self.map_of_ints()
+
+        self.line(s"write %p, ${self.some(self.ints)}")
+
+        if self.r.boolean() then self.line(s"write %o, ${self.some(self.floats)}")
+
+        self.line(if self.sums.is_empty() then "ret %k" else s"ret ${self.some(self.sums)}")
+        self.out.push("}")
+        self.out.join("\n") + "\n"
+    end make
+end Maker
+
+private random_func(seed: u64) -> string
+    var m = Maker(rng(seed, 77), buf(), buf(), buf(), buf())
+
+    m.ints.push("%a")
+    m.ints.push("%b")
+    m.floats.push("%x")
+    m.make()
+
+// How many maps `env` holds.
+private maps_in(env: &ArrayEnv) -> u32
+    var n: u32 = 0
+
+    for i in all_ops(env.fs[0])
+        if env.fs[0].inst_at(i).op is AoMap(_, _, _, _, _) then n += 1
+
+    n
+
+// Holds the functions of the seeds from `from` on to the passes. Some must have been made smaller, or the seeds show
+// nothing.
+private hold(from: u64, count: u64)
+    var before: u32 = 0
+    var after: u32 = 0
+
+    for seed in from..<from + count
+        val text = random_func(seed)
+        val env = read_array(text) match
+            Ok(env) -> env
+            Err(e) -> panic(s"seed ${seed}: ${e}\n${text}")
+        val errors = verify_array_text(env)
+
+        if errors != "" then panic(s"seed ${seed}: ${errors}\n${text}")
+
+        // Each pass alone, and the two together.
+        for name in ["tidy", "fuse", "all"]
+            val made = name match
+                "tidy" -> validated(env, name, tidy)
+                "fuse" -> validated(env, name, e -> fuse(e, a64_machine()))
+                _ -> validated(env, name, e -> tidy(fuse(tidy(e), a64_machine())))
+
+            made match
+                Ok(e) ->
+                    if name == "all"
+                        before += maps_in(env)
+                        after += maps_in(e)
+                Err(why) -> panic(s"seed ${seed}: ${why}\n${text}")
+    end for
+
+    println(s"seeds ${from} to ${from + count}: ${before} maps, ${after} after")
+    assert(after < before)
+end hold
+
+// The first few, or `ARRAY_COUNT` of them from `ARRAY_FROM` on.
+@test
+random_functions()
+    hold(setting("ARRAY_FROM", 0), setting("ARRAY_COUNT", 300))
+
+private setting(name: string, otherwise: u64) -> u64 = env.get(name) match
+    Some(x) -> u64(parse_int(x).unwrap())
+    None -> otherwise
+
+// What the samples of a hundred functions come to. The comparison says nothing where the function before the pass was
+// undefined, so most must not be, and enough must fail for the order of the points to be seen.
+@test
+random_functions_say_something()
+    var returned: u32 = 0
+    var failed: u32 = 0
+    var silent: u32 = 0
+
+    for seed in 0u64..<100
+        val e = read_array(random_func(seed)).unwrap()
+        val b = made_ready(e, Some(e.fs[0]))
+
+        for s in 0..<ARRAY_SAMPLES
+            val r = run_sample(b, sample(e, e.fs[0], s).unwrap())
+
+            if !tells(r) then silent += 1
+            elif r.failed is Some(_) then failed += 1
+            else returned += 1
+
+    println(s"${returned} returned, ${failed} failed, ${silent} say nothing")
+    assert(returned > 300)
+    assert(failed > 300)
+    assert(silent < 300)
+end random_functions_say_something

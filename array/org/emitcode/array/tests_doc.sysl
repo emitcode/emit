@@ -1,0 +1,158 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+
+// The examples of `docs/array.md § 2`, Text form, as the page writes them, against values worked by hand.
+
+// What a program of functions as the page has them gives when `@f` is run; each is written back as it is.
+private page(text: string, xs: []const RunArg) -> string
+    same(s"emit 1\n\n${text}")
+    ran(s"emit 1\n\n${text}", xs, 8, true)
+
+@test
+doc_axpy()
+    val text = raw"""
+        array func @f(%a: f64, %x: [f64; %n], %y: inout [f64; %n] noalias) order first {
+            %old = read %y
+            %new = map (%xe = %x, %ye = %old) -> f64 {
+                %p = fmul %a, %xe
+                %s = fadd %p, %ye
+                yield %s
+            }
+            write %y, %new
+            ret
+        }
+        """
+
+    assert_eq(page(text, [real(3.0), f64s([1.0, 2.0]), long(2), long(8), f64s([0.5, 0.25]), long(8)]), "ret | 1 2 | 3.5 6.25")
+
+// Distances of 5, 13 and 0.
+@test
+doc_point_distance()
+    val text = raw"""
+        array func @f(%x1: [f64; %n], %x2: [f64; %n], %y1: [f64; %n], %y2: [f64; %n], %o: out [f64; %n]) order first {
+            %d = map (%a = %x1, %b = %x2, %c = %y1, %e = %y2) -> f64 {
+                %dx = fsub %b, %a  #4:18
+                %xx = fmul %dx, %dx  #4:24
+                %dy = fsub %e, %c  #4:31
+                %yy = fmul %dy, %dy  #4:37
+                %s = fadd %xx, %yy  #4:28
+                %r = fsqrt %s  #4:12
+                yield %r
+            }
+            write %o, %d
+            ret
+        }
+        """
+
+    assert_eq(page(text, [f64s([1.0, 0.0, 2.0]), long(3), long(8), f64s([4.0, 5.0, 2.0]), long(8), f64s([1.0, 0.0, 7.0]), long(8),
+        f64s([5.0, -12.0, 7.0]), long(8), f64s([0.0, 0.0, 0.0]), long(8)]), "ret | 1 0 2 | 4 5 2 | 1 0 7 | 5 -12 7 | 5 13 0")
+
+@test
+doc_stencil()
+    val text = raw"""
+        array func @f(%a: [f64; %n], %b: inout [f64; %n] noalias) order first {
+            %few = cmp.slt %n, i64 2
+            fail.if %few, 2
+            %m = sub.wrap %n, i64 2
+            %l = view %a (%i: %m) = [%i]
+            %r = view %a (%i: %m) = [%i + 2]
+            %w = view %b (%i: %m) = [%i + 1]
+            %v = map (%le = %l, %re = %r) -> f64 {
+                %s = fadd %le, %re
+                %h = fmul f64 0.5, %s
+                yield %h
+            }
+            write %w, %v
+            ret
+        }
+        """
+    val run = (a: []const f64) -> page(text, [f64s(a), long(i64(a.len)), long(8), f64s([9.0, 9.0, 9.0, 9.0]), long(8)])
+
+    assert_eq(run([1.0, 2.0, 5.0, 10.0]), "ret | 1 2 5 10 | 9 3 6 9")
+    assert_eq(run([1.0, 2.0]), "ret | 1 2 | 9 9 9 9")
+    assert_eq(run([1.0]), "fail 2 at nowhere in @f | 1 | 9 9 9 9")
+end doc_stencil
+
+// `matmul` by its definition: 2 by 3 times 3 by 2.
+@test
+doc_matrix_product()
+    val text = raw"""
+        array func @f(%a: [f64; %m, %k], %b: [f64; %k, %n], %c: out [f64; %m, %n] noalias) order first {
+            %u = view %a (%i: %m, %j: %n, %l: %k) = [%i, %l]
+            %v = view %b (%i: %m, %j: %n, %l: %k) = [%l, %j]
+            %p = fold (%x = %u, %y = %v) -> f64 over(2) order(seq) init f64 0 {
+                %t = fmul %x, %y
+                yield %t
+            } with (%acc, %q) {
+                %s = fadd %acc, %q
+                yield %s
+            }
+            write %c, %p
+            ret
+        }
+        """
+
+    // [1 2 3; 4 5 6] times [7 8; 9 10; 11 12] is [58 64; 139 154], shown a column at a time.
+    assert_eq(page(text, [f64s([1.0, 4.0, 2.0, 5.0, 3.0, 6.0]), long(2), long(3), long(8), long(16), f64s([7.0, 9.0, 11.0, 8.0, 10.0, 12.0]), long(2), long(8), long(24),
+        f64s([0.0, 0.0, 0.0, 0.0]), long(8), long(16)]), "ret | 1 4 2 5 3 6 | 7 9 11 8 10 12 | 58 139 64 154")
+end doc_matrix_product
+
+@test
+doc_sum()
+    val text = raw"""
+        array func @f(%x: [f64; %n], %y: [f64; %n]) -> f64 order first {
+            %s = fold (%xe = %x, %ye = %y) -> f64 over(all) order(tree 4096 f64 0) init f64 0 {
+                %p = fmul %xe, %ye
+                yield %p
+            } with (%acc, %t) {
+                %r = fadd %acc, %t
+                yield %r
+            }
+            ret %s
+        }
+        """
+
+    assert_eq(page(text, [f64s([1.0, 2.0, 3.0]), long(3), long(8), f64s([4.0, 5.0, 6.0]), long(8)]), "ret f64 32 | 1 2 3 | 4 5 6")
+
+// A window of one column, given to a function that scales it: called, and inlined.
+@test
+doc_window()
+    val called = raw"""
+        array func @f(%m: inout [f64; %r, %c], %j: i64, %s: f64) order first {
+            %col = view %m (%i: %r) = [%i, %j]
+            call @scale(%col, %s)
+            ret
+        }
+
+        array func @scale(%x: inout [f64; %n], %s: f64) order first {
+            %old = read %x
+            %new = map (%e = %old) -> f64 {
+                %t = fmul %e, %s
+                yield %t
+            }
+            write %x, %new
+            ret
+        }
+        """
+    val inlined = raw"""
+        array func @f(%m: inout [f64; %r, %c], %j: i64, %s: f64) order first {
+            %col = view %m (%i: %r) = [%i, %j]
+            %old = read %col
+            %new = map (%e = %old) -> f64 {
+                %t = fmul %e, %s
+                yield %t
+            }
+            write %col, %new
+            ret
+        }
+        """
+
+    for text in [called, inlined]
+        assert_eq(page(text, [f64s([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), long(2), long(3), long(8), long(16), long(1), real(10.0)]), "ret | 1 2 30 40 5 6")
+        assert_eq(page(text, [f64s([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), long(2), long(3), long(8), long(16), long(3), real(10.0)]), s"${BROKEN} | 1 2 3 4 5 6")
+end doc_window

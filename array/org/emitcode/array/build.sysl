@@ -1,0 +1,166 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// Making array functions from a program (`docs/array.md § 9.1`). The IR's operations are the builder's own
+// methods; the layer's are the functions here, each appending one operation where the builder is.
+
+type ArrayBuilder = LayerBuilder[ArrayLevel]
+
+// A parameter as a function's head lists it: the type is the array's whatever its mode.
+struct ArrayParam
+    name: string
+    ty: ArrayTy
+    mode: Mode = PmRead
+    noalias: bool = false
+
+// The type of an array of `e` with extents `by`.
+array_ty(e: Elem, by: []const Extent) -> ArrayTy
+    var xs: Buf[Extent] = buf()
+
+    xs.extend(by)
+    AtArray(e, xs)
+
+// Extent `k` of those only the types of a function of `listed` parameters name.
+implied(listed: usize, k: usize) -> Extent = ExValue(ValueId(u32(listed + k)))
+
+// A new function of `env`: its listed parameters, then the names of the extents only their types say, in the order
+// the types first name them (`implied`); its results; and whether the first axis varies fastest. It is a
+// declaration until it has an operation.
+array_func(env: &ArrayEnv, name: string, linkage: Linkage, first: bool, listed: []const ArrayParam, extents: []const string,
+        results: []const TypeId) -> &ArrayFunc
+    var ts: Buf[ArrayTy] = buf()
+    var modes: Buf[Mode] = buf()
+    var rs: Buf[ArrayTy] = buf()
+
+    for p in listed
+        ts.push(p.ty match
+            AtArray(e, by) if p.mode != PmRead -> AtPlace(e, by)
+            t -> t)
+        modes.push(p.mode)
+
+    for _ in extents
+        ts.push(AtIr(env.m.int(64)))
+
+    for t in results
+        rs.push(AtIr(t))
+
+    val f = new_func[ArrayLevel](name, SigId(u32(env.heads.len())), linkage, ts.view())
+
+    env.heads.push(ArrayHead(u32(listed.len), modes, rs, first))
+    env.fs.push(f)
+
+    for k in 0..<listed.len
+        f.name_value(f.param(u32(k)), listed[k].name)
+
+        if listed[k].noalias then f.noalias.push(u32(k))
+
+    for k in 0..<extents.len
+        f.name_value(f.param(u32(listed.len + k)), extents[k])
+
+    f
+end array_func
+
+array_builder(env: &ArrayEnv, f: &ArrayFunc) -> ArrayBuilder = layer_builder(env, f)
+
+private one(b: *ArrayBuilder, op: ArrayOp, args: []const ValueId) -> ValueId = b.result(b.make(op, args), 0)
+
+private joined(xs: []const ValueId, ys: []const ValueId) -> Buf[ValueId]
+    var vs: Buf[ValueId] = buf()
+
+    vs.extend(xs)
+    vs.extend(ys)
+    vs
+
+emit_splat(b: *ArrayBuilder, parts: []const ValueId, by: []const ValueId) -> ValueId = one(b, AoSplat(u32(parts.len)), joined(parts, by).view())
+
+// `vals` holds the parts of each element in turn.
+emit_elements(b: *ArrayBuilder, parts: u32, vals: []const ValueId) -> ValueId = one(b, AoElements(parts), vals)
+emit_unwritten(b: *ArrayBuilder, e: Elem, by: []const ValueId) -> ValueId = one(b, AoUnwritten(e), by)
+
+// A view of `a`, an array or a place, with extents `by` and a subscript for each axis of `a`; one that follows an
+// axis and says no step steps by 1.
+emit_view(b: *ArrayBuilder, a: ValueId, by: []const ValueId, subs: []const Subscript) -> ValueId
+    var vs: Buf[ValueId] = buf()
+    var axes: Buf[Option[u32]] = buf()
+
+    vs.push(a)
+    vs.extend(by)
+
+    for s in subs
+        axes.push(s.axis)
+
+        if s.axis is Some(_) then vs.push(s.step.unwrap_or(b.int(64, 1)))
+
+        vs.push(s.offset)
+
+    one(b, AoView(u32(by.len), axes), vs.view())
+end emit_view
+
+// A map over `arrays`, giving an array of each of `to`; with `axes` its body begins with their indices. Its body is
+// `entry_of(i, 0)`, and ends in `yields`.
+open_map(b: *ArrayBuilder, kind: MapKind, arrays: []const ValueId, axes: bool, to: []const Elem) -> InstId
+    var es: Buf[Elem] = buf()
+
+    es.extend(to)
+    b.open(AoMap(es, kind, if axes then rank_of(b, arrays) else 0, parts_of(b, arrays), 0), arrays, 1, "")
+
+// The same with no array, over extents `by`.
+open_map_over(b: *ArrayBuilder, kind: MapKind, by: []const ValueId, to: []const Elem) -> InstId
+    var es: Buf[Elem] = buf()
+
+    es.extend(to)
+    b.open(AoMap(es, kind, u32(by.len), buf(), u32(by.len)), by, 1, "")
+
+// How a fold combines: over which axes (none for all), in which order, from which value; and for a tree the value
+// each block begins with.
+struct Folding
+    over: Buf[u32]
+    order: FoldOrder
+    init: Buf[ValueId]
+    identity: Buf[ValueId] = buf()
+    par: bool = false
+
+// A fold of what its body, `entry_of(i, 0)`, gives for each element of `arrays`, by `entry_of(i, 1)`.
+open_fold(b: *ArrayBuilder, arrays: []const ValueId, axes: bool, to: Elem, how: Folding) -> InstId =
+    b.open(AoFold(to, how.over, how.order, how.par, if axes then rank_of(b, arrays) else 0, parts_of(b, arrays), 0),
+        joined(arrays, joined(how.identity.view(), how.init.view()).view()).view(), 2, "")
+
+// The same with no array, over extents `by`.
+open_fold_over(b: *ArrayBuilder, by: []const ValueId, to: Elem, how: Folding) -> InstId =
+    b.open(AoFold(to, how.over, how.order, how.par, u32(by.len), buf(), u32(by.len)),
+        joined(by, joined(how.identity.view(), how.init.view()).view()).view(), 2, "")
+
+private rank_of(b: *ArrayBuilder, arrays: []const ValueId) -> u32 = if arrays.len == 0 then 0 else u32(extents_of(b.type_of(arrays[0])).len())
+
+private parts_of(b: *ArrayBuilder, arrays: []const ValueId) -> Buf[u32]
+    var parts: Buf[u32] = buf()
+
+    for a in arrays
+        parts.push(u32(elem_of(b.type_of(a)).len()))
+
+    parts
+
+// Element `at` of an array or a place; `part` of it where it is a record.
+emit_get(b: *ArrayBuilder, a: ValueId, at: []const ValueId, part: Option[u32]) -> ValueId = one(b, AoGet(part), joined([a], at).view())
+
+emit_put(b: *ArrayBuilder, v: ValueId, p: ValueId, at: []const ValueId, part: Option[u32])
+    b.make(AoPut(part), joined([v, p], at).view())
+
+emit_read(b: *ArrayBuilder, p: ValueId) -> ValueId = one(b, AoRead, [p])
+
+emit_write(b: *ArrayBuilder, p: ValueId, v: ValueId)
+    b.make(AoWrite, [p, v])
+
+// The place at `p` with extents `by` and `strides`, in bytes.
+emit_place(b: *ArrayBuilder, p: ValueId, e: Elem, by: []const ValueId, strides: []const ValueId) -> ValueId =
+    one(b, AoPlace(e), joined(joined([p], by).view(), strides).view())
+
+emit_pointer(b: *ArrayBuilder, p: ValueId) -> ValueId = one(b, AoPointer, [p])
+
+// Ends the function with failure `code`, reporting `operands`, where `c` is 1.
+emit_fail_if(b: *ArrayBuilder, c: ValueId, code: u32, operands: []const ValueId)
+    b.make(AoFail(code), joined([c], operands).view())
+
+emit_call(b: *ArrayBuilder, g: ArrayFuncId, args: []const ValueId) -> InstId = b.make(AoCall(g), args)

@@ -1,0 +1,702 @@
+module org.emitcode.array
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+import org.emitcode.ir.*
+import sh.sysl.parsing.{Diagnostic, Span, error}
+
+// The text of the layer's own operations, types and heads (`docs/array.md § 2`, Text form), written and read.
+// All else in a function is the IR's text.
+
+// -- writing --------------------------------------------------------------------------------------
+
+// An extent, offset or step: `%n`, a number for a constant `i64`, or another constant as the IR writes it.
+private index_text(p: *FuncPrinter[ArrayLevel], v: ValueId) -> string = p.f.constant_at(v) match
+    Some(c) -> p.m.const_at(c) match
+        CInt(t, ws) if p.m.int_bits(t) == 64 -> int_text(64, ws)
+        _ -> p.value(v)
+    None -> p.value(v)
+
+// `[%i, 3]`.
+private indices_text(p: *FuncPrinter[ArrayLevel], vs: []const ValueId) -> string
+    var parts: Buf[string] = buf()
+
+    for v in vs
+        parts.push(index_text(p, v))
+
+    s"[${parts.join(", ")}]"
+
+// The parts of one element: `%x`, or `{%x, %y}`.
+private element_text(p: *FuncPrinter[ArrayLevel], vs: []const ValueId) -> string = if vs.len == 1 then p.value(vs[0]) else s"{${p.list(vs)}}"
+
+// Names for the axes of a view, which are no values: the letters from `i` on, passing over any that names a
+// value the view uses.
+private axis_names(p: *FuncPrinter[ArrayLevel], i: InstId, rank: u32) -> Buf[string]
+    var taken: Buf[string] = buf()
+    var names: Buf[string] = buf()
+    var k: u32 = 0
+
+    for v in p.f.args(i)
+        taken.push(p.value(v))
+
+    while names.len() < usize(rank)
+        val letter = from_utf8_lossy([u8('i') + u8(k % 18)])
+        val name = if k < 18 then s"%${letter}" else s"%${letter}${k / 18}"
+
+        if !taken.contains(name) then names.push(name)
+
+        k += 1
+
+    names
+end axis_names
+
+private subscript_text(p: *FuncPrinter[ArrayLevel], s: Subscript, names: Buf[string]) -> string = s.axis match
+    None -> index_text(p, s.offset)
+    Some(a) ->
+        val step = index_text(p, s.step.unwrap())
+        val offset = index_text(p, s.offset)
+        val name = if usize(a) < names.len() then names[usize(a)] else "%?"
+
+        s"${if step == "1" then "" else step + " * "}${name}${if offset == "0" then "" else " + " + offset}"
+
+private part_text(part: Option[u32]) -> string = part match
+    Some(k) -> s".${k}"
+    None -> ""
+
+// ` at (%i, %j) (%x = %a, {%r, %s} = %b)`: what a map or a fold runs over.
+private print_run(p: *FuncPrinter[ArrayLevel], i: InstId, axes: u32, parts: Buf[u32], own: u32)
+    val a = p.f.args(i)
+    val entry = p.f.block_at(p.f.region_at(p.f.inst_at(i).region(0)).entry())
+    var at: Buf[string] = buf()
+    var xs: Buf[string] = buf()
+
+    for k in 0..<axes
+        at.push(p.value(entry.param(k)) + (if own > 0 then s": ${index_text(p, a[usize(k)])}" else ""))
+
+    if axes > 0 then p.push(s" at (${at.join(", ")})")
+
+    var q = axes
+
+    for k in 0..<parts.len()
+        var vs: Buf[ValueId] = buf()
+
+        for _ in 0..<parts[k]
+            vs.push(entry.param(q))
+            q += 1
+
+        xs.push(s"${element_text(p, vs.view())} = ${p.value(a[k])}")
+
+    if !parts.is_empty() then p.push(s" (${xs.join(", ")})")
+end print_run
+
+print_array_op(p: *FuncPrinter[ArrayLevel], i: InstId, depth: u32)
+    val a = p.f.args(i)
+
+    p.f.inst_at(i).op match
+        AoSplat(parts) -> p.push(s"splat ${element_text(p, a[0..<usize(parts)])}, ${indices_text(p, a[usize(parts)..<a.len])}")
+        AoElements(parts) ->
+            var xs: Buf[string] = buf()
+            var k: usize = 0
+
+            while k < a.len
+                xs.push(element_text(p, a[k..<k + usize(parts)]))
+                k += usize(parts)
+
+            p.push(s"elements ${xs.join(", ")}")
+        AoUnwritten(e) -> p.push(s"unwritten [${elem_name(p.m, e)}; ${bare(indices_text(p, a))}")
+        AoView(rank, _) ->
+            val names = axis_names(p, i, rank)
+            var by: Buf[string] = buf()
+            var ss: Buf[string] = buf()
+
+            for k in 0..<names.len()
+                by.push(s"${names[k]}: ${index_text(p, a[1 + k])}")
+
+            for s in subscripts(p.f, i)
+                ss.push(subscript_text(p, s, names))
+
+            p.push(s"view ${p.value(a[0])} (${by.join(", ")}) = [${ss.join(", ")}]")
+        AoMap(to, kind, axes, parts, own) ->
+            p.push("map" + (kind match
+                MkAny -> ""
+                MkInOrder -> " inorder"
+                MkPar -> " par"))
+            print_run(p, i, axes, parts, own)
+
+            var ts: Buf[string] = buf()
+
+            for e in to
+                ts.push(elem_name(p.m, e))
+
+            p.push(if ts.len() == 1 then s" -> ${ts[0]}" else s" -> (${ts.join(", ")})")
+            p.region_body(i, 0, depth)
+        AoFold(to, over, order, par, axes, parts, own) ->
+            val (ident, init) = fold_tail(to, order)
+            val z = a.len - init
+            var axs: Buf[string] = buf()
+
+            for x in over
+                axs.push(s"${x}")
+
+            p.push(if par then "fold par" else "fold")
+            print_run(p, i, axes, parts, own)
+            p.push(s" -> ${elem_name(p.m, to)} over(${if over.is_empty() then "all" else axs.join(", ")}) order(")
+            p.push(order match
+                FoSeq -> "seq"
+                FoAny -> "any"
+                FoTree(n) -> s"tree ${n} ${element_text(p, a[z - ident..<z])}")
+            p.push(s") init ${element_text(p, a[z..<a.len])}")
+            p.region_body(i, 0, depth)
+
+            val entry = p.f.block_at(p.f.region_at(p.f.inst_at(i).region(1)).entry())
+            var acc: Buf[ValueId] = buf()
+            var got: Buf[ValueId] = buf()
+
+            for k in 0..<u32(to.len())
+                acc.push(entry.param(k))
+                got.push(entry.param(u32(to.len()) + k))
+
+            p.push(s" with (${element_text(p, acc.view())}, ${element_text(p, got.view())})")
+            p.region_body(i, 1, depth)
+        AoGet(part) -> p.push(s"get ${p.value(a[0])}${indices_text(p, a[1..<a.len])}${part_text(part)}")
+        AoPut(part) -> p.push(s"put ${p.value(a[0])}, ${p.value(a[1])}${indices_text(p, a[2..<a.len])}${part_text(part)}")
+        AoRead -> p.push(s"read ${p.list(a)}")
+        AoWrite -> p.push(s"write ${p.list(a)}")
+        AoPlace(e) ->
+            val rank = (a.len - 1) / 2
+
+            p.push(s"place ${p.value(a[0])}, [${elem_name(p.m, e)}; ${bare(indices_text(p, a[1..<1 + rank]))}")
+            p.push(s", strides ${indices_text(p, a[1 + rank..<a.len])}")
+        AoPointer -> p.push(s"pointer ${p.list(a)}")
+        AoFail(code) -> p.push(s"fail.if ${p.value(a[0])}, ${code}${if a.len > 1 then s" (${p.list(a[1..<a.len])})" else ""}")
+        AoCall(g) -> p.push(s"call @${p.env.func_at(g).name}(${p.list(a)})")
+        AoIr(_) -> ()
+end print_array_op
+
+// `[%m, 3]` without its opening bracket.
+private bare(s: string) -> string = s[1..<s.len]
+
+print_array_head(p: *FuncPrinter[ArrayLevel])
+    val h = p.env.head(p.f)
+    val entry = p.f.block_at(p.f.entry())
+
+    p.push("(")
+
+    for k in 0..<h.listed
+        val v = entry.param(k)
+        val t = p.f.type_of(v)
+        // The mode says that it is a place.
+        val said = t match
+            AtPlace(e, by) -> (if h.modes[usize(k)] == PmOut then "out " else "inout ") + p.ty(AtArray(e, by))
+            _ -> p.ty(t)
+
+        p.push(s"${if k > 0 then ", " else ""}${p.value(v)}: ${said}${p.promise(k)}")
+
+    p.push(")")
+
+    var rs: Buf[string] = buf()
+
+    for t in h.results
+        rs.push(p.ty(t))
+
+    if !rs.is_empty() then p.push(if rs.len() == 1 then s" -> ${rs[0]}" else s" -> (${rs.join(", ")})")
+
+    p.push(if h.first then " order first" else " order last")
+end print_array_head
+
+// -- reading --------------------------------------------------------------------------------------
+
+type Reader = BodyReader[ArrayLevel]
+
+// Names with where each is.
+type Names = Buf[(string, Span)]
+
+// The operations of `docs/array.md § 2` this version does not have.
+private val MISSING: []const string = ["reshape", "update", "matmul", "adopt", "give", "renew", "nest"]
+
+private missing(sp: Span, w: string) -> Diagnostic = error(sp, s"`${w}` is a word of the array layer that this version does not have")
+
+// `f64` or `{f64, f64}`.
+private read_elem(b: *Reader) -> Result[Elem, Diagnostic]
+    val sp = b.span()
+
+    if !b.accept_punct("{") then return Ok(scalar(b.ir_ty()?))
+
+    var e: Elem = buf()
+
+    loop
+        e.push(b.ir_ty()?)
+
+        if b.accept_punct("}") then break
+
+        b.expect_punct(",")?
+
+    if e.len() == 1 then Err(error(sp, "a record has two parts or more; one of one part is written as the part")) else Ok(e)
+end read_elem
+
+// `[f64; %m, 3]`, where a type is written.
+private read_shape(b: *Reader) -> Result[(Elem, Buf[Extent]), Diagnostic]
+    b.expect_punct("[")?
+
+    val e = read_elem(b)?
+    var by: Buf[Extent] = buf()
+
+    b.expect_punct(";")?
+
+    loop
+        by.push(if b.sigil() == u8('%') then ExValue(b.ty_value()?) else if b.accept_word("poison") then ExPoison else ExNumber(b.integer("an extent")?))
+
+        if b.accept_punct("]") then return Ok((e, by))
+
+        b.expect_punct(",")?
+end read_shape
+
+read_array_ty(b: *Reader) -> Result[Option[ArrayTy], Diagnostic]
+    val place = b.accept_word("place")
+
+    if !place && b.punct() != "[" then return Ok(None)
+
+    val (e, by) = read_shape(b)?
+
+    Ok(Some(if place then AtPlace(e, by) else AtArray(e, by)))
+
+// An extent, offset or step, which `index_text` writes.
+private read_index(b: *Reader, vs: *OperandList) -> Result[unit, Diagnostic]
+    if b.sigil() == u8('%') || b.word() != "" then return b.operand(vs)
+
+    val n = b.integer("a value or a whole number")?
+
+    b.constant_operand(vs, b.m.const_int(b.m.int(64), n))
+    Ok(())
+
+// `%i, 3]`: the rest of a list whose `[` is read.
+private read_indices(b: *Reader, vs: *OperandList) -> Result[unit, Diagnostic]
+    loop
+        read_index(b, vs)?
+
+        if b.accept_punct("]") then return Ok(())
+
+        b.expect_punct(",")?
+
+// `%x` or `{%x, %y}`: an element's parts, and how many there are.
+private read_element(b: *Reader, vs: *OperandList) -> Result[u32, Diagnostic]
+    if !b.accept_punct("{")
+        b.operand(vs)?
+
+        return Ok(1)
+
+    var n: u32 = 0
+
+    loop
+        b.operand(vs)?
+        n += 1
+
+        if b.accept_punct("}") then return Ok(n)
+
+        b.expect_punct(",")?
+end read_element
+
+// The same for names that parameters get.
+private read_names(b: *Reader, names: Names, what: string) -> Result[u32, Diagnostic]
+    if !b.accept_punct("{")
+        names.push(b.name(u8('%'), what)?)
+
+        return Ok(1)
+
+    var n: u32 = 0
+
+    loop
+        names.push(b.name(u8('%'), what)?)
+        n += 1
+
+        if b.accept_punct("}") then return Ok(n)
+
+        b.expect_punct(",")?
+end read_names
+
+// What a map or a fold runs over: the names its region's parameters get, how many of them are indices, the
+// parts of each array, and how many extents are its own.
+private struct Run
+    names: Names
+    axes: u32
+    parts: Buf[u32]
+    own: u32
+
+private read_run(b: *Reader, vs: *OperandList) -> Result[Run, Diagnostic]
+    var names: Names = buf()
+    var axes: u32 = 0
+    var own: u32 = 0
+    var parts: Buf[u32] = buf()
+
+    if b.accept_word("at")
+        b.expect_punct("(")?
+
+        loop
+            names.push(b.name(u8('%'), "an index")?)
+            axes += 1
+
+            if own > 0 || axes == 1 && b.punct() == ":"
+                b.expect_punct(":")?
+                read_index(b, vs)?
+                own += 1
+
+            if b.accept_punct(")") then break
+
+            b.expect_punct(",")?
+
+    if own > 0 then return Ok(Run(names, axes, parts, own))
+
+    b.expect_punct("(")?
+
+    loop
+        parts.push(read_names(b, names, "an element")?)
+        b.expect_punct("=")?
+        b.operand(vs)?
+
+        if b.accept_punct(")") then return Ok(Run(names, axes, parts, own))
+
+        b.expect_punct(",")?
+end read_run
+
+// `.1`, which part of an element.
+private read_part(b: *Reader) -> Result[Option[u32], Diagnostic]
+    if !b.accept_punct(".") then return Ok(None)
+
+    Ok(Some(b.small("a part")?))
+
+// `%i`, `%i + 2`, `2 * %i`, `%s * %i + %o` or `%k`, where `axes` are the names of the new axes.
+private read_subscript(b: *Reader, vs: *OperandList, axes: Buf[string]) -> Result[Option[u32], Diagnostic]
+    val one = b.m.const_int(b.m.int(64), 1)
+    val zero = b.m.const_int(b.m.int(64), 0)
+    var axis = axis_at(b, axes)
+
+    if axis is Some(_)
+        b.constant_operand(vs, one)
+    else
+        read_index(b, vs)?
+
+        if !b.accept_punct("*") then return Ok(None)
+
+        axis = axis_at(b, axes)
+
+        if axis is None then return Err(b.fail("an axis of the view"))
+
+    b.name(u8('%'), "an axis")?
+
+    if b.accept_punct("+") then read_index(b, vs)? else b.constant_operand(vs, zero)
+
+    Ok(axis)
+end read_subscript
+
+// Which of `axes` the text is at.
+private axis_at(b: *Reader, axes: Buf[string]) -> Option[u32]
+    if b.sigil() != u8('%') then return None
+
+    for k in 0..<axes.len()
+        if axes[k] == b.named() then return Some(u32(k))
+
+    None
+
+private read_view(b: *Reader, sp: Span) -> Result[InstId, Diagnostic]
+    var vs = operand_list()
+    var axes: Buf[string] = buf()
+    var used: Buf[Option[u32]] = buf()
+
+    b.operand(&vs)?
+    b.expect_punct("(")?
+
+    loop
+        val (n, at) = b.name(u8('%'), "an axis")?
+
+        if axes.contains(n) then return Err(error(at, s"axis `%${n}` is named twice"))
+
+        axes.push(n)
+        b.expect_punct(":")?
+        read_index(b, &vs)?
+
+        if b.accept_punct(")") then break
+
+        b.expect_punct(",")?
+
+    b.expect_punct("=")?
+    b.expect_punct("[")?
+
+    loop
+        used.push(read_subscript(b, &vs, axes)?)
+
+        if b.accept_punct("]") then break
+
+        b.expect_punct(",")?
+
+    b.own(AoView(u32(axes.len()), used), "view", vs, 0, sp)
+end read_view
+
+private read_map(b: *Reader, sp: Span) -> Result[InstId, Diagnostic]
+    var vs = operand_list()
+    val kind = if b.accept_word("inorder") then MkInOrder else if b.accept_word("par") then MkPar else MkAny
+    val run = read_run(b, &vs)?
+    var to: Buf[Elem] = buf()
+
+    b.expect_punct("->")?
+
+    if b.accept_punct("(")
+        loop
+            to.push(read_elem(b)?)
+
+            if b.accept_punct(")") then break
+
+            b.expect_punct(",")?
+    else
+        to.push(read_elem(b)?)
+
+    val i = b.own(AoMap(to, kind, run.axes, run.parts, run.own), "map", vs, 1, sp)?
+
+    b.region_body(i, 0, run.names)?
+    Ok(i)
+end read_map
+
+private read_fold(b: *Reader, sp: Span) -> Result[InstId, Diagnostic]
+    var vs = operand_list()
+    val par = b.accept_word("par")
+    val run = read_run(b, &vs)?
+
+    b.expect_punct("->")?
+
+    val to = read_elem(b)?
+    var over: Buf[u32] = buf()
+
+    b.expect_word("over")?
+    b.expect_punct("(")?
+
+    if b.accept_word("all")
+        b.expect_punct(")")?
+    else
+        loop
+            over.push(b.small("an axis or `all`")?)
+
+            if b.accept_punct(")") then break
+
+            b.expect_punct(",")?
+
+    b.expect_word("order")?
+    b.expect_punct("(")?
+
+    var order = FoSeq
+
+    if b.accept_word("any")
+        order = FoAny
+    else if b.accept_word("tree")
+        order = FoTree(b.number("the length of a block")?)
+        count_parts(b, &vs, to, "the identity")?
+    else if !b.accept_word("seq")
+        return Err(b.fail("`seq`, `tree` or `any`"))
+
+    b.expect_punct(")")?
+    b.expect_word("init")?
+    count_parts(b, &vs, to, "`init`")?
+
+    val i = b.own(AoFold(to, over, order, par, run.axes, run.parts, run.own), "fold", vs, 2, sp)?
+
+    b.region_body(i, 0, run.names)?
+    b.expect_word("with")?
+    b.expect_punct("(")?
+
+    var names: Names = buf()
+
+    read_names(b, names, "what is combined so far")?
+    b.expect_punct(",")?
+    read_names(b, names, "what is combined with it")?
+    b.expect_punct(")")?
+    b.region_body(i, 1, names)?
+    Ok(i)
+end read_fold
+
+// An element of as many parts as `to` has; `what` is what it is for.
+private count_parts(b: *Reader, vs: *OperandList, to: Elem, what: string) -> Result[unit, Diagnostic]
+    val sp = b.span()
+    val n = read_element(b, vs)?
+
+    if usize(n) != to.len() then return Err(error(sp, s"${what} has ${count_of(usize(n), "part")}, and `${elem_name(b.m, to)}` has ${to.len()}"))
+
+    Ok(())
+
+read_array_op(b: *Reader, w: string, sp: Span) -> Result[Option[InstId], Diagnostic]
+    var vs = operand_list()
+
+    if w == "splat"
+        val parts = read_element(b, &vs)?
+
+        b.expect_punct(",")?
+        b.expect_punct("[")?
+        read_indices(b, &vs)?
+
+        return Ok(Some(b.own(AoSplat(parts), w, vs, 0, sp)?))
+    end if
+
+    if w == "elements"
+        val parts = read_element(b, &vs)?
+
+        while b.accept_punct(",")
+            val at = b.span()
+            val n = read_element(b, &vs)?
+
+            if n != parts then return Err(error(at, s"this element has ${count_of(usize(n), "part")}, and the first has ${parts}"))
+
+        return Ok(Some(b.own(AoElements(parts), w, vs, 0, sp)?))
+    end if
+
+    if w == "unwritten"
+        b.expect_punct("[")?
+
+        val e = read_elem(b)?
+
+        b.expect_punct(";")?
+        read_indices(b, &vs)?
+
+        return Ok(Some(b.own(AoUnwritten(e), w, vs, 0, sp)?))
+    end if
+
+    if w == "view" then return Ok(Some(read_view(b, sp)?))
+
+    if w == "map" then return Ok(Some(read_map(b, sp)?))
+
+    if w == "fold" then return Ok(Some(read_fold(b, sp)?))
+
+    if w == "get"
+        b.operand(&vs)?
+        b.expect_punct("[")?
+        read_indices(b, &vs)?
+
+        return Ok(Some(b.own(AoGet(read_part(b)?), w, vs, 0, sp)?))
+    end if
+
+    if w == "put"
+        b.operand(&vs)?
+        b.expect_punct(",")?
+        b.operand(&vs)?
+        b.expect_punct("[")?
+        read_indices(b, &vs)?
+
+        return Ok(Some(b.own(AoPut(read_part(b)?), w, vs, 0, sp)?))
+    end if
+
+    if w == "read" || w == "pointer"
+        b.operand(&vs)?
+
+        return Ok(Some(b.own(if w == "read" then AoRead else AoPointer, w, vs, 0, sp)?))
+
+    if w == "write"
+        b.operand(&vs)?
+        b.expect_punct(",")?
+        b.operand(&vs)?
+
+        return Ok(Some(b.own(AoWrite, w, vs, 0, sp)?))
+
+    if w == "place"
+        b.operand(&vs)?
+        b.expect_punct(",")?
+        b.expect_punct("[")?
+
+        val e = read_elem(b)?
+
+        b.expect_punct(";")?
+        read_indices(b, &vs)?
+
+        val rank = vs.ids.len() - 1
+
+        b.expect_punct(",")?
+        b.expect_word("strides")?
+
+        val at = b.span()
+
+        b.expect_punct("[")?
+        read_indices(b, &vs)?
+
+        val got = vs.ids.len() - 1 - rank
+
+        if got != rank then return Err(error(at, s"${count_of(got, "stride")} for ${rank} ${if rank == 1 then "axis" else "axes"}"))
+
+        return Ok(Some(b.own(AoPlace(e), w, vs, 0, sp)?))
+    end if
+
+    if w == "fail.if"
+        b.operand(&vs)?
+        b.expect_punct(",")?
+
+        val code = b.small("a failure's code")?
+
+        if b.same_line() && b.accept_punct("(")
+            b.operands(&vs)?
+            b.expect_punct(")")?
+
+        return Ok(Some(b.own(AoFail(code), w, vs, 0, sp)?))
+    end if
+
+    if w == "call"
+        val g = b.peer() match
+            Some(x) -> x
+            None -> return Ok(None)
+
+        b.expect_punct("(")?
+
+        if !b.accept_punct(")")
+            b.operands(&vs)?
+            b.expect_punct(")")?
+
+        return Ok(Some(b.own(AoCall(g), w, vs, 0, sp)?))
+    end if
+
+    if MISSING.contains(w) then return Err(missing(sp, w))
+
+    Ok(None)
+end read_array_op
+
+read_array_head(b: *Reader) -> Result[unit, Diagnostic]
+    var modes: Buf[Mode] = buf()
+
+    b.expect_punct("(")?
+
+    if !b.accept_punct(")")
+        loop
+            val (n, sp) = b.name(u8('%'), "a parameter")?
+
+            b.expect_punct(":")?
+
+            val at = b.span()
+
+            if b.word() == "own" then return Err(missing(at, "own"))
+
+            val word = b.word()
+            val said = b.accept_word("read") || b.accept_word("inout") || b.accept_word("out")
+            val t = b.ty()?
+
+            if said && !is_array(t) then return Err(error(at, s"`${word}` is said of an array, and `${ArrayLevel.ty_in(b.env, b.f, t)}` is none"))
+
+            if is_place(t) then return Err(error(at, "a parameter that is a place says `inout` or `out`, and then the array"))
+
+            val v = b.param(n, sp, if word == "inout" || word == "out" then AtPlace(elem_of(t), extents_of(t)) else t)?
+
+            modes.push(if word == "inout" then PmInOut else if word == "out" then PmOut else PmRead)
+
+            if b.accept_word("noalias") then b.f.noalias.push(u32(v))
+
+            if b.word() == "loose" then return Err(missing(b.span(), "loose"))
+
+            if b.accept_punct(")") then break
+
+            b.expect_punct(",")?
+
+    b.bind_names(AtIr(b.m.int(64)))?
+
+    val results = b.results()?
+
+    if !b.accept_word("order") then return Err(b.fail("`order first` or `order last`"))
+
+    val first = b.accept_word("first")
+
+    if !first && !b.accept_word("last") then return Err(b.fail("`first` or `last`"))
+
+    b.f.sig = SigId(u32(b.env.heads.len()))
+    b.env.heads.push(ArrayHead(u32(modes.len()), modes, results, first))
+    Ok(())
+end read_array_head

@@ -2848,6 +2848,8 @@ struct FuncRun
     outcome: Outcome
     before: u32
     images: Buf[MemImage]
+    // How many allocations of the host's (`malloc` and its kin) were still live when the run ended.
+    left: u32 = 0
 
 // A run that ended as `e` before the call, with `places` allocated.
 private stopped_run(e: End, places: Buf[Place]) -> Scripted = Scripted(FuncRun(Outcome(buf(), e, places), 0, buf()), buf(), false, "", 0)
@@ -2994,7 +2996,7 @@ run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, scrip
     val end_ = e match
         EUndefined(item, detail, at) if hidden != "" && (item == 3 || item == 8) -> EUndefined(item, s"${detail}; a noalias promise made a read poison ${hidden}", at)
         _ -> e
-    val run = FuncRun(Outcome(mc.out, end_, mc.mem.places(), mc.choices, hidden), before, images)
+    val run = FuncRun(Outcome(mc.out, end_, mc.mem.places(), mc.choices, hidden), before, images, mc.mem.heap_left())
 
     Scripted(run, mc.counts, mc.choices > u64(MAX_POINTS), mc.sampled, mc.steps)
 end run_threads_scripted

@@ -200,6 +200,29 @@ struct Module
     // The functions run around the program, in the order they were written.
     hooks: Buf[Hook] = buf()
 
+    // A module with the same tables, each ID naming in it what it names here, to add to without touching this one.
+    // The two share their functions, so one that is to change is written again.
+    copy(self) -> &Module
+        val m = new_module(self.ptr_bits)
+
+        for t in self.types
+            m.ty(t)
+
+        for c in self.consts
+            m.constant(c)
+
+        for k in 0..<self.sigs.len()
+            m.sigs.push(self.sigs[k])
+            m.sig_ids.put(self.sigs[k], SigId(u32(k)))
+
+        m.layouts.extend(self.layouts.view())
+        m.globals.extend(self.globals.view())
+        m.funcs.extend(self.funcs.view())
+        m.files.extend(self.files.view())
+        m.hooks.extend(self.hooks.view())
+        m
+    end copy
+
     // The hooks of time `t` by ascending priority, those of one priority in the module's order: the order
     // `init`s run in, and the reverse of the order `fini`s do.
     hooks_at(self, t: HookTime) -> Buf[Hook]

@@ -1,0 +1,431 @@
+module org.emitcode.array
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// Every refusal of the verifier, by its message.
+
+// The errors of a body, each without the function's name.
+private wrong(lines: string) -> string = body_errors(lines)
+
+// The error of a map or a fold whose body is `lines`, the head as given.
+private in_map(kind: string, lines: string) -> string =
+    wrong(s"    %r = map ${kind}at (%k) (%s = %a) -> f64 {\n${lines}        yield %s\n    }\n")
+
+private in_fold(lines: string) -> string =
+    wrong(s"    %r = fold (%s = %a) -> f64 over(all) order(seq) init %x {\n${lines}        yield %s\n    } with (%u, %v) {\n        yield %u\n    }\n")
+
+private in_combine(lines: string) -> string =
+    wrong(s"    %r = fold (%s = %a) -> f64 over(all) order(seq) init %x {\n        yield %s\n    } with (%u, %v) {\n${lines}        yield %u\n    }\n")
+
+// What the skeleton says first of an operation whose result is `%x` long.
+private names_x(op: string) -> string = s"@f: ${op}: the type of %r names %x, and a `f64` is nothing a type may name\n"
+
+@test
+verify_splat()
+    assert_eq(wrong("    %r = splat %a, [%n]\n"), "@f: splat: operand 0 is `[f64; %n]`, and an element holds scalars")
+    assert_eq(wrong("    %r = splat {%x, %p}, [%n]\n"), "@f: splat: operand 1 is `place [f64; %n]`, and an element holds scalars")
+    assert_eq(wrong("    %r = splat %x, [%n, %x]\n"), names_x("splat") + "@f: splat: extent 1 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = splat <4 x i1> [1, 0, 1, 0], [3]\n"), "@f: splat: `<4 x i1>` has no memory form: its lanes are not whole bytes")
+    // The type names what is no extent.
+    assert_eq(wrong("    %r = splat %x, [i32 3]\n"), "@f: splat: extent 0 is `i32`, not `i64`")
+
+@test
+verify_elements()
+    assert_eq(wrong("    %r = elements %x, %i\n"), "@f: elements: operand 1 is `i64`, not `f64`")
+    assert_eq(wrong("    %r = elements {%x, %i}, {%x, %x}\n"), "@f: elements: operand 3 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = elements %a\n"), "@f: elements: operand 0 is `[f64; %n]`, and an element holds scalars")
+
+@test
+verify_unwritten()
+    assert_eq(wrong("    %r = unwritten [f64; %x]\n"), names_x("unwritten") + "@f: unwritten: extent 0 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = unwritten [<2 x i4>; 3]\n"), "@f: unwritten: names `<2 x i4>` has no memory form: its lanes are not whole bytes")
+
+@test
+verify_view()
+    assert_eq(wrong("    %r = view %x (%j: 1) = [%j]\n"), "@f: view: operand 0 is `f64`, not an array or a place")
+    assert_eq(wrong("    %r = view %a (%j: 1) = [%j, 0]\n"), "@f: view: has 2 subscripts, and %a has 1 axis")
+    assert_eq(wrong("    %r = view %c (%j: 1) = [%j]\n"), "@f: view: has 1 subscript, and %c has 2 axes")
+    assert_eq(wrong("    %r = view %p (%j: 1, %k: 2) = [%k]\n"), "@f: view: no subscript follows axis 0, so the place would hold each element more than once")
+    assert_eq(wrong("    %r = view %a (%j: %x) = [%j]\n"), names_x("view") + "@f: view: extent 0 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = view %a (%j: 1) = [%x * %j]\n"), "@f: view: offset or step 0 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = view %a (%j: 1) = [%j + %x]\n"), "@f: view: offset or step 1 is `f64`, not `i64`")
+    // A value may hold each element more than once.
+    assert_eq(wrong("    %r = view %a (%j: 1, %k: 2) = [%k]\n"), "")
+end verify_view
+
+@test
+verify_get_and_put()
+    assert_eq(wrong("    %r = get %x[0]\n"), "@f: get: operand 0 is `f64`, not an array or a place")
+    assert_eq(wrong("    %r = get %a[0, 1]\n"), "@f: get: has 2 subscripts, and %a has 1 axis")
+    assert_eq(wrong("    %r = get %c[0].0\n"), "@f: get: has 1 subscript, and %c has 2 axes")
+    assert_eq(wrong("    %r = get %a[0].0\n"), "@f: get: names part 0, and an element of %a has only one")
+    assert_eq(wrong("    %r = get %c[0, 0].2\n"), "@f: get: names part 2, and an element of %c has 2")
+    assert_eq(wrong("    %r = get %c[0, 0]\n"), "@f: get: names no part, and an element of %c has 2")
+    assert_eq(wrong("    %r = get %a[%x]\n"), "@f: get: subscript 0 is `f64`, not `i64`")
+    assert_eq(wrong("    put %x, %a[0]\n"), "@f: put: operand 1 is `[f64; %n]`, not a place")
+    assert_eq(wrong("    put %x, %i[0]\n"), "@f: put: operand 1 is `i64`, not a place")
+    assert_eq(wrong("    put %i, %p[0]\n"), "@f: put: operand 0 is `i64`, not `f64`")
+    assert_eq(wrong("    put %a, %p[0]\n"), "@f: put: operand 0 is `[f64; %n]`, not `f64`")
+    assert_eq(wrong("    put %x, %p[0, 0]\n"), "@f: put: has 2 subscripts, and %p has 1 axis")
+    assert_eq(wrong("    put %x, %p[0].1\n"), "@f: put: names part 1, and an element of %p has only one")
+end verify_get_and_put
+
+@test
+verify_places()
+    assert_eq(wrong("    %r = read %a\n"), "@f: read: operand 0 is `[f64; %n]`, not a place")
+    assert_eq(wrong("    %r = pointer %a\n"), "@f: pointer: operand 0 is `[f64; %n]`, not a place")
+    assert_eq(wrong("    write %a, %a\n"), "@f: write: operand 0 is `[f64; %n]`, not a place")
+    assert_eq(wrong("    write %p, %p\n"), "@f: write: operand 1 is `place [f64; %n]`: `read` it for its value")
+    assert_eq(wrong("    write %p, %x\n"), "@f: write: operand 1 is `f64`, not an array")
+    assert_eq(wrong("    %e = splat %i, [%n]\n    write %p, %e\n"), "@f: write: stores elements `i64` in a place of `f64`")
+    assert_eq(wrong("    %e = splat %x, [%n, 1]\n    write %p, %e\n"), "@f: write: %e has 2 axes, and %p 1")
+    assert_eq(wrong("    %e = splat %x, [%i]\n    write %p, %e\n"), "@f: write: %e is %i long along axis 0, and %p is %n")
+    assert_eq(wrong("    %e = splat %x, [3]\n    write %p, %e\n"), "@f: write: %e is 3 long along axis 0, and %p is %n")
+    assert_eq(wrong("    %r = place %i, [f64; 1], strides [8]\n"), "@f: place: operand 0 is `i64`, not `ptr`")
+    assert_eq(wrong("    %r = place %q, [f64; %x], strides [8]\n"), names_x("place") + "@f: place: extent 0 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = place %q, [f64; 1], strides [%x]\n"), "@f: place: stride 0 is `f64`, not `i64`")
+end verify_places
+
+// An extent is itself and nothing else: a test that proves two equal does not make them one, and a view says so.
+@test
+verify_extents_are_one_by_identity()
+    val check = "    %t = cmp.ne %n, %m\n    fail.if %t, 3\n"
+    val e = "    %e = splat %x, [%m]\n"
+
+    assert_eq(wrong(e + check + "    write %p, %e\n"), "@f: write: %e is %m long along axis 0, and %p is %n")
+    assert_eq(wrong(e + check + "    %d = view %e (%j: %n) = [%j]\n    write %p, %d\n"), "")
+    // One number is one extent, however often it is written, and no other is.
+    assert_eq(wrong("    %d = splat %x, [3]\n    %e = splat %x, [i64 3]\n    %r = map (%s = %d, %t = %e) -> f64 {\n        yield %s\n    }\n"), "")
+    assert_eq(wrong("    %d = splat %x, [3]\n    %e = splat %x, [4]\n    %r = map (%s = %d, %t = %e) -> f64 {\n        yield %s\n    }\n"),
+        "@f: map: %e is 4 long along axis 0, and %d is 3")
+    // A sum is a new value, even of the same two.
+    assert_eq(wrong("    %k = add.wrap %n, i64 0\n    %e = splat %x, [%k]\n    write %p, %e\n"), "@f: write: %e is %k long along axis 0, and %p is %n")
+end verify_extents_are_one_by_identity
+
+@test
+verify_map()
+    assert_eq(wrong("    %r = map (%s = %x) -> f64 {\n        yield %s\n    }\n"), "@f: map: operand 0 is `f64`, not an array")
+    assert_eq(wrong("    %r = map (%s = %p) -> f64 {\n        yield %s\n    }\n"), "@f: map: operand 0 is `place [f64; %n]`: `read` it for its value")
+    assert_eq(wrong("    %r = map ({%s, %t} = %a) -> f64 {\n        yield %x\n    }\n"), "@f: map: an element of %a has 1 part, and 2 are named")
+    assert_eq(wrong("    %r = map (%s = %c) -> f64 {\n        yield %x\n    }\n"), "@f: map: an element of %c has 2 parts, and 1 is named")
+    assert_eq(wrong("    %r = map (%s = %a, {%t, %u} = %c) -> f64 {\n        yield %s\n    }\n"), "@f: map: %c has 2 axes, and %a 1")
+    assert_eq(wrong("    %r = map at (%j, %k) (%s = %a) -> f64 {\n        yield %s\n    }\n"), "@f: map: has 1 axis, and names 2 of them")
+    assert_eq(wrong("    %r = map at (%k: %x) -> f64 {\n        yield %x\n    }\n"), names_x("map") + "@f: map: extent 0 is `f64`, not `i64`")
+    assert_eq(wrong("    %r = map (%s = %a) -> <2 x i4> {\n        yield <2 x i4> [1, 2]\n    }\n"),
+        "@f: map: names `<2 x i4>` has no memory form: its lanes are not whole bytes")
+    assert_eq(wrong("    %r = map (%s = %a) -> f64 {\n        yield %i\n    }\n"), "@f: yield: value 0 is `i64` where the `map` wants `f64`")
+end verify_map
+
+@test
+verify_fold()
+    val fold = (head: string, z: string) -> wrong(s"    %r = fold ${head} init ${z} {\n        yield %x\n    } with (%u, %v) {\n        yield %u\n    }\n")
+
+    assert_eq(fold("(%s = %a) -> f64 over(1) order(seq)", "%x"), "@f: fold: folds axis 1, and has 1 axis")
+    assert_eq(fold("(%s = %a) -> f64 over(0) order(seq)", "%x"), "@f: fold: folds every axis, which is `over(all)`")
+    assert_eq(fold("({%s, %t} = %c) -> f64 over(1, 0) order(seq)", "%x"), "@f: fold: names the axes it folds in ascending order, each once")
+    assert_eq(fold("({%s, %t} = %c) -> f64 over(0, 0) order(seq)", "%x"), "@f: fold: names the axes it folds in ascending order, each once")
+    assert_eq(fold("({%s, %t} = %c) -> f64 over(0, 1) order(seq)", "%x"), "@f: fold: folds every axis, which is `over(all)`")
+    assert_eq(fold("(%s = %a) -> f64 over(all) order(tree 0 %x)", "%x"), "@f: fold: a block of a tree has at least one element")
+    assert_eq(fold("(%s = %a) -> f64 over(all) order(tree 9223372036854775807 %x)", "%x"), "")
+    assert_eq(fold("(%s = %a) -> f64 over(all) order(tree 9223372036854775808 %x)", "%x"), "@f: fold: a block of 9223372036854775808 elements is longer than any array")
+    assert_eq(fold("(%s = %a) -> f64 over(all) order(tree 8 %i)", "%x"), "@f: fold: the identity is `i64`, not `f64`")
+    assert_eq(fold("(%s = %a) -> f64 over(all) order(tree 8 %x)", "%i"), "@f: fold: `init` is `i64`, not `f64`")
+    assert_eq(fold("(%s = %a) -> f64 over(all) order(seq)", "%a"), "@f: fold: `init` is `[f64; %n]`, not `f64`")
+    assert_eq(fold("(%s = %p) -> f64 over(all) order(seq)", "%x"), "@f: fold: operand 0 is `place [f64; %n]`: `read` it for its value")
+    assert_eq(fold("at (%j: %x) -> f64 over(all) order(seq)", "%x"), "@f: fold: extent 0 is `f64`, not `i64`")
+end verify_fold
+
+@test
+verify_fail_if()
+    assert_eq(wrong("    fail.if %i, 3\n"), "@f: fail.if: operand 0 is `i64`, not `i1`")
+    assert_eq(wrong("    fail.if i1 1, 3 (%x, %a)\n"), "@f: fail.if: reports %a, and a failure reports scalars")
+    assert_eq(wrong("    fail.if i1 1, 3 (<4 x i1> [1, 0, 1, 0])\n"), "@f: fail.if: `<4 x i1>` has no memory form: its lanes are not whole bytes")
+
+private calls(line: string) -> string =
+    errors_of(in_body(line) + raw"""
+
+        array decl @g(%u: [f64; %k], %v: inout [f64; %k], %l: i64) order first
+
+        array decl @h(%k: i64, %u: [f64; %k]) -> f64 order last
+
+        array decl @t(%u: [f64; 3, %k]) order first
+        """)
+
+@test
+verify_calls()
+    assert_eq(calls("    call @g(%a, %p, %i)\n    %r = call @h(%n, %a)\n"), "")
+    assert_eq(calls("    call @g(%a, %p)\n"), "@f: call: passes 2 arguments where `@g` wants 3")
+    assert_eq(calls("    call @g(%a)\n"), "@f: call: passes 1 argument where `@g` wants 3")
+    assert_eq(calls("    call @g(%a, %b, %i)\n"), "@f: call: argument 1 is `[f64; %n]` where `@g` wants `place [f64; %k]`")
+    assert_eq(calls("    call @g(%p, %p, %i)\n"), "@f: call: argument 0 is `place [f64; %n]` where `@g` wants `[f64; %k]`")
+    assert_eq(calls("    call @g(%a, %p, %x)\n"), "@f: call: argument 2 is `f64` where `@g` wants `i64`")
+    assert_eq(calls("    call @t(%a)\n"), "@f: call: argument 0 is `[f64; %n]` where `@t` wants `[f64; 3, %k]`")
+    assert_eq(calls("    %e = splat %i, [%n]\n    call @g(%e, %p, %i)\n"), "@f: call: argument 0 is `[i64; %n]` where `@g` wants `[f64; %k]`")
+    // An extent the callee names twice is one extent here, and one it is given is the one given.
+    assert_eq(calls("    %e = splat %x, [%m]\n    call @g(%e, %p, %i)\n"), "@f: call: argument 1 is %n long along axis 0, and `@g` wants %m")
+    assert_eq(calls("    %r = call @h(%i, %a)\n"), "@f: call: argument 1 is %n long along axis 0, and `@h` wants %i")
+    assert_eq(calls("    %e = splat %x, [4, %n]\n    call @t(%e)\n"), "@f: call: argument 0 is 4 long along axis 0, and `@t` wants 3")
+    assert_eq(calls("    %e = splat %x, [3, %n]\n    call @t(%e)\n"), "")
+end verify_calls
+
+// -- bodies ---------------------------------------------------------------------------------------
+
+@test
+verify_a_body_holds_scalars()
+    val held = "in the body of a `map`, which computes elements"
+
+    assert_eq(in_map("", "        %t = splat %s, [3]\n"), s"@f: splat: is ${held}")
+    assert_eq(in_map("inorder ", "        %t = splat %s, [3]\n"), s"@f: splat: is ${held}")
+    assert_eq(in_map("inorder ", "        write %p, %a\n"), s"@f: write: is ${held}")
+    assert_eq(in_map("", "        %t = freeze %a\n"), s"@f: freeze: handles an array ${held}")
+    assert_eq(in_map("", "        %t = select i1 1, %a, %b\n"), s"@f: select: handles an array ${held}")
+    assert_eq(in_map("", "        %t = if i1 1 -> [f64; %n] {\n            unreachable\n        } else {\n            unreachable\n        }\n"), s"@f: if: handles an array ${held}")
+    assert_eq(in_map("", "        %t = loop (%z = %a) -> f64 {\n            break %s\n        }\n"), s"@f: loop: handles an array ${held}")
+    assert_eq(in_fold("        %t = read %p\n"), "@f: read: is in the body of a `fold`, which computes elements")
+    assert_eq(in_combine("        %t = pointer %p\n"), "@f: pointer: is in the body of a `fold`, which computes elements")
+end verify_a_body_holds_scalars
+
+@test
+verify_a_body_is_not_left()
+    assert_eq(in_map("inorder ", "        if i1 1 {\n            ret\n        }\n"), "@f: ret: leaves the body of a `map`")
+    assert_eq(wrong("    loop 'top {\n        %r = map inorder (%s = %a) -> f64 {\n            if i1 1 {\n                break 'top\n            }\n            yield %s\n        }\n        break 'top\n    }\n"),
+        "@f: break: leaves the body of a `map`")
+    assert_eq(wrong("    loop 'top {\n        %r = map (%s = %a) -> f64 {\n            if i1 1 {\n                continue 'top\n            }\n            yield %s\n        }\n        break 'top\n    }\n"),
+        "@f: continue: leaves the body of a `map`")
+    // A loop of the body's own is left as any is.
+    assert_eq(in_map("", "        loop 'l {\n            if i1 1 {\n                break 'l\n            }\n            continue 'l\n        }\n"), "")
+end verify_a_body_is_not_left
+
+@test
+verify_what_a_body_may_do()
+    val free = "the body of a `map` that is not `inorder`"
+
+    // Whatever the order, a trap is no failure of the layer's.
+    for kind in ["", "inorder "]
+        assert_eq(in_map(kind, "        %t = add.trap.s %k, i64 1\n"), "@f: add: traps in the body of a `map`: use a `flag` mode or a test, and `fail.if`")
+        assert_eq(in_map(kind, "        %t = div.s.trap %k, i64 1\n"), "@f: div.s: traps in the body of a `map`: use a `flag` mode or a test, and `fail.if`")
+
+    assert_eq(in_map("", "        store %s, %q, align 8\n"), s"@f: store: has effects(writes) in ${free}")
+    assert_eq(in_map("par ", "        store %s, %q, align 8\n"), s"@f: store: has effects(writes) in ${free}")
+    assert_eq(in_map("inorder ", "        store %s, %q, align 8\n"), "")
+    assert_eq(in_map("", "        put %s, %p[%k]\n"), s"@f: put: has effects(writes) in ${free}")
+    assert_eq(in_map("inorder ", "        put %s, %p[%k]\n"), "")
+    assert_eq(in_fold("        put %s, %p[0]\n"), "@f: put: has effects(writes) in the body of a `fold`")
+    assert_eq(in_combine("        store %u, %q, align 8\n"), "@f: store: has effects(writes) in the body of a `fold`")
+    assert_eq(in_map("", "        %t = load f64, %q, align 8\n        %u = get %b[%k]\n        fail.if i1 0, 1 (%s)\n        %v = ptr.expose %q\n"), "")
+    // Inside a structured operation of the body's too.
+    assert_eq(in_map("", "        if i1 1 {\n            store %s, %q, align 8\n            yield\n        }\n"), s"@f: store: has effects(writes) in ${free}")
+end verify_what_a_body_may_do
+
+private map_calls(kind: string, line: string) -> string =
+    errors_of(in_body(s"    %r = map ${kind}(%s = %a) -> f64 {\n${line}        yield %s\n    }\n") + raw"""
+
+        decl @any(f64)
+
+        decl @look(ptr) -> f64 effects(reads)
+
+        decl @pure(f64) -> f64 effects()
+
+        decl @put(f64) effects(writes)
+
+        array decl @arr(%z: f64) -> f64 order first effects(reads)
+
+        array decl @wild(%z: f64) order first
+        """)
+
+@test
+verify_what_a_body_may_call()
+    val free = "the body of a `map` that is not `inorder`"
+
+    assert_eq(map_calls("", "        %t = call @look(%q)\n        %u = call @pure(%s)\n        %v = call @arr(%s)\n"), "")
+    assert_eq(map_calls("", "        call @any(%s)\n"), s"@f: call: calls `@any`, whose effects are not stated, in ${free}")
+    assert_eq(map_calls("", "        call @put(%s)\n"), s"@f: call: calls `@put`, which has effects(writes), in ${free}")
+    assert_eq(map_calls("", "        call @wild(%s)\n"), s"@f: call: calls `@wild`, whose effects are not stated, in ${free}")
+    assert_eq(map_calls("", "        call.indirect (f64), %q(%s)\n"), s"@f: call.indirect: calls through a pointer, whose effects are not stated, in ${free}")
+    assert_eq(map_calls("inorder ", "        call @any(%s)\n        call @put(%s)\n        call @wild(%s)\n        call.indirect (f64), %q(%s)\n"), "")
+end verify_what_a_body_may_call
+
+@test
+verify_the_irs_operations_on_arrays()
+    assert_eq(wrong("    %r = freeze %p\n"), "@f: freeze: takes a value, and a place is none")
+    assert_eq(wrong("    %r = freeze %a\n"), "")
+    assert_eq(errors_of("emit 1\narray func @f(%a: [f64; %n]) order first {\n    ret %a\n}\n"), "@f: ret: returns 1 value where the signature wants 0")
+    // An array that is no operation's own may still be ill made.
+    assert_eq(wrong("    %r = block -> [<2 x i4>; 3] {\n        unreachable\n    }\n"), "@f: the type of %r: `<2 x i4>` has no memory form: its lanes are not whole bytes")
+
+// -- places not yet written -----------------------------------------------------------------------
+
+private out_errors(lines: string) -> string =
+    errors_of(s"emit 1\narray func @f(%o: out [f64; %n], %w: inout [f64; %n], %x: f64, %c: i1) order first {\n${lines}    ret\n}\narray decl @g(%y: inout [f64; %k]) order first\narray decl @h(%y: out [f64; %k]) order first\n")
+
+@test
+verify_an_out_place_is_written_before_it_is_read()
+    val nothing = "reads %o, and nothing has written the `out` parameter %o"
+
+    assert_eq(out_errors("    %r = read %o\n"), s"@f: read: ${nothing}")
+    assert_eq(out_errors("    %r = get %o[0]\n"), s"@f: get: ${nothing}")
+    assert_eq(out_errors("    call @g(%o)\n"), s"@f: call: ${nothing}")
+    assert_eq(out_errors("    %v = view %o (%i: 1) = [%i]\n    %r = read %v\n"), "@f: read: reads %v, and nothing has written the `out` parameter %o")
+    assert_eq(out_errors("    %r = read %w\n"), "")
+    // Written whole, in part, through a view, by a callee, or by whoever has its address.
+    assert_eq(out_errors("    %s = splat %x, [%n]\n    write %o, %s\n    %r = read %o\n"), "")
+    assert_eq(out_errors("    put %x, %o[0]\n    %r = read %o\n"), "")
+    assert_eq(out_errors("    %v = view %o (%i: 1) = [%i]\n    put %x, %v[0]\n    %r = read %o\n"), "")
+    assert_eq(out_errors("    call @h(%o)\n    call @g(%o)\n    %r = read %o\n"), "")
+    assert_eq(out_errors("    %q = pointer %o\n    %r = read %o\n"), "")
+    // Under another name.
+    assert_eq(out_errors("    %z = select %c, %o, %w\n    %r = read %o\n"), "")
+    // One path that writes is enough, since what is not written is poison as it runs; none is not.
+    assert_eq(out_errors("    if %c {\n        put %x, %o[0]\n        yield\n    }\n    %r = read %o\n"), "")
+    assert_eq(out_errors("    if %c {\n        %r = read %o\n        yield\n    } else {\n        put %x, %o[0]\n        yield\n    }\n"), s"@f: read: ${nothing}")
+    // A read before the write in a loop follows it on the next trip.
+    assert_eq(out_errors("    loop 'l {\n        %r = read %o\n        put %x, %o[0]\n        if %c {\n            break 'l\n        }\n        continue 'l\n    }\n"), "")
+    // Across blocks, whichever way round they are written.
+    assert_eq(out_errors("    br ^b\n^b:\n    put %x, %o[0]\n    br ^c\n^c:\n    %r = read %o\n"), "")
+    assert_eq(out_errors("    br ^b\n^b:\n    %r = read %o\n    br ^c\n^c:\n    put %x, %o[0]\n"), s"@f: read: ${nothing}")
+    assert_eq(out_errors("    br ^b\n^c:\n    %r = read %o\n    br ^d\n^b:\n    put %x, %o[0]\n    br ^c\n^d:\n"), "")
+    // Through more than one block written before the block it comes from.
+    assert_eq(out_errors("    br ^d\n^b:\n    %r = read %o\n    br ^e\n^c:\n    br ^b\n^d:\n    put %x, %o[0]\n    br ^c\n^e:\n"), "")
+    // Inside a body, what another element wrote.
+    assert_eq(out_errors("    %m = map inorder at (%k: %n) -> f64 {\n        %r = get %o[%k]\n        yield %r\n    }\n"), s"@f: get: ${nothing}")
+    assert_eq(out_errors("    %m = map inorder at (%k: %n) -> f64 {\n        %r = get %o[%k]\n        put %x, %o[0]\n        yield %r\n    }\n"), "")
+end verify_an_out_place_is_written_before_it_is_read
+
+// The place of the read is said.
+@test
+verify_a_read_of_an_out_place_has_its_line()
+    assert_eq(out_errors("    %r = read %o  #3:7\n"), "@f: read #3:7: reads %o, and nothing has written the `out` parameter %o")
+
+// -- what only a builder can get wrong ------------------------------------------------------------
+
+private f64s_of(by: []const Extent) -> ArrayTy
+    val m = new_module(64)
+
+    array_ty(scalar(m.float(F64)), by)
+
+private built(listed: []const ArrayParam, extents: []const string, change: &Fn(&ArrayEnv, &ArrayFunc) -> unit) -> string
+    val m = new_module(64)
+
+    m.float(F64)
+
+    val env = array_env(m)
+    val f = array_func(env, "f", LkInternal, true, listed, extents, [])
+
+    change(env, f)
+    verify_array_text(env)
+
+@test
+verify_heads()
+    val xs = f64s_of([implied(1, 0)])
+    val none = (env: &ArrayEnv, f: &ArrayFunc) -> ()
+
+    assert_eq(built([ArrayParam("a", xs)], ["n"], none), "")
+    assert_eq(built([ArrayParam("a", xs, PmRead, true)], ["n"], none), "@f: %a is lent for the call, so nothing writes it: `noalias` would say no more")
+    assert_eq(built([ArrayParam("a", xs, PmOut, true)], ["n"], none), "")
+    assert_eq(built([ArrayParam("a", xs)], ["n", "m"], none), "@f: %m is not listed, and no parameter is that long")
+    assert_eq(built([ArrayParam("a", xs)], ["n"], (env, f) -> env.heads[0].modes[0] = PmInOut), "@f: %a is `[f64; %n]`, and its mode is `inout`")
+    assert_eq(built([ArrayParam("a", xs, PmOut)], ["n"], (env, f) -> env.heads[0].modes[0] = PmRead), "@f: %a is `place [f64; %n]`, and its mode is `read`")
+    assert_eq(built([ArrayParam("a", xs)], ["n"], (env, f) -> env.heads[0].modes.push(PmRead)), "@f: lists 1 parameter of 2, with 2 modes")
+    assert_eq(built([ArrayParam("a", xs)], ["n"], (env, f) -> env.heads[0].results.push(xs)),
+        "@f: result 0 is `[f64; %n]`: an array leaves a function through an `out` parameter")
+    assert_eq(built([ArrayParam("a", f64s_of([]))], [], none), "@f: the type of %a: has no extents")
+    assert_eq(built([ArrayParam("a", array_ty(buf(), [ExNumber(1)]))], [], none), "@f: the type of %a: an element with no parts")
+    assert_eq(built([ArrayParam("a", array_ty(scalar(TypeId(99)), [ExNumber(1)]))], [], none), "@f: the type of %a: type 99, which does not exist")
+end verify_heads
+
+@test
+verify_an_unlisted_parameter_is_an_extent()
+    val m = new_module(64)
+    val env = array_env(m)
+    var modes: Buf[Mode] = buf()
+
+    env.fs.push(new_func[ArrayLevel]("f", SigId(0), LkInternal, [AtIr(m.int(32))]))
+    env.heads.push(ArrayHead(0, modes, buf(), true))
+    assert_eq(verify_array_text(env), "@f: value 0 is not listed, so it is an extent, and a `i32` is none\n@f: value 0 is not listed, and no parameter is that long")
+
+@test
+verify_names_and_the_module()
+    assert_eq(errors_of("emit 1\nfunc @g() {\n    %r = add.wrap i32 1, i64 1\n    ret\n}\narray decl @f() order first\n"),
+        "@g: add: operand 1 is `i64`, not `i32` like operand 0")
+
+    val m = new_module(32)
+
+    assert_eq(verify_array_text(array_env(m)), "module: the array layer has pointers of 64 bits, and the module's are of 32")
+
+    val n = new_module(64)
+    val env = array_env(n)
+
+    n.func("a", n.sig([], [], false, CvC), LkInternal)
+    n.global(scalar_global("b", n.int(8), None, 1, false, LkInternal))
+
+    for name in ["a", "b", "c", "c"]
+        array_func(env, name, LkInternal, true, [], [], [])
+
+    assert_eq(verify_array_text(env),
+        "@a: has the name of something else in the program\n@b: has the name of something else in the program\n@c: has the name of something else in the program")
+end verify_names_and_the_module
+
+// An operation with its operands miscounted, which the text cannot say.
+private made(op: ArrayOp, take: u32) -> string
+    val m = new_module(64)
+    val env = array_env(m)
+    val f64t = m.float(F64)
+    val f = array_func(env, "f", LkInternal, true,
+        [ArrayParam("a", array_ty(scalar(f64t), [implied(4, 0)])), ArrayParam("i", AtIr(m.int(64))), ArrayParam("x", AtIr(f64t)), ArrayParam("q", AtIr(m.ptr()))], ["n"], [])
+    var b = array_builder(env, f)
+    var vs: Buf[ValueId] = buf()
+
+    for k in 0..<take
+        vs.push(f.param(k))
+
+    val i = f.inst(f.entry(), op, vs.view(), [], [], if op is AoMap(_, _, _, _, _) then 1 else 0, "", NOWHERE)
+
+    if op is AoMap(_, _, _, _, _)
+        f.block(f.inst_at(i).region(0), [], "")
+        f.inst(f.region_at(f.inst_at(i).region(0)).entry(), AoIr(OpUnreachable), [], [], [], 0, "", NOWHERE)
+
+    b.ret([])
+
+    // The first complaint is of the operands.
+    verify_array(env)[0].message
+end made
+
+@test
+verify_operand_counts()
+    assert_eq(made(AoSplat(1), 1), "takes an element's parts and at least one extent, not 1 operand")
+    assert_eq(made(AoSplat(0), 1), "takes an element's parts and at least one extent, not 1 operand")
+    assert_eq(made(AoElements(1), 0), "takes one element or more, of the same parts, not 0 operands")
+    assert_eq(made(AoElements(0), 1), "takes one element or more, of the same parts, not 1 operand")
+    assert_eq(made(AoElements(2), 3), "takes one element or more, of the same parts, not 3 operands")
+    assert_eq(made(AoUnwritten(scalar(TypeId(0))), 0), "takes at least one extent, not 0 operands")
+    assert_eq(made(AoUnwritten(buf()), 1), "names an element with no parts")
+    assert_eq(made(AoView(1, buf()), 1), "takes an array, its new extents and its subscripts, not 1 operand")
+    assert_eq(made(AoView(0, buf()), 1), "takes an array, its new extents and its subscripts, not 1 operand")
+
+    var axes: Buf[Option[u32]] = buf()
+
+    axes.push(Some(7))
+    assert_eq(made(AoView(1, axes), 4), "a subscript follows axis 7, and the view has 1")
+    assert_eq(made(AoMap(buf(), MkAny, 0, buf(), 0), 0), "gives no array")
+
+    var to: Buf[Elem] = buf()
+
+    to.push(scalar(TypeId(0)))
+    assert_eq(made(AoMap(to, MkAny, 0, buf(), 0), 0), "runs over arrays or over extents of its own, one of the two")
+
+    var one: Buf[u32] = buf()
+
+    one.push(1)
+    assert_eq(made(AoMap(to, MkAny, 0, one, 1), 2), "runs over arrays or over extents of its own, one of the two")
+    assert_eq(made(AoMap(to, MkAny, 0, one, 0), 2), "takes 1 operands, not 2 operands")
+    assert_eq(made(AoMap(to, MkAny, 2, buf(), 1), 1), "has 1 axis, and names 2 of them")
+    assert_eq(made(AoGet(None), 0), "takes an array and its subscripts, not 0 operands")
+    assert_eq(made(AoPut(None), 1), "takes a value, a place and its subscripts, not 1 operand")
+    assert_eq(made(AoPlace(scalar(TypeId(0))), 1), "takes a pointer, its extents and as many strides, not 1 operand")
+    assert_eq(made(AoPlace(scalar(TypeId(0))), 4), "takes a pointer, its extents and as many strides, not 4 operands")
+    assert_eq(made(AoFail(1), 0), "takes a condition, not 0 operands")
+    assert_eq(made(AoCall(ArrayFuncId(9)), 0), "calls array function 9, which does not exist")
+end verify_operand_counts

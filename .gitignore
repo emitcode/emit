@@ -12,6 +12,7 @@
 /fuzz/fuzz
 /fuzz/emit-fuzz
 /extsuite/extsuite
+/array/array
 /ld/emit-ld
 /site/public
 /_site
