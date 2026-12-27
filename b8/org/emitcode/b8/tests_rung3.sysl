@@ -13,17 +13,22 @@ import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleRepo
 b8_rung3(texts: Buf[string]) -> RuleReport
     var funcs: Buf[&Func[B8L]] = buf()
     var ir: Buf[&Module] = buf()
+    var loose: Buf[Buf[u64]] = buf()
 
     for text in texts
         val m = parse_module(text, 16).unwrap()
         val mm = pipeline_compile[B8T](m, checked[B8T]()).unwrap()
 
-        for f in mm.funcs
-            if f.name == "main" then funcs.push(f)
+        val sel = b8_select(mm.m).unwrap()
+
+        for k in 0..<sel.funcs.len()
+            if sel.funcs[k].name == "main"
+                funcs.push(sel.funcs[k])
+                loose.push(sel.loose[k])
 
         ir.push(parse_module(text, 16).unwrap())
 
-    check_selected(b8_cached(), funcs, ir)
+    check_selected(b8_cached(), funcs, ir, loose)
 
 private val WIDTHS = ["i8", "i16"]
 private val CCS = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]

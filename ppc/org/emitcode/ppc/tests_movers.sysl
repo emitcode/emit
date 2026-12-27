@@ -2,8 +2,10 @@ module org.emitcode.ppc
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{movers_of, check_movers, plan_moves, plan_text, map_text, BitMap, Mover, map_source, map_shl, map_lshr, map_ashr, map_and, map_or, map_xor, map_const, map_ext, map_low, map_rotl, map_bswap}
-import org.emitcode.opt.{umax_of}
+import org.emitcode.backend.{movers_of, check_movers, unread_maps}
+
+// The forms that only move bits (D3031), found with none named: what each moves where is what its semantics does, and
+// every map one can make is read back to immediates that make it.
 
 @test
 every_mover_s_map_is_its_semantics()
@@ -20,5 +22,12 @@ every_mover_s_map_is_its_semantics()
 
     val (errors, run) = check_movers(t, mvs)
 
-    println(s"${mvs.len()} movers, ${run} maps")
     assert_eq(errors.join("\n"), "")
+    println(s"${mvs.len()} movers, ${run} maps")
+
+    val (missed, asked) = unread_maps(mvs)
+
+    println(s"${asked} asked, ${missed.len()} missed")
+
+    for k in 0..<missed.len()
+        if k % 97 == 0 then println(missed[k])

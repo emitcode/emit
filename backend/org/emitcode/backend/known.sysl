@@ -49,6 +49,26 @@ known_run(k: Known) -> u32
 known_extended(k: Known, n: u32, signed: bool) -> bool =
     n >= k.w || (if signed then known_run(k) < n else (k.bits.zero | umax_of(n)) == umax_of(k.w))
 
+// `m`, over one source of which `k` is known, with each constant bit that a piece would have moved there anyway given to
+// that piece: the value is the same, and a form that moves more than was asked may make it.
+map_filled(m: BitMap, k: Known) -> BitMap
+    var ps: Buf[MapPiece] = buf()
+    var flip = m.flip
+    var free = umax_of(m.w) & ~m.cover()
+
+    for p in m.pieces
+        if p.copy || k.w > 64
+            ps.push(p)
+            continue
+
+        val here = free & ((rot64(k.bits.zero, p.by) & ~flip) | (rot64(k.bits.one, p.by) & flip))
+
+        free &= ~here
+        flip &= ~here
+        ps.push(MapPiece(p.src, p.copy, p.by, p.mask | here))
+
+    BitMap(m.w, ps, flip)
+
 // Whether map `m`, over one source, is that source itself on every bit of `on`, given that `k` is known of the
 // register the source is in.
 map_changes_nothing(m: BitMap, k: Known, on: u64) -> bool
@@ -97,7 +117,7 @@ private shifted_signed(a: Known, n: Option[u64]) -> Range
 
     n match
         Some(c) -> range_s(i128(lo) >> i128(c), i128(hi) >> i128(c), a.w)
-        None -> range_s(i128(if lo < 0 then lo else 0), i128(if hi > 0 then hi else -1), a.w)
+        None -> range_s(i128(if lo < 0 then lo else 0), i128(if hi >= 0 then hi else -1), a.w)
 
 // What the bound semantics `s` leaves in each register it writes, by its place among them, `args` known of those it
 // reads.
@@ -179,8 +199,12 @@ known_after(s: Sem, args: Buf[Known], nresults: usize) -> Buf[Known]
     out
 end known_after
 
-// What `map` says of its value whatever its sources hold: the bits that are constant, and how far its top bit is copied.
-known_map(m: BitMap) -> Known
+// What two facts of one value say together.
+known_both(a: Known, b: Known) -> Known = if a.w > 64 then a else settled(a.w, bits_join(a.bits, b.bits), both_ranges(a.range, b.range, a.w))
+
+// What `m` says of its value where source `k` is known as `ks[k]`: the bits that are constant or moved from known ones, and
+// how far its top bit is copied.
+known_map(m: BitMap, ks: Buf[Known] = buf()) -> Known
     var n = m.w
 
     // Down from the top while the next bit is the same source's same bit, or the same constant.
@@ -188,5 +212,17 @@ known_map(m: BitMap) -> Known
         n -= 1
 
     val k = known_ext(n, m.w, true)
+    var zero = m.zeros()
+    var one = m.ones()
 
-    settled(m.w, Bits(m.zeros(), m.ones()), k.range)
+    for p in m.pieces
+        if usize(p.src) >= ks.len() || ks[usize(p.src)].w > 64 then continue
+
+        val b = ks[usize(p.src)].bits
+        val at = (x: u64) -> p.mask & (if p.copy then (if (x >> u64(p.by)) & 1 == 1 then ~u64(0) else 0) else rot64(x, p.by))
+        val (z, o) = (at(b.zero), at(b.one))
+
+        zero |= (z & ~m.flip) | (o & m.flip)
+        one |= (o & ~m.flip) | (z & m.flip)
+
+    settled(m.w, Bits(zero, one), k.range)

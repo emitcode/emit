@@ -928,15 +928,17 @@ impl[L: Level] DSel[L]
             OpLoad(_, _, _, _) ->
                 val r = n.result(0)
                 val wide = class_desc_of(self.t, self.vcls(r)?).bits
-                val ext = if self.vbits(r) < wide && self.vbits(r) > 1 then self.load_ext(r) else MxNone
-                val (op, _, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0))?
+                // As wide as its register, it may still be loaded extended into a wider one.
+                val ext = if self.vbits(r) < wide && self.vbits(r) > 1 then self.load_ext(r) else self.wide_ext(r)
+                val (op, value, addr) = self.mem_at(i, true, if ext is MxNone then wide else self.vbits(r), ext, self.src.arg(i, 0))?
                 var args: Buf[ValueId] = buf()
 
                 addr match
                     Some(a) -> args.push(a)
                     None -> ()
 
-                self.bind(r, self.emit1(op, args.view(), self.vcls(r)?))
+                // A form that extends into a wider register leaves the value as its low part.
+                self.bind(r, self.low_part(self.emit1(op, args.view(), self.cls(operand_width(self.t, desc_of(self.t, op), value))?), wide)?)
             OpStore(_, _) ->
                 val v = self.src.arg(i, 0)
                 val wide = class_desc_of(self.t, self.vcls(v)?).bits
@@ -970,6 +972,17 @@ impl[L: Level] DSel[L]
                 if mf.load && mf.bits == n && mf.ext == MxSign then return MxSign
 
         MxZero
+
+    // How a load of `r`, as wide as its register, is extended into a wider one: as its readers wish, where a form does it.
+    private wide_ext(self, r: ValueId) -> MemExt
+        val n = self.vbits(r)
+
+        for (signed, e) in [(true, MxSign), (false, MxZero)]
+            if self.asked.wish[r.ix()] == ext_code(n, signed)
+                for mf in self.by.mem
+                    if mf.load && mf.bits == n && mf.ext == e then return e
+
+        MxNone
 
     // `addr $s`: the frame-address role's twin on the slot.
     frame_address(*self, i: InstId, s: SlotId) -> Result[(), string]

@@ -4,7 +4,7 @@ module org.emitcode.rv
 import sysl.buf.{Buf, buf}
 import sysl.text.replace_all
 import org.emitcode.ir.{Module, Func, parse_module}
-import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleReport}
+import org.emitcode.backend.{pipeline_compile, checked, check_selected, mark_crossings, RuleReport}
 
 // Rung 3 for RISC-V: functions covering every key of the legal table, compiled to selected MIR and run by
 // the forms' semantics against the IR interpreter running the same text, at the boundary values of each
@@ -39,11 +39,12 @@ rv_func(params: string, result: string, lines: string) -> string
     b + "}\n"
 
 // Each of `texts` compiled for `asked` and checked against its own text, interpreted: the report.
-private rung3_for(asked: []const string, x: u32, texts: Buf[string]) -> RuleReport
+rv_run(asked: []const string, x: u32, texts: Buf[string]) -> RuleReport
     rv_use(asked).unwrap()
 
     var funcs: Buf[&Func[RvL]] = buf()
     var ir: Buf[&Module] = buf()
+    var loose: Buf[Buf[u64]] = buf()
 
     for text in texts
         val m = parse_module(text, x).unwrap()
@@ -51,12 +52,20 @@ private rung3_for(asked: []const string, x: u32, texts: Buf[string]) -> RuleRepo
             Ok(mm) -> mm
             Err(e) -> panic(s"${e}\n${text}")
 
-        for f in mm.funcs
-            if f.name == "main" then funcs.push(f)
+        val sel = rv_selected(mm.m).unwrap()
 
-        ir.push(parse_module(text, x).unwrap())
+        for k in 0..<sel.funcs.len()
+            if sel.funcs[k].name == "main"
+                funcs.push(sel.funcs[k])
+                loose.push(sel.loose[k])
 
-    check_selected(rv_desc(), funcs, ir)
+        val own = parse_module(text, x).unwrap()
+
+        // What every sender does with a word is said of the function's own text too.
+        mark_crossings(own, rv_legal().crosses_signed)
+        ir.push(own)
+
+    check_selected(rv_desc(), funcs, ir, loose)
 
 // `texts` checked at width `x` for every set of features: every error, and that every program was run.
 private rung3(x: u32, texts: Buf[string])
@@ -66,7 +75,7 @@ private rung3(x: u32, texts: Buf[string])
         asked.push(if x == 64 then "rv64" else "rv32")
         asked.extend(fs.view())
 
-        val r = rung3_for(asked.view(), x, texts)
+        val r = rv_run(asked.view(), x, texts)
 
         assert_eq((asked.join(" "), r.errors.join("\n"), r.refused), (asked.join(" "), "", 0))
         assert_eq(r.exhaustive + r.boundary, u32(texts.len()))
@@ -219,7 +228,7 @@ rv_rung3_products_and_quotients()
             asked.extend(RV_EXTENSIONS[0..<n])
 
             val texts = products(x)
-            val r = rung3_for(asked.view(), x, texts)
+            val r = rv_run(asked.view(), x, texts)
 
             assert_eq((r.errors.join("\n"), r.refused), ("", 0))
             assert_eq(r.exhaustive + r.boundary, u32(texts.len()))

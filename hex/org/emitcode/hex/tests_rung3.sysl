@@ -12,16 +12,21 @@ import org.emitcode.backend.{pipeline_compile, checked, check_selected, RuleRepo
 private rung3(texts: Buf[string]) -> RuleReport
     var funcs: Buf[&Func[HexL]] = buf()
     var ir: Buf[&Module] = buf()
+    var loose: Buf[Buf[u64]] = buf()
 
     for text in texts
         val mm = pipeline_compile[HexT](parse_module(text, 32).unwrap(), checked[HexT]()).unwrap()
 
-        for f in mm.funcs
-            if f.name == "main" then funcs.push(f)
+        val sel = hex_select(mm.m).unwrap()
+
+        for k in 0..<sel.funcs.len()
+            if sel.funcs[k].name == "main"
+                funcs.push(sel.funcs[k])
+                loose.push(sel.loose[k])
 
         ir.push(parse_module(text, 32).unwrap())
 
-    check_selected(hex_cached(), funcs, ir)
+    check_selected(hex_cached(), funcs, ir, loose)
 
 // `texts` checked, every one at the boundary tier and none wrong.
 private all_hold(texts: Buf[string])

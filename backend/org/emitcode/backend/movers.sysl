@@ -626,7 +626,7 @@ private grown(m: BitMap, w: u32, on: u64, widths: Buf[u32]) -> BitMap
 end grown
 
 // The immediates with which `mv` makes `want` on the bits `on`, its source `k` being source `from[k]` of `want`.
-private filled[F](mv: Mover[F], want: BitMap, on: u64, from: Buf[u32], widths: Buf[u32]) -> Option[(Buf[i128], BitMap)]
+filled[F](mv: Mover[F], want: BitMap, on: u64, from: Buf[u32], widths: Buf[u32]) -> Option[(Buf[i128], BitMap)]
     if (on & ~umax_of(mv.w)) != 0 then return None
 
     // The wanted map by the mover's own sources.

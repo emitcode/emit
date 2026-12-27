@@ -1,7 +1,7 @@
 module org.emitcode.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
-import org.emitcode.ir.{Level, Func, Module, InstId, BlockId}
+import org.emitcode.ir.{Level, Func, Module, InstId, BlockId, SlotId}
 
 // Selected MIR run by its forms' semantics (`docs/retro-targets.md` § 5, rung 3; D935, D1518): a described
 // target's function made the machine code the selection check runs (`RuleCode`), so the check that holds
@@ -101,8 +101,62 @@ mir_rule_code[L: Level](t: TargetDesc[L::Op, L::Ty], f: &Func[L], loose: Buf[u64
     for s in f.slots
         slots.push(s.size)
 
-    Ok(RuleCode(blocks, widths, inputs, slots, buf(), buf(), loose))
+        if loose.is_empty() then return Ok(RuleCode(blocks, widths, inputs, slots))
+
+    // Moving a value is worth running only where a class's moves lose something of it.
+    var lossy = false
+
+    for c in t.classes
+        if kept_bits(t, c.class) < c.bits then lossy = true
+
+    Ok(RuleCode(blocks, widths, inputs, slots, buf(), buf(), loose, if lossy then Some((v: u32, x: u64) -> through_moves(t, f.values[usize(v)].ty, x)) else None))
 end mir_rule_code
+
+// What one register and one frame object hold while a value is moved.
+private struct MoveHost
+    reg: u64
+    slot: u128
+
+impl SemHost for MoveHost
+    sem_arg(*self, k: u32) -> u64 = self.reg
+    sem_put(*self, k: u32, v: u64) = self.reg = v
+    sem_state(*self, i: u32) -> u64 = 0
+    sem_set_state(*self, i: u32, v: u64) = ()
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string] = Ok(self.slot)
+
+    // What the store does not write is whatever the frame held.
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        self.slot = if bytes >= 16 then v else v | (~u128(0) << u128(8 * bytes))
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+    sem_fault(*self, kind: string) -> string = kind
+    sem_pc(*self) -> Option[u64] = None
+    sem_next(*self) -> Option[u64] = None
+end SemHost
+
+// `x`, in a register of class `c`, after the class's own copy, its spill and its reload, each run as described: what the
+// allocator may do to any value (D3043). A class without one of them is not moved so.
+through_moves[F, C: Eq](t: TargetDesc[F, C], c: C, x: u64) -> u64
+    var h = MoveHost(x, 0)
+    val run = (f: F) ->
+        val d = desc_of(t, f)
+
+        if d.sem is Some(s)
+            val b = bind_sem(s, d, f, t.states)
+            var vals: Buf[u128] = buf_filled(2 * b.steps.len(), u128(0))
+
+            eval_sem(b, &h, vals)
+
+    if copy_of(t, c, c) is Some(f) then run(f)
+
+    if spill_of(t, c, SlotId(0)) is Some(s) && reload_of(t, c, SlotId(0)) is Some(l)
+        run(s)
+        run(l)
+
+    h.reg
 
 // Successor `k` of instance `i` as the check's: its block's place in the code and its arguments.
 private succ_of[L: Level](f: &Func[L], i: InstId, k: u32, index: Buf[u32]) -> RuleSucc
@@ -132,7 +186,7 @@ check_selected[L: Level](t: TargetDesc[L::Op, L::Ty], funcs: Buf[&Func[L]], ir: 
 
                 one.push(f.name)
                 keys.push(f.name)
-                cases.push(RuleCase(f.name, one, ir[k], code))
+                cases.push(RuleCase(f.name, one, ir[k], code, whole = true))
             Err(e) -> bad.push(e)
 
     var r = check_keyed(t, keys, cases)

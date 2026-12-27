@@ -12,16 +12,20 @@ import org.emitcode.backend.{check_selected, RuleReport}
 private report(texts: Buf[string], opt: OptLevel) -> RuleReport
     var funcs: Buf[&Func[PpcL]] = buf()
     var ir: Buf[&Module] = buf()
+    var loose: Buf[Buf[u64]] = buf()
 
     for text in texts
         val mm = ppc_compiled(text, opt) match
             Ok(mm) -> mm
             Err(e) -> panic(e + " in\n" + text)
 
-        funcs.push(mm.funcs[0])
+        val sel = ppc_select(mm.m).unwrap()
+
+        funcs.push(sel.funcs[0])
+        loose.push(sel.loose[0])
         ir.push(parse_module(text, 64).unwrap())
 
-    check_selected(ppc_cached(), funcs, ir)
+    check_selected(ppc_cached(), funcs, ir, loose)
 
 // Every one of `texts` selected, at -O0 and at -O2, and right at each input tried.
 private all_right(texts: Buf[string])

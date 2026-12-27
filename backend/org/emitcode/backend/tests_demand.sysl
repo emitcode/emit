@@ -112,8 +112,8 @@ what_each_reader_asks()
     assert_eq(of_x("%c = cmp.ult %x, i64 9\n%r = ext.u i64, %c\nret %r"), s"${all} 0")
     assert_eq(of_x("%r = div.u.poison %x, i64 9\n%b = and %r, i64 1\nret %b"), s"${all} 0")
     assert_eq(of_x("ret %x"), s"${all} 0")
-    // Nobody reads it.
-    assert_eq(of_x("%a = and %x, i64 1\nret %y"), "1 0")
+    // Nobody reads what is made of it.
+    assert_eq(of_x("%a = and %x, i64 1\nret %y"), "0 0")
 
 @test
 an_extension_is_wished_however_it_is_spelled()

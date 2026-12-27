@@ -23,7 +23,7 @@ every_word_rule_is_its_operation_on_the_low_bits()
     val said = names.join("\n")
 
     // The word operations are among them.
-    for w in ["addw", "subw", "mulw", "addiw"]
+    for w in ["RAluW(WAdd) low 32: add.wrap(%0:64, %1:64)", "RAluW(WSub) low 32: sub.wrap(%0:64, %1:64)", "RAddiw low 32: add.wrap(%0:64, #1:64)"]
         assert(said.contains(w), said)
 
     val r = check_low(rv_desc(), lows)

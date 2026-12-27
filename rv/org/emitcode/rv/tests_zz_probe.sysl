@@ -1,0 +1,6 @@
+module org.emitcode.rv
+@tests
+
+@test
+zz()
+    show_all()

@@ -74,6 +74,9 @@ struct RuleCode[F]
     // By value, the bits of its register that may hold anything: each run fills them as it fills an `unspec`, wherever
     // the value is written (D3044). None where the list is empty.
     loose: Buf[u64] = buf()
+    // What value `k` holds after the target has copied it, spilled it and loaded it back, done to each value as it is
+    // written, as an allocator that moved every one would.
+    moved: Option[&Fn(u32, u64) -> u64] = None
 
 // One template: its name (the side condition it stands for), the keys of the rules that ran on it, its IR
 // (a module whose `@main` is the template), and the code the rules made, or why they refused it.
@@ -83,6 +86,8 @@ struct RuleCase[F]
     ir: &Module
     code: RuleCode[F]
     refused: string = ""
+    // Whether the code is a whole function's, whose results cross to a caller.
+    whole: bool = false
 
 // What a state holds where a template starts: `fixed`, or, where it is `None`, any value (D1033).
 struct StateEntry
@@ -476,6 +481,8 @@ private[backend] run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: B
                 SeNext ->
                     if !code.loose.is_empty()
                         for r in n.results
+                            if code.moved is Some(move) then h.vals[usize(r)] = move(r, h.vals[usize(r)])
+
                             h.vals[usize(r)] = (h.vals[usize(r)] & ~code.loose[usize(r)]) | (unspec & code.loose[usize(r)] & mask64(code.widths[usize(r)]))
                 SeGo(k) ->
                     if usize(k) >= n.succs.len() then return ReFault(s"block ${b} branches to its successor ${k}, which it does not have")
@@ -756,6 +763,10 @@ private[backend] check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCa
 
             val got = run_code(t, c.code, bound, h, ins, entries[p], pat)
 
+            if crossed(c, f, want, got) is Some(why)
+                out.push(s"${at} at ${given_text(given)}: ${why}")
+                return (out, runs)
+
             if !refines(rs, c.code, want, got) && !refines_frozen(rs, c, given, got)
                 out.push(s"${at} is no refinement at ${given_text(given)}, the bits above each input, the states and every unspec " +
                     s"${pattern_word(p)}: the IR gives ${want.text()} and the machine ${run_end_text(got)}")
@@ -775,6 +786,29 @@ private[backend] check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCa
 
     (out, runs)
 end check_case
+
+// Why the registers a whole function `f` returned in are not as its callers may rely on, where they are not: the bits above
+// a narrow result are its sign's where the signature marks it `sext`, and zeros else (D98). A rule's code crosses nothing.
+private crossed[F](c: RuleCase[F], f: &Function, want: Outcome, got: RunEnd) -> Option[string]
+    if !c.whole then return None
+
+    (want.end, got) match
+        (EReturned(vs), ReReturned(gs)) ->
+            for k in 0..<gs.len()
+                val v = vs[k]
+                val regw = exit_of(c.code)[k] match
+                    RoValue(x) -> c.code.widths[usize(x)]
+                    _ -> 0
+
+                if v.poison || v.fp || v.ptr || v.bits >= regw then continue
+
+                val signed = c.ir.sig_at(f.sig).rattr(k) is PaSext && (v.w[0] >> u64(v.bits - 1)) & 1 == 1
+                val high = if signed then mask64(regw) & ~mask64(v.bits) else 0
+
+                if gs[k] & mask64(regw) & ~mask64(v.bits) != high then return Some(s"result ${k} of ${v.bits} bits is returned as 0x${hex_word(gs[k])}, whose bits above it are not its extension")
+
+            None
+        _ -> None
 
 // Whether every input of `c`'s template is tried at every value.
 is_exhaustive[F](c: RuleCase[F]) -> bool
