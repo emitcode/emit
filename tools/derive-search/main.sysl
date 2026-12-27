@@ -1,9 +1,10 @@
-// `derive-search <b8|k48|a64|hex> <level1.sysl>`: search the target's level-1 rules and write its table.
+// `derive-search <b8|k48|ppc|a64|hex> <level1.sysl>`: search the target's level-1 rules and write its table.
 
 import sysl.fs.write_text
 import org.emitcode.backend.{level1_file}
 import org.emitcode.b8.{b8_target, bitty8_table}
 import org.emitcode.k48.{k48_target, k48_table}
+import org.emitcode.ppc.{ppc_target, ppc_table}
 import org.emitcode.a64.{a64_cached, aarch64_table}
 import org.emitcode.hex.{hex_cached, hex_table}
 
@@ -12,14 +13,15 @@ private fail(message: string) -> never
     exit(1)
 
 main(args: []string)
-    if args.len != 3 then fail("usage: derive-search <b8|k48|a64|hex> <level1.sysl>")
+    if args.len != 3 then fail("usage: derive-search <b8|k48|ppc|a64|hex> <level1.sysl>")
 
     val text = args[1] match
         "b8" -> level1_file(b8_target(), bitty8_table(), "org.emitcode.b8", "B8_LEVEL1", "b8/tests_level1.sysl")
         "k48" -> level1_file(k48_target(), k48_table(), "org.emitcode.k48", "K48_LEVEL1", "k48/tests_level1.sysl")
+        "ppc" -> level1_file(ppc_target(), ppc_table(), "org.emitcode.ppc", "PPC_LEVEL1", "ppc/tests_level1.sysl")
         "a64" -> level1_file(a64_cached(), aarch64_table(), "org.emitcode.a64", "A64_LEVEL1", "a64/tests_level1.sysl")
         "hex" -> level1_file(hex_cached(), hex_table(), "org.emitcode.hex", "HEX_LEVEL1", "hex/tests_level1.sysl")
-        _ -> fail(s"no target '${args[1]}': the targets are b8, k48, a64 and hex")
+        _ -> fail(s"no target '${args[1]}': the targets are b8, k48, ppc, a64 and hex")
 
     write_text(args[2], text) match
         Ok(_) -> ()

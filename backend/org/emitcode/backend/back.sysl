@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf}
 import org.emitcode.ir.*
 import org.emitcode.interp.{run_func, default_options, IVal}
 import org.emitcode.legal.{LegalTable, legalise, legal_errors}
-import org.emitcode.opt.{OptLevel, O1, escaped_globals, flow_of, dominators, loop_forest, session_takes, session_on, rule_table, budget_of,
+import org.emitcode.opt.{OptLevel, O1, globals_of, flow_of, dominators, loop_forest, session_takes, session_on, rule_table, budget_of,
     unit_costs}
 
 // The back session checked as a test checks a session (D1253), for any table: what the object path
@@ -17,7 +17,7 @@ import org.emitcode.opt.{OptLevel, O1, escaped_globals, flow_of, dominators, loo
 // thread-local's address takes on the target (D2286).
 back_session_checked(m: &Module, t: LegalTable, level: OptLevel, samples: u32, thread_local: u64 = 0) -> string
     val l = legality_of(m, t, None, thread_local)
-    val globals = escaped_globals(m)
+    val globals = globals_of(m)
 
     for k in 0..<m.funcs.len()
         val f = m.funcs[k]

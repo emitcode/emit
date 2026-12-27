@@ -1,0 +1,156 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Module, Func, parse_module}
+import org.emitcode.opt.{OptLevel, O0, O2}
+import org.emitcode.backend.{check_selected, RuleReport}
+
+// Selected PowerPC code run by the forms' semantics against the IR interpreter running the same text, at the
+// boundary tier: every operation of the legal table the engine selects today, at both widths.
+
+private report(texts: Buf[string], opt: OptLevel) -> RuleReport
+    var funcs: Buf[&Func[PpcL]] = buf()
+    var ir: Buf[&Module] = buf()
+
+    for text in texts
+        val mm = ppc_compiled(text, opt) match
+            Ok(mm) -> mm
+            Err(e) -> panic(e + " in\n" + text)
+
+        funcs.push(mm.funcs[0])
+        ir.push(parse_module(text, 64).unwrap())
+
+    check_selected(ppc_cached(), funcs, ir)
+
+// Every one of `texts` selected, at -O0 and at -O2, and right at each input tried.
+private all_right(texts: Buf[string])
+    for opt in [O0, O2]
+        val r = report(texts, opt)
+
+        assert_eq(r.errors.join("\n"), "")
+        assert_eq((r.exhaustive + r.boundary, r.refused), (u32(texts.len()), 0))
+
+private val WIDTHS = ["i32", "i64"]
+private val CCS = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+
+private binary(op: string, ty: string) -> string = ppc_func(s"%a: ${ty}, %b: ${ty}", ty, s"%r = ${op} %a, %b\nret %r")
+
+@test
+ppc_run_arithmetic_and_logic()
+    var texts: Buf[string] = buf()
+
+    for w in WIDTHS
+        for op in ["add.wrap", "sub.wrap", "mul.wrap", "and", "or", "xor"]
+            texts.push(binary(op, w))
+
+        for op in ["not", "neg.wrap"]
+            texts.push(ppc_func(s"%a: ${w}", w, s"%r = ${op} %a\nret %r"))
+
+    all_right(texts)
+
+@test
+ppc_run_shifts()
+    var texts: Buf[string] = buf()
+
+    for w in WIDTHS
+        for op in ["shl", "shr.u", "shr.s"]
+            texts.push(binary(op + ".mod", w))
+            texts.push(binary(op + ".poison", w))
+
+            for n in [0, 1, 7, 31]
+                texts.push(ppc_func(s"%a: ${w}", w, s"%r = ${op}.mod %a, ${w} ${n}\nret %r"))
+
+    all_right(texts)
+
+// The two parameters of a function of words arrive in doublewords, each read through its low half.
+@test
+ppc_run_comparisons_as_branches()
+    var texts: Buf[string] = buf()
+
+    for w in WIDTHS
+        for cc in CCS
+            texts.push(ppc_func(s"%a: ${w}, %b: ${w}", w, s"%c = cmp.${cc} %a, %b\nbr.if %c, ^yes, ^no\n^yes:\nret ${w} 7\n^no:\nret ${w} 9"))
+
+    all_right(texts)
+
+@test
+ppc_run_comparisons_as_values()
+    var texts: Buf[string] = buf()
+
+    for w in WIDTHS
+        for cc in CCS
+            texts.push(ppc_func(s"%a: ${w}, %b: ${w}", w, s"%c = cmp.${cc} %a, %b\n%r = select %c, %a, %b\nret %r"))
+
+    all_right(texts)
+
+// Conditions joined in the condition register.
+@test
+ppc_run_joined_conditions()
+    var texts: Buf[string] = buf()
+
+    for op in ["and", "or", "xor"]
+        texts.push(ppc_func("%a: i64, %b: i64, %c: i64", "i64",
+            s"%p = cmp.slt %a, %b\n%q = cmp.ne %b, %c\n%r = ${op} %p, %q\n%s = select %r, %a, %c\nret %s"))
+
+    all_right(texts)
+
+@test
+ppc_run_widths()
+    var texts: Buf[string] = buf()
+
+    texts.push(ppc_func("%a: i32", "i64", "%r = ext.u i64, %a\nret %r"))
+    texts.push(ppc_func("%a: i32", "i64", "%r = ext.s i64, %a\nret %r"))
+    texts.push(ppc_func("%a: i64", "i32", "%r = trunc.wrap i32, %a\nret %r"))
+    all_right(texts)
+
+@test
+ppc_run_masks()
+    var texts: Buf[string] = buf()
+
+    for m in ["1", "255", "4095", "16711680", "2147483647", "65280"]
+        texts.push(ppc_func("%a: i32", "i32", s"%r = and %a, i32 ${m}\nret %r"))
+
+    for m in ["1", "65535", "4294967295", "-16", "-4294967296"]
+        texts.push(ppc_func("%a: i64", "i64", s"%r = and %a, i64 ${m}\nret %r"))
+
+    all_right(texts)
+
+// Words and doublewords through a frame object and through a pointer with an offset.
+@test
+ppc_run_memory()
+    var texts: Buf[string] = buf()
+
+    for (w, n) in [("i32", 4), ("i64", 8)]
+        texts.push(ppc_func(s"%a: ${w}, %b: ${w}", w,
+            s"slot $$s : 16 align 8\n%p = addr $$s\n%q = ptr.add %p, i64 ${n}\nstore %a, %p, align ${n}\nstore %b, %q, align ${n}\n" +
+                s"%x = load ${w}, %q, align ${n}\n%y = load ${w}, %p, align ${n}\n%r = sub.wrap %x, %y\nret %r"))
+
+    all_right(texts)
+
+@test
+ppc_run_a_loop()
+    var texts: Buf[string] = buf()
+
+    texts.push(ppc_func("%n: i64", "i64",
+        "%m = and %n, i64 7\nbr ^head(i64 0, i64 0)\n^head(%i: i64, %s: i64):\n%d = cmp.ult %i, %m\nbr.if %d, ^body, ^done\n^body:\n%t = add.wrap %s, %i\n%j = add.wrap %i, i64 1\nbr ^head(%j, %t)\n^done:\nret %s"))
+    all_right(texts)
+
+// Every function of the corpus that is selected, of at most three parameters, since the inputs tried are
+// every combination of the boundary values, and that reaches no memory of its caller's: run, and right.
+@test
+ppc_run_the_corpus()
+    var texts: Buf[string] = buf()
+    var refused: Buf[string] = buf()
+
+    for c in PPC_CORPUS
+        ppc_compiled(corpus_text(c), O2) match
+            Ok(_) -> if !c.params.contains("ptr") && c.params.split(",").len <= 3 then texts.push(corpus_text(c))
+            Err(_) -> refused.push(c.name)
+
+    val r = report(texts, O2)
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq(r.refused, 0)
+    assert_eq(refused.join(" "), "both-conditions condition-as-a-number is-zero insert-a-field a-wide-constant add-a-wide-constant add-two-doublewords load-a-byte store-a-byte")
+    assert_eq(texts.len(), 12)

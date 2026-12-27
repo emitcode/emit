@@ -13,6 +13,8 @@
 /fuzz/emit-fuzz
 /extsuite/extsuite
 /array/array
+/arrayrun/arrayrun
+/arrayrun/array-bench
 /ld/emit-ld
 /site/public
 /_site

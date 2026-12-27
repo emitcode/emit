@@ -1,0 +1,141 @@
+module org.emitcode.ppc
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{verify_target, reg_units, reg_name_of, copy_of, is_call_of, preg_or_none, NOREG, spill_of, reload_of, desc_of, PReg,
+    EfReads, EfSets}
+import org.emitcode.ir.{SlotId}
+
+// PowerPC's description as a whole: sound by every check of `verify_target`, semantics included, and the
+// facts of its register file.
+
+@test
+ppc_the_description_is_sound()
+    assert_eq(verify_target(ppc_target()).join("\n"), "")
+
+// A condition field is four registers of one bit each: writing a field writes its bits, and two fields
+// share none.
+@test
+ppc_a_condition_field_is_made_of_its_four_bits()
+    val cr = ppc_target().banks[1]
+
+    for n in 0..<8
+        val f = reg_units(cr, CR_FIELD0 + PReg(n))
+
+        assert_eq(f.len(), 4)
+
+        for k in 0..<4
+            val b = reg_units(cr, PReg(4 * n + k))
+
+            assert_eq(b.len(), 1)
+            assert(f.contains(b[0]))
+
+            for m in 0..<8
+                if m != n then assert(!reg_units(cr, CR_FIELD0 + PReg(m)).contains(b[0]))
+
+@test
+ppc_registers_are_named_as_the_assembler_names_them()
+    val t = ppc_target()
+
+    assert_eq(reg_name_of(t, KG, 0), "r0")
+    assert_eq(reg_name_of(t, KWb, 31), "r31")
+    assert_eq(reg_name_of(t, KBit, 0), "4*cr0+lt")
+    assert_eq(reg_name_of(t, KBit, 31), "4*cr7+so")
+    assert_eq(reg_name_of(t, KField, 32), "cr0")
+    assert_eq(reg_name_of(t, KField, 39), "cr7")
+    assert_eq(reg_name_of(t, KCr0, 32), "cr0")
+    assert_eq(reg_name_of(t, KCtr, 0), "ctr")
+
+// ELFv2 keeps r14 to r31 and condition fields 2, 3 and 4 across a call, a kept field's bits with it; r1,
+// r2 and r13 are nobody's to allocate.
+@test
+ppc_what_a_call_keeps()
+    val t = ppc_target()
+
+    for r in 0..<32
+        assert_eq(t.banks[0].callee_saved.contains(PReg(r)), r >= 14)
+        assert_eq(t.banks[0].allocatable.contains(PReg(r)), r != 1 && r != 2 && r != 13)
+
+    for n in 0..<8
+        assert_eq(t.banks[1].callee_saved.contains(CR_FIELD0 + PReg(n)), n >= 2 && n <= 4)
+        assert(t.banks[1].allocatable.contains(CR_FIELD0 + PReg(n)))
+
+        for k in 0..<4
+            assert_eq(t.banks[1].callee_saved.contains(PReg(4 * n + k)), n >= 2 && n <= 4)
+
+    assert_eq(t.banks[2].callee_saved.len(), 0)
+
+// The classes an address's base and `addi`'s source take leave out r0, which reads as 0 there.
+@test
+ppc_a_base_is_never_r0()
+    for c in ppc_classes()
+        val has = c.regs.contains(0)
+
+        c.class match
+            KGb | KWb -> assert(!has)
+            KG | KW | KBit | KCtr -> assert(has)
+            KField | KCr0 -> assert(!has)
+
+@test
+ppc_roles_and_frame_facts()
+    val t = ppc_target()
+
+    assert(copy_of(t, KG, KG) == Some(PMr(WD)))
+    assert(copy_of(t, KW, KW) == Some(PMr(WW)))
+    assert(copy_of(t, KGb, KGb).is_none() && copy_of(t, KWb, KWb).is_none())
+    assert(copy_of(t, KField, KField) == Some(PMcrf))
+    assert(copy_of(t, KBit, KBit).is_none())
+    assert(copy_of(t, KCtr, KCtr).is_none())
+    assert(t.roles.jump == Some(PB))
+    assert(is_call_of(t, PBl) && is_call_of(t, PBctrl) && !is_call_of(t, PB) && !is_call_of(t, PBctr))
+    assert(spill_of(t, KG, SlotId(3)) == Some(PStoreF(WD, SlotId(3), 0)))
+    assert(reload_of(t, KW, SlotId(1)) == Some(PLoadF(WW, SlotId(1), 0)))
+    assert(spill_of(t, KField, SlotId(0)).is_none())
+    assert_eq(preg_or_none(t.frame.frame_pointer), 31)
+    assert_eq(preg_or_none(t.frame.link_register), NOREG)
+    assert_eq(preg_or_none(t.frame.stack_pointer), 1)
+    assert_eq(t.frame.stack_align, 16)
+    assert(!t.allocates && !t.frames)
+
+// The masks a rotate's bounds draw: one run of ones for `rlwinm`, not one that wraps round, which the view
+// leaves out; from the bottom for `rldicl` and from the top for `rldicr`.
+@test
+ppc_the_masks_of_a_rotate()
+    for v in [u64(1), 2, 0x80000000, 0xffffffff, 0xff0, 0x7ffffffe]
+        assert(is_run(v))
+
+    for v in [u64(0), 5, 0x80000001, 0xf0f]
+        assert(!is_run(v))
+
+    for v in [u64(1), 3, 0xffffffff, 0x7fffffffffffffff, 0xffffffffffffffff]
+        assert(is_low_run(v))
+
+    for v in [u64(0), 2, 6, 0x8000000000000000]
+        assert(!is_low_run(v))
+
+    for v in [u64(0x8000000000000000), 0xc000000000000000, 0xfffffffffffffffe, 0xffffffffffffffff]
+        assert(is_high_run(v))
+
+    for v in [u64(0), 1, 0x7fffffffffffffff, 0x4000000000000000]
+        assert(!is_high_run(v))
+
+// The carry is written by the carrying forms and by an arithmetic shift right, and read by the extended
+// ones; nothing that adds or subtracts plainly touches it.
+@test
+ppc_who_reads_and_writes_the_carry()
+    val t = ppc_target()
+    val effects = (op: POp) ->
+        val e = desc_of(t, op).effects
+
+        (e.contains(EfReads(CA)), e.contains(EfSets(CA)))
+
+    assert_eq(effects(PAluR(AAdd, VD)), (false, false))
+    assert_eq(effects(PAddi(WD, 0)), (false, false))
+    assert_eq(effects(PCarryR(CAddc)), (false, true))
+    assert_eq(effects(PCarryR(CAdde)), (true, true))
+    assert_eq(effects(PCarryR(CAddze)), (true, true))
+    assert_eq(effects(PAddic(false, 0)), (false, true))
+    assert_eq(effects(PSubfic(0)), (false, true))
+    assert_eq(effects(PSraI(WD, 0)), (false, true))
+    assert_eq(effects(PShiftR(SShrS, WW)), (false, true))
+    assert_eq(effects(PShiftR(SShrU, WW)), (false, false))

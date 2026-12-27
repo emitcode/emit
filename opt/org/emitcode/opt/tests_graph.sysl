@@ -103,6 +103,13 @@ graph_constants_fold_at_any_width()
 graph_a_rule_fires_where_it_is_proved()
     assert_eq(body("%x = add.wrap %a, i8 0\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; ret %a; }; ")
 
+// A `select` with the constant poison on a side is its other side, and one whose sides are both values is not (D2888).
+@test
+graph_a_select_of_poison_is_its_other_side()
+    assert_eq(body("%c = cmp.slt %a, %b\n%x = select %c, %a, poison i8\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; ret %a; }; ")
+    assert_eq(body("%c = cmp.slt %a, %b\n%x = select %c, poison i8, %b\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; ret %b; }; ")
+    assert_eq(body("%c = cmp.slt %a, %b\n%x = select %c, i8 0, %b\nret %x\n"), "func @main(%a: i8, %b: i8) -> i8 {; %c = cmp.slt %a, %b; %x = select %c, i8 0, %b; ret %x; }; ")
+
 @test
 graph_a_rule_does_not_fire_at_a_width_it_is_not_proved_at()
     // Division is outside the generic tier: `i8` and `i32` fire, `i9`, `i13` and `i128` do not.

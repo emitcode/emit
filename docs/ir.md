@@ -156,7 +156,7 @@ memory as poison, and `copy` kept whole until selection.
 
 The IR's undefined behaviour is this list and nothing else. The interpreter detects every item: 1 to 6
 and 8, and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime divisions, `noalias`,
-`effects` but for a call that never returns, which no finite run shows).
+`once`, `effects` but for a call that never returns, which no finite run shows).
 It finds a data race (item 4) between any two accesses a run makes, whatever schedule made them; one that
 only a weak-memory outcome leads to it does not reach (`interpreter.md` § Threads). The parameter promises
 `nonnull` and `readonly` are reserved (§ Reserved promises and attributes), so nothing yet checks them.
@@ -178,7 +178,8 @@ only a weak-memory outcome leads to it does not reach (`interpreter.md` § Threa
    source and destination overlap, a runtime division (`__divti3` and its kin) given a zero divisor
    or the signed MIN / −1 (D95), a **write** to a byte whose last write is on the other side of a
    `noalias` parameter in force (§ The noalias promise; a *read* of such a byte is poison, not undefined), a
-   call doing what its function's `effects` do not say (§ Effects, D2626).
+   call doing what its function's `effects` do not say (§ Effects, D2626), a `once` function entered a
+   second time (§ The once promise, D2890).
 8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
    `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
    Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can
@@ -1124,8 +1125,8 @@ global @zero : %pair = {}, align 8
   writer says which it can write (`toolchain.md` § Sections). An `extern`, a `thread_local` and a
   `common` global are placed elsewhere and never have one; the verifier refuses it. It is written
   after `used`, before the linkage. **Decided (Claude, 2026-12-16, D834).**
-- **Function attributes** (built): `effects(…)` (its effect set; omitted means every effect),
-  `inline.always` and `inline.never`, and `file`. `inline.always` and `inline.never` are written after `used`; a
+- **Function attributes** (built): `effects(…)` (its effect set; omitted means every effect), `once`
+  (§ The once promise), `inline.always` and `inline.never`, and `file`. `inline.always` and `inline.never` are written after `used`; a
   `decl` takes neither (it has no body to inline), and one function does not take both
   (**Decided (Claude, 2026-12-16, D871)**). A producer marks `inline.never` every function holding a call
   that may return more than once, as C's `setjmp` does: its second return is into that function's own
@@ -1135,6 +1136,27 @@ global @zero : %pair = {}, align 8
   `limb K of iN`, `byval %L` and `sret %L`. A definition's pointer parameter may also be `noalias`,
   written last (`%p: ptr noalias`, `%s: byval %L noalias`, `sret %L into %d noalias`): a promise of the
   function's body, not of its signature (§ The noalias promise).
+
+### The once promise
+
+```
+func @main() -> i32 export once {
+```
+
+**Decided (Claude, 2026-12-26, D2890).** `once` on a `func`, written after `used`, promises that **the function is entered
+at most once in a run of the program**, from whatever thread and by whatever caller, one outside the module
+included, and that **no call made while it runs comes back a second time** (C's `setjmp`). Entering it again is undefined
+behaviour (item 7). A `decl` is defined elsewhere and does not say it.
+
+It is there for the variables of a program's outermost code. An internal global that nothing but a `once`
+function reaches is that activation's own: no call it makes can lead back to it, so it may be kept in a register
+across all of them. Nothing else in a module says so. `export` means that anyone may call, and being named
+`main` means nothing to the IR: C lets a program call its own `main`, from this file or another, so **no pass reads
+anything into a name**, and cmit does not write `once`. A front end writes it where its language has a program's body that
+cannot be called, as Pascal's has.
+
+It says nothing of how often the function's own loops go round, and it is not that the function *is* entered. Inlining the
+function drops it, as it drops every promise of a body.
 
 ### Aliases
 

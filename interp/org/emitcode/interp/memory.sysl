@@ -103,6 +103,8 @@ struct Memory
     promises: Option[&Promises] = None
     // Whether any slot made so far has an end (`Alloc.ends`).
     ends: bool = false
+    // The `once` functions entered so far, by any thread (`docs/ir.md § The once promise`, D2890).
+    entered: Buf[string] = buf()
 
     // The highest address.
     top(self) -> u64 = if self.ptr_bits >= 64 then ~u64(0) else (u64(1) << u64(self.ptr_bits)) - 1

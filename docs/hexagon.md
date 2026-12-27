@@ -60,7 +60,7 @@ differences are selection's. The IR, each function's code and the counts are in 
 | immediates computed (4, 5) | `field` 3 / 2 / 2; `sfield` 3 / 3 / 2; `insert` 5 / 4 / 2; `minus` 3 / 3 / 2; `in_range` 4 / 4 / 3 | `extractu`, `extract`, `insert`, `add #-5`, `cmp.gtu(x,#9)` with the `mux` turned |
 | a bit as a condition (17) | `bit_test` 5 / 4 / 3 | `tstbit` or `bitsclr`, then `mux` |
 | addresses and memory (8, 9, 16) | `element` 4 / 3 / 2; `store_k` 3 / 3 / 2; `add_to` 4 / 4 / 2; `byte` — / — / 2; `global_load` 3 / 3 / 2 | `memw(a+i<<#2)`, `memw=#5`, `memw+=`, `memub`, one load at the symbol |
-| conditions where they are (2, 6, 7, 15) | `br_joined` — / — / 8; `is_less` — / — / 3; `is_equal` — / — / 2; `param_bool` — / — / 3; `br_param` — / — / 3; `not_bool` 4 / 4 / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument; the `mux` turned instead of a `not` |
+| conditions where they are (2, 6, 7, 15) | `br_joined` — / — / 8; `is_less` — / — / 3; `is_equal` — / — / 2; `param_bool` 3 / 3 / 3; `br_param` — / — / 3; `not_bool` 4 / 4 / 3 | a branch on `p`; `mux(p,#1,#0)`; `r=cmp.eq`; `tstbit` of the argument; the `mux` turned instead of a `not` |
 | things done under a predicate (3, 11) | `cond_add` 4 / 4 / 4; `cond_store` 6 / 6 / 3 | clang writes `cmp; mux(p,c,#0); add` for the first; `cmp; if (p) add` with the result tied to `d` is as short, and shorter where `d` is where the result goes. `if (p) memw` |
 | loops (5, 10, 19) | `sum` 11 / 11 / 7 | EMIT's loop is 8 instructions a turn, clang's 4: `memw(p++#4)`, `cmp` with 0, no extra jump |
 | 64 bits (12) | `add64` — / — / 2; `mulhi` 26 / 21 / 2 | `add` of pairs; `mpy`, whose rule is derived but whose IR the legaliser has already split |
@@ -68,8 +68,8 @@ differences are selection's. The IR, each function's code and the counts are in 
 | nothing missing | `choose` 3 / 3 / 3; `smin` 2 / 2 / 2; `absolute` 2 / 2 / 2; `cond_mov` 3 / 3 / 3; `two_ways` 6 / 6 / 5; `big` 2 / 2 / 2; `mask` 2 / 2 / 2; `neg_const` 2 / 2 / 2; `var_shift` 3 / 3 / 3; `sel_const` 3 / 3 / 3; `sel_and` 3 / 3 / 3; `joined` 5 / 5 / 6 | as clang, but for `two_ways`, where it runs one side under a predicate, and `joined`, where it uses two selections |
 | not compared | `call_it` 3 / 3 / 6 | clang's 6 have a frame and a copy, which EMIT makes after selection |
 
-— is a refusal: 9 of the 43. Over the 31 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 118 instructions, 108 with ties taken
-well, and clang 92. `misaligned` is wrong code (13).
+— is a refusal: 8 of the 43. Over the 32 others compared (without `call_it`, `mulhi` and `misaligned`) EMIT writes 121 instructions, 111 with ties taken
+well, and clang 95. `misaligned` is wrong code (13).
 
 ## The gap table
 
@@ -83,7 +83,7 @@ well, and clang 92. `misaligned` is wrong code (13).
 | 4 | `s = shr.u x, 5; r = and s, 63` | `lsr; and` | `extractu(x,#6,#5)` | **An immediate computed from the pattern's constants**, with a condition between them: `63 = 2^6 − 1`. Also `extract`, `setbit`, `clrbit`, `togglebit`, and `insert` with 3. | no: a constant is searched for only when a register needs it |
 | 5 | `r = sub x, 5`; `k = cmp.ult x, 10`; `r = mul x, −7` | the constant in a register; `##4294967289` | `add(x,#-5)`; `!cmp.gtu(x,#9)`; `-mpyi(x,#7)` | The same, by an identity: `x − c = x + (−c)`, `x < c = !(x > c − 1)`, off its ends. The 10 keys of `br` have only register rules, so `br (x == 0)` makes a 0. | no, except `cbz` |
 | 6 | `r = ext.u (cmp.slt a, b)` | refused: `no rule widens 1 bits to 32` | `cmp; mux(p,#1,#0)`, or `r = cmp.eq(a,b)` | A condition into a register, found among the forms whatever they look like. `ext_bool` also looks past the derived rule `ext.u(cmp.eq)`. | yes in kind (`cset` needs no pattern); missing: that it may be a `select` of two constants |
-| 7 | `c: i1, a: i32` as parameters | internal error: `arg: follows an operation that is not an argument` | `tstbit(r0,#0)` after both | Arguments all received before any is narrowed. A bug in shared code. | not a matter of places |
+| 7 | `c: i1, a: i32` as parameters | `tstbit(r0,#0)` after both, since D3001 | the same | Nothing now. The arguments were received and narrowed in turn, which the MIR verifier refuses: a bug in shared code, mended when PowerPC met it too. | not a matter of places |
 | 8 | `p = ptr.add a, (shl i, 2); load p` | `asl; add; memw(p+#0)` | `memw(a+i<<#2)` | Address shapes past base and offset: index scaled, a symbol (`memw(##g)`), and a stored constant (`memw(p+#4)=#5`). | yes: `Address(shape)`, `Immediate`; a symbol in a shape is not mentioned |
 | 9 | `o = load p; s = add o, x; store s, p` | `memw; add; memw` | `memw(p) += x` | **Memory as the place of a result**: `[A] ← add([A], R)`, where nothing between the two may touch `A`. | no: a load is a production, a store is not |
 | 10 | `x = load p; q = ptr.add p, 4` | `memw; add` | `x = memw(p++#4)` | A form with a second result tied to its base, for two operations not joined in the graph. | no: named in its table, given no mechanism |
@@ -110,4 +110,4 @@ The size of it: 1,798 lines without tests, of which 1,350 are the forms, their e
 operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); effects under a
 condition (11); and alignment in an address's shape (13).
 
-**What needs no design** and is quick: 1 (a tie), 7, 14 and 15.
+**What needs no design** and is quick: 1 (a tie), 14 and 15.

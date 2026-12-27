@@ -144,8 +144,7 @@ hex_gap_a_branch_on_joined_comparisons()
 
     all_hold(texts)
 
-// TODO: un-ignore when the shared selector narrows an argument after the last of them
-@test(ignore: "an `i1` argument is narrowed before the next argument's operation, which the MIR verifier refuses")
+@test
 hex_gap_an_i1_argument()
     var texts: Buf[string] = buf()
 

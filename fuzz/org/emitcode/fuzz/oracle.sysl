@@ -8,7 +8,7 @@ import org.emitcode.ir.{Module, parse_module, verify_text}
 import org.emitcode.interp.{run_func, Options, Outcome, EReturned, EExited, ETrapped, EUndefined, EInconclusive, EError,
     FuncRun, Behaviours, enumerate, included, InProved, InUnknown, InRefuted, Judged, JRefines, JDiffers, JUnknown, CHOICE_BUDGET}
 import org.emitcode.opt.{OptLevel, O0, O1, O2, opt_level_name, module_phase, validation_on, validation_off}
-import org.emitcode.backend.{Stage, StInput, StPromoted, StLooped, StRotated, StCarried, StUnrolled, StVectorised, StSpread, StRewritten, StPacked, StLegalised, StShared, StLegalRewritten, StFlattened, StSelected, StHoisted, StAllocated}
+import org.emitcode.backend.{Stage, StInput, StPromoted, StLooped, StThreaded, StRotated, StExited, StCarried, StUnrolled, StVectorised, StSpread, StRewritten, StPacked, StLegalised, StShared, StLegalRewritten, StFlattened, StSelected, StHoisted, StAllocated}
 import org.emitcode.a64.{Checks, MirModule, PReg,
     compile_with, final_with, AllocModule, run_mir, run_alloc, run_final, MEnd, MReturned, MTrapped, MError, brk_kind,
     encode_module, text_code_with, emit_reloc, emit_pointer, a64_target, print_mir, address_costs}
@@ -213,7 +213,9 @@ private ir_stage(s: Stage) -> string = s match
     StInput -> "input IR"
     StPromoted -> "promoted IR"
     StLooped -> "looped IR"
+    StThreaded -> "threaded IR"
     StRotated -> "rotated IR"
+    StExited -> "rethreaded IR"
     StCarried -> "carried IR"
     StUnrolled -> "unrolled IR"
     StVectorised -> "vectorised IR"

@@ -12,7 +12,7 @@ import sysl.fs.{current_dir, entries, exists, is_dir, read_text}
 private val SHARED = ["ir", "interp", "opt", "legal", "backend", "obj"]
 
 // The members that are one target's own.
-private val TARGETS = ["a64", "k48", "b8"]
+private val TARGETS = ["a64", "k48", "b8", "ppc", "hex"]
 
 private is_ident(b: u8) -> bool = (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) || (b >= u8('0') && b <= u8('9')) || b == u8('_')
 

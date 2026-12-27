@@ -18,10 +18,10 @@ type Checks = StageChecks[A64T]
 // with a register shifted. They are what `address_costs_of` reads from the description's loads (D1298), which
 // `a64/tests_extract.sysl` holds them to, written here so that no compilation describes every load to learn them
 // (D2679). The optimiser's choice of a loop's parameters counts such an address as nothing (D404). `csel` picks
-// between two values, and four operations are what an `if` may work out first to be worth it (D2545). What a loop's
-// operations take in vector registers is what legalisation makes of them (D2564), and a constant what selection
-// does. `ldp` and `stp` do two accesses of 4 bytes or more, and the derived rules say what else is one instruction
-// (D2716).
+// between two values, and four operations are what an `if` may work out first to be worth it (D2545); the flags take
+// as one the conditions selection chains with `ccmp` (D2881). What a loop's operations take in vector registers is
+// what legalisation makes of them (D2564), and a constant what selection does. `ldp` and `stp` do two accesses of 4
+// bytes or more, and the derived rules say what else is one instruction (D2716).
 address_costs() -> Costs
     val free = Some(Price(0, 0))
     var c = register_costs(a64_cached(), Costs(free, free, free))
@@ -32,6 +32,7 @@ address_costs() -> Costs
     c.disp_units = 4095
 
     c.choose = 4
+    c.conds = u32(JOIN_MOST)
     c.vector = Some(VecCosts(t.vec_bits, (m: &Module, op: Op, e: TypeId) -> vec_price(m, t, op, e), pair = 32, constant = Some(vector_const_cost),
         forms = Some(() -> a64_derived().table)))
     c

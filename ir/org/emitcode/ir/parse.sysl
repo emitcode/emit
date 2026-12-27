@@ -352,6 +352,8 @@ private struct Marks
     file: u32 = NO_FILE
     // Where `used` was written, if it was.
     used: Option[Span] = None
+    // Where `once` was written, if it was.
+    once: Option[Span] = None
     // `inline.always` or `inline.never`, and where it was written.
     inline: Inlining = InlDefault
     inline_at: Option[Span] = None
@@ -846,6 +848,9 @@ private struct TextReader
         if w == "used"
             h.used = Some(self.span())
             self.pos += 1
+        else if w == "once"
+            h.once = Some(self.span())
+            self.pos += 1
         else if w == "inline.always" || w == "inline.never"
             val asked = if w == "inline.always" then InlAlways else InlNever
 
@@ -877,6 +882,10 @@ private struct TextReader
     private no_body(self, h: Marks) -> Result[unit, Diagnostic]
         h.used match
             Some(at) -> return Err(error(at, "a `decl` is defined elsewhere, so only its definition can be `used`"))
+            None -> ()
+
+        h.once match
+            Some(at) -> return Err(error(at, "a `decl` is defined elsewhere, so only its definition can be `once`"))
             None -> ()
 
         h.inline_at match
@@ -1442,6 +1451,7 @@ private give_marks[L: Layer](f: &Func[L], h: Marks)
     f.effects = h.effects
     f.file = h.file
     f.used = h.used.is_some()
+    f.once = h.once.is_some()
     f.inline = h.inline
 
 // Reads one function of layer `L`, whose text a layer reads its own part of through the pieces below. Each

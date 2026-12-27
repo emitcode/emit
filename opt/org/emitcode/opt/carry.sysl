@@ -28,7 +28,14 @@ import org.emitcode.ir.*
 // loop changes. It is carried where every operation of the loop that may touch its bytes is a plain load
 // or store of just that address and type (D2446). A volatile or an atomic access, a fence, a call, an
 // `alloca` mark and a cast that exposes stop every location but a slot whose address never escaped, which
-// none of them can reach.
+// none of them can reach, and an internal global whose address never did, where nothing the operation may run
+// names it (`globals.sysl`, D2896).
+//
+// **On the way out** (D2897). An operation control never comes round again from is itself a way out: a location is
+// stored before it, as at any other, and whatever it does then, it finds memory as the program had it. After it
+// the location is memory's, so it stops one that the loop still touches there, or that another way comes to the
+// same place with. So a loop whose checks call a function that reports and ends the program keeps its variables in
+// registers.
 //
 // **The store after.** Memory is written only where the loop wrote it (D2447). At each place control
 // leaves the loop, a store of the location has run on every path there, on none, or on some. On every: it is
@@ -49,10 +56,12 @@ import org.emitcode.ir.*
 // than the load, the stores and the flag that stand in for them, and while the loop's values leave registers
 // for it (D2450).
 
-// The most places a carried location is stored at when control leaves the loop, the most accesses of a
+// The most places a carried location is stored at when control leaves the loop, the most before what nothing comes
+// back from, the most accesses of a
 // loop the pass weighs against each other, and the most operations deep an address may be computed in the
 // loop from what it does not change.
 val CARRY_EXITS: u32 = 8
+val CARRY_LASTS: u32 = 32
 val CARRY_ACCESSES: usize = 256
 val CARRY_DEPTH: u32 = 6
 
@@ -110,6 +119,15 @@ private struct Leave
     inst: InstId
     node: u32
     ends: bool
+    // Whether no path from it leaves the loop: the program ends there.
+    last: bool = false
+
+// An operation of the loop that may touch, order or free what this pass cannot see: its node and its place in the
+// node's block.
+private struct Wide
+    inst: InstId
+    node: u32
+    at: u32
 
 private struct Carrier
     m: &Module
@@ -131,6 +149,9 @@ private struct Carrier
     // the same, for what the loop reads from outside.
     inside: Buf[u32]
     counted: Buf[u32]
+    // By node: whether a path from it comes round the loop, and whether one comes round or leaves it (`ways`).
+    rounds: Buf[bool]
+    goes: Buf[bool]
     // By node: the locations stored on every path to its start and on some path, a bit each, and the ones it
     // stores itself.
     must: Buf[u64]
@@ -144,8 +165,34 @@ private struct Carrier
     region: RegionId
     owner: InstId
     nodes: Buf[u32]
+    // What is known of the module's globals.
+    globals: &GlobalReach
     // What each value may point into, found when first asked for.
     lives: Option[Lives] = None
+
+    // The global location `s` is in, where nothing but this module's operations that name it reach it; or `NONE`.
+    global_of(self, s: Spot) -> u32 =
+        if s.alloc == NONE || usize(s.alloc) < self.f.slots.len() || self.escaped[usize(s.alloc)] then NONE else s.alloc - u32(self.f.slots.len())
+
+    // Whether operation `i`, which this pass cannot see into, may change location `h`, or read it where the loop
+    // stores it.
+    reaches(self, i: InstId, h: Held) -> bool
+        if self.own(h.spot) then return false
+
+        val g = self.global_of(h.spot)
+
+        if g == NONE then return true
+
+        val does = self.globals.leads(self.m, self.f, i, g)
+
+        does & G_WRITES != 0 || h.stores && does != 0
+
+    // Whether location `h` is a global no code outside the module and no other thread touches while this function
+    // runs: then nobody sees when it is written, or that it is, but through this function and what it calls.
+    unseen(self, h: Held) -> bool
+        val g = self.global_of(h.spot)
+
+        g != NONE && self.globals.outer(g) == 0
 
     // Whether location `h` may be read through a pointer of the function's own into slot `s`. One that came back
     // from memory or a call is dead after the slot's end, so nothing reads through it then.
@@ -420,17 +467,17 @@ private struct Carrier
         out
     end places
 
-    // Marks the locations of `hs` some other access of the loop may reach, or, where `unseen`, some
-    // operation may that is no plain access. Two that only read a byte do not disturb each other. Nor do a
+    // Marks the locations of `hs` some other access of the loop may reach, or some operation of `wides`, which are no
+    // plain accesses (`ways_out`). Two that only read a byte do not disturb each other. Nor do a
     // plain read and the end of a slot: after it nobody has written the byte, so the read is poison, and what
     // was held is as good. A `load.indet` gives some value there, and what was held may be poison that was
     // stored: the end disturbs it, where the location may be that slot's by a pointer the end leaves alive
     // (D2657).
-    block(*self, hs: Buf[Held], ts: Buf[Touch], unseen: bool)
+    block(*self, hs: Buf[Held], ts: Buf[Touch], leaves: Buf[Leave], wides: Buf[Wide])
         for k in 0..<hs.len()
             var h = hs[k]
 
-            if unseen && !self.own(h.spot) then h.blocked = true
+            if self.ways_out(h, u32(k), ts, leaves, wides).is_none() then h.blocked = true
 
             for t in ts
                 val changes = self.f.inst_at(t.inst).op match
@@ -440,6 +487,108 @@ private struct Carrier
                 if !h.blocked && t.place != u32(k) && (h.stores || changes) && !self.apart(h.spot, t.spot) then h.blocked = true
 
             hs[k] = h
+
+    // Finds the nodes of the loop from which control may come round to its head, `head`, and those from which it
+    // may come round or leave.
+    ways(*self, head: u32, leaves: Buf[Leave])
+        val rounds = buf_filled(self.flow.len(), false)
+
+        self.back_from(head, rounds)
+
+        val goes = rounds.copy()
+
+        for l in leaves
+            if !goes[usize(l.node)]
+                goes[usize(l.node)] = true
+                self.back_from(l.node, goes)
+
+        self.rounds = rounds
+        self.goes = goes
+
+    // Marks in `on` each node of the loop a path leads from to `n`.
+    back_from(self, n: u32, on: Buf[bool])
+        var work: Buf[u32] = buf()
+
+        work.push(n)
+
+        while !work.is_empty()
+            for p in self.flow.preds[usize(work.pop().unwrap())]
+                if !on[usize(p)] && self.dom.reached(p) && self.holds_block(self.flow.nodes[usize(p)].block)
+                    on[usize(p)] = true
+                    work.push(p)
+
+    // Whether every path to `b` has done `a` before.
+    before_it(self, a: Wide, b: u32, at: u32) -> bool = if a.node == b then a.at < at else self.dom.dominates(a.node, b)
+
+    // Where control leaves the loop as location `h`, number `k`, sees it: the operations of `wides` that may
+    // reach it, each the first on its paths, and the ways out in `leaves` none of them stands before; or `None` where
+    // one of those operations keeps `h` in memory. What follows one has the location in memory: the loop may not
+    // touch it there, nor store it where another path comes too.
+    ways_out(self, h: Held, k: u32, ts: Buf[Touch], leaves: Buf[Leave], wides: Buf[Wide]) -> Option[Buf[Leave]]
+        var early: Buf[Wide] = buf()
+
+        for w in wides
+            if self.reaches(w.inst, h)
+                // As most are, and as `after` would find of it or of one before it.
+                if self.rounds[usize(w.node)] then return None
+
+                early.push(w)
+
+        if early.is_empty() then return Some(leaves)
+
+        var firsts: Buf[Wide] = buf()
+
+        for w in early
+            if !early.any((e) -> e.inst != w.inst && self.before_it(e, w.node, w.at)) then firsts.push(w)
+
+        var out: Buf[Leave] = buf()
+
+        for w in firsts
+            out.push(Leave(w.inst, w.node, false, !self.goes[usize(w.node)]))
+
+        for l in leaves
+            if !firsts.any((e) -> self.before_it(e, l.node, NONE)) then out.push(l)
+
+        // What a path from one of them comes to.
+        for w in firsts
+            val after = self.after(w.node)
+
+            // It would be stored again over what the first time round left.
+            if after[usize(w.node)] then return None
+
+            for t in ts
+                if t.place == k && (after[usize(t.node)] || t.node == w.node && self.place_in(t.inst, w.node) > w.at) then return None
+
+            for l in out
+                if l.inst != w.inst && after[usize(l.node)] then return None
+
+        Some(out)
+    end ways_out
+
+    // The nodes of the loop a path from the end of `n` leads to.
+    after(self, n: u32) -> Buf[bool]
+        var on: Buf[bool] = buf_filled(self.flow.len(), false)
+        var work: Buf[u32] = buf()
+
+        work.push(n)
+
+        while !work.is_empty()
+            for q in self.flow.succs[usize(work.pop().unwrap())]
+                if !on[usize(q)] && self.holds_block(self.flow.nodes[usize(q)].block)
+                    on[usize(q)] = true
+                    work.push(q)
+
+        on
+    end after
+
+    // Where operation `i` stands in the block of node `n`.
+    place_in(self, i: InstId, n: u32) -> u32
+        val is = self.f.block_at(self.flow.nodes[usize(n)].block).insts
+
+        for j in 0..<is.len()
+            if is[j] == i then return u32(j)
+
+        NONE
 
     // -- where it has been stored ---------------------------------------------------------------------
 
@@ -497,6 +646,13 @@ private struct Carrier
     // they may not be (D2448): `prior` is what an access before the loop says. `k` is its index and `ts` the
     // loop's accesses.
     readable(*self, h: Held, k: u32, ts: Buf[Touch], head: u32, prior: u32) -> u32
+        // A global defined here is there while the program runs.
+        if h.spot.based && self.unseen(h)
+            val x = self.m.globals[usize(self.global_of(h.spot))]
+            val size = self.m.elem_size(x.object())
+
+            if h.spot.off <= size && h.spot.bytes <= size - h.spot.off then return least_align(x.align, h.spot.off)
+
         if self.own(h.spot)
             val s = self.f.slots[usize(h.spot.alloc)]
 
@@ -677,13 +833,15 @@ private struct Carrier
         for n in self.nodes
             val node = self.flow.nodes[usize(n)]
             val is = self.f.block_at(node.block).insts
+            // No value of the loop lives across a call after which the program ends.
+            val ends = !self.goes[usize(n)]
 
             for j in node.first..<u32(is.len())
                 if j <= node.last
                     val i = is[usize(j)]
                     val x = self.f.inst_at(i)
 
-                    if x.op is OpCall(_) || x.op is OpCallIndirect(_) then calls = true
+                    if !ends && (x.op is OpCall(_) || x.op is OpCallIndirect(_)) then calls = true
 
                     for v in self.f.args(i)
                         val (a, b) = self.newly_read(v)
@@ -757,14 +915,14 @@ private struct Carrier
 
         val ts: Buf[Touch] = buf()
         var leaves: Buf[Leave] = buf()
-        var unseen = false
+        var wides: Buf[Wide] = buf()
 
         for n in self.nodes
             val node = self.flow.nodes[usize(n)]
             val is = self.f.block_at(node.block).insts
 
             for j in node.first..<node.last
-                if self.touches(is[usize(j)], n, ts) then unseen = true
+                if self.touches(is[usize(j)], n, ts) then wides.push(Wide(is[usize(j)], n, j))
 
             if usize(node.last) < is.len()
                 val i = is[usize(node.last)]
@@ -776,7 +934,8 @@ private struct Carrier
 
         val hs = self.places(ts, k)
 
-        self.block(hs, ts, unseen)
+        self.ways(head, leaves)
+        self.block(hs, ts, leaves, wides)
 
         var any = false
 
@@ -804,11 +963,13 @@ private struct Carrier
             var h = hs[usize(best)]
             val b = bit_of(best)
             var stores: u32 = 0
+            var lasts: u32 = 0
             var asks = false
+            val outs = self.ways_out(h, best, ts, leaves, wides).unwrap()
 
-            for l in leaves
+            for l in outs
                 if !(l.ends && self.own(h.spot)) && (self.may[usize(l.node)] | self.sets[usize(l.node)]) & b != 0
-                    stores += 1
+                    if l.last then lasts += 1 else stores += 1
 
                     if (self.must[usize(l.node)] | self.sets[usize(l.node)]) & b == 0 then asks = true
 
@@ -821,6 +982,11 @@ private struct Carrier
                 asks = false
                 loads = true
 
+            // Nobody can tell a store of what was there from none.
+            if asks && h.spot.based && self.unseen(h)
+                asks = false
+                loads = true
+
             val cost = (if loads then ONCE else 0) + (if stores > 0 then ONCE else 0) + (if asks then 2 * ONCE + h.store_weight / 2 else 0)
             val (n, fl) = self.regs_of(h.ty)
             val shared = self.costs.floats == 0
@@ -830,14 +996,14 @@ private struct Carrier
             h.blocked = true
             hs[usize(best)] = h
 
-            if h.weight > cost && stores <= CARRY_EXITS && (need == 0 || need <= ints) && (fneed == 0 || fneed <= floats)
+            if h.weight > cost && stores <= CARRY_EXITS && lasts <= CARRY_LASTS && (need == 0 || need <= ints) && (fneed == 0 || fneed <= floats)
                 val align = if loads then self.readable(h, best, ts, head, prior) else h.align
 
                 if align != 0
                     h.align = if align < h.align then align else h.align
                     ints -= need
                     floats -= fneed
-                    self.carry(h, best, ts, leaves, loads, asks)
+                    self.carry(h, best, ts, outs, loads, asks)
     end visit
 
     // -- writing --------------------------------------------------------------------------------------
@@ -993,7 +1159,7 @@ end Carrier
 private bit_of(p: u32) -> u64 = u64(1) << u64(p)
 
 // The alignment bytes `off` past an address aligned to `align` have.
-private least_align(align: u32, off: u64) -> u32
+least_align(align: u32, off: u64) -> u32
     val low = off & (~off +% 1)
 
     if off != 0 && low < u64(align) then u32(low) else align
@@ -1002,7 +1168,7 @@ private least_align(align: u32, off: u64) -> u32
 private slot_align(n: u32) -> u32 = if n <= 1 then 1 else if n <= 2 then 2 else if n <= 4 then 4 else if n <= 8 then 8 else 16
 
 // `f` again, every ID the same, sharing nothing with it that a change could reach.
-private copied_function(f: &Function) -> &Function
+copied_function(f: &Function) -> &Function
     val g = new_function(f.name, f.sig, f.linkage, [])
 
     g.values = f.values.copy()
@@ -1029,8 +1195,8 @@ private copied_function(f: &Function) -> &Function
 end copied_function
 
 // Function `k` of `pm`'s module with each location its `loop`s may hold in a register given a slot, and how
-// many there are, or `None` where there is none. `globals` is which globals escape.
-carry_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[(&Function, u32)]
+// many there are, or `None` where there is none. `globals` is what is known of the module's globals.
+carry_func(pm: &Manager, k: usize, globals: &GlobalReach) -> Option[(&Function, u32)]
     val m = pm.m
     val f = pm.func(k)
     var loops = false
@@ -1051,7 +1217,7 @@ carry_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[(&Function, u32
     var escaped: Buf[bool] = buf_filled(nslots + m.globals.len(), false)
 
     for g in 0..<m.globals.len()
-        if g >= globals.len() || globals[g] then escaped[nslots + g] = true
+        if globals.escaped[g] then escaped[nslots + g] = true
 
     for a in escapes_of(m, f)
         escaped[usize(a)] = true
@@ -1059,8 +1225,8 @@ carry_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[(&Function, u32
     val flow = pm.flow(k)
     val n = flow.len()
     var c = Carrier(m, f, f, flow, pm.dom(k), forest, pm.costs, escaped, origins_of(m, f), buf_filled(f.insts.len(), NONE),
-        buf_filled(f.insts.len(), false), buf_filled(f.regions.len(), 0), buf_filled(f.values.len(), 0), buf_filled(n, 0), buf_filled(n, 0),
-        buf_filled(n, 0), map(), 0, 0, f.body(), InstId(0), buf())
+        buf_filled(f.insts.len(), false), buf_filled(f.regions.len(), 0), buf_filled(f.values.len(), 0), buf(), buf(), buf_filled(n, 0), buf_filled(n, 0),
+        buf_filled(n, 0), map(), 0, 0, f.body(), InstId(0), buf(), globals)
 
     // A loop comes after the loops around it, so a location goes round the outermost that may hold it.
     for l in 0..<forest.loops.len()
@@ -1074,7 +1240,7 @@ end carry_func
 
 // Pass `carry` over function `k` of `pm`'s module: its locations given slots, then the slots made values,
 // each rewrite checked as `pm` says. The refusal, or "".
-carry_pass(pm: &Manager, k: usize, globals: Buf[bool]) -> string
+carry_pass(pm: &Manager, k: usize, globals: &GlobalReach) -> string
     carry_func(pm, k, globals) match
         Some((g, n)) ->
             pm.carried += n

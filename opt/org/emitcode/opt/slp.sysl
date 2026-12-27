@@ -1716,9 +1716,9 @@ may_pack(m: &Module, f: &Function) -> bool
     false
 
 // Function `f` of `m` with the groups of its blocks that are worth it done as vectors, for a target of `costs`, and how many
-// blocks have one, or `None` where none does. `globals` is which globals escape. No group is begun once
+// blocks have one, or `None` where none does. `globals` is what is known of the module's globals. No group is begun once
 // `most_looks` operations have been looked at; those made by then stay.
-slp_func(m: &Module, f: &Function, costs: Costs, globals: Buf[bool], most_looks: u64 = MOST_LOOKS) -> Option[(&Function, u32)]
+slp_func(m: &Module, f: &Function, costs: Costs, globals: &GlobalReach, most_looks: u64 = MOST_LOOKS) -> Option[(&Function, u32)]
     val vec = costs.vector match
         Some(c) -> c
         None -> return None

@@ -128,7 +128,7 @@ hex_corpus_counts()
         "sum 11 11 11; add_to 4 4 4; store_k 3 3 3; byte refused refused refused; add64 refused refused refused; mulhi 47 26 21; " +
         "big 2 2 2; mask 2 2 2; minus 3 3 3; var_shift 3 3 3; leading refused refused refused; in_range 4 4 4; cond_store 6 6 6; " +
         "global_load 3 3 3; call_it 3 3 3; maclast 3 3 2; neg_const 2 2 2; ret_neg refused refused refused; " +
-        "param_bool refused refused refused; br_param refused refused refused; not_bool refused 4 4; misaligned 2 2 2; " +
+        "param_bool 3 3 3; br_param refused refused refused; not_bool refused 4 4; misaligned 2 2 2; " +
         "sel_const 3 3 3; sel_and 3 3 3")
 
 @test
@@ -543,7 +543,16 @@ hex_corpus_ret_neg()
 
 @test
 hex_corpus_param_bool()
-    assert_eq(hex_selected(param_bool()), "refused: internal error (a bug in EMIT, not in the program): the MIR verifier refuses the selected MIR:\n@main: arg: follows an operation that is not an argument\n@main: arg: follows an operation that is not an argument")
+    assert_eq(hex_selected(param_bool()), raw"""
+        func @main {
+            %0:gpr = arg r0
+            %a:gpr = arg r1
+            %b:gpr = arg r2
+            %c:pred = set tstbit(%0,#0)
+            %r:gpr = mux (%c,%a,%b)
+            ret r0: %r
+        }
+        """)
 
 @test
 hex_corpus_br_param()

@@ -1,0 +1,40 @@
+module org.emitcode.arrayrun
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.array.*
+
+// Array functions as machine code: each does on every sample what its plain lowering does in the interpreter.
+
+private runs(env: &ArrayEnv, lower: Lowering) -> string
+    val b = batch()
+    val why = b.add(env, lower, "@f")
+    val said = if why == "" then b.run() else why
+
+    b.close()
+    said
+end runs
+
+// The loops are of a shape that EMIT's vectoriser takes: every kernel is computed in vectors but the one that keeps
+// failure flags, whose `freeze` it does not take, and none is as the plain lowering writes it.
+@test
+native_kernels_in_vectors()
+    var in_vectors: Buf[string] = buf()
+    var plainly: Buf[string] = buf()
+
+    for k in kernels()
+        if optimised(kernel_env(k), fast_lowering()).contains("load <2 x f64>") then in_vectors.push(k.name)
+
+        if optimised(kernel_env(k), lower_plain).contains("load <2 x ") then plainly.push(k.name)
+
+    assert_eq(in_vectors.join(" "), "axpy dot distance stencil rows columns")
+    assert_eq(plainly.join(" "), "")
+end native_kernels_in_vectors
+
+@test
+native_kernels()
+    for k in kernels()
+        assert_eq(s"${k.name}: ${runs(kernel_env(k), fast_lowering())}", s"${k.name}: ")
+        assert_eq(s"${k.name}: ${runs(kernel_env(k), lower_plain)}", s"${k.name}: ")

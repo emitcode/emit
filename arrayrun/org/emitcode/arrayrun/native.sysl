@@ -1,0 +1,344 @@
+module org.emitcode.arrayrun
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.encoding.{hex_string, hex_decode}
+import sysl.fmt
+import sysl.fs.{temp_dir, remove_dir_all, write_bytes, write_text}
+import sysl.process.{capture, Exited, FromPath}
+import sysl.text.{fields, lines, parse_long, str_builder}
+import org.emitcode.ir.*
+import org.emitcode.interp.*
+import org.emitcode.array.*
+import org.emitcode.a64.{macho_object_with, address_costs, Checks}
+import org.emitcode.opt.{OptLevel, O2, optimise_for, validation_off}
+
+// Array functions as machine code (`docs/array.md § 6`): each lowered, optimised, compiled and run on samples, and what
+// it does held to what its plain lowering does in the interpreter.
+
+// How an array program becomes IR.
+type Lowering = &Fn(&ArrayEnv, &Module, &ArrayHost) -> Buf[VerifyError]
+
+fast_lowering() -> Lowering = (env, m, host) -> lower_fast(env, m, host, a64_machine())
+
+private val HOST_C = embed("../../../host/host.c")
+
+// How many milliseconds the programs of one batch may run.
+private val RUN_TIME = 60000
+
+// The host of machine code: memory and failures are the C functions of `host.c`.
+struct NativeHost
+    get: FuncId
+    free: FuncId
+    failed: FuncId
+    sites: Buf[Site]
+end NativeHost
+
+native_host(m: &Module) -> NativeHost
+    val l = m.int(64)
+    val p = m.ptr()
+
+    NativeHost(m.func("array_allocate", m.sig([l, l], [p], false, CvC), LkInternal), m.func("array_release", m.sig([p, l], [], false, CvC), LkInternal),
+        m.func("array_fail", m.sig([l, p, l], [], false, CvC), LkInternal), buf())
+
+// A failure passes its number, and its operands in cells of 16 bytes.
+impl ArrayHost for NativeHost
+    override allocate(self, b: *Builder, size: ValueId, align: u32) -> Option[ValueId] = Some(b.result(b.call(self.get, [size, b.int(64, i64(align))]), 0))
+
+    override release(self, b: *Builder, p: ValueId, size: ValueId)
+        b.call(self.free, [p, size])
+
+    override fail(self, b: *Builder, why: Failure, operands: []const ValueId)
+        val cells = b.addr(b.f.slot("", 16 * u64(operands.len + 1), 16))
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<operands.len
+            ts.push(b.type_of(operands[k]))
+            b.store(operands[k], b.ptr_add(true, cells, b.int(64, 16 * i64(k))), 16, false)
+
+        self.sites.push(Site(why, b.f.name, org.emitcode.interp.loc_text(b.m, b.f, b.loc), ts))
+        b.call(self.failed, [b.int(64, i64(self.sites.len()) - 1), cells, b.int(64, i64(operands.len))])
+        b.unreachable()
+    end fail
+end ArrayHost
+
+// One function to be run: the program it is of, and its samples with what the interpreter makes of each.
+struct Case
+    name: string
+    host: NativeHost
+    m: &Module
+    results: Buf[TypeId]
+    samples: Buf[(Sample, ArrayRun)]
+
+// Functions compiled one by one, then linked into one program and run together.
+struct Batch
+    dir: string
+    cases: Buf[Case]
+
+    // Adds each function of `env` that can be run, `lower`ed. The refusal, or "".
+    add(&self, env: &ArrayEnv, lower: Lowering, name: string) -> string = self.add_made(env, env, lower, name)
+
+    // The same of what passes `made` of `env`: it is held to what `env` does.
+    add_made(&self, env: &ArrayEnv, made: &ArrayEnv, lower: Lowering, name: string) -> string
+        for f in env.fs
+            if !f.is_defined() then continue
+
+            val plain = made_ready(env, Some(f))
+            var samples: Buf[(Sample, ArrayRun)] = buf()
+
+            for s in 0..<ARRAY_LONG_SAMPLES
+                val xs = sample(env, f, s) match
+                    Some(xs) -> xs
+                    None -> break
+                val r = run_sample(plain, xs)
+
+                // What is undefined, or does not end, a machine is not to be given.
+                if r.refused != "" then return r.refused
+
+                // Nor what hangs on a poison condition: a machine has some other bits there, and may do the other thing.
+                if tells(r) && r.outcome.choices == 0 then samples.push((xs, r))
+
+            val m = made.m.copy()
+            val host = native_host(m)
+            val wrong = lower(made, m, host)
+
+            if !wrong.is_empty() then return error_text(wrong[0])
+
+            val results = add_cells_entry(env, m, f,s"array_entry_${self.cases.len()}")
+
+            for t in results
+                // An address is the machine's own.
+                if m.type_at(t) is TPtr(_) then samples = buf()
+
+            for g in m.funcs
+                if g.is_defined() && !g.name.starts_with("array_entry_") then g.linkage = LkInternal
+
+            val bytes = macho_object_with(m, Checks(true, None, O2, false)) match
+                Ok(b) -> b
+                Err(e) -> return s"${name}: ${e}"
+
+            write_bytes(s"${self.dir}/f${self.cases.len()}.o", bytes.view()).unwrap()
+            self.cases.push(Case(name, host, m, results, samples))
+        end for
+
+        ""
+    end add_made
+
+    // Links what was added and runs every sample: the first way a function does something its plain lowering may not, or "".
+    run(self) -> string
+        var table = str_builder()
+        var words = str_builder()
+        var args: Buf[string] = buf()
+
+        for a in ["-O1", "-o", s"${self.dir}/runs", s"${self.dir}/host.c", s"${self.dir}/table.c"]
+            args.push(a)
+
+        table.push("typedef void entry(void *args, void *results);\n")
+
+        for k in 0..<self.cases.len()
+            table.push(s"extern entry array_entry_${k};\n")
+            args.push(s"${self.dir}/f${k}.o")
+
+        table.push("entry *const array_entries[] = {")
+
+        for k in 0..<self.cases.len()
+            table.push(s"array_entry_${k}, ")
+
+        table.push("0};\nconst int array_results[] = {")
+
+        for c in self.cases
+            table.push(s"${c.results.len()}, ")
+
+        table.push("0};\n")
+
+        for k in 0..<self.cases.len()
+            for (xs, _) in self.cases[k].samples
+                words.push(s"run ${k} ${xs.args.len()}\n")
+
+                for a in xs.args
+                    words.push(arg_words(a))
+
+        write_bytes(s"${self.dir}/host.c", HOST_C).unwrap()
+        write_text(s"${self.dir}/table.c", table.finish()).unwrap()
+        write_text(s"${self.dir}/words", words.finish()).unwrap()
+
+        val built = capture("clang", args.view(), stderr = true, timeout = 120000) match
+            Ok(out) -> out
+            Err(e) -> return s"clang: ${e}"
+
+        if !(built.status is Exited(0)) then return s"clang: ${built.status}: ${built.err.unwrap_or("")}"
+
+        val out = capture(s"${self.dir}/runs", [], stderr = true, timeout = RUN_TIME, stdin = FromPath(s"${self.dir}/words")) match
+            Ok(out) -> out
+            Err(e) -> return s"cannot run: ${e}"
+
+        self.compared(lines(out.text), s"${out.status}", out.status is Exited(0))
+    end run
+
+    private compared(self, said: []string, how: string, well: bool) -> string
+        var at: usize = 0
+
+        for c in self.cases
+            for (xs, b) in c.samples
+                if at >= said.len then return s"${c.name} on (${xs.said}): the program ended, ${how}"
+
+                val a = c.run_of(said[at], b) match
+                    Ok(r) -> r
+                    Err(e) -> return s"${c.name} on (${xs.said}): ${e}"
+                val why = run_differs(b, a)
+
+                if why != "" then return s"${c.name} on (${xs.said}): ${why}"
+
+                at += 1
+
+        if well then "" else s"the program ended, ${how}"
+    end compared
+
+    close(self) = remove_dir_all(self.dir).unwrap()
+end Batch
+
+batch() -> &Batch = Batch(temp_dir("emit-array-").unwrap(), buf())
+
+impl Case
+    // The run a line of the host's tells of. `b` is the interpreter's: its images say which bytes are whose.
+    private[arrayrun] run_of(self, line: string, b: ArrayRun) -> Result[ArrayRun, string]
+        val ws = fields(line)
+        var at: usize = 1
+        var failed: Option[Failed] = None
+        var end = ETrapped("trap",Where("", "", ""))
+
+        if ws[0] == "ret"
+            val cells = if self.results.is_empty() then buf() else bytes_of(ws[at])
+
+            if !self.results.is_empty() then at += 1
+
+            end = EReturned(self.values(cells, self.results))
+        else
+            val s = self.host.sites[usize(parse_long(ws[1]).unwrap())]
+
+            at = 2
+
+            val cells = if s.operands.is_empty() then buf() else bytes_of(ws[at])
+
+            if !s.operands.is_empty() then at += 1
+
+            failed = Some(Failed(s.why, self.values(cells, s.operands), s.func, s.at))
+
+        val left = u32(parse_long(ws[at + 1]).unwrap())
+
+        at += 2
+
+        if at < ws.len && ws[at] == "hurt" then return Err("memory that is not its own was written")
+
+        // The images of globals are not told of: what the interpreter saw stands for them.
+        var images: Buf[MemImage] = buf()
+        var objects: usize = 0
+
+        for w in ws[at..]
+            if w == "o" then objects += 1
+
+        for k in 0..<b.images.len() - objects
+            images.push(b.images[k])
+
+        while at < ws.len
+            // An object of no bytes has no word.
+            val none = at + 1 >= ws.len || ws[at + 1] == "o"
+
+            images.push(image(if none then buf() else bytes_of(ws[at + 1])))
+            at += if none then 1 else 2
+
+        Ok(ArrayRun("", failed, Outcome(buf(), end, buf()), images, left))
+    end run_of
+
+    // The values of types `ts` in cells one after another.
+    private values(self, cells: Buf[u8], ts: Buf[TypeId]) -> Buf[IVal]
+        var out: Buf[IVal] = buf()
+
+        for k in 0..<ts.len()
+            var one: Buf[u8] = buf()
+
+            one.extend(cells.view()[k * 16..<k * 16 + 16])
+            out.push(value_in(self.m, image(one), ts[k]))
+
+        out
+end Case
+
+private image(bytes: Buf[u8]) -> MemImage = MemImage("", bytes, buf_filled(bytes.len(), false), buf_filled(bytes.len(), 0), buf_filled(bytes.len(), false))
+
+private bytes_of(word: string) -> Buf[u8]
+    var out = buf_filled(word.len / 2, 0u8)
+
+    hex_decode(word.bytes, out.view_mut()).unwrap()
+    out
+
+private arg_words(a: RunArg) -> string = a match
+    RaValue(v) ->
+        val high = if v.w.len() > 1 then v.w[1] else 0
+
+        if v.poison then "v 0 0\n" else s"v ${fmt.hex(v.w[0])} ${fmt.hex(high)}\n"
+    RaObject(bytes, _) -> s"o ${bytes.len()} ${hex_string(bytes.view())}\n"
+    RaAlias(k, from) -> s"a ${k} ${from}\n"
+    RaGlobal(_, _) -> panic("a global is no argument of a sample")
+
+// Adds a function `name` to `m` that takes the address of the arguments `Ready.entry` takes, each in a cell of 16 bytes,
+// and that of cells for the results; it calls the lowered `f`. It gives the types of the results.
+private add_cells_entry(env: &ArrayEnv, m: &Module, f: &ArrayFunc, name: string) -> Buf[TypeId]
+    var callee = FuncId(0)
+
+    for k in 0..<m.funcs.len()
+        if m.funcs[k].name == f.name then callee = FuncId(u32(k))
+
+    val s = m.sig_at(m.func_at(callee).sig)
+    val id = m.func(name, m.sig([m.ptr(), m.ptr()], [], false, CvC), LkExport)
+    var b = builder(m, id)
+    var args: Buf[ValueId] = buf()
+    var at: i64 = 0
+
+    for how in passing(env, f)
+        val v = cell(&b, s.params[args.len()], at)
+
+        at += 1
+
+        if how is PsBase(_)
+            args.push(b.ptr_add(false, v, cell(&b, m.int(64), at)))
+            at += 2
+        else
+            args.push(v)
+
+    val c = b.call(callee, args.view())
+    var out: Buf[TypeId] = buf()
+
+    for k in 0..<s.results.len()
+        out.push(s.results[k])
+        b.store(b.result(c, u32(k)), b.ptr_add(true, b.f.param(1), b.int(64, 16 * i64(k))), 16, false)
+
+    b.ret([])
+    out
+end add_cells_entry
+
+// Argument `k`, which is of type `t`.
+private cell(b: *Builder, t: TypeId, k: i64) -> ValueId = b.load(t, b.ptr_add(true, b.f.param(0), b.int(64, 16 * k)), 16, false)
+
+// An object file of the program's function `@f`, exported by `name`: `env` lowered by `lower` and compiled at -O2.
+object_named(env: &ArrayEnv, lower: Lowering, name: string) -> Buf[u8]
+    val m = env.m.copy()
+    val wrong = lower(env, m, native_host(m))
+
+    if !wrong.is_empty() then panic(error_text(wrong[0]))
+
+    for g in m.funcs
+        if g.name == "f" then g.name = name
+
+    macho_object_with(m, Checks(true, None, O2, false)).unwrap()
+end object_named
+
+// The IR of `env` lowered by `lower` and optimised at -O2 for the machine, as text.
+optimised(env: &ArrayEnv, lower: Lowering) -> string
+    val m = env.m.copy()
+    val host = native_host(m)
+    val wrong = lower(env, m, host)
+
+    if !wrong.is_empty() then return error_text(wrong[0])
+
+    val why = optimise_for(m, O2, true, address_costs(), _ -> "", validation_off())
+
+    if why != "" then why else print_module(m)
