@@ -9170,7 +9170,7 @@ refutation's message point straight at the side condition.
 byte to three. What length may a pattern have, and when do two of different lengths collide?
 **Decision:** a pattern is any whole number of bytes from 1 to 8 (`bits_error`: "pattern '…' has N
 bits, not a whole number of bytes from 1 to 8"), encoded into a `u64` and written little-endian
-(`Encoded.le_bytes`). Two encodings of different forms overlap when they have the same length and some
+(`Encoded.bytes`). Two encodings of different forms overlap when they have the same length and some
 word matches both ("both match"), or when they have different lengths and the shorter one's pattern
 matches the low bits of the longer one ("both begin"). The low bits are what a little-endian decoder
 reads first. The 32-bit helpers stay as wrappers.
@@ -21967,7 +21967,7 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 *2026-12-27 · `ir/…/layout.sysl` `ByteOrder`, `Module.order`; `backend/…/desc.sysl` `order_clash` · Decided (Claude, 2026-12-27, D3020)*
 
 **Question:** the IR's page said memory was little-endian, `backends.md` spoke of the layout's endianness, and no field held one. Where does the fact live, and what do `load` and `store` mean?
-**Choice:** the module states it (`memory big`; little-endian when it says nothing), and `load` and `store` mean memory in that order. So a module's meaning is complete without a target: the interpreter, the optimiser, the legaliser, the fuzzer and the validator read `Module.order` and nothing else. A target states its machine's order once, in its description, and a module of the other order is refused wherever the two meet: selection, the pipeline, the rule checks and the assembler. The legal table holds no order, since the legaliser has the module. Every text there was means what it meant.
+**Choice:** the module states it (`memory big`; little-endian when it says nothing), and `load` and `store` mean memory in that order. So a module's meaning is complete without a target: the interpreter, the optimiser, the legaliser, the fuzzer and the validator read `Module.order` and nothing else. A target states its machine's order once, in its description, and a module of the other order is refused wherever the two meet: selection, the pipeline, the rule checks and the assembler. The legal table holds no order, since the legaliser has the module. Every text there was means what it meant. `cmit` makes little-endian modules, as the macros it predefines say.
 **Alternatives:** *Only in the target* — a module's meaning would depend on something it does not name, and the interpreter would need a target to run. *The IR always little-endian, targets swapping* — every access of a big-endian machine would be `lwbrx`, and its data would be laid out for no ABI. *A parameter given to the parser, as the pointer's width is* — the text would mean two things. *An order on each access* — a bulk copy, a global's bytes and a slot read in pieces have no access to carry it; a program that wants the other order writes `bswap`.
 
 ## D3021. A vector lies lane 0 first in both orders, and `bitcast` reads no order
@@ -22011,6 +22011,7 @@ won. RISC-V, where the price was built, makes every constant, so it could not sh
 **Question:** what selects `lwbrx`? The vocabulary's `load` in the machine's order is `lwz`, and PowerPC writes a `bswap` of a register out in shifts, before selection.
 **Choice:** a memory form whose meaning swaps is recognised from its semantics, like its width and its address. The widths a target both loads and stores so are the legal table's `swap_mem`, and a test holds the table to the forms. The selector makes one access of a `bswap` and the load its operand is of, unless that is volatile, or the store that alone reads it, at the place of the load or the store. Any other `bswap` the legaliser writes out, where the table has a row for it; with no row, or where a later step has parted the pair, the value goes through a frame object, stored as it is and loaded swapped, so nothing is refused.
 **Alternatives:** *A `load.swapped` operation* — a second way to say what two operations say, for every pass to learn. *Match it in the derived rules* — an access is chosen by its form and address in shared code, and a rule would repeat the addresses. *Leave it to selection alone* — the shifts would be there already.
+
 ## D2900. What a dispatch computes goes down to its labels in shared code
 *2026-12-27 · `backend/…/dispatch.sysl` `sink_dispatch`, `pipeline.sysl` · `places.md` step 1 · Decided (Claude, 2026-12-27, D2900)*
 
