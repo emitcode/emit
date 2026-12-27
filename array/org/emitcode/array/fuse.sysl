@@ -455,7 +455,11 @@ private struct Fusion
                     val (r, _) = way_of(f, self.p, had_c.arrays[k]).unwrap()
 
                     for q in 0..<had_c.parts[k]
-                        c.bind(ce.param(had_c.at[k] + q), yields.vals[usize(first_part(to, r) + q)])
+                        val v = yields.vals[usize(first_part(to, r) + q)]
+
+                        c.bind(ce.param(had_c.at[k] + q), v)
+
+                        if f.value_at(v).name == "" && f.constant_at(v) is None then f.name_value(v, f.value_at(ce.param(had_c.at[k] + q)).name)
 
         var more: Buf[ValueId] = buf()
 

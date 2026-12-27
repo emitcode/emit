@@ -408,6 +408,119 @@ fuse_keeps_a_failure_before_what_may_be_undefined()
             ret
         """)
 
+// A map that adds `%x` to `%v` once a loop has counted to it, which it never does where an element is not a number.
+private val COUNTS = raw"""
+            %w = map (%g = %v) -> f64 {
+                %u = fadd %g, %x
+                loop 'l (%s = f64 0) {
+                    %h = fcmp.oge %s, %u
+                    if %h {
+                        break 'l
+                    }
+                    %s2 = fadd %s, f64 1
+                    continue 'l %s2
+                }
+                yield %u
+            }
+            write %p, %w
+            ret
+        """
+
+// The consumer might run for ever, and the failure would not be told.
+@test
+fuse_keeps_a_failure_before_what_may_not_end()
+    kept(STRICT + COUNTS)
+
+// With no failure to tell there is nothing to lose.
+@test
+fuse_into_what_may_not_end()
+    assert(lines(DOUBLED + COUNTS) != DOUBLED + COUNTS)
+
+// Two that can fail before one check: where it fails, both are looked at, in their order.
+@test
+fuse_two_past_a_check()
+    assert_eq(lines(STRICT + raw"""
+            %s = map (%h = %b) -> f64 {
+                %i = fcmp.olt %h, f64 0
+                fail.if %i, 2 (%h)
+                yield %h
+            }
+            %d = cmp.ne %n, %m
+            fail.if %d, 7
+            %w = map (%g = %v, %j = %s) -> f64 {
+                %u = fadd %g, %j
+                yield %u
+            }
+            write %p, %w
+            ret
+        """), raw"""
+            %d = cmp.ne %n, %m
+            if %d weights(1, 2000) {
+                %v = map (%e = %a) -> f64 {
+                    %t = fcmp.olt %e, f64 0
+                    fail.if %t, 1 (%e)
+                    yield %e
+                }
+                %s = map (%h = %b) -> f64 {
+                    %i = fcmp.olt %h, f64 0
+                    fail.if %i, 2 (%h)
+                    yield %h
+                }
+                yield
+            }
+            fail.if %d, 7
+            %w = map (%e.1 = %a, %h.1 = %b) -> f64 {
+                %t.1 = fcmp.olt %e.1, f64 0
+                fail.if %t.1, 1 (%e.1)
+                %i.1 = fcmp.olt %h.1, f64 0
+                fail.if %i.1, 2 (%h.1)
+                %u = fadd %e.1, %h.1
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+end fuse_two_past_a_check
+
+// The map before the check is three operations.
+@test
+fuse_keeps_to_the_code_for_failed_checks()
+    val body = s"${HEAD}${STRICT}    %d = cmp.ne %n, %m\n    fail.if %d, 7\n${summed("%v")}}\n"
+    val on = (n: u32) -> passed(body, "fuse", env -> fuse(env, Machine(16, 26, 32, 4, n)))
+
+    assert_eq(on(2), body)
+    assert(on(3) != body)
+
+// The producer branches: what follows it goes on in a block of its own.
+@test
+fuse_a_body_of_several_blocks()
+    assert_eq(lines(raw"""
+            %v = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                br.if %t, ^less, ^more
+            ^less:
+                %l = fneg %e
+                yield %l
+            ^more:
+                yield %e
+            }
+        """ + summed("%v")), raw"""
+            %w = map (%e = %a) -> f64 {
+                %t = fcmp.olt %e, f64 0
+                br.if %t, ^less, ^more
+            ^less:
+                %l = fneg %e
+                br ^0(%l)
+            ^more:
+                br ^0(%e)
+            ^0(%g: f64):
+                %u = fadd %g, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
 // -- other readers ------------------------------------------------------------------------------------
 
 @test
@@ -432,6 +545,44 @@ fuse_keeps_an_array_read_before()
     kept(DOUBLED + raw"""
             write %q, %v
         """ + summed("%v"))
+
+// Its other reader is before the consumer, but an element costs less to work out again than to load.
+@test
+fuse_a_copy_of_a_cheap_map()
+    assert_eq(lines(raw"""
+            %v = map at (%j: %n) -> f64 {
+                %t = itof.s f64, %j
+                yield %t
+            }
+            write %q, %v
+        """ + summed("%v")), raw"""
+            %v = map at (%j: %n) -> f64 {
+                %t = itof.s f64, %j
+                yield %t
+            }
+            write %q, %v
+            %w = map at (%j.1: %n) -> f64 {
+                %t.1 = itof.s f64, %j.1
+                %u = fadd %t.1, %x
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
+
+// The consumer reads it two ways, and only one is fused.
+@test
+fuse_keeps_an_array_read_two_ways()
+    kept(DOUBLED + raw"""
+            %l = sub.wrap %n, i64 1
+            %r = view %v (%i: %n) = [-1 * %i + %l]
+            %w = map (%g = %v, %h = %r) -> f64 {
+                %u = fadd %g, %h
+                yield %u
+            }
+            write %p, %w
+            ret
+        """)
 
 // Two maps that read one array, neither the other's.
 @test

@@ -1,0 +1,78 @@
+module org.emitcode.array
+
+@tests
+
+import org.emitcode.ir.*
+
+// The check that holds a pass to what the function did: what it must refuse, and what it must let be. The function
+// after the pass is written here by hand.
+
+private val HEAD = "emit 1\n\narray func @f(%a: [i64; %n], %p: inout [i64; %n], %q: inout [i64; %n], %k: i64) -> i64 order first {\n"
+
+// What the check says of `after` in the place of `before`, each the lines of a function.
+private says(before: string, after: string) -> string =
+    refines(read_array(s"${HEAD}${before}}\n").unwrap(), read_array(s"${HEAD}${after}}\n").unwrap(), "it")
+
+private refused(before: string, after: string, words: string)
+    val why = says(before, after)
+
+    if !why.contains(words) then panic(s"`${words}` expected in `${why}`")
+
+private allowed(before: string, after: string)
+    assert_eq(says(before, after), "")
+
+// A map of `%a` with these lines, giving `%x`, written to `%p`.
+private body(lines: string) -> string = s"    %v = map at (%i) (%x = %a) -> i64 {\n${lines}    }\n    write %p, %v\n    ret %k\n"
+
+private point(name: string, v: i64, code: u32, reports: string) -> string =
+    s"        %${name} = cmp.sgt %x, i64 ${v}\n        fail.if %${name}, ${code} (${reports})\n"
+
+@test
+validate_lets_the_same_be()
+    allowed(body("        yield %x\n"), body("        yield %x\n"))
+    allowed(body("        yield %x\n"), "    write %p, %a\n    ret %k\n")
+
+@test
+validate_refuses_another_result()
+    refused("    ret %k\n", "    %r = add.wrap %k, i64 1\n    ret %r\n", "before `ret i64")
+
+@test
+validate_refuses_other_memory()
+    refused("    write %p, %a\n    ret %k\n", "    ret %k\n", " of object ")
+
+@test
+validate_refuses_other_failures()
+    val two = body(point("s", 3, 1, "%i") + point("t", 2, 2, "%i") + "        yield %x\n")
+
+    // Another code, another operand, another order, and none.
+    refused(two, body(point("s", 3, 4, "%i") + point("t", 2, 2, "%i") + "        yield %x\n"), "fail 1")
+    refused(two, body(point("s", 3, 1, "%x") + point("t", 2, 2, "%i") + "        yield %x\n"), "fail 1")
+    refused(two, body(point("t", 2, 2, "%i") + point("s", 3, 1, "%i") + "        yield %x\n"), "fail 1")
+    refused(two, body("        yield %x\n"), "fail 1")
+    // One where there was none.
+    refused(body("        yield %x\n"), two, "after `fail")
+
+@test
+validate_refuses_poison_for_a_value()
+    refused("    ret %k\n", "    ret poison i64\n", "poison")
+    refused(body("        yield i64 1\n"), body("        yield poison i64\n"), "is poison, not 1")
+
+@test
+validate_lets_anything_be_for_poison()
+    allowed("    ret poison i64\n", "    ret i64 5\n")
+    allowed(body("        yield poison i64\n"), body("        yield %x\n"))
+
+@test
+validate_lets_anything_be_for_what_is_undefined()
+    allowed("    unreachable\n", "    ret i64 5\n")
+    refused("    ret i64 5\n", "    unreachable\n", "before `ret i64 5`, after `UB 5 (unreachable)")
+
+@test
+validate_refuses_what_is_not_well_formed()
+    refused("    ret %k\n", "    ret\n", "after `it`: ")
+
+// The places may be one in memory: what is written second stays.
+@test
+validate_tells_the_order_of_writes()
+    refused("    %b = splat i64 1, [%n]\n    write %p, %a\n    write %q, %b\n    ret %k\n",
+        "    %b = splat i64 1, [%n]\n    write %q, %b\n    write %p, %a\n    ret %k\n", " of object ")

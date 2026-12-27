@@ -34,6 +34,16 @@ fail_the_earliest_point_wins_and_then_the_first_element()
     assert_eq(mapped("", point("p", 7, 9) + point("q", 8, 2), [8, 7]), "fail 9 (i64 1) at nowhere in @f | 8 7 | 8 7")
 end fail_the_earliest_point_wins_and_then_the_first_element
 
+// A poison condition decides nothing, in any order: the element may fail or not. In order it is a branch like any other.
+@test
+fail_on_poison_is_not_undefined_in_any_order()
+    val lines = "        %p = add.poison.s %x, i64 1\n        %q = cmp.eq %p, i64 0\n        fail.if %q, 1\n"
+    val xs = [9223372036854775807i64, 1]
+
+    assert(!mapped("", lines, xs).contains("UB "))
+    assert(!mapped("par ", lines, xs).contains("UB "))
+    assert(mapped("inorder ", lines, xs).contains("UB "))
+
 // In order, the first element that fails ends the function where it stands.
 @test
 fail_in_an_ordered_map_is_at_once()
