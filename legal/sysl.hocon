@@ -7,7 +7,7 @@
 package {
   name    = "legal"
   version = "0.1.0"
-  sysl    = "0.20.0"
+  sysl    = "0.27.0"
 }
 
 dependencies {
