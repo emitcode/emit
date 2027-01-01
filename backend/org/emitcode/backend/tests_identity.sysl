@@ -307,6 +307,8 @@ features_the_table_gains_what_the_base_leaves()
     assert_eq(level1_rules(base, table(), [SHIFT, CHOICE]).unwrap().len(), 0)
     assert_eq(level1_rules(toy(["keep"]), table(), [SHIFT, CHOICE]).unwrap().len(), 1)
     assert_eq(level1_rules(full, table(), [SHIFT, CHOICE]).unwrap().len(), 2)
+    // What the full target has an instruction for needs no line.
+    assert_eq(search_features(base, table(), lines, toy(["andi", "mul"])).lines.join("\n"), "")
     // What the table has already is not looked for again.
     var has = lines.copy()
 
