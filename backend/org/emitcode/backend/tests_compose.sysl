@@ -137,7 +137,7 @@ compose_the_toy_search()
     val s = search_level1(t, c_table(), derive_rules(t))
 
     assert_eq(s.lines.join("\n"), TOY_LEVEL1.join("\n"))
-    assert_eq((s.screened, s.judged), (11715, 88))
+    assert_eq((s.screened, s.judged), (12418, 89))
 
 // A step that reads constants alone computes one, and is no step (D1329); one operand, or a part of one, makes it one.
 @test
@@ -159,7 +159,7 @@ compose_a_step_over_constants_is_none()
 
 val TOY_LEVEL1: []const string = [
     "not(%0:8) := CXorI [%0 =255] => @0.0",
-    "neg.wrap(%0:8) := CSub [%0 %0] ; CSub [@0.0 %0] => @1.0",
+    "neg.wrap(%0:8) := CAcc [%0 %0] ; CSub [%0 @0.0] => @1.0",
     "br cmp.eq(%0:8, %1:8) := CSub [%1 %0] ; CBz [] => taken",
     "br cmp.ne(%0:8, %1:8) := CSub [%1 %0] ; CBz [] => not-taken",
     "cmp.ult(%0:8, %1:8) := CSub [%0 %1] ; CGetC [] => @1.0",
@@ -186,7 +186,7 @@ compose_the_table_reads_back()
     assert_eq(lines.join("\n"), TOY_LEVEL1.join("\n"))
     assert_eq(rules[0].steps[0].reads[1].src, DsConst(255))
     assert(rules[0].steps[0].reads[1].imm)
-    assert_eq(rules[1].steps[1].reads[0].src, DsRes(0, 0))
+    assert_eq(rules[1].steps[1].reads[1].src, DsRes(0, 0))
     assert_eq(rules[2].out, DoBranch(true))
     assert_eq(rules[3].out, DoBranch(false))
     assert_eq((rules[4].cost, rules[4].level, rules[4].regs.len()), (2, 1, 2))

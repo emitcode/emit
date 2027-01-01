@@ -1,0 +1,87 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.opt.{MPat, MpReg, MpLit, MpOp}
+
+// Facts of arithmetic that say one operation in others (D3047). Each holds whatever the machine, so none is a
+// target's, and a target has nothing to say about them. Where the level-1 search finds no composition of an entry by
+// itself, it takes the entry apart by these, finds each piece as it finds an entry, and proves the whole as it proves
+// every rule (`compose.sysl`). So a fact here can cost a target a rule it might have had, and never make one wrong.
+
+// Where a piece's operand comes from: operand `k` of the entry, or what the `k`-th piece before it answers, counted from 0.
+enum GoalArg derives Eq
+    Given(k: u32)
+    Earlier(k: u32)
+
+// One piece: its pattern, over its own operands `%0`…, where each of those comes from, and the constants worth trying
+// in an immediate of it beside the search's own.
+struct Goal
+    pat: MPat
+    from: Buf[GoalArg]
+    consts: Buf[i128]
+
+private goal(pat: MPat, from: []const GoalArg, consts: []const i128 = []) -> Goal
+    var fs: Buf[GoalArg] = buf()
+    var cs: Buf[i128] = buf()
+
+    fs.extend(from)
+    cs.extend(consts)
+    Goal(pat, fs, cs)
+
+private node(op: Op, w: u32, args: []const MPat) -> MPat
+    var xs: Buf[MPat] = buf()
+
+    xs.extend(args)
+    MpOp(op, w, xs)
+
+// The ways `p`, an operation on registers, is other operations: each a list of pieces, the last of which answers.
+//
+// - A count taken modulo a power of two is its low bits, and a shift by a count under the width is the shift the IR
+//   leaves undefined above it: `shl.mod x, n = shl.poison x, (n & (w - 1))`.
+// - A remainder is what a division leaves: `a - (a / b) * b`, for either sign.
+// - A choice of two is each where the condition picks it and 0 where it doesn't, and the two ored. A condition is 0 or
+//   1 in its register (D1325), so it picks by being other than 0.
+identities(p: MPat) -> Buf[Buf[Goal]]
+    var out: Buf[Buf[Goal]] = buf()
+
+    val (op, w, args) = p match
+        MpOp(o, b, xs) -> (o, b, xs)
+        _ -> return out
+
+    for a in args
+        if !(a is MpReg(_, _)) then return out
+
+    val x = MpReg(0, w)
+    val y = MpReg(1, w)
+    var ps: Buf[Goal] = buf()
+
+    op match
+        OpShift(k, AmMod) if w & (w - 1) == 0 ->
+            ps.push(goal(node(OpBit(BwAnd), w, [x, MpLit(u64(w - 1), w)]), [Given(1)], [i128(w - 1)]))
+            ps.push(goal(node(OpShift(k, AmPoison), w, [x, y]), [Given(0), Earlier(0)]))
+        OpDiv(DvRemS, DmPoison) -> ps = remainder(DvDivS, w)
+        OpDiv(DvRemU, DmPoison) -> ps = remainder(DvDivU, w)
+        OpSelect ->
+            val zero = MpLit(0, w)
+            val c = node(OpCmp(CcNe), 1, [x, zero])
+
+            ps.push(goal(node(OpSelect, w, [c, y, zero]), [Given(0), Given(1)]))
+            ps.push(goal(node(OpSelect, w, [c, zero, y]), [Given(0), Given(2)]))
+            ps.push(goal(node(OpBit(BwOr), w, [x, y]), [Earlier(0), Earlier(1)]))
+        _ -> ()
+
+    if !ps.is_empty() then out.push(ps)
+
+    out
+end identities
+
+private remainder(by: DivKind, w: u32) -> Buf[Goal]
+    val x = MpReg(0, w)
+    val y = MpReg(1, w)
+    var ps: Buf[Goal] = buf()
+
+    ps.push(goal(node(OpDiv(by, DmPoison), w, [x, y]), [Given(0), Given(1)]))
+    ps.push(goal(node(OpArith(ArMul, OvWrap), w, [x, y]), [Earlier(0), Given(1)]))
+    ps.push(goal(node(OpArith(ArSub, OvWrap), w, [x, y]), [Given(0), Earlier(1)]))
+    ps

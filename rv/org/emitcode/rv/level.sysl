@@ -3,13 +3,13 @@ module org.emitcode.rv
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text}
 import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, select_by, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, value_names_of, derive_all, authored_rules, legal_rules, access_needs, select_desc, address_costs_of}
+    op_word, value_names_of, derive_all, legal_rules, access_needs, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
 // RISC-V's level of the skeleton and its place in the stage pipeline: everything the verifier and the selector
 // ask is read from the description, as Bitty8's is (D1513), and selection is the shared selector's, by the
-// derived rules, the level-1 table and the authored rules.
+// derived rules and the level-1 table.
 
 // The machine one thread compiles for: its features, its description and table, and the rules it is selected by,
 // each made once when first asked for.
@@ -43,13 +43,17 @@ rv_desc() -> TargetDesc[RvOp, RvCls] = machine().desc
 
 rv_legal() -> LegalTable = machine().table
 
-// Every rule the shared selector selects by: level 0, the level-1 table and the authored rules, each spelled as
-// legal IR has it (D2931).
-rv_rules(t: TargetDesc[RvOp, RvCls], lt: LegalTable) -> Buf[Derived[RvOp]]
-    var all = derive_all(t, lt, if t.addr_bits == 64 then RV64_LEVEL1 else RV32_LEVEL1).rules
+// The machine of `fs`'s base with every extension, which the search asks for what the base leaves (D3048).
+rv_full(fs: FeatureSet) -> TargetDesc[RvOp, RvCls]
+    var asked: Buf[string] = buf()
 
-    all.extend(authored_rules(t, lt, if t.addr_bits == 64 then RV64_AUTHORED else RV32_AUTHORED).unwrap().view())
-    legal_rules(t, lt, all)
+    asked.push(s"rv${xlen(fs)}")
+    asked.extend(RV_EXTENSIONS)
+    rv_target(rv_select(asked.view()).unwrap())
+
+// Every rule the shared selector selects by: level 0 and the level-1 table, each spelled as legal IR has it (D2931).
+rv_rules(t: TargetDesc[RvOp, RvCls], lt: LegalTable) -> Buf[Derived[RvOp]] =
+    legal_rules(t, lt, derive_all(t, lt, if t.addr_bits == 64 then RV64_LEVEL1 else RV32_LEVEL1).rules)
 
 rv_select_by() -> SelectBy[RvOp]
     var m = machine()

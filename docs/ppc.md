@@ -1,8 +1,8 @@
 # EMIT — PowerPC
 
 **Status: described and selected, not allocated.** The member `ppc/` holds 64-bit PowerPC's user-mode integers (Power ISA
-2.07, big-endian, ELFv2) as data: forms, semantics, encodings, a legal table, a convention, a generated level-1 table and
-eleven authored rules. There is no selection code in it. It exists to test the shared engine where AArch64 cannot: eight
+2.07, big-endian, ELFv2) as data: forms, semantics, encodings, a legal table, a convention, and a generated level-1
+table. There is no selection code in it, and no rule a person wrote (D3047). It exists to test the shared engine where AArch64 cannot: eight
 condition fields that must be allocated, one comparison answering several questions, a rotate and a mask in one
 instruction, and memory with its most significant byte first. What the engine cannot do yet is § The gaps, which is
 what this page is for.

@@ -185,7 +185,7 @@ Numbers are the rows of each page's table; RISC-V's are counted from its top.
 | an index in the address, and a base that moves on | 10 in part | 8, 10 | 14 | `address`; the moved base not at all | addresses |
 | a result over one of its operands | — | 3 | 5 (`rlwimi`) | `movk` and `bfi`, by hand | tied results |
 | a carry between two additions | — | — | 12 | `carry` | conditions |
-| two values computed apart that meet (`select` from two `czero`, `abs` from `neg` and `max`) | 15, 16 | — | 4 | — | the level-1 search |
+| two values computed apart that meet (`select` from two `czero`, `abs` from `neg` and `max`) | 15, 16 | — | 4 | — | the level-1 search: `select` is found since D3047, `abs` is not |
 
 **The first three rows are one ability, and the only one every target asks for.** On RV64 it is worth more than the rest of its table together, since
 every `i32` pays. It was step 4 of this page's order, because on AArch64 it looked like a detail of `uxtw`. It became step 2, and is built: the gaps named in the first and third rows are closed on all three, but for a branch or a `select`
@@ -215,6 +215,10 @@ An operand that stands for two fields (a mask by its bounds) needs its codec to 
 **3. An identity is an alternative in the graph and not a pattern.** `x − 5` is `x + (−5)`, and `x < 10` is `x ≤ 9`. The e-graph already holds both
 spellings, once the rule that makes the second is allowed in the back session. A form with an `Immediate(range)` then takes whichever fits, and needs no computed immediate.
 Only the bit maps compute immediates.
+
+Identities that say one operation in *others* are used before any program is seen: the level-1 search takes an entry it finds nothing for apart by them (D3047). A shift modulo the
+width is a masked count and a shift, a remainder what a division leaves, a choice two halves ored. They are in `backend/…/identity.sysl`, name no target, and took the place of every
+rule a person had written for PowerPC, Hexagon and RISC-V.
 
 **4. A result may have to lie over an operand.** `insert`, `rlwimi`, `bfi`, `movk`, `memw(p++#4)` and every instruction under a predicate write a register they also read.
 The production says so (`Reg = c ← select(P, add(Reg, Reg), Reg c)`), and its price has a copy added where `c` lives on. A pattern then needs as many

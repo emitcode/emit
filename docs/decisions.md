@@ -22205,3 +22205,24 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 **Question:** cmit remembers the macOS SDK with the state of the `xcrun` that named it (D2383), and looked for that `xcrun` along `$PATH` itself. sysl 0.25.0's `sysl.process` has `find_program`. Is ours still wanted?
 **Choice:** No. `find_program` makes the search that starting a program makes, so what is remembered is the state of the file that answered. Ours took the first file of the name, runnable or not, and knew nothing of the list used where there is no `PATH`. Every manifest now asks for sysl 0.27.0.
 **Alternatives:** *Keep ours and refuse what cannot be run* — a second copy of a search whose answer is right only while it agrees with the first.
+
+## D3047. The search takes an operation apart by facts of arithmetic
+*2027-01-01 · `backend/…/identity.sysl`, `compose.sysl` `search_identities` · Decided (Claude, 2027-01-01, D3047)*
+
+**Question:** PowerPC, Hexagon and RISC-V had 16 rules written by a person, for shifts by a register, remainders, a `select` and a low word. Each says something true of every machine. Where does it belong?
+**Choice:** In the engine, as identities: a count modulo the width is its low bits, a remainder is what a division leaves, and a choice is two halves ored. Where the level-1 search finds nothing for an entry, it takes the entry apart by these, finds each piece as it finds an entry, with the constants the identity names, and proves the whole as it proves every rule. A composition has at most three steps, as before, so a choice made of masks is not taken over a branch. The low word needed no identity: an operand's low half is a source where the description has a part role that reads it, as it was for a register made of two. The tables are generated, so compiling costs nothing more.
+**Alternatives:** *Search three steps and every constant* — the search over every form of a large target takes minutes already, and a fact says where to look. *Identities in the e-graph alone* — it would find these for each program again, and a branch's or a promoted operation's rule is not chosen there. *A switch in a target for each* — the target would say what is true of all of them.
+
+## D3048. Optional features are searched for what the base leaves
+*2027-01-01 · `backend/…/compose.sysl` `search_features`, `level1_lines` · Decided (Claude, 2027-01-01, D3048)*
+
+**Question:** RISC-V's table is made on the base, so that it serves every set of extensions (D2932), and no composition over an extension's instructions was ever found.
+**Choice:** The search runs again on the target with every feature, for the entries that neither the base's rules, its table, nor the full target's own rules cover. Its lines follow the base's. A line over a form of a feature that is off is already no rule (D2921).
+**Alternatives:** *A table for each set* — 64 of them for RISC-V. *The full target alone* — an entry would get a composition over an extension, and none where that is off.
+
+## D3049. Of two compositions of one cost, the one with the lighter burden
+*2027-01-01 · `backend/…/compose.sysl` `better` · Decided (Claude, 2027-01-01, D3049)*
+
+**Question:** The search kept the first of the cheapest, which is an accident of the order forms are written in. PowerPC masked a count with `andi.`, which writes `cr0`, and compared doublewords by a subtraction whose difference nobody read.
+**Choice:** At one cost, in this order: the one that writes less beside its results, a state or another register; the one whose results wait through fewer steps, since each is a register more there; the shorter; and the one that reads fewer operands, a part of one counting twice, so that a copy is `mr` and not `and x, x`. It changed rules of three targets beside the ones it was made for: PowerPC's equality of doublewords is `cmpd`, the 48K's signed branches are a shorter `sub`, and Bitty8's unsigned comparisons as values run through the accumulator alone.
+**Alternatives:** *Costs in fractions* — each form's price would have to state what its use of a register is worth. *Size before what waits* — Bitty8's shortest comparison holds a value through a subtraction on a machine with one accumulator.

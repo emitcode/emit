@@ -6,6 +6,9 @@ module org.emitcode.hex
 // `hex/tests_level1.sysl` searches again and holds this table to what it finds.
 val HEX_LEVEL1: []const string = [
     "not(%0:32) := HAluImm(IRsub) [=-1 %0] => @0.0",
+    "shl.mod(%0:32, %1:32) := HAluImm(IAnd) [%1 =31] ; HShR(RAsl) [%0 @0.0] => @1.0",
+    "shr.u.mod(%0:32, %1:32) := HAluImm(IAnd) [%1 =31] ; HShR(RLsr) [%0 @0.0] => @1.0",
+    "shr.s.mod(%0:32, %1:32) := HAluImm(IAnd) [%1 =31] ; HShR(RAsr) [%0 @0.0] => @1.0",
     "br cmp.eq(%0:32, %1:32) := HCmp(false, CEq) [%1 %0] ; HJumpP(false) [@0.0] => taken",
     "br cmp.ne(%0:32, %1:32) := HCmp(false, CEq) [%1 %0] ; HJumpP(false) [@0.0] => not-taken",
     "cmp.slt(%0:32, %1:32) := HCmp(false, CGt) [%1 %0] => @0.0",

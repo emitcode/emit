@@ -1,0 +1,385 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.{IVal, int_val}
+import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mpat_text, mach_value}
+import org.emitcode.legal.{LegalTable, FmDiv, FmMul, FmShift, Row, native, widths}
+
+// The facts of arithmetic the level-1 search takes an entry apart by (`identity.sysl`, D3047), each held to what it
+// says; the search that uses them, on a toy 8-bit target whose forms are switched by features; the search of a target's
+// optional features (D3048); and which of two compositions of one cost is had (D3049).
+
+private of(op: Op, w: u32, args: []const MPat) -> MPat
+    var xs: Buf[MPat] = buf()
+
+    xs.extend(args)
+    MpOp(op, w, xs)
+
+private two(op: Op, w: u32) -> MPat = of(op, w, [MpReg(0, w), MpReg(1, w)])
+
+private choice(w: u32) -> MPat = of(OpSelect, w, [MpReg(0, 1), MpReg(1, w), MpReg(2, w)])
+
+// The pieces of `p`, each with where its operands come from and its constants; a line each.
+private text(p: MPat) -> string
+    var out = ""
+
+    for gs in identities(p)
+        for g in gs
+            out = out + mpat_text(g.pat) + " <-"
+
+            for a in g.from
+                out = out + (a match
+                    Given(k) -> s" %${k}"
+                    Earlier(k) -> s" @${k}")
+
+            for c in g.consts
+                out = out + s" =${c}"
+
+            out = out + "\n"
+
+    out
+
+@test
+identity_a_count_modulo_the_width_is_masked()
+    for (k, n) in [(ShShl, "shl"), (ShShrU, "shr.u"), (ShShrS, "shr.s")]
+        assert_eq(text(two(OpShift(k, AmMod), 32)), s"and(%0:32, 0x1f:32) <- %1 =31\n${n}.poison(%0:32, %1:32) <- %0 @0\n")
+        assert_eq(text(two(OpShift(k, AmMod), 64)), s"and(%0:64, 0x3f:64) <- %1 =63\n${n}.poison(%0:64, %1:64) <- %0 @0\n")
+
+@test
+identity_a_remainder_is_what_a_division_leaves()
+    for (k, n) in [(DvRemS, "s"), (DvRemU, "u")]
+        assert_eq(text(two(OpDiv(k, DmPoison), 32)),
+            s"div.${n}.poison(%0:32, %1:32) <- %0 %1\nmul.wrap(%0:32, %1:32) <- @0 %1\nsub.wrap(%0:32, %1:32) <- %0 @1\n")
+
+@test
+identity_a_choice_is_two_halves_ored()
+    assert_eq(text(choice(64)), "select(cmp.ne(%0:64, 0x0:64), %1:64, 0x0:64) <- %0 %1\n" +
+        "select(cmp.ne(%0:64, 0x0:64), 0x0:64, %1:64) <- %0 %2\nor(%0:64, %1:64) <- @0 @1\n")
+
+// What no fact is about: a width the mask of a count is not the low bits of, a count already under the width, a division
+// that must trap, a quotient, a shift by a constant, another operation, and no operation at all.
+@test
+identity_says_nothing_of_the_rest()
+    for p in [two(OpShift(ShShl, AmMod), 24), two(OpShift(ShShl, AmPoison), 32), two(OpDiv(DvRemS, DmTrap), 32),
+            two(OpDiv(DvDivS, DmPoison), 32), of(OpShift(ShShl, AmMod), 32, [MpReg(0, 32), MpImm(1, 32)]),
+            of(OpShift(ShShl, AmMod), 32, [MpReg(0, 32), MpLit(5, 32)]), two(OpArith(ArAdd, OvWrap), 32), MpReg(0, 32), MpLit(0, 32)]
+        assert_eq((mpat_text(p), identities(p).len()), (mpat_text(p), 0))
+
+private byte(v: u64) -> IVal = int_val(8, int_words(8, i64.wrap(v)))
+
+// What the pieces of `p` come to on `args`, the entry's operands at 8 bits.
+private through(p: MPat, args: Buf[u64]) -> Option[u64]
+    var last: Option[u64] = None
+
+    for gs in identities(p)
+        var made: Buf[u64] = buf()
+
+        for g in gs
+            var vals: Buf[IVal] = buf()
+
+            for a in g.from
+                vals.push(byte(a match
+                    Given(k) -> args[usize(k)]
+                    Earlier(k) -> made[usize(k)]))
+
+            val v = mach_value(g.pat, vals)?
+
+            if v.poison then return None
+
+            made.push(v.w[0])
+
+        last = Some(made[made.len() - 1])
+
+    last
+
+// Each fact is so: on every pair of bytes its pieces come to what the entry does, wherever the entry is defined.
+@test
+identity_each_fact_holds_on_every_byte()
+    var held = 0
+    var poison = 0
+
+    for p in [two(OpShift(ShShl, AmMod), 8), two(OpShift(ShShrU, AmMod), 8), two(OpShift(ShShrS, AmMod), 8), two(OpDiv(DvRemS, DmPoison), 8),
+            two(OpDiv(DvRemU, DmPoison), 8)]
+        for a in 0u64..<256
+            for b in 0u64..<256
+                var vals: Buf[IVal] = buf()
+                var args: Buf[u64] = buf()
+
+                vals.push(byte(a))
+                vals.push(byte(b))
+                args.push(a)
+                args.push(b)
+
+                val want = mach_value(p, vals).unwrap()
+
+                if want.poison
+                    poison += 1
+                    continue
+
+                if through(p, args) != Some(want.w[0]) then panic(s"${mpat_text(p)} on ${a} and ${b}")
+
+                held += 1
+
+    // A remainder by 0 is poison for each sign, and so is the one of the least number by -1.
+    assert_eq((held, poison), (5 * 65536 - 513, 513))
+
+    for c in 0u64..<2
+        for a in 0u64..<256
+            var args: Buf[u64] = buf()
+
+            args.push(c)
+            args.push(a)
+            args.push(a ^ 0x5a)
+            assert_eq(through(choice(8), args), Some(if c == 1 then a else a ^ 0x5a))
+
+// -- the search ------------------------------------------------------------------------------------------
+
+enum ICls derives Hash
+    R8
+    X8
+
+enum IOp derives Eq, Hash
+    ISub
+    IOr
+    IAndR
+    ICopy
+    ISubF
+    // `and` with a constant that writes a second register, as one that compares its result does.
+    IAndF(@immediate k: i64)
+    IAnd(@immediate k: i64)
+    // Shifts left by the low four bits of its count, one more than the width takes.
+    IShl
+    IShlX
+    IDiv
+    IMul
+    // `a` where `c` is not 0 (or is, for `z`), else 0.
+    IKeep(z: bool)
+    // All ones where `c` is not 0 (or is), else 0.
+    IMask(z: bool)
+
+private picks(s: Sem, z: bool, a: SV) -> SV
+    val none = s.k(0, 8)
+    val c = s.cmp(CcNe, s.r("c", 8), none)
+
+    if z then s.select(c, none, a) else s.select(c, a, none)
+
+private i_sem(op: IOp) -> Sem
+    val s = new_sem()
+
+    op match
+        ISub -> s.set("d", s.sub(s.r("a", 8), s.r("b", 8)))
+        ISubF ->
+            s.set("d", s.sub(s.r("a", 8), s.r("b", 8)))
+            s.set_state("f.c", s.cmp(CcUlt, s.r("a", 8), s.r("b", 8)))
+        IOr -> s.set("d", s.bor(s.r("a", 8), s.r("b", 8)))
+        IAndR -> s.set("d", s.band(s.r("a", 8), s.r("b", 8)))
+        ICopy -> s.set("d", s.r("a", 8))
+        IAndF(_) ->
+            val r = s.band(s.r("a", 8), s.r("k", 8))
+
+            s.set("d", r)
+            s.set("e", s.zext(s.cmp(CcEq, r, s.k(0, 8)), 8))
+        IAnd(_) -> s.set("d", s.band(s.r("a", 8), s.r("k", 8)))
+        IShl | IShlX -> s.set("d", s.trunc(s.shl(s.zext(s.r("a", 8), 16), s.band(s.zext(s.r("b", 8), 16), s.k(15, 16))), 8))
+        IDiv -> s.set("d", s.div(DvDivU, s.r("a", 8), s.r("b", 8)))
+        IMul -> s.set("d", s.mul(s.r("a", 8), s.r("b", 8)))
+        IKeep(z) -> s.set("d", picks(s, z, s.r("a", 8)))
+        IMask(z) -> s.set("d", picks(s, z, s.k(255, 8)))
+
+    s
+
+private three(word: string) -> Desc[ICls] = syntax_desc([def("d", R8), use("a", R8), use("b", R8)], word)
+
+private i_shape(op: IOp) -> Desc[ICls] = op match
+    ISub -> three("sub")
+    ISubF -> three("subf").sets("f.c").needing(["subf"])
+    IOr -> three("or")
+    IAndR -> three("and")
+    ICopy -> syntax_desc([def("d", R8), use("a", R8)], "copy")
+    IAndF(_) -> syntax_desc([def("d", R8), def("e", R8), use("a", R8), imm[ICls]("k", 0, 255)], "andf").needing(["andf"])
+    IAnd(_) -> syntax_desc([def("d", R8), use("a", R8), imm[ICls]("k", 0, 255)], "andi").needing(["andi"])
+    IShl -> three("shl").needing(["shl"])
+    IShlX -> syntax_desc([def("d", R8), use("a", R8), use("b", X8)], "shlx").needing(["shlx"])
+    IDiv -> three("div").costing(5).needing(["div"])
+    IMul -> three("mul").costing(3).needing(["mul"])
+    IKeep(_) -> syntax_desc([def("d", R8), use("a", R8), use("c", R8)], "keep").needing(["keep"])
+    IMask(_) -> syntax_desc([def("d", R8), use("c", R8)], "mask").needing(["mask"])
+
+// The toy with the forms of features `asked`.
+private toy(asked: []const string) -> TargetDesc[IOp, ICls]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[ICls]] = buf()
+    var states: Buf[StateDesc] = buf()
+    var fs: Buf[FeatureDesc] = buf()
+
+    banks.push(bank_desc("gpr", [0, 1, 2, 3, 4, 5], [], [0, 1, 2, 3, 4, 5]))
+    classes.push(class_desc(R8, "r", 0, [0, 1, 2, 3], 8))
+    classes.push(class_desc(X8, "x", 0, [4, 5], 8))
+    states.push(state_desc("f", 1, ["c"]))
+
+    for n in ["subf", "andf", "andi", "shl", "shlx", "div", "mul", "keep", "mask"]
+        fs.push(feature_switch(n))
+
+    var t = TargetDesc("identity-toy", banks, classes, describe_forms(op -> i_shape(op).with_sem(i_sem(op))), states, 16)
+
+    t.int_classes.push(R8)
+    t.int_classes.push(X8)
+    t.features = select_features("identity-toy", fs, asked).unwrap()
+    t
+
+private table() -> LegalTable
+    var rows: Buf[Row] = buf()
+
+    for f in [FmMul, FmDiv, FmShift]
+        rows.push(native(f, [8]))
+
+    LegalTable("identity-toy", widths([8]), widths([8]), false, rows, buf(), buf(), 1, buf())
+
+// The lines of the toy with `asked` for the shift left, the remainders and the choice: the entries a fact is about.
+private found(asked: []const string) -> string
+    val t = toy(asked)
+    var out: Buf[string] = buf()
+
+    for line in search_level1(t, table(), derive_rules(t)).lines
+        if line.starts_with("shl.mod") || line.starts_with("rem.") || line.starts_with("select") then out.push(line)
+
+    out.join("\n")
+
+private val SHIFT = "shl.mod(%0:8, %1:8) := IAnd [%1 =7] ; IShl [%0 @0.0] => @1.0"
+private val CHOICE = "select(%0:1, %1:8, %2:8) := IKeep(false) [%1 %0] ; IKeep(true) [%2 %0] ; IOr [@1.0 @0.0] => @2.0"
+
+@test
+identity_a_shift_is_found_through_its_mask()
+    assert_eq(found(["shl", "andi"]), SHIFT)
+    // With no way to mask the count there is none: the machine reads one bit more of it.
+    assert_eq(found(["shl"]), "")
+    assert_eq(found(["andi"]), "")
+
+@test
+identity_a_remainder_is_found_through_the_division()
+    assert_eq(found(["div", "mul"]), "rem.u.poison(%0:8, %1:8) := IDiv [%0 %1] ; IMul [%1 @0.0] ; ISub [%0 @1.0] => @2.0")
+    assert_eq(found(["div"]), "")
+    assert_eq(found(["mul"]), "")
+
+@test
+identity_a_choice_is_found_through_its_halves()
+    assert_eq(found(["keep"]), CHOICE)
+    // A mask and an `and` keep a value in two steps, so the whole would take five, and a composition has three.
+    assert_eq(found(["mask"]), "")
+
+// A piece whose answer the next one's operand cannot hold makes no composition.
+@test
+identity_a_piece_is_read_from_a_register_the_next_can_read()
+    assert_eq(found(["shlx", "andi"]), "")
+    assert_eq(found(["shlx", "shl", "andi"]), SHIFT)
+
+// Found as it is for the features in force, every rule passes the check, and the steps and prices add up.
+@test
+identity_what_is_found_passes_the_check()
+    val t = toy(["shl", "andi", "div", "mul", "keep"])
+    val rules = level1_rules(t, table(), search_level1(t, table(), derive_rules(t)).lines.view()).unwrap()
+    var whole = ""
+    var cases: Buf[RuleCase[IOp]] = buf()
+
+    for r in rules
+        cases.extend(rule_cases(t, r).view())
+
+        if r.steps.len() == 3 then whole = whole + s"${r.name} ${r.cost}\n"
+
+    assert_eq(check_cases(t, rules, cases).errors.join("\n"), "")
+    assert_eq(whole, "level1 rem.u.poison(%0:8, %1:8) 9\nlevel1 select(%0:1, %1:8, %2:8) 3\n")
+
+// -- a target's optional features -----------------------------------------------------------------------
+
+// The base has no choice and no shift; with every feature it has, and the table gains those lines alone, which are no
+// rules where the feature is off.
+@test
+features_the_table_gains_what_the_base_leaves()
+    val base = toy(["andi"])
+    val full = toy(["andi", "shl", "keep"])
+    val lines = search_level1(base, table(), derive_rules(base)).lines
+
+    assert_eq(search_features(base, table(), lines, full).lines.join("\n"), SHIFT + "\n" + CHOICE)
+    assert_eq(level1_lines(base, table(), false, Some(full)).join("\n"), lines.join("\n") + "\n" + SHIFT + "\n" + CHOICE)
+    assert_eq(level1_lines(base, table()).join("\n"), lines.join("\n"))
+    assert_eq(level1_rules(base, table(), [SHIFT, CHOICE]).unwrap().len(), 0)
+    assert_eq(level1_rules(toy(["keep"]), table(), [SHIFT, CHOICE]).unwrap().len(), 1)
+    assert_eq(level1_rules(full, table(), [SHIFT, CHOICE]).unwrap().len(), 2)
+    // What the table has already is not looked for again.
+    var has = lines.copy()
+
+    has.push(SHIFT)
+    assert_eq(search_features(base, table(), has, full).lines.join("\n"), CHOICE)
+
+// -- two compositions of one cost ------------------------------------------------------------------------
+
+// The rule a line says, right or not: what is compared is what it asks.
+private line(body: string) -> Derived[IOp] =
+    level1_rules(toy(["andi", "andf", "subf"]), table(), ["sub.wrap(%0:8, %1:8) := " + body]).unwrap()[0]
+
+// Whether `a` is had before `b`, and `b` before `a`.
+private had(a: Derived[IOp], b: Derived[IOp]) -> (bool, bool)
+    val t = toy(["andi", "andf", "subf"])
+
+    (better(t, a, b), better(t, b, a))
+
+private sized(d: Derived[IOp], size: u64) -> Derived[IOp]
+    var x = d
+
+    x.size = size
+    x
+
+private priced(d: Derived[IOp], cost: u64) -> Derived[IOp]
+    var x = d
+
+    x.cost = cost
+    x
+
+@test
+ties_what_writes_less_comes_first()
+    val quiet = line("IAnd [%0 =7] => @0.0")
+    val both = line("IAndF [%0 =7] => @0.0")
+    val flags = line("ISubF [%0 %1] => @0.0")
+    val none = line("ISub [%0 %1] => @0.0")
+
+    assert_eq(had(quiet, both), (true, false))
+    assert_eq(had(none, flags), (true, false))
+    // A longer one that writes less, still.
+    assert_eq(had(sized(quiet, 9), both), (true, false))
+    // And the search goes by it, where the louder form is the first it meets.
+    assert_eq(found(["shl", "andf", "andi"]), SHIFT)
+    assert_eq(found(["shl", "andf"]), "shl.mod(%0:8, %1:8) := IAndF [%1 =7] ; IShl [%0 @0.0] => @1.0")
+
+@test
+ties_what_holds_fewer_results_comes_next()
+    val waits = line("ISub [%0 %1] ; IOr [%0 %1] ; ISub [@0.0 @1.0] => @2.0")
+    val chain = line("ISub [%0 %1] ; IOr [@0.0 %1] ; ISub [@1.0 %1] => @2.0")
+    val again = line("ISub [%0 %1] ; IOr [@0.0 %1] ; ISub [@1.0 @0.0] => @2.0")
+
+    assert_eq(had(chain, waits), (true, false))
+    // A result read twice waits for the last.
+    assert_eq(had(chain, again), (true, false))
+    assert_eq(had(waits, again), (false, false))
+    assert_eq(had(sized(chain, 99), waits), (true, false))
+
+@test
+ties_the_shorter_then_the_one_that_reads_less()
+    val copy = line("ICopy [%0] => @0.0")
+    val same = line("IAndR [%0 %0] => @0.0")
+    val fixed = line("IAnd [%0 =-1] => @0.0")
+
+    assert_eq(had(copy, same), (true, false))
+    assert_eq(had(copy, fixed), (true, false))
+    assert_eq(had(same, fixed), (false, false))
+    assert_eq(had(sized(same, 1), sized(copy, 2)), (true, false))
+
+// Cost is before every other measure, and a rule is not had before itself.
+@test
+ties_cost_comes_before_all()
+    val quiet = line("IAnd [%0 =7] => @0.0")
+    val both = line("IAndF [%0 =7] => @0.0")
+
+    assert_eq(had(priced(both, 1), priced(quiet, 2)), (true, false))
+    assert_eq(had(quiet, quiet), (false, false))

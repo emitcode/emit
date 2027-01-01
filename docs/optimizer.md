@@ -1852,6 +1852,13 @@ as `sub r0, x`, `eq` as `sltiu 1`, the swapped `slt`s, the branches); A64 26 (`c
 operations or memory, which a catalogue of one key each does not hold; they wait for R7's selection.
 And unit inputs (D999's `ADC` example) are not level 0: a value that reads a flag needs its setter.
 
+**Built (2027-01-01, D3047–D3049), identities in the search.** An entry no composition is found for is taken apart by
+facts of arithmetic (`backend/…/identity.sysl`): a shift modulo the width, a remainder, a choice of two. Each piece is
+found as an entry is, by one step or two, and the whole, of three steps at most, is screened and judged like any other
+candidate. A target with optional features is searched again with all of them for what its base leaves. Of two
+compositions of one cost the one that writes less beside its results is kept, then the one whose results wait through
+fewer steps, the shorter, and the one that reads fewer operands.
+
 ## Opt levels and the compile-time contract
 
 **Decided (Claude, 2026-12-11, D270):**

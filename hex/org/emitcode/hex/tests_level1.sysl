@@ -1,7 +1,7 @@
 module org.emitcode.hex
 @tests
 
-import org.emitcode.backend.{derive_rules, derive_all, search_level1, level1_rules, check_derived}
+import org.emitcode.backend.{derive_rules, derive_all, search_level1, level1_rules, check_derived, key_sources, mem_forms}
 
 // The checked-in table is what the search finds now: a description or search change that moves it is seen
 // here, and `tools/derive-search` writes it again.
@@ -28,3 +28,24 @@ hex_every_derived_rule_passes_the_check()
 
     assert_eq(r.errors.join("\n"), "")
     assert_eq(r.refused, 0)
+
+// Each key of the legal table and what covers it.
+@test
+hex_what_covers_each_key()
+    var out = ""
+
+    for want in ["derived", "level 1", "authored", "shared", "none"]
+        out = out + want + ":"
+
+        for (k, src) in key_sources(hex_table(), hex_rules(), mem_forms(hex_cached()))
+            if src == want then out = out + " " + k
+
+        out = out + "\n"
+
+    assert_eq(out, "derived: add.wrap(%0:32, %1:32) sub.wrap(%0:32, %1:32) and(%0:32, %1:32) or(%0:32, %1:32) xor(%0:32, %1:32) " +
+        "neg.wrap(%0:32) mul.wrap(%0:32, %1:32) shl.mod(%0:32, #1:32) shr.u.mod(%0:32, #1:32) shr.s.mod(%0:32, #1:32) clz(%0:32) " +
+        "ctz(%0:32) cmp.eq(%0:32, %1:32) cmp.ne(%0:32, %1:32) cmp.sle(%0:32, %1:32) cmp.sgt(%0:32, %1:32) cmp.ule(%0:32, %1:32) " +
+        "cmp.ugt(%0:32, %1:32) select(%0:1, %1:32, %2:32)\nlevel 1: not(%0:32) shl.mod(%0:32, %1:32) shr.u.mod(%0:32, %1:32) shr.s.mod(%0:32, %1:32) br cmp.eq(%0:32, %1:32) br cmp.ne(%0:32, %1:32) " +
+        "cmp.slt(%0:32, %1:32) br cmp.slt(%0:32, %1:32) br cmp.sle(%0:32, %1:32) br cmp.sgt(%0:32, %1:32) cmp.sge(%0:32, %1:32) " +
+        "br cmp.sge(%0:32, %1:32) cmp.ult(%0:32, %1:32) br cmp.ult(%0:32, %1:32) br cmp.ule(%0:32, %1:32) br cmp.ugt(%0:32, " +
+        "%1:32) cmp.uge(%0:32, %1:32) br cmp.uge(%0:32, %1:32)\nauthored:\nshared: load i8 store i8 load i16 store i16 load i32 store i32\nnone:\n")

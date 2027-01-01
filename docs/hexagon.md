@@ -13,7 +13,7 @@ floating point (not begun), and the HVX vectors.
 - **A predicate is a class of one bit**, bit 0, which every scalar form reads. (D2951)
 - **32-bit values alone in the legal table.** The pairs' forms are described and wait. (D2952)
 - **An access states the alignment it needs**, its own size, and one that is not so aligned is cut before selection. (D3011)
-- **Three authored rules**, the shifts by a register, and a level-1 table of 15 that the search makes. (D2954)
+- **A level-1 table of 18** that the search makes, the shifts by a register among them (D3047). No rule is authored.
 - **The C convention** is read off clang's code. The even pair of an 8-byte argument cannot be said. (D2955)
 - A template leaves the destination out, `add ({a},{b})`, because it must start with a word and Hexagon's text starts with the destination.
   `hex_text` writes the assembler's own text.
@@ -101,14 +101,14 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 | 18 | `select k, a, b` with `k`'s bit in `r` | refused, `unspec` | `r = p`, `p = r` | A register whose upper bits are unknown, so that a predicate can be spilled or passed. | yes: `upper` = `any` |
 | 19 | a loop that ends in `br.if c, ^loop(…), ^done` | the back edge is a block of its own: one more jump each time | the branch goes back itself | Copies for block parameters placed so the edge needs no block, and the branch turned. | no: layout |
 | 20 | `func(i32, i64)` | the `i64` in r1 and r2 | r3:2, r1 left empty | A convention action that aligns the registers it takes. | not a matter of places |
-| 21 | `shl.mod a, n` | authored rules | derived | Semantics wider than 64 bits in derivation (the shift's signed 7-bit amount needs 128), then `and #31` found by the level-1 search. | no |
+| 21 | `shl.mod a, n` | found by the search: the count masked, then the shift (D3047) | derived | Semantics wider than 64 bits in derivation (the shift's signed 7-bit amount needs 128) would give the shift itself as a level-0 rule. | no |
 | 22 | any form | the template starts with a word | `d = add(a,b)` | A syntax whose destination comes first. | not a matter of places |
 | 23 | a counted loop; `cmp` and `jump` | — | `loop0`; `if (cmp.eq(r.new,#0)) jump`; packets | A trip count; and a scheduler. Out of scope here. | no |
 
 Found on the way, and not a gap of selection: with 8 taken from the legal table's access widths, compiling the corpus never ended and took over 20 GB. The function
 was `byte`: a byte was cut into accesses that fit it, and there were none. Such a table is now refused by name (D3010).
 
-The size of it: 1,821 lines without tests, of which 1,360 are the forms, their encodings and their semantics; three authored rules; no hooks.
+The size of it: 1,821 lines without tests, of which 1,360 are the forms, their encodings and their semantics; no authored rules; no hooks.
 
 **What places.md is missing**, in order of what it would give Hexagon: an immediate computed from the pattern's constants (4, 5); a pattern node of more than three
 operands with a tied one (3); memory as a place (9); the width a value is legal in, chosen by class (12); an address form with a second result (10); and effects

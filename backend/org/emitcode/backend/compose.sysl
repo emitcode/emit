@@ -583,12 +583,22 @@ private overlap[F, C](t: TargetDesc[F, C], a: u32, b: u32) -> bool
 
     false
 
+// Whether a part role of `t` reads the low `bits` bits of a register of `of`, twice as many (D1512).
+private reads_low_half[F, C: Eq](t: TargetDesc[F, C], of: u32, bits: u32) -> bool
+    if of != 2 * bits then return false
+
+    val d = desc_of(t, part_form(t, 0) match
+        Some(f) -> f
+        None -> return false)
+
+    operand_width(t, d, value_names_of(d, false)[0]) == of && operand_width(t, d, value_names_of(d, true)[0]) == bits
+
 // The sources each operand `u` reads may take in a composition after `steps`, for entry pattern `e` of `n`
 // operands: a register an operand of the entry of its width that is no immediate, a half of one twice as
-// wide held in a pair, a write of an earlier step of its width in a class sharing a register, or the
+// wide held in a pair, the low half of one a part role reads, a write of an earlier step of its width in a class sharing a register, or the
 // register that reads as zero; an immediate one of its constants, or an immediate
 // operand of the entry.
-private oper_options[F, C](t: TargetDesc[F, C], u: Usable[F], e: MPat, n: u32, steps: Buf[Usable[F]]) -> Buf[Buf[DSrc]]
+private oper_options[F, C: Eq](t: TargetDesc[F, C], u: Usable[F], e: MPat, n: u32, steps: Buf[Usable[F]]) -> Buf[Buf[DSrc]]
     var out: Buf[Buf[DSrc]] = buf()
     var r: usize = 0
 
@@ -606,6 +616,8 @@ private oper_options[F, C](t: TargetDesc[F, C], u: Usable[F], e: MPat, n: u32, s
                 if !imm_operand(e, j) && operand_bits(e, j) == 2 * u.rbits[r] && pair_of(t, 2 * u.rbits[r]).is_some()
                     srcs.push(DsPart(j, 0, u.rbits[r]))
                     srcs.push(DsPart(j, u.rbits[r], u.rbits[r]))
+                elif !imm_operand(e, j) && reads_low_half(t, operand_bits(e, j), u.rbits[r])
+                    srcs.push(DsPart(j, 0, u.rbits[r]))
 
             for s in 0..<steps.len()
                 val q = steps[s]
@@ -722,6 +734,26 @@ search_level1[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, level0: Derivation[
 
     search_entries(t, want, usable_pieces(t))
 
+// The level-1 lines of `t` against `lt`'s catalogue for the entries no rule of `t` and none of `found`, its table so far,
+// covers, found with `full`, the same target with every optional feature on (D3048). A line over a form of a feature
+// that is off is no rule (D2921), so one table serves every set of features.
+search_features[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, found: Buf[string], full: TargetDesc[F, C]) -> Search
+    var covered: Map[string, bool] = map()
+
+    for rules in [legal_rules(t, lt, derive_rules(t).rules), legal_rules(full, lt, derive_rules(full).rules)]
+        for r in rules
+            covered.put((if r.out is DoBranch(_) then "br " else "") + mpat_text(r.pat), true)
+
+    for line in found
+        covered.put(split(line, " := ")[0], true)
+
+    var want: Buf[Entry] = buf()
+
+    for e in catalogue(lt)
+        if covered.get(entry_text(e)).is_none() then want.push(e)
+
+    search_entries(full, want, usable_pieces(full))
+
 // The cheapest composition of `us` for each entry of `want`, a line for each that has one.
 private search_entries[F, C: Eq](t: TargetDesc[F, C], want: Buf[Entry], us: Buf[Usable[F]]) -> Search
     var out = Search(buf(), 0, 0)
@@ -742,12 +774,99 @@ private search_entries[F, C: Eq](t: TargetDesc[F, C], want: Buf[Entry], us: Buf[
 
         if best.is_none() && !e.branch then best = search_pair(t, e, us, &out, scratch)
 
+        if best.is_none() && !e.branch then best = search_identities(t, e, &out, scratch)
+
         best match
             Some(d) -> out.lines.push(comp_line(t, e, d))
             None -> ()
 
     out
 end search_entries
+
+// The most steps a composition has, whichever way it was found.
+private val MOST_STEPS: usize = 3
+
+// The cheapest composition for `e` by a fact of arithmetic that says it in other operations (`identity.sysl`, D3047).
+private search_identities[F, C: Eq](t: TargetDesc[F, C], e: Entry, s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
+    var best: Option[Derived[F]] = None
+
+    for goals in identities(e.pat)
+        by_goals(t, e, goals, s, scratch) match
+            Some(d) -> if best.is_none() || better(t, d, best.unwrap()) then best = Some(d)
+            None -> ()
+
+    best
+
+// The composition that answers each of `goals` by the cheapest of the fewest steps, one or two, each reading what the
+// ones before it answer, where that is no longer than a composition may be; proved as a whole against `e`.
+private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, goals: Buf[Goal], s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
+    val n = entry_operands(e)
+    var steps: Buf[DStep[F]] = buf()
+    var answers: Buf[(u32, u32)] = buf()
+    var cost: u64 = 0
+    var size: u64 = 0
+
+    for g in goals
+        val want = Entry(g.pat, false)
+        val us = usable_pieces(t, g.consts)
+        val one = search_entry(t, want, us, 1, s, scratch)
+        val d = (if one.is_some() then one else search_entry(t, want, us, 2, s, scratch))?
+        val base = u32(steps.len())
+
+        for st in d.steps
+            var reads: Buf[DRead] = buf()
+
+            for r in st.reads
+                val src = r.src match
+                    DsConst(_) -> r.src
+                    DsRes(j, w) -> DsRes(j + base, w)
+                    DsOp(k) -> g.from[usize(k)] match
+                        Given(j) -> DsOp(j)
+                        Earlier(j) ->
+                            val (at, w) = answers[usize(j)]
+
+                            if !reaches(t, steps[usize(at)].form, w, st.form, r.name) then return None
+
+                            DsRes(at, w)
+                    DsPart(k, lo, bits) -> g.from[usize(k)] match
+                        Given(j) -> DsPart(j, lo, bits)
+                        Earlier(_) -> return None
+
+                reads.push(DRead(r.name, r.imm, src))
+
+            steps.push(DStep(st.form, st.op, reads, st.writes))
+
+        d.out match
+            DoWrite(j, w) -> answers.push((j + base, w))
+            _ -> return None
+
+        cost += d.cost
+        size += d.size
+
+    if steps.len() > MOST_STEPS then return None
+
+    val (at, w) = answers[answers.len() - 1]
+    var slots: Buf[string] = buf()
+    var regs: Buf[u32] = buf()
+
+    for k in 0..<n
+        slots.push(s"%${k}")
+        regs.push(k)
+
+    val whole = Derived(s"level1 ${entry_text(e)}", 1, e.pat, slots, buf_filled(usize(n), None), regs, steps, DoWrite(at, w), buf(), cost, NO_GROUP, false, size)
+
+    judged(t, whole, screen_of(e, n), s, scratch)
+end by_goals
+
+// Whether operand `name` of form `to` can read what form `from` writes as its write `w` with no move.
+private reaches[F, C: Eq](t: TargetDesc[F, C], from: u32, w: u32, to: u32, name: string) -> bool
+    val a = piece_of(t, from).unwrap()
+    val b = piece_of(t, to).unwrap()
+
+    for o in b.opers
+        if o.name == name then return overlap(t, a.opers[usize(a.writes[usize(w)])].cls, o.cls)
+
+    false
 
 // The rule an entry's composition makes: pieces `picked` of `us`, reading `reads`, answering `out`. An
 // immediate operand of the entry takes the check of the first step reading it.
@@ -820,7 +939,60 @@ private judged[F, C: Eq](t: TargetDesc[F, C], d: Derived[F], sc: Screen, s: *Sea
 
     if check_cases(t, one, rule_cases(t, e)).errors.is_empty() then Some(e) else None
 
-// The cheaper of `best` and the candidates pieces `picked` of `us` reading `reads` make for `e` — one for
+// What a composition asks beside its cost (D3049).
+private struct Burden
+    // What its steps write beside one register each, a step's states counting as one: flags may hold something for
+    // another instruction.
+    over: usize
+    // How many steps its results wait through before they are last read: each is a register more at that step.
+    held: usize
+    size: u64
+    // How many operands its steps read, a part of one counting twice: `and x, x` is no better a copy than a copy.
+    reads: usize
+
+// Whether composition `a` is to be had before `b`, found earlier (D3049): the cheaper, and at one cost the one with the
+// lighter burden, by its parts in their order.
+better[F, C](t: TargetDesc[F, C], a: Derived[F], b: Derived[F]) -> bool
+    if a.cost != b.cost then return a.cost < b.cost
+
+    val x = burden(t, a)
+    val y = burden(t, b)
+
+    if x.over != y.over then return x.over < y.over
+
+    if x.held != y.held then return x.held < y.held
+
+    if x.size != y.size then x.size < y.size else x.reads < y.reads
+
+private burden[F, C](t: TargetDesc[F, C], d: Derived[F]) -> Burden
+    var b = Burden(0, 0, d.size, 0)
+    // By step, the last step that reads a result of it.
+    var last: Buf[usize] = buf()
+
+    for k in 0..<d.steps.len()
+        val st = d.steps[k]
+
+        last.push(k + 1)
+
+        if st.writes.len() > 1 then b.over += st.writes.len() - 1
+
+        if !writes_no_state(t, st.form) then b.over += 1
+
+        for r in st.reads
+            b.reads += 1
+
+            r.src match
+                DsRes(j, _) -> last[usize(j)] = k
+                DsPart(_, _, _) -> b.reads += 1
+                _ -> ()
+
+    for k in 0..<last.len()
+        b.held += last[k] - k - 1
+
+    b
+end burden
+
+// The better of `best` and the candidates pieces `picked` of `us` reading `reads` make for `e` — one for
 // each write of the last step the entry's value can be — that pass.
 private consider[F, C: Eq](t: TargetDesc[F, C], e: Entry, us: Buf[Usable[F]], picked: Buf[u32], reads: Buf[Buf[DRead]], sc: Screen, s: *Search,
         scratch: Buf[u128], best: Option[Derived[F]]) -> Option[Derived[F]]
@@ -839,7 +1011,7 @@ private consider[F, C: Eq](t: TargetDesc[F, C], e: Entry, us: Buf[Usable[F]], pi
     for o in outs
         val d = comp_rule(e, us, picked, reads, o)
 
-        if b.is_some() && b.unwrap().cost <= d.cost then continue
+        if b.is_some() && !better(t, d, b.unwrap()) then continue
 
         judged(t, d, sc, s, scratch) match
             Some(x) -> b = Some(x)
@@ -1287,13 +1459,24 @@ derive_all[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const string)
     Ok(more) -> derive_with(t, more)
     Err(why) -> panic(s"the level-1 table of '${t.name}': ${why}")
 
+// Every line of `t`'s level-1 table: the catalogue's entries; for a target that promotes, legalisation's `idioms`
+// (D2932); and for one with optional features, what `full`, it with all of them, covers and it does not (D3048).
+level1_lines[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, idioms: bool = false, full: Option[TargetDesc[F, C]] = None) -> Buf[string]
+    var lines = search_level1(t, lt, derive_rules(t)).lines
+
+    if idioms then lines.extend(search_idioms(t, lt, derive_rules(t)).lines.view())
+
+    full match
+        Some(f) -> lines.extend(search_features(t, lt, lines, f).lines.view())
+        None -> ()
+
+    lines
+
 // The level-1 table of `t` as the generated file holds it: a module header, the table as a `val` named
 // `name`, one string a line.
-level1_file[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, unit: string, name: string, member: string, idioms: bool = false) -> string
-    val found = search_level1(t, lt, derive_rules(t))
-
-    // The table of a target that promotes has legalisation's idioms after the catalogue's entries (D2932).
-    if idioms then found.lines.extend(search_idioms(t, lt, derive_rules(t)).lines.view())
+level1_file[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, unit: string, name: string, member: string, idioms: bool = false,
+        full: Option[TargetDesc[F, C]] = None) -> string
+    val lines = level1_lines(t, lt, idioms, full)
 
     var out = s"module ${unit}\n\n// The level-1 rules of ${t.name} (`docs/optimizer.md § Rules derived from instruction semantics`, D999,\n" +
         "// D1328–D1333): for each entry of the catalogue no level-0 rule covers, the cheapest composition of one,\n" +
@@ -1301,7 +1484,7 @@ level1_file[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, unit: string, name: s
         s"// `${member}` searches again and holds this table to what it finds.\n" +
         s"val ${name}: []const string = [\n"
 
-    for k in 0..<found.lines.len()
-        out = out + "    \"" + found.lines[k] + "\"" + (if k + 1 < found.lines.len() then ",\n" else "\n")
+    for k in 0..<lines.len()
+        out = out + "    \"" + lines[k] + "\"" + (if k + 1 < lines.len() then ",\n" else "\n")
 
     out + "]\n"

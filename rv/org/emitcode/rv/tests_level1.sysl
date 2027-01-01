@@ -2,7 +2,7 @@ module org.emitcode.rv
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{Derivation, derive_rules, search_level1, search_idioms, check_derived, coverage_errors}
+import org.emitcode.backend.{Derivation, derive_rules, level1_lines, check_derived, coverage_errors}
 
 // The keys of RISC-V's legal table no rule covers, each with why (D1331). Memory is selected by the
 // description's memory forms, not by a rule.
@@ -40,15 +40,11 @@ private sets(x: u32) -> Buf[Buf[string]]
 
 private all_rules() -> Derivation[RvOp] = Derivation(rv_rules(rv_desc(), rv_legal()), derive_rules(rv_desc()).table, buf())
 
-// The checked-in tables are what the search finds now, on the base alone.
+// The checked-in tables are what the search finds now: on the base, and on every extension for what the base leaves.
 private searched(x: u32) -> string
-    rv_use([s"rv${x}"]).unwrap()
+    val fs = rv_select([s"rv${x}"]).unwrap()
 
-    val t = rv_desc()
-    var lines = search_level1(t, rv_legal(), derive_rules(t)).lines
-
-    lines.extend(search_idioms(t, rv_legal(), derive_rules(t)).lines.view())
-    lines.join("\n")
+    level1_lines(rv_target(fs), rv_table(fs), true, Some(rv_full(fs))).join("\n")
 
 @test(timeout: 1800)
 level1_the_rv64_table_is_what_the_search_finds()
@@ -58,7 +54,7 @@ level1_the_rv64_table_is_what_the_search_finds()
 level1_the_rv32_table_is_what_the_search_finds()
     assert_eq(searched(32), RV32_LEVEL1.join("\n"))
 
-// Every rule in force for each set of features, derived, searched, spelled again and authored, refines its
+// Every rule in force for each set of features, derived, searched and spelled again, refines its
 // template at every assignment the check makes.
 @test(timeout: 1800)
 level1_every_rv_rule_passes_the_check()

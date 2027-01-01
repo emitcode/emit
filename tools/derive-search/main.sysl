@@ -7,17 +7,17 @@ import org.emitcode.k48.{k48_target, k48_table}
 import org.emitcode.ppc.{ppc_target, ppc_table}
 import org.emitcode.a64.{a64_cached, aarch64_table}
 import org.emitcode.hex.{hex_cached, hex_table}
-import org.emitcode.rv.{rv_select, rv_table, rv_target}
+import org.emitcode.rv.{rv_full, rv_select, rv_table, rv_target}
 
 private fail(message: string) -> never
     eprints(s"derive-search: ${message}\n")
     exit(1)
 
-// RISC-V's table is made on the base alone, and serves every set of extensions (D2932).
+// RISC-V's table is made on the base, and then on every extension for what the base leaves (D2932, D3048).
 private rv_base(width: string, name: string) -> string
     val fs = rv_select([width]).unwrap()
 
-    level1_file(rv_target(fs), rv_table(fs), "org.emitcode.rv", name, "rv/tests_level1.sysl", idioms = true)
+    level1_file(rv_target(fs), rv_table(fs), "org.emitcode.rv", name, "rv/tests_level1.sysl", idioms = true, full = Some(rv_full(fs)))
 
 main(args: []string)
     if args.len != 3 then fail("usage: derive-search <b8|k48|ppc|a64|hex|rv64|rv32> <level1.sysl>")

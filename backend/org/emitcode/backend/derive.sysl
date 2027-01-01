@@ -273,7 +273,7 @@ form_price[F, C](t: TargetDesc[F, C], d: Desc[C]) -> Price
     Price(d.cost, bytes)
 
 // Whether form `i` of `t` writes no state, by its effects.
-private writes_no_state[F, C](t: TargetDesc[F, C], i: u32) -> bool
+writes_no_state[F, C](t: TargetDesc[F, C], i: u32) -> bool
     for e in t.forms[usize(i)].desc.effects
         e match
             EfSets(_) -> return false

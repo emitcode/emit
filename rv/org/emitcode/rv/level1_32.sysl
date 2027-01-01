@@ -29,5 +29,6 @@ val RV32_LEVEL1: []const string = [
     "cmp.ne(%0:32, 0x0:32) := RAlu(ASltu) [=0 %0] => @0.0",
     "shr.s.mod(shl.mod(%0:32, 0x18:32), 0x18:32) := RShI(HSlli) [%0 =24] ; RShI(HSrai) [@0.0 =24] => @1.0",
     "and(%0:32, 0xffff:32) := RShI(HSlli) [%0 =16] ; RShI(HSrli) [@0.0 =16] => @1.0",
-    "shr.s.mod(shl.mod(%0:32, 0x10:32), 0x10:32) := RShI(HSlli) [%0 =16] ; RShI(HSrai) [@0.0 =16] => @1.0"
+    "shr.s.mod(shl.mod(%0:32, 0x10:32), 0x10:32) := RShI(HSlli) [%0 =16] ; RShI(HSrai) [@0.0 =16] => @1.0",
+    "select(%0:1, %1:32, %2:32) := RAlu(ACzeroEqz) [%1 %0] ; RAlu(ACzeroNez) [%2 %0] ; RAlu(AOr) [@1.0 @0.0] => @2.0"
 ]

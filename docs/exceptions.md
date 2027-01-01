@@ -41,9 +41,9 @@ Lines of code without tests.
 | `a64` | 8369 | 3317 | 0 | 1143 |
 | `k48` | 1174 | 0 | 0 | 0 |
 | `b8` | 1402 | 0 | 21 | 60 |
-| `ppc` | 1268 | 0 | 13 | 50 |
-| `hex` | 1286 | 0 | 5 | 30 |
-| `rv` | 1035 | 0 | 6 | 18 |
+| `ppc` | 1260 | 0 | 0 | 44 |
+| `hex` | 1278 | 0 | 0 | 24 |
+| `rv` | 1034 | 0 | 0 | 16 |
 
 ## The exceptions
 
@@ -69,14 +69,11 @@ All of them are AArch64's, in files older than the rule, so nothing else was tri
 ## Rules a person wrote
 
 Authored rules, for keys that derivation and the level-1 search leave open. Each is checked against the semantics as a derived one is, so none can be wrong; the question is why the
-search does not find it.
+search does not find it. PowerPC, Hexagon and RISC-V had 24 lines of them, which three facts of arithmetic in the engine replaced (D3047).
 
 | code | lines | what they say | why they are written |
 |---|---|---|---|
 | `b8/authored.sysl` | 21 | signed comparisons, 16-bit logic by halves, 16-bit comparisons as values | most take four steps or more, where the search stops at three; the rest it did not find |
-| `ppc/authored.sysl` | 13 | shifts by a register with the count masked, remainders, and a doubleword's low word | the search tries no mask but 0, 1 and all ones, and stops a step short of a remainder |
-| `hex/authored.sysl` | 5 | shifts by a register with the count masked | the same mask |
-| `rv/authored.sysl` | 6 | `select` from two `czero` and an `or` | two values computed apart that meet, which the search does not try (places.md, the table's last row) |
 
 ## Programs handled for another reason
 
@@ -99,10 +96,10 @@ Code that reads or finishes a program and chooses nothing. It is listed so that 
 | `b8/level.sysl` | 31 | the stages handed the shared selector, the rules and the verifier |
 | `b8/finish.sysl` | 15 | the frame hook: a return and an incoming argument's load, once the frame is laid out |
 | `b8/object.sysl` | 14 | each function assembled by the shared assembler |
-| `ppc/level.sysl` | 30 | as Bitty8's |
+| `ppc/level.sysl` | 24 | as Bitty8's |
 | `ppc/show.sysl` | 20 | selected code written and counted, for the corpus |
-| `hex/level.sysl` | 30 | as Bitty8's |
-| `rv/level.sysl` | 18 | as Bitty8's |
+| `hex/level.sysl` | 24 | as Bitty8's |
+| `rv/level.sysl` | 16 | as Bitty8's |
 
 ## The hooks
 

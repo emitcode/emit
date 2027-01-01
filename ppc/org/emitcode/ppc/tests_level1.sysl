@@ -2,10 +2,10 @@ module org.emitcode.ppc
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{Derived, RuleCase, Derivation, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_keys, key_sources,
+import org.emitcode.backend.{Derivation, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_keys, key_sources,
     mem_forms, authored_rules, rule_cases, check_cases}
 
-// PowerPC's derived rules, its level-1 table and its authored rules: the table is what the search finds, every
+// PowerPC's derived rules and its level-1 table: the table is what the search finds, every
 // rule refines what it stands for, and what covers each key of the legal table.
 
 private ppc_all() -> Derivation[POp] = derive_all(ppc_cached(), ppc_table(), PPC_LEVEL1)
@@ -36,24 +36,7 @@ ppc_every_derived_rule_passes_the_check()
     assert_eq(r.errors.join("\n"), "")
     assert_eq(r.refused, 0)
 
-@test
-ppc_every_authored_rule_passes_the_check()
-    val t = ppc_cached()
-    val rs = ppc_authored_rules()
-    var cases: Buf[RuleCase[POp]] = buf()
-
-    for r in rs
-        assert(r.authored)
-
-        for c in rule_cases(t, r)
-            cases.push(c)
-
-    val rep = check_cases(t, rs, cases)
-
-    assert_eq(rep.errors.join("\n"), "")
-    assert_eq((rs.len(), rep.exhaustive, rep.boundary, rep.refused), (11, 0, 11, 0))
-
-// An authored shift that does not mask its count is refused by the check: the machine reads one more bit.
+// A shift that does not mask its count is refused by the check: the machine reads one more bit.
 @test
 ppc_an_unmasked_shift_is_no_rule_for_a_count_modulo_the_width()
     val t = ppc_cached()
@@ -62,19 +45,15 @@ ppc_an_unmasked_shift_is_no_rule_for_a_count_modulo_the_width()
 
     assert(!rep.errors.is_empty())
 
-// What covers each key of the legal table: a derived rule, the level-1 table, an authored rule or the shared
-// selector's own; and what nothing covers.
+// What covers each key of the legal table: a derived rule, the level-1 table or the shared selector's own; no rule a
+// person wrote; and what nothing covers.
 @test
 ppc_what_covers_each_key()
-    var all = ppc_all().rules
-
-    all.extend(ppc_authored_rules().view())
-
     var counts: [5]u32 = [0, 0, 0, 0, 0]
     val words = ["derived", "level 1", "authored", "shared", "none"]
     var none: Buf[string] = buf()
 
-    for (k, src) in key_sources(ppc_table(), all, mem_forms(ppc_cached()))
+    for (k, src) in key_sources(ppc_table(), ppc_all().rules, mem_forms(ppc_cached()))
         for w in 0..<5
             if words[w] == src then counts[w] += 1
 
@@ -85,4 +64,4 @@ ppc_what_covers_each_key()
     assert_eq(none.join(", "), "shl.mod(%0:32, #1:32), shr.u.mod(%0:32, #1:32)")
     // Level 0 has eleven at each width (`add`, `and`, `or`, `xor`, `neg`, `mul`, both divisions, the
     // arithmetic shift by a constant, `clz` and `popcnt`) and `extsw`.
-    assert_eq((counts[0], counts[1], counts[2], counts[3], counts[4]), (23, 49, 11, 8, 2))
+    assert_eq((counts[0], counts[1], counts[2], counts[3], counts[4]), (23, 60, 0, 8, 2))

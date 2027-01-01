@@ -124,7 +124,7 @@ ppc_an_and_of_a_not_is_one_form()
 @test
 ppc_gap_an_addition_and_its_comparison_with_zero()
     assert_eq(body("%a: i64, %b: i64, %x: i64", "i64", "%s = add.wrap %a, %b\n%p = cmp.eq %s, i64 0\n%r = select %p, %x, %s\nret %r"),
-        "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %x:g64 = arg r5\n    %s:g64 = add %s, %a, %b\n    %0:g64 = li %0, 0\n    %1:g64, %2:crf = subf. %1, %0, %s\n    %p:crbit = crmove %p, 4*%2+eq\n    %r:g64 = isel %r, %x, %s, %p\n    blr r3: %r\n")
+        "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %x:g64 = arg r5\n    %s:g64 = add %s, %a, %b\n    %0:g64 = li %0, 0\n    %1:crf = cmpld %1, %0, %s\n    %p:crbit = crmove %p, 4*%1+eq\n    %r:g64 = isel %r, %x, %s, %p\n    blr r3: %r\n")
 
 @test
 ppc_a_byte_is_stored_as_one_and_not_masked()
@@ -153,7 +153,7 @@ ppc_the_rules_that_cover_an_operand_of_an_and()
     var out: Buf[string] = buf()
 
     for r in ppc_rules()
-        if r.authored || r.level == 1 then continue
+        if r.level == 1 then continue
 
         r.pat match
             MpOp(_, _, args) ->
@@ -173,7 +173,7 @@ ppc_counts_and_divisions_are_selected_by_their_rules()
     assert_eq(body("%a: i64", "i64", "%r = clz %a\nret %r"), "    %a:g64 = arg r3\n    %r:g64 = cntlzd %r, %a\n    blr r3: %r\n")
     assert_eq(body("%a: i64", "i64", "%r = popcnt %a\nret %r"), "    %a:g64 = arg r3\n    %r:g64 = popcntd %r, %a\n    blr r3: %r\n")
     assert_eq(body("%a: i64, %b: i64", "i64", "%r = div.s.poison %a, %b\nret %r"), "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %r:g64 = divd %r, %a, %b\n    blr r3: %r\n")
-    assert_eq(body("%a: i64, %b: i64", "i64", "%r = rem.u.poison %a, %b\nret %r"), "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %0:g64 = divdu %0, %a, %b\n    %1:g64 = mulld %1, %0, %b\n    %r:g64 = subf %r, %1, %a\n    blr r3: %r\n")
+    assert_eq(body("%a: i64, %b: i64", "i64", "%r = rem.u.poison %a, %b\nret %r"), "    %a:g64 = arg r3\n    %b:g64 = arg r4\n    %0:g64 = divdu %0, %a, %b\n    %1:g64 = mulld %1, %b, %0\n    %r:g64 = subf %r, %1, %a\n    blr r3: %r\n")
 
 // The `not` is an `xor` with a condition set for it, where `crandc` would take both it and the `and`.
 @test

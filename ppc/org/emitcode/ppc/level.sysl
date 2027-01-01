@@ -3,7 +3,7 @@ module org.emitcode.ppc
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
 import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, select_desc, address_costs_of}
+    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
@@ -11,7 +11,7 @@ import org.emitcode.opt.{Costs, Pick}
 // function of PowerPC's forms on virtual registers typed by class, and every fact the verifier asks of an
 // operation — its effects, its targets, its values' classes, its immediates — is read from the
 // description, so the level is the description's and nothing of its own. Selection is the shared
-// selector's, over the derived rules, the level-1 table and the authored rules (D1510, D1511).
+// selector's, over the derived rules and the level-1 table (D1510, D3047).
 
 struct PpcL
 end PpcL
@@ -85,25 +85,16 @@ impl Target for PpcT
     description() -> TargetDesc[POp, PpcCls] = ppc_cached()
 end Target
 
-// Every rule the shared selector selects PowerPC by, derived once per thread: level 0, the level-1 table,
-// then the authored rules (D1511).
+// Every rule the shared selector selects PowerPC by, derived once per thread: level 0, and then the
+// level-1 table.
 @thread_local
 var PPC_RULES: Option[Buf[Derived[POp]]] = None
 
 ppc_rules() -> Buf[Derived[POp]]
     if PPC_RULES.is_none()
-        val t = ppc_cached()
-        var all = derive_all(t, ppc_table(), PPC_LEVEL1).rules
-
-        all.extend(ppc_authored_rules().view())
-        PPC_RULES = Some(all)
+        PPC_RULES = Some(derive_all(ppc_cached(), ppc_table(), PPC_LEVEL1).rules)
 
     PPC_RULES.unwrap()
-
-// The authored rules read (D1511); a table that does not read is a defect of the target, which its tests see.
-ppc_authored_rules() -> Buf[Derived[POp]] = authored_rules(ppc_cached(), ppc_table(), PPC_AUTHORED_RULES) match
-    Ok(rs) -> rs
-    Err(why) -> panic(s"PowerPC's authored rules: ${why}")
 
 // What the shared selector selects PowerPC by.
 ppc_select_by() -> SelectBy[POp] = select_by(ppc_cached(), ppc_rules(), ppc_table())

@@ -2,7 +2,7 @@
 
 The target `rv` (`rv/`, module `org.emitcode.rv`) is here to test EMIT's founding claim: that a target is a fairly small
 description, and that good code follows from the engine's design. It is data only. There is no selector in it, no rule for
-one instruction, and one authored line. This page says what it chose, and then the part that matters most: what the
+one instruction, and no rule a person wrote. This page says what it chose, and then the part that matters most: what the
 engine derived from the description, what it searched for, what had to be written by hand, and what it cannot do yet.
 
 It climbs rungs 1 to 3 of [`backends.md`](backends.md) § The bring-up ladder: a sound description, every encoding held to
@@ -40,10 +40,9 @@ Of RV64 with M, Zba, Zbb, Zbs and Zicond:
 | source | what |
 |---|---|
 | **derived** from semantics (level 0) | every arithmetic, logical, shift and count instruction, both high products, the divisions, `slt`/`sltu` and their immediates, `sh1add`…`sh3add` and their `.uw` forms, `add.uw`, `slli.uw`, `andn`, `orn`, `xnor`, the minima and maxima, the rotates, `rev8`, `sext.b`, `sext.h`, `zext.h`, `bset`, `bclr`, `binv`, `bext`, `bexti`, `czero.eqz`, `czero.nez`, and every `…w` instruction |
-| **searched** (level 1) | `not`, `neg`, the comparisons no instruction makes, the ten branches, a comparison with 0, and the shift pairs that extend where Zbb or Zba is off: 26 lines, generated |
+| **searched** (level 1) | `not`, `neg`, the comparisons no instruction makes, the ten branches, a comparison with 0, the shift pairs that extend where Zbb or Zba is off, and a `select` of two values with Zicond: 27 lines, generated. The search runs on the base, and again with every extension for what the base leaves (D3048) |
 | **the shared selector** | constants, loads and stores with their extension, `x0` for 0, arguments, calls, branches |
 | **legalisation** | without M a call for `mul` and `div`; without Zbb the counts, rotates, reversals, minima (D2939) |
-| **authored** | one line: a `select` of two values with Zicond |
 
 `tests_select.sysl` holds the claim: for thirty-four operations, exact text with the extension on, exact text with it off, and a
 check that neither the base nor all the *other* extensions together ever print that instruction. Nothing outside the
@@ -85,7 +84,6 @@ the instruction. [`places.md`](places.md) is the proposal.
 | `i64 0x5555555555555555` | 8 instructions | 4 | **a value used twice in a constant's plan**: `x + (x << 32)` |
 | `mul %a, i64 3` | `addi`; `mul` | `sh1add` | **a product by a constant from the target's own additions and shifts**, priced against `mul` |
 | `select (%a < 0), -%a, %a` | `slt`; `sub`; `czero` ×2; `or` | `neg`; `max` | `abs` is written out by the legal table, but nothing recognises it in a `select`, and `max(a, -a)` is not searched |
-| `select %c, %a, %b` | right, but authored | the same three | **a search that joins two values computed apart.** Level 1 follows chains, so it stops at two steps that meet |
 | `ext.s i128 a × ext.u i128 b`, high half | expanded | `mulhsu` | the IR has no mixed-sign high product |
 
 Four gaps are not about selection.
