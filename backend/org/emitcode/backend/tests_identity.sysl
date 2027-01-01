@@ -152,6 +152,9 @@ enum IOp derives Eq, Hash
     // Shifts left by the low four bits of its count, one more than the width takes.
     IShl
     IShlX
+    // Shifts left by what its count is with every bit turned, and the instruction that turns them.
+    IShlN
+    INot
     IDiv
     IMul
     // `a` where `c` is not 0 (or is, for `z`), else 0.
@@ -183,6 +186,8 @@ private i_sem(op: IOp) -> Sem
             s.set("e", s.zext(s.cmp(CcEq, r, s.k(0, 8)), 8))
         IAnd(_) -> s.set("d", s.band(s.r("a", 8), s.r("k", 8)))
         IShl | IShlX -> s.set("d", s.trunc(s.shl(s.zext(s.r("a", 8), 16), s.band(s.zext(s.r("b", 8), 16), s.k(15, 16))), 8))
+        IShlN -> s.set("d", s.trunc(s.shl(s.zext(s.r("a", 8), 16), s.band(s.zext(s.bxor(s.r("b", 8), s.k(255, 8)), 16), s.k(15, 16))), 8))
+        INot -> s.set("d", s.bxor(s.r("a", 8), s.k(255, 8)))
         IDiv -> s.set("d", s.div(DvDivU, s.r("a", 8), s.r("b", 8)))
         IMul -> s.set("d", s.mul(s.r("a", 8), s.r("b", 8)))
         IKeep(z) -> s.set("d", picks(s, z, s.r("a", 8)))
@@ -202,6 +207,8 @@ private i_shape(op: IOp) -> Desc[ICls] = op match
     IAnd(_) -> syntax_desc([def("d", R8), use("a", R8), imm[ICls]("k", 0, 255)], "andi").needing(["andi"])
     IShl -> three("shl").needing(["shl"])
     IShlX -> syntax_desc([def("d", R8), use("a", R8), use("b", X8)], "shlx").needing(["shlx"])
+    IShlN -> three("shln").needing(["shln"])
+    INot -> syntax_desc([def("d", R8), use("a", R8)], "not").needing(["not"])
     IDiv -> three("div").costing(5).needing(["div"])
     IMul -> three("mul").costing(3).needing(["mul"])
     IKeep(_) -> syntax_desc([def("d", R8), use("a", R8), use("c", R8)], "keep").needing(["keep"])
@@ -219,7 +226,7 @@ private toy(asked: []const string) -> TargetDesc[IOp, ICls]
     classes.push(class_desc(X8, "x", 0, [4, 5], 8))
     states.push(state_desc("f", 1, ["c"]))
 
-    for n in ["subf", "andf", "andi", "shl", "shlx", "div", "mul", "keep", "mask"]
+    for n in ["subf", "andf", "andi", "shl", "shlx", "shln", "not", "div", "mul", "keep", "mask"]
         fs.push(feature_switch(n))
 
     var t = TargetDesc("identity-toy", banks, classes, describe_forms(op -> i_shape(op).with_sem(i_sem(op))), states, 16)
@@ -268,6 +275,29 @@ identity_a_choice_is_found_through_its_halves()
     assert_eq(found(["keep"]), CHOICE)
     // A mask and an `and` keep a value in two steps, so the whole would take five, and a composition has three.
     assert_eq(found(["mask"]), "")
+
+// A piece after the first may take two steps itself, the second reading the first of its own and not of the whole.
+@test
+identity_a_later_piece_takes_two_steps()
+    assert_eq(found(["shln", "not", "andi"]), "shl.mod(%0:8, %1:8) := IAnd [%1 =7] ; INot [@0.0] ; IShlN [%0 @1.0] => @2.0")
+    assert_eq(found(["shln", "andi"]), "")
+
+// What a composition found by a fact costs and how long it is are those of all its steps, as the rule its line makes has
+// them: it is by these that the best of several facts is had.
+@test
+identity_a_composition_costs_what_all_its_steps_do()
+    val t = toy(["shl", "andi", "div", "mul", "keep"])
+    var costs = ""
+
+    for p in [two(OpShift(ShShl, AmMod), 8), two(OpDiv(DvRemU, DmPoison), 8), choice(8)]
+        var s = Search(buf(), 0, 0)
+        val d = search_identities(t, Entry(p, false), &s, buf()).unwrap()
+        val made = level1_rules(t, table(), [comp_line(t, Entry(p, false), d)]).unwrap()[0]
+
+        assert_eq((d.cost, d.size), (made.cost, made.size))
+        costs = costs + s"${d.cost} "
+
+    assert_eq(costs, "2 9 3 ")
 
 // A piece whose answer the next one's operand cannot hold makes no composition.
 @test

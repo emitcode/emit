@@ -787,7 +787,7 @@ end search_entries
 private val MOST_STEPS: usize = 3
 
 // The cheapest composition for `e` by a fact of arithmetic that says it in other operations (`identity.sysl`, D3047).
-private search_identities[F, C: Eq](t: TargetDesc[F, C], e: Entry, s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
+search_identities[F, C: Eq](t: TargetDesc[F, C], e: Entry, s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
     var best: Option[Derived[F]] = None
 
     for goals in identities(e.pat)
