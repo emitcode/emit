@@ -3,6 +3,7 @@ module org.emitcode.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{exists, make_dir_all, read_text, remove_dir_all, remove_file, symlink, temp_dir, write_text}
+import sysl.process.capture
 
 // The SDK `xcrun` names, remembered while everything it was decided from is as it was (D2383). Each
 // question is of a directory of the test's own; the answer shows whether `xcrun` was asked, since what
@@ -163,22 +164,14 @@ sdkc_what_cannot_be_remembered_is_asked_each_time()
     remove_dir_all(d).unwrap()
 end sdkc_what_cannot_be_remembered_is_asked_each_time
 
+// The answer depends on the `xcrun` that is started to ask, which is the one a shell finds.
 @test
-sdkc_a_program_is_the_first_of_its_name_on_the_path()
-    val d = temp_dir("cmit-sdk-").unwrap()
+sdkc_this_machines_question_names_the_xcrun_that_runs()
+    val shell = capture("/bin/sh", ["-c", "command -v xcrun"]).unwrap()
 
-    make_dir_all(d + "/a/tool").unwrap()
-    make_dir_all(d + "/b").unwrap()
-    make_dir_all(d + "/c").unwrap()
-    write_text(d + "/b/tool", "").unwrap()
-    write_text(d + "/c/tool", "").unwrap()
-    // A directory of the name is no program.
-    assert_eq(program_on(s"${d}/none:${d}/a:${d}/b:${d}/c", "tool"), Some(d + "/b/tool"))
-    assert_eq(program_on(s"${d}/c:${d}/b", "tool"), Some(d + "/c/tool"))
-    assert_eq(program_on(s"${d}/a", "tool"), None)
-    assert_eq(program_on("", "no-such-tool"), None)
-    remove_dir_all(d).unwrap()
-end sdkc_a_program_is_the_first_of_its_name_on_the_path
+    assert(shell.text.trim() != "")
+    assert_eq(sdk_question().xcrun, Some(shell.text.trim()))
+end sdkc_this_machines_question_names_the_xcrun_that_runs
 
 // This machine's: the answer remembered is the one `xcrun` gives.
 @test

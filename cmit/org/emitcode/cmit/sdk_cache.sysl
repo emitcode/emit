@@ -2,9 +2,9 @@ module org.emitcode.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.env
-import sysl.fs.{Meta, cache_dir, is_file, make_dir_all, metadata, read_link, read_text, write_text_atomic}
+import sysl.fs.{Meta, cache_dir, make_dir_all, metadata, read_link, read_text, write_text_atomic}
 import sysl.path.{join as path_join, parent}
-import sysl.process.{capture, Exited}
+import sysl.process.{capture, Exited, find_program}
 import sysl.text.str_builder
 
 // The macOS SDK `xcrun` names, remembered (D2383).
@@ -97,18 +97,8 @@ end file_state
 
 private meta_state(m: Meta) -> string = s"${m.device}/${m.inode} ${m.size} ${m.modified.us} ${m.changed.us}"
 
-// The program a command `name` starts, by the directories `dirs`, a `$PATH`.
-program_on(dirs: string, name: string) -> Option[string]
-    for d in dirs.split(":")
-        val file = path_join(if d == "" then "." else d, name)
-
-        if is_file(file) then return Some(file)
-
-    None
-end program_on
-
 // The question on this machine, as this process's environment puts it.
-private sdk_question() -> SdkQuestion
+sdk_question() -> SdkQuestion
     var places: Buf[string] = buf()
 
     for p in ["/var/db/xcode_select_link", "/var/select/developer_dir", "/Applications/Xcode.app",
@@ -116,7 +106,7 @@ private sdk_question() -> SdkQuestion
         places.push(p)
 
     SdkQuestion(cache_dir().map((d) -> path_join(d, "cmit/macos-sdk")), env.get("DEVELOPER_DIR"),
-        program_on(env.get("PATH").unwrap_or(""), "xcrun"), places)
+        find_program("xcrun"), places)
 end sdk_question
 
 // The macOS SDK `xcrun` names, or `None` where it names none.

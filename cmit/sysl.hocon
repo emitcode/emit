@@ -9,6 +9,9 @@ package {
   sysl    = "0.27.0"
 }
 
+// C programs the tests embed, not modules of this package.
+exclude = ["tests/c"]
+
 dependencies {
   // The scanner, the Pratt loop for expressions, spans, the scoped typedef kinds, the source set
   // behind multi-file diagnostics, and diagnostics.

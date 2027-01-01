@@ -22198,3 +22198,10 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 **Question:** where a word is a class of its own and crosses in a wider register, the shared selector extended it by zeros whatever the signature said. A receiver now goes by the mark.
 **Choice:** the sender goes by it too: `sext` by the sign, anything else by zeros, for a result and for an argument, in a register or on the stack. A register known to hold the value extended so is sent as it is. Functions made at random found the disagreement on Bitty8, and PowerPC had it too, where the third thing D2999 leaves out is now done.
 **Alternatives:** *Receivers that trust `zext` alone* — C's `int` is the commonest thing PowerPC passes, and its ABI extends it by the sign.
+
+## D3046. The library finds the program a name starts
+*2027-01-01 · `cmit/…/sdk_cache.sysl` `sdk_question` · Decided (Claude, 2027-01-01, D3046)*
+
+**Question:** cmit remembers the macOS SDK with the state of the `xcrun` that named it (D2383), and looked for that `xcrun` along `$PATH` itself. sysl 0.25.0's `sysl.process` has `find_program`. Is ours still wanted?
+**Choice:** No. `find_program` makes the search that starting a program makes, so what is remembered is the state of the file that answered. Ours took the first file of the name, runnable or not, and knew nothing of the list used where there is no `PATH`. Every manifest now asks for sysl 0.27.0.
+**Alternatives:** *Keep ours and refuse what cannot be run* — a second copy of a search whose answer is right only while it agrees with the first.
