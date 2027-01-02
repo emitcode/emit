@@ -248,7 +248,7 @@ floating-point arithmetic.
 A target written as data selects through **one shared selector** (`backend/select_desc.sysl`, D1510), and
 has no selector code of its own. Bitty8's `impl Stages` is five one-line members. The selector reads:
 
-- **the rules**: those derived at level 0, the target's level-1 table, then its **authored rules**;
+- **the rules**: those derived at level 0, the target's level-1 table, then its **authored rules** where it has any;
 - **the memory and constant forms**, found in the semantics (D1515). A memory form is one load or store
   through a register, a register plus an offset, an absolute address, a frame object or the incoming
   area; it may extend what it loads or store a register's low bits (D2928), and may need its address aligned, which it
@@ -292,7 +292,7 @@ value's class is the narrowest that holds its width (D1514).
 **Authored rules** (D1511) are the keys derivation leaves open (D1331), written as level-1 lines
 (`entry := Form srcs ; … => out`) and read by `authored_rules`. Each one goes through the same rule
 check as a derived rule (exhaustive at 8 bits, at the boundaries above) and is proved by z3 (D1332).
-Bitty8's 14 are in `b8/authored.sysl`, and no other target has any (D3047). `key_sources` reports what covers each legal key: derived, level
+No target has any now: the search finds them all (D3047, D3051, D3052). `key_sources` reports what covers each legal key: derived, level
 1, authored, shared, or none. Bitty8 has none.
 
 Rung 3 is completed by running the selected MIR (`backend/select_run.sysl`, D1518): each function becomes

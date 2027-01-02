@@ -33,7 +33,7 @@ The founding aim is that a target is a fairly small description, and good code f
 | target | lines | selection |
 |---|---|---|
 | 48K | 1,745 | the shared selector |
-| Bitty8 | 2,125 | the shared selector, with 14 authored rules |
+| Bitty8 | 2,125 | the shared selector |
 | AArch64 | 13,523 | its own selector |
 
 AArch64 has more instructions, so it will always be the largest. But its selection is written by hand: `select.sysl`

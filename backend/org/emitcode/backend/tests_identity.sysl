@@ -2,6 +2,7 @@ module org.emitcode.backend
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import org.emitcode.ir.*
 import org.emitcode.interp.{IVal, int_val}
 import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mpat_text, mach_value}
@@ -33,7 +34,8 @@ private text(p: MPat) -> string
                 out = out + (x match
                     Given(k) -> s" %${k}"
                     Half(k, high) -> s" %${k}.${if high then "hi" else "lo"}"
-                    Earlier(k) -> s" @${k}")
+                    Earlier(k) -> s" @${k}"
+                    Above(k, low) -> s" @${k}:%${low}.lo")
 
             for c in g.consts
                 out = out + s" =${c}"
@@ -82,6 +84,32 @@ identity_what_has_no_halves()
             of(OpBit(BwAnd), 16, [MpReg(0, 16), MpLit(255, 16)]), of(OpBit(BwAnd), 16, [MpLit(255, 16), MpReg(0, 16)])]
         assert_eq((mpat_text(p), identities(p).len()), (mpat_text(p), 0))
 
+// A comparison of `w` bits by others: a signed one by the unsigned, its sign bits turned in whole operands or in halves,
+// and equality by what differs in either half. They are worth six steps, and every other fact three.
+@test
+identity_a_comparison_is_another()
+    val cmp = (c: Cc, w: u32) -> of(OpCmp(c), 1, [MpReg(0, w), MpReg(1, w)])
+
+    for (c, n) in [(CcSlt, "ult"), (CcSle, "ule"), (CcSgt, "ugt"), (CcSge, "uge")]
+        assert_eq(text(cmp(c, 16)), "xor(%0:16, 0x8000:16) <- %0 =32768\nxor(%0:16, 0x8000:16) <- %1 =32768\n" +
+            s"cmp.${n}(%0:16, %1:16) <- @0 @1\nxor(%0:8, 0x80:8) <- %0.hi =128\nxor(%0:8, 0x80:8) <- %1.hi =128\n" +
+            s"cmp.${n}(%0:16, %1:16) <- @0:%0.lo @1:%1.lo\n")
+
+    for (c, n) in [(CcEq, "eq"), (CcNe, "ne")]
+        assert_eq(text(cmp(c, 16)), "xor(%0:8, %1:8) <- %0.hi %1.hi\nxor(%0:8, %1:8) <- %0.lo %1.lo\nor(%0:8, %1:8) <- @0 @1\n" +
+            s"cmp.${n}(%0:8, 0x0:8) <- @2\n")
+        assert_eq(identities(cmp(c, 7)).len(), 0)
+
+    for c in [CcUlt, CcUle, CcUgt, CcUge]
+        assert_eq(identities(cmp(c, 16)).len(), 0)
+
+    for a in identities(cmp(CcSlt, 16))
+        assert_eq((a.joined, a.most), (false, 6))
+
+    for p in [two(OpBit(BwAnd), 16), two(OpDiv(DvRemU, DmPoison), 16), choice(16)]
+        for a in identities(p)
+            assert_eq(a.most, 3)
+
 // What no fact is about: a width the mask of a count is not the low bits of, a count already under the width, a division
 // that must trap, a quotient, a shift by a constant, another operation, and no operation at all.
 @test
@@ -93,31 +121,39 @@ identity_says_nothing_of_the_rest()
 
 private byte(v: u64) -> IVal = int_val(8, int_words(8, i64.wrap(v)))
 
-// What the pieces of `p` come to on `args`, the entry's operands at 8 bits.
-private through(p: MPat, args: Buf[u64]) -> Option[u64]
-    var last: Option[u64] = None
+// What the pieces of each fact about `p` come to on `args`, the entry's operands of `w` bits, a line for each fact.
+private through(p: MPat, w: u32, args: Buf[u64]) -> Buf[Option[u64]]
+    var out: Buf[Option[u64]] = buf()
+    val h = w / 2
+    val low = (u64(1) << u64(h)) - 1
 
     for apart in identities(p)
         var made: Buf[u64] = buf()
+        var poison = false
 
         for g in apart.goals
             var vals: Buf[IVal] = buf()
 
-            for a in g.from
-                vals.push(byte(a match
-                    Given(k) -> args[usize(k)]
-                    Half(_, _) -> panic("no halves here")
-                    Earlier(k) -> made[usize(k)]))
+            for k in 0..<g.from.len()
+                val n = operand_bits(g.pat, u32(k))
 
-            val v = mach_value(g.pat, vals)?
+                vals.push(int_val(n, int_words(n, i64.wrap(g.from[k] match
+                    Given(j) -> args[usize(j)]
+                    Half(j, high) -> if high then args[usize(j)] >> u64(h) else args[usize(j)] & low
+                    Earlier(j) -> made[usize(j)]
+                    Above(j, under) -> (made[usize(j)] << u64(h)) | (args[usize(under)] & low)))))
 
-            if v.poison then return None
+            val v = mach_value(g.pat, vals).unwrap()
+
+            if v.poison then poison = true
 
             made.push(v.w[0])
 
-        last = Some(made[made.len() - 1])
+        val last = made[made.len() - 1]
 
-    last
+        out.push(if poison then None else if apart.joined then Some((made[made.len() - 2] << u64(h)) | last) else Some(last))
+
+    out
 
 // Each fact is so: on every pair of bytes its pieces come to what the entry does, wherever the entry is defined.
 @test
@@ -143,7 +179,8 @@ identity_each_fact_holds_on_every_byte()
                     poison += 1
                     continue
 
-                if through(p, args) != Some(want.w[0]) then panic(s"${mpat_text(p)} on ${a} and ${b}")
+                for got in through(p, 8, args)
+                    if got != Some(want.w[0]) then panic(s"${mpat_text(p)} on ${a} and ${b}")
 
                 held += 1
 
@@ -157,7 +194,54 @@ identity_each_fact_holds_on_every_byte()
             args.push(c)
             args.push(a)
             args.push(a ^ 0x5a)
-            assert_eq(through(choice(8), args), Some(if c == 1 then a else a ^ 0x5a))
+            assert_eq(through(choice(8), 8, args)[0], Some(if c == 1 then a else a ^ 0x5a))
+
+// The facts about halves and about comparisons, so too.
+@test
+identity_each_fact_of_halves_holds_on_every_byte()
+    var ps: Buf[MPat] = buf()
+
+    for k in [BwAnd, BwOr, BwXor]
+        ps.push(two(OpBit(k), 8))
+
+    for c in [CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge]
+        ps.push(of(OpCmp(c), 1, [MpReg(0, 8), MpReg(1, 8)]))
+
+    var held = 0
+
+    for p in ps
+        for a in 0u64..<256
+            for b in 0u64..<256
+                var vals: Buf[IVal] = buf()
+                var args: Buf[u64] = buf()
+
+                vals.push(byte(a))
+                vals.push(byte(b))
+                args.push(a)
+                args.push(b)
+
+                val want = mach_value(p, vals).unwrap().w[0]
+
+                for got in through(p, 8, args)
+                    if got != Some(want) then panic(s"${mpat_text(p)} on ${a} and ${b}")
+
+                    held += 1
+
+    // A signed comparison has two facts, of whole operands and of halves.
+    assert_eq(held, (5 + 4 * 2) * 65536)
+
+    val right = of(OpShift(ShShrS, AmMod), 8, [MpReg(0, 8), MpLit(4, 8)])
+    val wide = of(OpExt(true, TypeId(0)), 8, [MpReg(0, 4)])
+
+    for a in 0u64..<256
+        for (p, w) in [(right, 8u32), (wide, 4u32)]
+            var vals: Buf[IVal] = buf()
+            var args: Buf[u64] = buf()
+            val x = if w == 4 then a & 15 else a
+
+            vals.push(int_val(w, int_words(w, i64.wrap(x))))
+            args.push(x)
+            assert_eq((a, through(p, 8, args)[0]), (a, Some(mach_value(p, vals).unwrap().w[0])))
 
 // -- the search ------------------------------------------------------------------------------------------
 
@@ -363,6 +447,27 @@ identity_halves_are_registers_of_their_own()
     assert_eq(wide(paired([], Some((4, 5)))), line)
     assert_eq(wide(paired([], None, wide = true)), "none")
     assert_eq(wide(toy([])), "none")
+
+// What was looked for is kept under all that was asked, the entry, the steps allowed and the constants tried, and is not
+// looked for again: only the whole is screened the second time.
+@test
+identity_a_piece_is_looked_for_once()
+    val t = toy(["shl", "andi"])
+    val e = Entry(two(OpShift(ShShl, AmMod), 8), false)
+    val known: Map[string, Option[Derived[IOp]]] = map()
+    var s = Search(buf(), 0, 0)
+    val first = comp_line(t, e, search_identities(t, e, &s, buf(), known).unwrap())
+    val before = s.screened
+
+    assert_eq(comp_line(t, e, search_identities(t, e, &s, buf(), known).unwrap()), first)
+    assert_eq(s.screened - before, 1)
+
+    var ks: Buf[string] = buf()
+
+    for (k, d) in known
+        ks.push(s"${k}: ${d.is_some()}")
+
+    assert_eq(ks.join("\n"), "and(%0:8, 0x7:8) 2 7: true\nshl.poison(%0:8, %1:8) 2: true")
 
 // A piece whose answer the next one's operand cannot hold makes no composition.
 @test

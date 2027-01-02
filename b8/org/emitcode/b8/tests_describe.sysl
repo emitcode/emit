@@ -512,4 +512,4 @@ b8_fold_coverage()
     // The selector's pseudo forms read five values (a return's, two halves', a pair's two) and fold none;
     // its call is the twin of `CALL nn` (D1576), counted there.
     assert_eq((reads, foldable), (185, 18))
-    assert_eq((all.len(), rules, steps, family_steps), (62, 40, 116, 57))
+    assert_eq((all.len(), rules, steps, family_steps), (76, 54, 186, 85))

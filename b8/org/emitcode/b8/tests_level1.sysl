@@ -2,25 +2,13 @@ module org.emitcode.b8
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{Derivation, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_errors, coverage_keys}
+import org.emitcode.ir.{OpCmp, CcEq}
+import org.emitcode.opt.{MPat, MpReg, MpOp}
+import org.emitcode.backend.{Derivation, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_errors, coverage_keys, authored_rules, key_sources, mem_forms, Entry, Search, search_identities, comp_line}
 
 // The keys of Bitty8's legal table no derived rule covers, each with why (D1331).
 val B8_AUTHORED: []const (string, string) = [
-    ("cmp.slt(%0:8, %1:8)", SIGNED),
-    ("cmp.sle(%0:8, %1:8)", SIGNED),
-    ("cmp.sgt(%0:8, %1:8)", SIGNED),
-    ("cmp.sge(%0:8, %1:8)", SIGNED),
     ("select(%0:1, %1:8, %2:8)", SELECT),
-    ("cmp.eq(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.ne(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.slt(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.sle(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.sgt(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.sge(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.ult(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.ule(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.ugt(%0:16, %1:16)", WIDE_VALUE),
-    ("cmp.uge(%0:16, %1:16)", WIDE_VALUE),
     ("select(%0:1, %1:16, %2:16)", SELECT),
     ("load i8", MEMORY),
     ("store i8", MEMORY),
@@ -28,9 +16,7 @@ val B8_AUTHORED: []const (string, string) = [
     ("store i16", MEMORY)
 ]
 
-private val SIGNED = "a signed comparison's value is N xor V, which takes four byte forms or more"
 private val SELECT = "Bitty8 has no conditional move: a select is a branch, and a composition does not make blocks"
-private val WIDE_VALUE = "a 16-bit comparison's value is a two-byte chain and a flag read, four forms or more; its branch is level 1"
 private val MEMORY = "level 0 over memory waits for loads and stores matched in the graph; the hand rules select them"
 
 private authored() -> Buf[(string, string)]
@@ -85,4 +71,75 @@ level1_the_b8_coverage_counts()
     for r in b8_all().rules
         if r.level == 1 then one += 1
 
-    assert_eq((coverage_keys(bitty8_table()).len(), one, B8_AUTHORED.len), (72, 37, 20))
+    assert_eq((coverage_keys(bitty8_table()).len(), one, B8_AUTHORED.len), (72, 51, 6))
+
+// A line by a person, which Bitty8 has none of (D3052), is refused as a level-1 line is, by the same messages.
+@test
+b8_an_authored_line_that_does_not_read_is_refused()
+    val t = b8_cached()
+    val lt = bitty8_table()
+    val no = (line: string) -> authored_rules(t, lt, [line]) match
+        Ok(_) -> "read"
+        Err(e) -> e
+
+    assert_eq(no("cmp.slt(%0:8, %1:8) BSubR(RA) [%0 %1] => @0.0"), "'cmp.slt(%0:8, %1:8) BSubR(RA) [%0 %1] => @0.0': no ' := '")
+    assert_eq(no("mul(%0:8, %1:8) := BSubR(RA) [%0 %1] => @0.0"), "'mul(%0:8, %1:8) := BSubR(RA) [%0 %1] => @0.0': the catalogue has no entry 'mul(%0:8, %1:8)'")
+    assert_eq(no("cmp.slt(%0:8, %1:8) := BNope [%0] => @0.0"), "'cmp.slt(%0:8, %1:8) := BNope [%0] => @0.0': no form 'BNope'")
+    assert_eq(no("cmp.slt(%0:8, %1:8) := BHalf(RA) [%0] => @0.0"),
+        "'cmp.slt(%0:8, %1:8) := BHalf(RA) [%0] => @0.0': form 'BHalf(RA)' is no piece: it is a part or join role, which the selector writes")
+    assert_eq(no("cmp.slt(%0:8, %1:8) := BSubR(RA) [%0] => @0.0"), "'cmp.slt(%0:8, %1:8) := BSubR(RA) [%0] => @0.0': form 'BSubR(RA)' reads more than its sources")
+    assert_eq(no("cmp.slt(%0:8, %1:8) := BSubR(RA) [%0 %1 %0] => @0.0"),
+        "'cmp.slt(%0:8, %1:8) := BSubR(RA) [%0 %1 %0] => @0.0': form 'BSubR(RA)' reads fewer than its sources")
+    assert_eq(no(""), "'': no ' := '")
+
+// Each key of the legal table and what covers it.
+@test
+b8_every_key_is_covered_by_a_rule_or_the_shared_selector()
+    val got = key_sources(bitty8_table(), b8_rules(), mem_forms(b8_cached()))
+    var counts: [5]u32 = [0, 0, 0, 0, 0]
+    val words = ["derived", "level 1", "authored", "shared", "none"]
+    var none: Buf[string] = buf()
+
+    for (k, src) in got
+        for w in 0..<5
+            if words[w] == src then counts[w] += 1
+
+        if src == "none" then none.push(k)
+
+    assert_eq(none.join(", "), "")
+    assert_eq(got.len(), 72)
+    // 15 of level 0, 51 of level 1, none a person's, and the shared selector's two selects, two loads and two
+    // stores.
+    assert_eq((counts[0] + counts[1], counts[1], counts[2], counts[3], counts[4]), (66, 51, 0, 6, 0))
+
+// A key no rule and no memory form covers is `none`; without the memory forms the loads and stores are.
+@test
+b8_a_key_nothing_covers_is_none()
+    val got = key_sources(bitty8_table(), derive_all(b8_cached(), bitty8_table(), B8_LEVEL1).rules, buf())
+    var none: Buf[string] = buf()
+
+    for (k, src) in got
+        if src == "none" then none.push(k)
+
+    assert_eq(none.len(), 4)
+    assert(none.contains("load i8"))
+    assert(none.contains("store i16"))
+    assert(!none.contains("cmp.slt(%0:8, %1:8)"))
+    assert(!none.contains("select(%0:1, %1:8, %2:8)"))
+
+// The differences of two halves are both made in A, and `or` reads one of them from elsewhere: Bitty8's own move takes it
+// there, and is paid for beside the five steps.
+@test
+b8_a_piece_is_read_through_a_copy()
+    val t = b8_cached()
+    var xs: Buf[MPat] = buf()
+
+    xs.push(MpReg(0, 16))
+    xs.push(MpReg(1, 16))
+
+    val e = Entry(MpOp(OpCmp(CcEq), 1, xs), false)
+    var s = Search(buf(), 0, 0)
+    val d = search_identities(t, e, &s, buf()).unwrap()
+    val made = level1_rules(t, bitty8_table(), [comp_line(t, e, d)]).unwrap()[0]
+
+    assert_eq((made.steps.len(), d.cost), (5, made.cost + 1))

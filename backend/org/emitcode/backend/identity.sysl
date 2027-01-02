@@ -9,12 +9,13 @@ import org.emitcode.opt.{MPat, MpReg, MpLit, MpOp}
 // itself, it takes the entry apart by these, finds each piece as it finds an entry, and proves the whole as it proves
 // every rule (`compose.sysl`). So a fact here can cost a target a rule it might have had, and never make one wrong.
 
-// Where a piece's operand comes from: operand `k` of the entry, the high or low half of it, or what the `k`-th piece
-// answers, counted from 0.
+// Where a piece's operand comes from: operand `k` of the entry, the high or low half of it, what the `k`-th piece
+// answers, counted from 0, or that as the high half beside the low half of operand `low`.
 enum GoalArg derives Eq
     Given(k: u32)
     Half(k: u32, high: bool)
     Earlier(k: u32)
+    Above(k: u32, low: u32)
 
 // One piece: its pattern, over its own operands `%0`…, where each of those comes from, and the constants worth trying
 // in an immediate of it beside the search's own.
@@ -24,10 +25,17 @@ struct Goal
     consts: Buf[i128]
 
 // An operation said in others: its pieces, and whether the last two are the high and the low half of the answer, or the
-// last is the whole of it.
+// last is the whole of it; and the most steps that are worth it.
 struct Apart
     goals: Buf[Goal]
     joined: bool
+    most: usize
+
+// As many steps as any composition has (D1330): beyond them a branch does as well.
+private val FEW: usize = 3
+
+// A comparison's value is worth more of them: a branch to one of two constants is no shorter and is guessed wrong.
+private val COMPARED: usize = 6
 
 private goal(pat: MPat, from: []const GoalArg, consts: []const i128 = []) -> Goal
     var fs: Buf[GoalArg] = buf()
@@ -62,6 +70,8 @@ private node(op: Op, w: u32, args: []const MPat) -> MPat
 // - `and`, `or` and `xor` are the same operation on each half.
 // - The upper half of a sign extension from half the width is the sign of the lower copied to every bit, which is a
 //   shift right by all but one; and a signed shift right by half the width is that of the upper half.
+// - A signed comparison is the unsigned one of its operands with their sign bits turned, which are in the upper halves.
+// - Two values are equal where no bit of either half differs: where the differences of the halves, ored, are 0.
 identities(p: MPat) -> Buf[Apart]
     var out: Buf[Apart] = buf()
 
@@ -88,10 +98,12 @@ identities(p: MPat) -> Buf[Apart]
                 hs.push(goal(part, [Half(0, true)]))
             _ -> ()
 
-        if !hs.is_empty() then out.push(Apart(hs, true))
+        if !hs.is_empty() then out.push(Apart(hs, true, FEW))
 
     for a in args
         if !(a is MpReg(_, _)) then return out
+
+    if op is OpCmp(c) then return compared(c, pat_bits(args[0]))
 
     val x = MpReg(0, w)
     val y = MpReg(1, w)
@@ -112,10 +124,53 @@ identities(p: MPat) -> Buf[Apart]
             ps.push(goal(node(OpBit(BwOr), w, [x, y]), [Earlier(0), Earlier(1)]))
         _ -> ()
 
-    if !ps.is_empty() then out.push(Apart(ps, false))
+    if !ps.is_empty() then out.push(Apart(ps, false, FEW))
 
     out
 end identities
+
+// Comparison `c` of two registers of `w` bits.
+private compared(c: Cc, w: u32) -> Buf[Apart]
+    var out: Buf[Apart] = buf()
+    val h = w / 2
+    val cmp = (d: Cc, n: u32) -> node(OpCmp(d), 1, [MpReg(0, n), MpReg(1, n)])
+
+    if c == CcEq || c == CcNe
+        if w % 2 != 0 then return out
+
+        var ps: Buf[Goal] = buf()
+
+        for high in [true, false]
+            ps.push(goal(node(OpBit(BwXor), h, [MpReg(0, h), MpReg(1, h)]), [Half(0, high), Half(1, high)]))
+
+        ps.push(goal(node(OpBit(BwOr), h, [MpReg(0, h), MpReg(1, h)]), [Earlier(0), Earlier(1)]))
+        ps.push(goal(node(OpCmp(c), 1, [MpReg(0, h), MpLit(0, h)]), [Earlier(2)]))
+        out.push(Apart(ps, false, COMPARED))
+        return out
+
+    val plain = c match
+        CcSlt -> CcUlt
+        CcSle -> CcUle
+        CcSgt -> CcUgt
+        CcSge -> CcUge
+        _ -> return out
+    // The sign bit of `n` bits turned in each operand, or in its high half.
+    val turned = (n: u32, from: &Fn(u32) -> GoalArg, then_: &Fn(u32) -> GoalArg) ->
+        val top = u64(1) << u64(n - 1)
+        var ps: Buf[Goal] = buf()
+
+        for k in 0u32..<2
+            ps.push(goal(node(OpBit(BwXor), n, [MpReg(0, n), MpLit(top, n)]), [from(k)], [i128(top)]))
+
+        ps.push(goal(cmp(plain, w), [then_(0), then_(1)]))
+        out.push(Apart(ps, false, COMPARED))
+
+    turned(w, k -> Given(k), k -> Earlier(k))
+
+    if w % 2 == 0 then turned(h, k -> Half(k, true), k -> Above(k, k))
+
+    out
+end compared
 
 private remainder(by: DivKind, w: u32) -> Buf[Goal]
     val x = MpReg(0, w)

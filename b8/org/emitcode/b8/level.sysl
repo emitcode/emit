@@ -3,7 +3,7 @@ module org.emitcode.b8
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
 import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
-    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, authored_rules, select_desc, address_costs_of, Frame}
+    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, select_desc, address_costs_of, Frame}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
 
@@ -11,7 +11,7 @@ import org.emitcode.opt.{Costs, Pick}
 // `Func[B8L]` is a function of Bitty8's forms on virtual registers typed by class, and every fact the
 // verifier asks of an operation — its effects, its targets, its values' classes, its immediates — is read
 // from the description, so the level is the description's and nothing of its own. Selection is the shared
-// selector's, over the derived rules, the level-1 table and the authored rules (D1510, D1511).
+// selector's, over the derived rules and the level-1 table (D1510).
 
 struct B8L
 end B8L
@@ -87,25 +87,14 @@ impl Target for B8T
     override frame(f: &B8Func, reg: Buf[PReg], fr: Frame) -> string = b8_frame(f, reg, fr)
 end Target
 
-// Every rule the shared selector selects Bitty8 by, derived once per thread: level 0, the level-1 table,
-// then the authored rules (D1511).
+// Every rule the shared selector selects Bitty8 by, derived once per thread: level 0, then the level-1 table.
 @thread_local
 var B8_RULES: Option[Buf[Derived[BOp]]] = None
 
 b8_rules() -> Buf[Derived[BOp]]
-    if B8_RULES.is_none()
-        val t = b8_cached()
-        var all = derive_all(t, bitty8_table(), B8_LEVEL1).rules
-
-        all.extend(b8_authored_rules().view())
-        B8_RULES = Some(all)
+    if B8_RULES.is_none() then B8_RULES = Some(derive_all(b8_cached(), bitty8_table(), B8_LEVEL1).rules)
 
     B8_RULES.unwrap()
-
-// The authored rules read (D1511); a table that does not read is a defect of the target, which its tests see.
-b8_authored_rules() -> Buf[Derived[BOp]] = authored_rules(b8_cached(), bitty8_table(), B8_AUTHORED_RULES) match
-    Ok(rs) -> rs
-    Err(why) -> panic(s"Bitty8's authored rules: ${why}")
 
 // What the shared selector selects Bitty8 by.
 b8_select_by() -> SelectBy[BOp] = select_by(b8_cached(), b8_rules(), bitty8_table())

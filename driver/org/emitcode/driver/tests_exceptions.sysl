@@ -455,7 +455,9 @@ exceptions_each_row_says_what_and_why()
     for title in [EXCEPTIONS, AUTHORED, READERS]
         val rows = rows_of(text, title)
 
-        assert(!rows.is_empty(), title)
+        // No rule is a person's now, and the heading is there for one that comes back.
+        assert_eq((title, rows.is_empty()), (title, title == AUTHORED))
+        assert(text.index_of(title).is_some(), title)
 
         for r in rows
             assert(TARGETS.contains(r.file.split("/")[0]), r.file)
