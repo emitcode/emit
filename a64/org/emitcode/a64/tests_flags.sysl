@@ -294,3 +294,24 @@ flags_a_borrow_from_zero_is_read_after_negs()
     assert_eq(code_at(TWO, "(i64, i1)", "%v = neg.wrap %a\n%o = cmp.ult i64 0, %a\nret %v, %o", O0), "%v = negs.x %a; %o = cset.w lo; ret x0: %v, w1: %o")
     assert_eq(code_at(TWO, "(i64, i1)", "%v = neg.wrap %b\n%o = cmp.ult i64 0, %a\nret %v, %o", O0), "%v = neg.x %b; cmp.x %a, 0; %o = cset.w hi; ret x0: %v, w1: %o")
     runs(func_text(TWO, "(i64, i1)", "%v = neg.wrap %a\n%o = cmp.ult i64 0, %a\nret %v, %o"), pairs(64))
+
+// A negation made for its borrow by the link that reads it is the value too, where that is asked for later.
+@test
+flags_a_negation_after_its_borrow_is_the_one_made_for_it()
+    val lines = "%c = cmp.ult i64 0, %a\n%h = sub.borrow.wrap i64 0, %b, %c\n%v = neg.wrap %a\nret %v, %h"
+
+    for l in [O0, O1]
+        val got = code_at(TWO, "(i64, i64)", lines, l)
+
+        assert_eq((count(got, "negs.x"), count(got, "neg.x"), count(got, "ngc.x")), (1, 0, 1))
+
+    runs(func_text(TWO, "(i64, i64)", lines), pairs(64))
+
+// A difference and its borrow read in two blocks, each of an operand that one instruction takes shifted: the shift is made
+// once, and then the two by one instruction.
+@test
+flags_a_difference_of_a_shifted_operand_and_its_borrow()
+    val lines = "%s = shl.mod %b, i64 3\n%o = cmp.ult %a, %s\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = sub.wrap %a, %s\nret %v"
+
+    assert_eq(code_at(TWO, "i64", lines, O1), "%s = lsl.x %b, 3; %v = subs.x %a, %s; b.lo ^t, ^f; ret x0: %v; %0 = movz.x 0x1; ret x0: %0")
+    runs(func_text(TWO, "i64", lines), pairs(64))

@@ -97,7 +97,7 @@ power_a_negative_constant()
 @test
 power_gap_no_carry_between_two_additions()
     assert_eq(body("%a: i64, %b: i64, %c: i64, %d: i64", "i64", "%l = add.wrap %a, %c\n%k = add.over.u %a, %c\n%h = add.carry.wrap %b, %d, %k\n%r = xor %l, %h\nret %r"),
-        "@main: add: selection has no rule for it on i64")
+        "@main: add.over: the shared selector does not select it")
 
 @test
 power_a_load_extends_as_it_is_read()

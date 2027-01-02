@@ -439,11 +439,12 @@ flags_on_legal_ir_a_value_and_its_question_are_written_together()
     assert(of(TWO64, "i64", split("add.over.s %a, %b", "add.wrap %a, %b")).ends_with("^f:; ret %v"))
     together(TWO64, "cmp.eq %a, i64 -9223372036854775808", "neg.wrap %a")
 
-    // A negation of several limbs, whose first borrow is a test against 0.
-    val neg2 = back(TWO64, "i64", "%c = cmp.ult i64 0, %a\n%o = cmp.borrow.ult i64 0, %b, %c\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = sub.wrap i64 0, %a\n%w = sub.borrow.wrap i64 0, %b, %c\n%r = xor %v, %w\nret %r\n")
+    // A negation of several limbs, whose first borrow is a test against 0, however it is spelled.
+    for first in ["cmp.ult i64 0, %a", "cmp.ne %a, i64 0"]
+        val neg2 = back(TWO64, "i64", s"%c = ${first}\n%o = cmp.borrow.ult i64 0, %b, %c\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = sub.wrap i64 0, %a\n%w = sub.borrow.wrap i64 0, %b, %c\n%r = xor %v, %w\nret %r\n")
 
-    assert(neg2.contains("neg.wrap %a") && neg2.index_of("neg.wrap %a").unwrap() < neg2.index_of("br.if").unwrap(), neg2)
-    assert(neg2.index_of("sub.borrow.wrap").unwrap() < neg2.index_of("br.if").unwrap(), neg2)
+        assert(neg2.contains("neg.wrap %a") && neg2.index_of("neg.wrap %a").unwrap() < neg2.index_of("br.if").unwrap(), neg2)
+        assert(neg2.index_of("sub.borrow.wrap").unwrap() < neg2.index_of("br.if").unwrap(), neg2)
 
     // The question after the value.
     val later = "%v = add.wrap %a, %b\n%c = cmp.slt %v, i64 9\nbr.if %c, ^t, ^f\n^t:\nret i1 0\n^f:\n%o = add.over.u %a, %b\nret %o\n"
@@ -469,6 +470,11 @@ flags_what_is_not_written_together()
     assert_eq(back(TWO64, "i64", split("cmp.ne %a, i64 0", "neg.wrap %a")), apart("cmp.ne %a, i64 0", "neg.wrap %a"))
     // A borrow of `0 − x` that no chain reads is a test of `x`.
     assert_eq(back(TWO64, "i64", split("cmp.ult i64 0, %a", "neg.wrap %a")), apart("cmp.ult i64 0, %a", "neg.wrap %a"))
+
+    // Nor does a chain that takes another borrow make one of it.
+    val other = back(TWO64, "(i64, i64)", "%c = cmp.ult %b, %a\n%w = sub.borrow.wrap %a, %b, %c\n%o = cmp.ne %a, i64 0\nbr.if %o, ^t, ^f\n^t:\nret i64 1, %w\n^f:\n%v = neg.wrap %a\nret %v, %w\n")
+
+    assert(other.contains("^f:; %v = neg.wrap %a; "), other)
 
     val arms = back(TWO64 + ", %c: i1", "i64", "br.if %c, ^t, ^f\n^t:\n%o = add.over.u %a, %b\n%r = ext.u i64, %o\nret %r\n^f:\n%v = add.wrap %a, %b\nret %v\n")
 

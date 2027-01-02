@@ -36,7 +36,7 @@ private val ADD_TWO = two("i32", "    %x = ext.u i64, %a\n    %y = ext.u i64, %b
 
 @test
 back_k48_i64_add_carry_into_zero_limbs_after()
-    assert_eq(back_text(T, ADD_TWO, 32), "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %0 = add.over.u %a, %b\n    %s.1 = ext.u i32, %0\n    ret %s.1\n}\n")
+    assert_eq(back_text(T, ADD_TWO, 32), "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %0 = add.over.u %a, %b\n    %s = ext.u i32, %0\n    ret %s\n}\n")
 
 @test
 back_k48_i64_add_carry_into_zero_limbs_runs()

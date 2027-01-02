@@ -399,7 +399,7 @@ hex_corpus_byte()
 
 @test
 hex_corpus_add64()
-    assert_eq(hex_selected(add64()), "refused: @main: add: selection has no rule for it on i32")
+    assert_eq(hex_selected(add64()), "refused: @main: add.over: the shared selector does not select it")
 
 @test
 hex_corpus_big()
