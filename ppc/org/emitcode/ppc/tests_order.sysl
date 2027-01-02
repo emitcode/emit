@@ -209,6 +209,113 @@ ppc_order_a_swapped_store_is_one_instruction()
     assert_eq(code_of("%p: ptr, %a: i64", "", "%r = bswap %a\nstore %r, %p, align 8\nret"),
         "    %p:g64 = arg r3\n    %a:g64 = arg r4\n    stdbrx %a, 0, %p\n    blr\n")
 
+// `lines` over `params`, selected as they are, with no pass before: the instructions, and how many operations were looked at
+// for byte swaps.
+private given(params: string, result: string, lines: string) -> (string, u64)
+    val m = parse_module(ppc_func(params, result, lines), 64) match
+        Ok(m) -> m
+        Err(d) -> panic(d.message)
+    val s = ppc_select(m) match
+        Ok(s) -> s
+        Err(e) -> return (e, 0)
+    var out: Buf[string] = buf()
+
+    for l in ppc_written(MModule[PpcL](m, s.funcs)).lines()
+        if !l.contains(" = arg ") && l != "" && l != "}" && !l.starts_with("func ") then out.push(l.trim())
+
+    (out.join("; "), s.looks)
+end given
+
+private given_text(params: string, result: string, lines: string) -> string = given(params, result, lines).0
+
+// The swap is found wherever it stands, and the access is made where the load stood.
+@test
+ppc_order_a_swap_is_found_in_another_block()
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\nbr ^b\n^b:\n%r = bswap %x\nstore %r, %q, align 4\nret"),
+        "%r:g32 = lwbrx %r, 0, %p; b ^b; ^b:; stw %r, 0(%q); blr")
+    // One nothing reaches is no reader.
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\nstore %x, %q, align 4\nret\n^b:\n%r = bswap %x\nstore %r, %q, align 4\nret"),
+        "%x:g32 = lwz %x, 0(%p); stw %x, 0(%q); blr")
+
+// Every swap of one load is its one access, and so is each reader of a swap.
+@test
+ppc_order_two_swaps_of_a_load_are_one_access()
+    val two = "%x = load i32, %p, align 4\n%r = bswap %x\n%s = bswap %x\nstore %r, %q, align 4\nstore %s, %p, align 4\n"
+
+    assert_eq(given_text("%p: ptr, %q: ptr", "", two + "ret"), "%r:g32 = lwbrx %r, 0, %p; stw %r, 0(%q); stw %r, 0(%p); blr")
+    // With the number itself read too, both accesses are made, once each.
+    assert_eq(given_text("%p: ptr, %q: ptr", "", two + "store %x, %q, align 4\nret"),
+        "%r:g32 = lwbrx %r, 0, %p; %x:g32 = lwz %x, 0(%p); stw %r, 0(%q); stw %r, 0(%p); stw %x, 0(%q); blr")
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\n%r = bswap %x\nstore %r, %q, align 4\nstore %r, %p, align 4\nret"),
+        "%r:g32 = lwbrx %r, 0, %p; stw %r, 0(%q); stw %r, 0(%p); blr")
+    // Two loads of one address are two values, each with its own swap.
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\n%y = load i32, %p, align 4\n%r = bswap %x\n%s = bswap %y\nstore %s, %q, align 4\nstore %r, %p, align 4\nret"),
+        "%r:g32 = lwbrx %r, 0, %p; %s:g32 = lwbrx %s, 0, %p; stw %s, 0(%q); stw %r, 0(%p); blr")
+
+// A store to the address between the load and the swap changes nothing read: the access stays where the load stood.
+@test
+ppc_order_a_swap_after_a_store_reads_what_was_loaded()
+    for lines in ["%r = bswap %x\nstore %y, %p, align 4\n", "store %y, %p, align 4\n%r = bswap %x\n"]
+        val text = given_text("%p: ptr, %q: ptr", "", "%y = load i32, %q, align 4\n%x = load i32, %p, align 4\n" + lines + "store %r, %q, align 4\nret")
+
+        assert_eq(text, "%y:g32 = lwz %y, 0(%q); %r:g32 = lwbrx %r, 0, %p; stw %y, 0(%p); stw %r, 0(%q); blr")
+
+// A swap nobody reads asks for no access: the load is plain, and beside a swap that is read it adds nothing.
+@test
+ppc_order_a_swap_nobody_reads_is_no_reader()
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\n%r = bswap %x\nstore %x, %q, align 4\nret"),
+        "%x:g32 = lwz %x, 0(%p); stw %x, 0(%q); blr")
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\n%r = bswap %x\n%s = bswap %x\nstore %r, %q, align 4\nret"),
+        "%r:g32 = lwbrx %r, 0, %p; stw %r, 0(%q); blr")
+    // A count that swaps no bytes is none either.
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\n%r = clz %x\nstore %r, %q, align 4\nret"),
+        "%x:g32 = lwz %x, 0(%p); %r:g32 = cntlzw %r, %x; stw %r, 0(%q); blr")
+    // Nor does a swap of a swap that nobody reads keep the first.
+    assert_eq(given_text("%p: ptr, %q: ptr", "", "%x = load i32, %p, align 4\n%r = bswap %x\n%s = bswap %r\nstore %x, %q, align 4\nret"),
+        "%x:g32 = lwz %x, 0(%p); stw %x, 0(%q); blr")
+
+// A volatile load is made once and as it is written, in another block as well.
+@test
+ppc_order_a_volatile_load_is_not_made_swapped()
+    for cut in ["", "br ^b\n^b:\n"]
+        val text = given_text("%p: ptr, %q: ptr", "i32", "%x = load.volatile i32, %p, align 4\n" + cut + "%r = bswap %x\nret %r")
+
+        assert_eq((text.split(" = lwz ").len, text.split(" = lwbrx ").len, text.split("stw ").len, text.contains(", 0, %p")), (2, 2, 2, false))
+
+// An atomic load is no load that may be made again: PowerPC has no form for one yet, and a swap beside it does not hide the refusal.
+@test
+ppc_order_an_atomic_load_is_not_made_swapped()
+    assert_eq(given_text("%p: ptr", "i32", "%x = load.atomic relaxed i32, %p, align 4\n%r = bswap %x\nret %r"), "@main: load.atomic: the shared selector does not select it")
+
+// What nobody reads at all has no swap to find.
+@test
+ppc_order_a_load_nobody_reads_is_plain()
+    assert_eq(given_text("%p: ptr", "", "%x = load i32, %p, align 4\nret"), "%x:g32 = lwz %x, 0(%p); blr")
+
+// The swaps are found in one walk, however many loads there are (D3065): each operation is looked at once.
+@test
+ppc_order_the_swaps_are_found_in_one_walk()
+    val loads = (n: int, swap: bool) ->
+        var lines = ""
+
+        for i in 0..<n
+            lines = lines + s"%x${i} = load i32, %p, align 4\n" + (if swap then s"%r${i} = bswap %x${i}\nstore %r${i}, %q, align 4\n" else s"store %x${i}, %q, align 4\n")
+
+        given("%p: ptr, %q: ptr", "", lines + "ret")
+
+    for (n, swaps) in [(0, true), (1, true), (2, true), (50, true), (1, false), (50, false)]
+        val (text, looks) = loads(n, swaps)
+
+        assert_eq((n, looks), (n, u64(n * (if swaps then 3 else 2) + 1)))
+        assert_eq(text.split(" = lwbrx ").len, usize(if swaps then n + 1 else 1))
+
+    // Of a module, each function's.
+    val one = "(%p: ptr) -> i32 {\n    %x = load i32, %p, align 4\n    %r = bswap %x\n    ret %r\n}\n"
+    val m = parse_module("emit 1\nmemory big\ndecl @none(ptr) -> i32\nfunc @main" + one + "func @other" + one, 64).unwrap()
+
+    assert_eq(ppc_select(m).unwrap().looks, 6)
+end ppc_order_the_swaps_are_found_in_one_walk
+
 // Beside no access the number goes through a frame object: a register's, a volatile load's, which is made once, and a halfword's,
 // which is a word by then.
 @test

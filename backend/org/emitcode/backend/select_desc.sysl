@@ -52,6 +52,8 @@ struct DescSelected[L: Level]
     counts: Buf[u32]
     // By function and MIR value, the bits that may hold anything (`loose_of`).
     loose: Buf[Buf[u64]]
+    // How many operations were looked at for the byte swaps an access may make (`swap_at`): each of a function at most once.
+    looks: u64
 
 // Where a selected operation came from, as `DescSelected.counts` numbers it.
 val SRC_DERIVED: usize = 0
@@ -128,6 +130,10 @@ struct DSel[L: Level]
     // By MIR value, the bits the readers of the IR values in it ask for; and the values something was left out on.
     read: Map[u32, u64]
     relied: Set[u32]
+    // By IR value, the byte swaps of it that somebody reads, as they are numbered (`find_swaps`, D3065); and how many
+    // operations were looked at for them.
+    swapped: Map[u32, Buf[InstId]] = map()
+    looks: u64 = 0
 
 impl[L: Level] DSel[L]
     // The refusal of operation `i`: `@f: word: why`.
@@ -993,20 +999,39 @@ impl[L: Level] DSel[L]
     // Whether a load and a store of `bits` bits swap their bytes on their way, in a register as wide.
     private swaps(self, bits: u32) -> bool = self.by.table.swap_mem.contains(bits)
 
+    // What operation `j` swaps the bytes of, where it is a `bswap` somebody reads.
+    private swap_at(*self, j: InstId) -> Option[ValueId]
+        val n = self.src.inst_at(j)
+
+        self.looks += 1
+
+        if n.op is OpCount(CtBswap) && self.uses[n.result(0).ix()] != 0 then Some(self.src.arg(j, 0)) else None
+
+    // The byte swaps of each value found in one walk of the function (D3065), where the target has an access that swaps.
+    private find_swaps(*self)
+        if self.by.table.swap_mem.is_empty() then return
+
+        for k in 0..<self.src.insts.len()
+            val j = InstId(u32(k))
+
+            if self.swap_at(j) is Some(v)
+                self.swapped.get(u32(v)) match
+                    Some(of) -> of.push(j)
+                    None ->
+                        var of: Buf[InstId] = buf()
+
+                        of.push(j)
+                        self.swapped.put(u32(v), of)
+    end find_swaps
+
     // Load `i` of `r` made one that swaps its bytes for each `bswap` of `r` (D3026), and whether nothing else reads `r`, so
     // that the plain load is not wanted.
     private load_swapped(*self, i: InstId, r: ValueId, align: u32) -> Result[bool, string]
         if !self.swaps(self.vbits(r)) || !swappable_load(self.src, r) then return Ok(false)
 
-        var of: Buf[InstId] = buf()
-
-        for j in 0..<self.src.insts.len()
-            val x = InstId(u32(j))
-
-            if self.src.inst_at(x).op is OpCount(CtBswap) && self.src.arg(x, 0) == r && self.uses[self.src.inst_at(x).result(0).ix()] != 0 then of.push(x)
-
-        if of.is_empty() then return Ok(false)
-
+        val of = self.swapped.get(u32(r)) match
+            Some(js) -> js
+            None -> return Ok(false)
         val (op, _, addr) = self.mem_at(i, true, self.vbits(r), MxNone, self.src.arg(i, 0), align, true)?
         var args: Buf[ValueId] = buf()
 
@@ -1681,8 +1706,9 @@ private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32], dead: Buf[boo
 end folds
 
 // Function `f` of `m`, legal and flat, selected by the shared selector for `t` with `by`: the function, and
-// how many operations each source selected (`SRC_DERIVED`…), and the bits of its values that may hold anything.
-select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Module, f: &Function) -> Result[(&Func[L], Buf[u32], Buf[u64]), string]
+// how many operations each source selected (`SRC_DERIVED`…), the bits of its values that may hold anything, and how many
+// operations were looked at for byte swaps.
+select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Module, f: &Function) -> Result[(&Func[L], Buf[u32], Buf[u64], u64), string]
     val g = new_func[L](f.name, f.sig, f.linkage, [])
 
     g.effects = f.effects
@@ -1697,7 +1723,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
 
     var counts: Buf[u32] = buf_filled(4, u32(0))
 
-    if !f.is_defined() then return Ok((g, counts, buf()))
+    if !f.is_defined() then return Ok((g, counts, buf(), 0))
 
     val conv = by.table.convention_of(f.name).unwrap_or(conv_name(m.sig_at(f.sig).cc))
     val own = classify_sig(t, conv, m, f.sig, []) match
@@ -1747,6 +1773,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
                 if c.can_extend(code / 2, w, code % 2 == 1) then c.facts.put(u32(g.block_at(nb).param(k)), known_ext(code / 2, w, code % 2 == 1))
                 else c.asked.arrives[p.ix()] = 0
 
+    c.find_swaps()
     c.prologue()?
 
     for b in order
@@ -1761,7 +1788,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
     for b in f.region_at(f.body()).blocks
         if c.blocks[b.ix()] == NO_VAL then drop_block_locs(g, f, b)
 
-    Ok((g, c.counts, c.loose_of()))
+    Ok((g, c.counts, c.loose_of(), c.looks))
 end select_desc_func
 
 // What covers each key of `coverage_keys(lt)` (D1331, D1511): the first of `rules` whose pattern is the
@@ -1793,6 +1820,7 @@ select_desc[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Modu
     var out: Buf[&Func[L]] = buf()
     var loose: Buf[Buf[u64]] = buf()
     var counts: Buf[u32] = buf_filled(4, u32(0))
+    var looks: u64 = 0
     val clash = order_clash(m, t.name, t.order)
 
     if clash != "" then return Err(clash)
@@ -1801,15 +1829,16 @@ select_desc[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Modu
     for f in m.funcs
         if !f.is_defined() then continue
 
-        val (g, cs, free) = select_desc_func[L](t, by, m, f)?
+        val (g, cs, free, looked) = select_desc_func[L](t, by, m, f)?
 
         out.push(g)
         loose.push(free)
+        looks += looked
 
         for k in 0..<4
             counts[k] += cs[k]
 
-    Ok(DescSelected(out, counts, loose))
+    Ok(DescSelected(out, counts, loose, looks))
 
 // Whether mark `a` says that a value is extended by its sign, from its own width or from a narrower one.
 private by_sign(a: PAttr) -> bool = a match
