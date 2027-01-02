@@ -293,3 +293,11 @@ the_tables_alignments_are_its_forms()
             assert_eq(need_errors(rv_desc(), t), "")
             assert_eq((t.need(8), t.need(16), t.need(32), t.need(64)), (u32(1), u32(2), u32(4), double))
             assert_eq(need_errors(rv_desc(), rv_table(rv_select([width, ext]).unwrap())), "")
+
+// RISC-V's shifts read the low bits of the amount and no more, so no rule of its trusts a promise about the others, and a
+// mask that only makes the promise true is not made.
+@test
+rv_a_mask_the_shift_makes_itself_is_dropped()
+    for (op, word) in [("shl.poison", "sll"), ("shr.u.poison", "srl"), ("shr.s.poison", "sra")]
+        assert_eq(rv_body([], s"emit 1\nfunc @f(%a: i64, %b: i64) -> i64 {\n    %n = and %b, i64 63\n    %r = ${op} %a, %n\n    ret %r\n}\n"),
+            s"%r:x = ${word} %r, %a, %b\nret a0: %r")
