@@ -286,8 +286,11 @@ identity_a_later_piece_takes_two_steps()
 // them: it is by these that the best of several facts is had.
 @test
 identity_a_composition_costs_what_all_its_steps_do()
-    val t = toy(["shl", "andi", "div", "mul", "keep"])
+    var t = toy(["shl", "andi", "div", "mul", "keep"])
     var costs = ""
+
+    // Every instruction is four bytes.
+    t.word_bytes = 4
 
     for p in [two(OpShift(ShShl, AmMod), 8), two(OpDiv(DvRemU, DmPoison), 8), choice(8)]
         var s = Search(buf(), 0, 0)
@@ -295,9 +298,9 @@ identity_a_composition_costs_what_all_its_steps_do()
         val made = level1_rules(t, table(), [comp_line(t, Entry(p, false), d)]).unwrap()[0]
 
         assert_eq((d.cost, d.size), (made.cost, made.size))
-        costs = costs + s"${d.cost} "
+        costs = costs + s"${d.cost}/${d.size} "
 
-    assert_eq(costs, "2 9 3 ")
+    assert_eq(costs, "2/8 9/12 3/12 ")
 
 // A piece whose answer the next one's operand cannot hold makes no composition.
 @test
