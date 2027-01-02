@@ -40,13 +40,53 @@ answered_here(s: *Session, i: InstId, args: Buf[u32], n: u32, k: u32) -> u32
 // nothing beside it. A comparison is a question only on a target whose subtraction leaves a borrow, and is never
 // moved itself, since its reader takes it where it stands. Neither goes into or out of a loop.
 bring_together(s: *Session)
+    val links = borrows_taken(s)
+
     for q in 0..<s.place.len()
-        if s.place[q] == NONE || node_of(s, u32(q)) == NONE then continue
+        if s.place[q] == NONE then continue
 
-        val x = s.vals[usize(node_of(s, u32(q)))]
+        val n = node_of(s, u32(q))
 
-        for k in values_of(s, x)
+        if n == NONE || !may_ask(s, s.vals[usize(n)].op) then continue
+
+        val x = s.vals[usize(n)]
+
+        for k in values_of(s, x, links)
             bring(s, u32(q), k)
+
+// The values the written links of borrow chains take for their borrow.
+private borrows_taken(s: *Session) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    for v in 0..<s.place.len()
+        if s.place[v] == NONE then continue
+
+        val n = node_of(s, u32(v))
+
+        if n == NONE then continue
+
+        val x = s.vals[usize(n)]
+        val takes = x.op match
+            OpCarry(CySub, _) | OpCarryOver(CySub, _) | OpCmpBorrow(_) -> true
+            _ -> false
+
+        if takes then out.push(s.res[usize(x.c)])
+
+    out
+end borrows_taken
+
+// Whether one of `links` is the answer of comparison `x`.
+private in_chain(s: *Session, x: GVal, links: Buf[u32]) -> bool =
+    !links.is_empty() && (s.table.get(s.key_of(x.op, x.a, x.b, x.c)) match
+        Some(w) -> links.view().contains(s.res[usize(w)])
+        None -> false)
+
+// Whether `op` may be a question about a value. Most operations are none, and are passed over.
+private may_ask(s: *Session, op: Op) -> bool = op match
+    OpOver(_, _) | OpCarryOver(_, _) -> true
+    OpCmpBorrow(cc) -> cc == CcUlt
+    OpCmp(cc) -> (cc == CcUlt || cc == CcNe || cc == CcEq) && s.legal.is_some()
+    _ -> false
 
 // Writes question `q` and the value of `k`, where that is written, in the earlier of their places. Whatever was picked
 // to write the value, from other operands or by an operation cheaper alone, gives way to the operation asked about, and stands
@@ -104,7 +144,8 @@ private node_of(s: *Session, v: u32) -> u32 =
     if s.vals[usize(v)].kind == K_NODE then v else if s.vals[usize(v)].kind == K_MACH then s.mroot[usize(v - s.mfirst)] else NONE
 
 // The keys of the operations whose value making the answer of question `x` makes too; none where it is no question.
-private values_of(s: *Session, x: GVal) -> Buf[Key]
+// `links` is what the chains take (`borrows_taken`).
+private values_of(s: *Session, x: GVal, links: Buf[u32]) -> Buf[Key]
     val keys: Buf[Key] = buf()
 
     x.op match
@@ -115,27 +156,32 @@ private values_of(s: *Session, x: GVal) -> Buf[Key]
             if !borrows(s, x.a) then return keys
 
             if word_of(s, x.a) == Some(0)
-                if in_chain(s, x) then keys.push(s.key_of(OpNeg(OvWrap), x.b, NONE, NONE))
+                if in_chain(s, x, links) then keys.push(s.key_of(OpNeg(OvWrap), x.b, NONE, NONE))
 
                 return keys
 
             keys.push(s.key_of(OpArith(ArSub, OvWrap), x.a, x.b, NONE))
 
             // `x − C` is written `x + (−C)`.
-
             negative_of(s, x.b) match
                 Some(w) -> keys.push(s.key_of(OpArith(ArAdd, OvWrap), x.a, w, NONE))
                 None -> ()
         // `0 − x` is written `−x`, and borrows unless `x` is 0, which is a test of `x` and needs no flags but in a chain.
         OpCmp(CcNe) ->
-            if word_of(s, x.b) == Some(0) && borrows(s, x.a) && in_chain(s, x) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
+            if word_of(s, x.b) == Some(0) && in_chain(s, x, links) && borrows(s, x.a) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
         // Whether `−x` overflows.
         OpCmp(CcEq) ->
-            if borrows(s, x.a) && word_of(s, x.b) == Some(u64(1) << u64(s.bits(s.type_of(x.a)) - 1)) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
+            if is_least(s, x.a, x.b) && borrows(s, x.a) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
         _ -> ()
 
     keys
 end values_of
+
+// Whether `c` is the least value of the integers `a` is one of.
+private is_least(s: *Session, a: u32, c: u32) -> bool
+    val w = s.bits(s.type_of(a))
+
+    w != 0 && word_of(s, c) == Some(u64(1) << u64((w - 1) % 64))
 
 // The graph's value for the negative of constant `v`, where it has one.
 private negative_of(s: *Session, v: u32) -> Option[u32]
@@ -151,29 +197,6 @@ private negative_of(s: *Session, v: u32) -> Option[u32]
         Some(n) -> s.consts.get(n)
         None -> None
 end negative_of
-
-// Whether a written link of a borrow chain takes the answer of comparison `x`.
-private in_chain(s: *Session, x: GVal) -> bool
-    val q = s.table.get(s.key_of(x.op, x.a, x.b, x.c)) match
-        Some(w) -> s.res[usize(w)]
-        None -> return false
-
-    for v in 0..<s.place.len()
-        if s.place[v] == NONE then continue
-
-        val n = node_of(s, u32(v))
-
-        if n == NONE then continue
-
-        val y = s.vals[usize(n)]
-        val takes = y.op match
-            OpCarry(CySub, _) | OpCarryOver(CySub, _) | OpCmpBorrow(_) -> true
-            _ -> false
-
-        if takes && s.res[usize(y.c)] == q then return true
-
-    false
-end in_chain
 
 // The lowest word of `v` where it is a constant and not poison.
 private word_of(s: *Session, v: u32) -> Option[u64] = s.ival(v) match

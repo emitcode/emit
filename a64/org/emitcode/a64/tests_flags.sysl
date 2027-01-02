@@ -307,6 +307,11 @@ flags_a_negation_after_its_borrow_is_the_one_made_for_it()
 
     runs(func_text(TWO, "(i64, i64)", lines), pairs(64))
 
+    // Nor is one that is a value already made again.
+    val twice = "%v = neg.wrap %a\n%c = cmp.ult i64 0, %a\n%h = sub.borrow.wrap i64 0, %b, %c\n%w = neg.wrap %a\nret %v, %h, %w"
+
+    assert_eq(code_at(TWO, "(i64, i64, i64)", twice, O0), "%v = negs.x %a; %h = ngc.x %b; ret x0: %v, x1: %h, x2: %v")
+
 // A difference and its borrow read in two blocks, each of an operand that one instruction takes shifted: the shift is made
 // once, and then the two by one instruction.
 @test

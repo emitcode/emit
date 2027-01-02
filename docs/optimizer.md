@@ -375,7 +375,9 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 214 others, the table has 274.
+  Sixty rules read facts (D699, D2727); with 214 others, the table has 274. It is made once a thread, and a
+  session finds an operation's rules when it first meets the operation, so that a rule costs only the functions it is about
+  (D3075).
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer

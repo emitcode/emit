@@ -283,6 +283,10 @@ flags_facts_say_an_operation_fits()
         if fits then assert_eq(low(bits, line), "ret i1 0")
         else assert(low(bits, line).contains("over"), low(bits, line))
 
+    // One that only a rule made is settled by its operands' ranges: a link that takes no carry, and a doubling.
+    assert_eq(low(63, "add.carry.over.s %x, %y, i1 0"), "ret i1 0")
+    assert(low(127, "add.carry.over.s %x, %y, i1 0").contains("add.over.s"), low(127, "add.carry.over.s %x, %y, i1 0"))
+
 // A condition that holds where the question stands: `x + 1` below a bound, and not after the arm it guards.
 @test
 flags_a_condition_says_a_step_fits()

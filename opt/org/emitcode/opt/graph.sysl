@@ -344,6 +344,8 @@ struct Session
     moved_at: Buf[Buf[InstId]] = buf()
     // By question, the value written just before it (`bring_together`, D3074).
     beside: Map[u32, u32] = map()
+    // By operation, the rules of it (`rules_of`).
+    by_op: Map[Op, Buf[u32]] = map()
     // Choices (`choice.sysl`, D2545): what each side of an `if` passes for each of its results, by the result's
     // `ValueId` doubled and the side; and by `InstId`, whether an `if` asked about is a choice.
     sides: Map[u64, u32] = map()
@@ -740,8 +742,10 @@ struct Session
         var cur = id
         var alts: u32 = 1
 
-        for k in 0..<self.rules.len()
-            if !self.offered(k, op, ty) then continue
+        for r in self.rules_of(op)
+            val k = usize(r)
+
+            if !self.offered(k, ty) then continue
 
             if u64(self.nodes) > u64(self.budget.nodes) * u64(self.f.insts.len())
                 self.capped = self.capped | CAP_NODES
@@ -789,16 +793,30 @@ struct Session
         cur
     end node
 
-    // Whether rule `k` may rewrite a node of `op`, of type `ty`, here: its left side is of that operation, and
-    // a rule that only offers another way to compute one is for a scalar in a session whose target prices the
-    // two (D2431). The rules of `lane_rules` are for vectors alone.
-    private offered(*self, k: usize, op: Op, ty: TypeId) -> bool
-        val of_op = self.rules[k].lhs match
-            XOp(p, _) -> if self.rules[k].any_mode then mach_like(p, op) else like(p, op)
-            _ -> false
+    // The rules whose left side is of operation `op`, in the table's order, found once for an operation: a table grows
+    // with each that the graph takes, and most of it is of others.
+    private rules_of(*self, op: Op) -> Buf[u32]
+        self.by_op.get(op) match
+            Some(ks) -> return ks
+            None -> ()
 
-        if !of_op then return false
+        val ks: Buf[u32] = buf()
 
+        for k in 0..<self.rules.len()
+            val of_op = self.rules[k].lhs match
+                XOp(p, _) -> if self.rules[k].any_mode then mach_like(p, op) else like(p, op)
+                _ -> false
+
+            if of_op then ks.push(u32(k))
+
+        self.by_op.put(op, ks)
+        ks
+    end rules_of
+
+    // Whether rule `k`, of a node's operation, may rewrite one of type `ty` here: a rule that only offers another way to
+    // compute a value is for a scalar in a session whose target prices the two (D2431). The rules of `lane_rules` are for
+    // vectors alone.
+    private offered(*self, k: usize, ty: TypeId) -> bool
         val of_lanes = k >= usize(self.lane_rules_at)
 
         if self.m.is_vec(ty) then !self.rules[k].priced

@@ -22319,6 +22319,14 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 **Question:** The graph writes each node at the latest place that serves its readers. `if (add_overflow(a, b, &r)) return 7; return r;` reads the question before the branch and the sum after it, so the sum was made twice: one more instruction in most of the probes of this shape, and a whole chain for 128 bits.
 **Choice:** After the places are chosen, a value and a question over its operands in two places, one above the other and in loops of one depth, are both written in the earlier. Making the answer makes the value, whether by steps of the legaliser or by an instruction. A comparison is such a question only on legal IR where the target's subtraction leaves a borrow, which its table says already by taking `cmp.borrow.ult`, and then only the value moves. The value is written there as the operation asked about, whatever was picked for it alone (`x * 5` as a shifted add): beside the question it costs nothing. `0 − x` goes beside `0 < x` only where a chain reads the borrow, since otherwise that is a test of `x`. It does for programs what they never asked for: `a < b` and then `a − b` is one `subs`.
 **Alternatives:** *A price for the pair* — it comes with the shared selector (D3058), and here the value costs nothing. *Find them across blocks in the selector* — the sum would have to move up after its block was written.
+
+## D3075. The rule table is made once a thread, and a node's rules are found by its operation
+*2027-01-02 · `opt/…/rules.sysl` `rule_table`, `graph.sysl` `rules_of` · Decided (Claude, 2027-01-02, D3075)*
+
+**Question:** The questions' 33 rules made every function 4 to 5 % dearer to compile for the described targets, which ask none, against a bar of 3 %. Each function's session made the whole table again, and each new node was held against every rule of it. So a rule cost every function, whether it was about it or not.
+**Choice:** The table is made once a thread and never changed, and a session finds the rules of an operation the first time it meets it. What places a value beside its question looks at questions alone. By `tools/select-cost` a function now costs 0.69 times as much as before the questions for Power, 0.77 for Hexagon, 0.72 for RISC-V and 0.72 for Bitty8, and 0.71 to 0.81 the first time.
+**Alternatives:** *Fewer rules* — the next table would meet the same. *An index by operation made with the table* — operations carry modes, and some rules are of every mode, so it would be made for each operation met all the same.
+
 ## D3053. What bit maps cost the compiler is measured, and what is the target's is worked out once
 *2027-01-02 · `backend/…/movers.sysl` `kept_plan`, `Grid`, `Asked`, `select_bits.sysl` `planned`, `tools/select-cost` · Decided (Claude, 2027-01-02, D3053)*
 

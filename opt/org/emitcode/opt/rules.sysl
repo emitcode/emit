@@ -603,8 +603,17 @@ end rotates
 // The mid-end rule table (`docs/optimizer.md § (b)`): identities, annihilators and inverses, strength
 // reduction by powers of two, comparison and `select` simplification, `ext` and `trunc` chains, and
 // re-association toward constants. Constant folding is not a rule: an operation over constants is
-// the interpreter's answer, at every width.
+// the interpreter's answer, at every width. It is made once a thread, and nothing changes it: a session is given it for
+// each function.
 rule_table() -> Buf[Rule]
+    if RULES.is_none() then RULES = Some(made_rules())
+
+    RULES.unwrap()
+
+@thread_local
+var RULES: Option[Buf[Rule]] = None
+
+private made_rules() -> Buf[Rule]
     var t: Buf[Rule] = buf()
     val x = XVar(0)
     val y = XVar(1)
@@ -727,7 +736,7 @@ rule_table() -> Buf[Rule]
         t[k] = r
 
     t
-end rule_table
+end made_rules
 
 // The rules the solver settles to 32 bits only, answering "unknown" at 64 within its time limit: a
 // division or remainder by a constant power of two, and a quotient or remainder by a shifted 1
