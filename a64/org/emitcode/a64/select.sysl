@@ -1309,12 +1309,15 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
         c.order.push(c.cur)
         c.floats = buf()
 
-        for i in f.block_at(b).insts
+        val insts = f.block_at(b).insts
+
+        for k in 0..<insts.len()
+            val i = insts[k]
             val n = f.inst_at(i)
 
             if c.answered(i) then continue
 
-            if deferred(&c, b, i)
+            if !starts_chain(&c, insts, k) && deferred(&c, b, i)
                 val d = wait_depth(&c, deep.view(), i)
 
                 if d <= WAIT_MOST
@@ -1424,6 +1427,25 @@ end lone_mask
 // Whether the accesses of IR operation `op` stay as they are: it is volatile, or it synchronises, as every
 // atomic does.
 private is_steady(op: Op) -> bool = (desc(op).effects & EFF_SYNC) != 0
+
+// Whether operation `k` of `insts` is the first difference of a chain: the comparison after it is its borrow, and a link
+// takes that from the flags the difference leaves, which it therefore makes where it stands.
+private starts_chain(c: *Selector, insts: Buf[InstId], k: usize) -> bool
+    if k + 2 >= insts.len() then return false
+
+    val i = insts[k]
+    val j = insts[k + 1]
+    val borrow = c.src.inst_at(j).op match
+        OpCmp(cc) -> cc
+        _ -> return false
+    val same = c.src.inst_at(i).op match
+        OpArith(ArSub, OvWrap) -> borrow == CcUlt && c.arg(i, 0) == c.arg(j, 0) && c.arg(i, 1) == c.arg(j, 1)
+        OpNeg(OvWrap) -> (borrow == CcUlt && c.imm(c.arg(j, 0)) == Some(0) && c.arg(j, 1) == c.arg(i, 0)) || (borrow == CcNe && c.arg(j, 0) == c.arg(i, 0) && c.imm(c.arg(j, 1)) == Some(0))
+        _ -> false
+    val n = c.src.inst_at(insts[k + 2])
+
+    same && n.args_len > 2 && (n.op is OpCarry(CySub, _) || n.op is OpCarryOver(CySub, _) || n.op is OpCmpBorrow(_)) && c.arg(insts[k + 2], 2) == c.result(j, 0)
+end starts_chain
 
 // Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`, or a
 // comparison `share_comparisons` found.

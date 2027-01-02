@@ -274,6 +274,12 @@ ngc_in_the_checked_modes()
             assert(got.starts_with(s"%r = negs.x %a  #2:5; %r.1 = ngcs.x %a.1  #2:5; %0 = ${c}  #2:5; "), got)
             assert_eq(got.split("ngcs.x").len, 2)
 
+            // So is a checked difference, whose low half is read only after the trap.
+            val two = code_at("%a: i128, %b: i128", "i128", s"%r = sub.${m} %a, %b  #2:5\nret %r", l)
+
+            assert(two.starts_with(s"%r = subs.x %a, %b  #2:5; %r.1 = sbcs.x %a.1, %b.1  #2:5; "), two)
+            assert_eq(two.split("sub.x").len, 1)
+
 // Written by hand: at 32 bits, and after a `subs` of two registers or of an immediate.
 @test
 ngc_reads_the_borrow_of_any_subtraction()
