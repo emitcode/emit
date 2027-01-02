@@ -382,7 +382,7 @@ flags_a_link_with_no_carry_in_is_the_plain_operation()
     val lines = "%c = add.over.u %a, i64 0\n%l = add.wrap %a, i64 0\n%d = add.carry.over.u %b, %a, %c\n%m = add.carry.wrap %b, %a, %c\n%h = add.carry.wrap %a, %b, %d\nret %l, %m, %h\n"
 
     for got in [back("%a: i64, %b: i64", "(i64, i64, i64)", lines), of("%a: i64, %b: i64", "(i64, i64, i64)", lines)]
-        assert_eq(got, "%d = add.over.u %a, %b; %m = add.wrap %a, %b; %h = add.carry.wrap %a, %b, %d; ret %a, %m, %h")
+        assert_eq(got, "%m = add.wrap %a, %b; %d = add.over.u %a, %b; %h = add.carry.wrap %a, %b, %d; ret %a, %m, %h")
 
     for (line, want) in [("add.carry.over.u %a, %b, i1 0", "add.over.u %a, %b"), ("add.carry.over.s %a, %b, i1 0", "add.over.s %a, %b"),
             ("sub.borrow.over.s %a, %b, i1 0", "sub.over.s %a, %b"), ("add.carry.over.u %a, %b, i1 1", "add.carry.over.u %a, %b, i1 1")]
