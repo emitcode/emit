@@ -1014,8 +1014,6 @@ impl[L: Level] DSel[L]
         for (j, k) in at
             if k == HANDED || f.inst_at(j).block != n.block then return false
 
-        if at.len != usize(self.uses[r.ix()]) then return false
-
         n.op match
             OpCmp(_) -> at.len == 1 && at[0].1 == 0 && (f.inst_at(at[0].0).op is OpBrIf || f.inst_at(at[0].0).op is OpSelect)
             OpAddr(_) | OpPtrAdd(_) ->
