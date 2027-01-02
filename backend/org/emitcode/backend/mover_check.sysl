@@ -158,13 +158,13 @@ unread_maps[F](mvs: Buf[Mover[F]]) -> (Buf[string], u64)
             asked += 1
 
             for on in [umax_of(mv.w), umax_of(mv.w / 2)]
-                if filled(mv, m, on, from, mv.regs).is_some() then continue
+                if filled(mv, asked_of(m, on, mv.w, from, mv.regs), on).is_some() then continue
 
                 // Another form that makes it for no more is as good.
                 var had = false
 
                 for o in mvs
-                    if o.cost <= mv.cost && o.w == mv.w && o.regs == mv.regs then had = had || filled(o, m, on, from, mv.regs).is_some()
+                    if o.cost <= mv.cost && o.w == mv.w && o.regs == mv.regs then had = had || filled(o, asked_of(m, on, o.w, from, mv.regs), on).is_some()
 
                 if !had then missed.push(s"${mv.name} ${xs.view()}${if on == umax_of(mv.w) then "" else ", its low half"}: ${map_text(m)}")
 

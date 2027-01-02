@@ -41,6 +41,9 @@ struct SelectBy[F]
     kept: Buf[u32]
     // The shifts some rule does trusting the amount, which then is read whole (`trusting`).
     trusts: Buf[(ShiftKind, u32)]
+    // By what was asked, the cheapest plan of `movers`, or that there is none for less than so much: the target's answer,
+    // whatever the function (`planned`).
+    plans: Map[string, Planned] = map()
 
 // What the shared selector made of a module: its functions, and how many operations each source selected
 // — a derived rule, a level-1 one, an authored one, and the selector's own code.
@@ -118,9 +121,10 @@ struct DSel[L: Level]
     facts: Map[u32, Known]
     // By MIR value that is the low part of a wider one, that one (D3040).
     wide: Map[u32, u32]
-    // By IR operation that waits, what its register is expected to hold; and by a wanted map's text, its movers.
+    // By IR operation that waits, what its register is expected to hold.
     hopes: Buf[Option[Known]]
-    plans: Map[string, Option[MovePlan]]
+    // What the cheapest mover costs: a way no dearer is not looked past.
+    least: u64
     // By MIR value, the bits the readers of the IR values in it ask for; and the values something was left out on.
     read: Map[u32, u64]
     relied: Set[u32]
@@ -1711,7 +1715,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
     var c = DSel[L](t, by, m, f, g, buf_filled(f.values.len(), NO_VAL), uses, buf_filled(f.insts.len(), false), buf_filled(f.blocks.len(), NO_VAL),
         g.entry(), f.entry(), NOWHERE, own, counts,
         known, buf_filled(f.insts.len(), NO_COST), buf_filled(by.rules.len() + by.lows.len(), NO_COST), map(), Demands(buf(), buf(), buf()), map(), map(),
-        buf_filled(f.insts.len(), None), map(), map(), set())
+        buf_filled(f.insts.len(), None), least_cost(by.movers), map(), set())
 
     c.asked = demands_of(m, f, order, dead, known, (v: ValueId, code: u32) -> arrives_free(m, f, by.lows, known, v, code),
         (k: ShiftKind, w: u32) -> by.trusts.contains((k, w)))

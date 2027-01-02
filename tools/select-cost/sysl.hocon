@@ -1,0 +1,24 @@
+// select-cost: what selecting code costs the compiler, in instructions, which a busy machine does not change. Each step of
+// `docs/places.md` is measured with it against the version before, and costs at most 3 % more. No workspace member.
+//
+//     sysl build tools/select-cost -o <out>/now
+//     python3 tools/select-cost/measure.py <cmit> <out> before,now [ppc,hex,rv,b8]
+
+package {
+  name    = "select-cost"
+  version = "0.1.0"
+  sysl    = "0.28.0"
+}
+dependencies {
+  ppc { path = "../../ppc" }
+  hex { path = "../../hex" }
+  rv { path = "../../rv" }
+  b8 { path = "../../b8" }
+  opt { path = "../../opt" }
+  ir { path = "../../ir" }
+  backend { path = "../../backend" }
+}
+requires {
+  os   = true
+  heap = true
+}

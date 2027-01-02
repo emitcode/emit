@@ -2,7 +2,7 @@ module org.emitcode.hex
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{movers_of, check_movers, unread_maps}
+import org.emitcode.backend.{movers_of, check_movers, unread_maps, least_cost}
 
 // The forms that only move bits (D3031), found with none named: what each moves where is what its semantics does, and
 // every map one can make is read back to immediates that make it.
@@ -24,3 +24,25 @@ every_mover_s_map_is_its_semantics()
         assert(l.starts_with("HImmSh(MAdd, true) [429496729"), l)
 
     assert_eq((missed.len(), asked), (6, 3961))
+
+// The selector is made once: what one module asked of the movers is there for the next (D3053).
+@test
+plans_are_kept_from_one_module_to_the_next()
+    val made = (x: string) -> !hex_selected(hex_func("%a: i32, %b: i32", "i32", x)).contains("no ")
+
+    hex_select_by().plans.clear()
+    assert(made("%k = and %a, i32 -65281\n%s = shl.mod %b, i32 8\n%f = and %s, i32 65280\n%r = or %k, %f\nret %r"))
+
+    val n = hex_select_by().plans.len()
+
+    assert(n > 0)
+    assert(made("%k = and %a, i32 -65281\n%s = shl.mod %b, i32 8\n%f = and %s, i32 65280\n%r = or %k, %f\nret %r"))
+    assert_eq(hex_select_by().plans.len(), n)
+
+// A way that costs no more than the cheapest mover is not looked past: an addition asks for no plan.
+@test
+plans_are_not_asked_for_where_none_could_win()
+    hex_select_by().plans.clear()
+    assert_eq(least_cost(hex_select_by().movers), 1)
+    assert(!hex_selected(hex_func("%a: i32, %b: i32", "i32", "%r = add.wrap %a, %b\nret %r")).contains("no "))
+    assert_eq(hex_select_by().plans.len(), 0)

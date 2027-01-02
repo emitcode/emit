@@ -554,7 +554,7 @@ impl[L: Level] DSel[L]
             twins.push(self.twin(ValueId(s)).map(g -> class_desc_of(self.t, self.f.type_of(g)).bits).unwrap_or(0))
             cost += self.leaf_cost(ValueId(s))
 
-        if cost >= below then return None
+        if cost + self.least >= below then return None
 
         val c = self.class_bits(v)
         val want = if self.vbits(v) == 1 then map_ext(BitMap(1, ps, cut.map.flip), c, false) else BitMap(cut.map.w, ps, cut.map.flip)
@@ -564,29 +564,21 @@ impl[L: Level] DSel[L]
 
         if trust && (!told || asked.cover() == want.cover()) then return None
 
-        val plan = self.planned(asked, on, c, widths, twins)?
-
-        if plan.cost + cost >= below then return None
+        val plan = self.planned(asked, on, c, widths, twins, below - cost)?
 
         Some(Choice(WyMove(plan, srcs, if trust then Some(want) else None), Match(buf(), buf(), cut.covered, plan.cost + cost), plan.cost + cost))
 
-    // The cheapest plan of movers for `want` on `on`, `twins[k]` the bits of the wider register source `k` is the low part
-    // of (0 for none), kept by what was asked: a function asks for the same few again.
-    private planned(*self, want: BitMap, on: u64, c: u32, widths: Buf[u32], twins: Buf[u32]) -> Option[MovePlan]
-        val key = s"${map_text(want)} ${on} ${c} ${widths.view()} ${twins.view()}"
-
-        if self.plans.get(key) is Some(p) then return p
-
+    // The cheapest plan of movers for `want` on `on`, where that is less than `below`, `twins[k]` the bits of the wider
+    // register source `k` is the low part of (0 for none). Kept by what was asked, as functions ask for the same few again;
+    // that there is none is kept with how much it was asked for less than, and a dearer one is looked for when it would do.
+    private planned(*self, want: BitMap, on: u64, c: u32, widths: Buf[u32], twins: Buf[u32], below: u64) -> Option[MovePlan]
         val low = self.part_bits()
-        val p = plan_moves(self.by.movers, want, on, c, widths, (s: u32, b: u32) -> widths[usize(s)] == b || twins[usize(s)] == b || (widths[usize(s)] > b && low == Some(b)), UNMADE)
-        // What comes out wider than the value's class is read through its low part.
-        val fits = p match
-            Some(x) -> x.map.w == c || low == Some(c)
-            None -> false
-        val got = if fits then p else None
+        val key = s"${map_text(want)} ${on} ${c} ${widths.view()} ${twins.view()} ${low.unwrap_or(0)}"
 
-        self.plans.put(key, got)
-        got
+        kept_plan(self.by.plans, key, below,
+            () -> plan_moves(self.by.movers, want, on, c, widths, (s: u32, b: u32) -> widths[usize(s)] == b || twins[usize(s)] == b || (widths[usize(s)] > b && low == Some(b)), below),
+            // What comes out wider than the value's class is read through its low part.
+            p -> p.map.w == c || low == Some(c))
 
     // -- taking a way ---------------------------------------------------------------------------------------
 
@@ -679,7 +671,7 @@ impl[L: Level] DSel[L]
 
     // Whether some form extends `n` bits in a register of `w`, so that an edge can be asked to.
     can_extend(*self, n: u32, w: u32, signed: bool) -> bool =
-        n > 1 && n < w && w <= 64 && self.planned(map_ext(map_low(map_source(0, w), n), w, signed), umax_of(w), w, one_width(w), one_width(0)).is_some()
+        n > 1 && n < w && w <= 64 && self.planned(map_ext(map_low(map_source(0, w), n), w, signed), umax_of(w), w, one_width(w), one_width(0), UNMADE).is_some()
 
     // What an edge passes for IR value `v` to a parameter that arrives extended as `code` says: `v`'s register, where that
     // is so, and else what an extension leaves.
@@ -697,7 +689,7 @@ impl[L: Level] DSel[L]
             self.rely(r)
             return Ok(r)
 
-        val p = self.planned(map_ext(map_low(map_source(0, w), n), w, signed), umax_of(w), w, one_width(w), one_width(0)).unwrap()
+        val p = self.planned(map_ext(map_low(map_source(0, w), n), w, signed), umax_of(w), w, one_width(w), one_width(0), UNMADE).unwrap()
         var rs: Buf[ValueId] = buf()
 
         rs.push(r)

@@ -1,0 +1,61 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Plans of movers kept by what was asked (D3053): a question is searched once, and again only for more than it was.
+
+private plan_of(cost: u64) -> MovePlan = MovePlan(buf(), cost, map_source(0, 8))
+
+// What `kept_plan` answers for less than `below`, where the cheapest plan costs `cost` (none for 0) and can be used as
+// `fits` says: its cost or 0, and whether it was looked for.
+private answered(plans: Map[string, Planned], below: u64, cost: u64, fits: bool = true) -> (u64, bool)
+    val looks: Buf[u64] = buf()
+    val got = kept_plan(plans, "k", below, () ->
+        looks.push(below)
+        if cost != 0 && cost < below then Some(plan_of(cost)) else None, p -> fits)
+
+    (got.map(p -> p.cost).unwrap_or(0), looks.len() > 0)
+
+@test
+plans_one_found_is_looked_for_once()
+    val plans: Map[string, Planned] = map()
+
+    assert_eq(answered(plans, 5, 2), (2, true))
+    assert_eq(answered(plans, 5, 2), (2, false))
+    assert_eq(answered(plans, 9, 2), (2, false))
+    assert_eq(answered(plans, 3, 2), (2, false))
+
+// A plan kept costs what it costs: it is no answer to a question for less, nor for the same.
+@test
+plans_one_kept_is_none_for_less()
+    val plans: Map[string, Planned] = map()
+
+    assert_eq(answered(plans, 5, 2), (2, true))
+    assert_eq(answered(plans, 2, 2), (0, false))
+    assert_eq(answered(plans, 1, 2), (0, false))
+
+@test
+plans_none_is_looked_for_again_for_more_alone()
+    val plans: Map[string, Planned] = map()
+
+    assert_eq(answered(plans, 2, 2), (0, true))
+    assert_eq(answered(plans, 2, 2), (0, false))
+    assert_eq(answered(plans, 1, 2), (0, false))
+    assert_eq(answered(plans, 3, 2), (2, true))
+    assert_eq(answered(plans, 3, 2), (2, false))
+
+// The cheapest plan is the one there is: where it cannot be used, no bound makes another.
+@test
+plans_one_that_does_not_fit_is_none_for_good()
+    val plans: Map[string, Planned] = map()
+
+    assert_eq(answered(plans, 5, 2, false), (0, true))
+    assert_eq(answered(plans, 9, 2, false), (0, false))
+
+@test
+plans_the_cheapest_mover_of_none_costs_more_than_anything()
+    val none: Buf[Mover[u32]] = buf()
+
+    assert_eq(least_cost(none), UNMADE)

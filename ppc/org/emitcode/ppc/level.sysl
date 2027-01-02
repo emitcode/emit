@@ -96,8 +96,15 @@ ppc_rules() -> Buf[Derived[POp]]
 
     PPC_RULES.unwrap()
 
-// What the shared selector selects PowerPC by.
-ppc_select_by() -> SelectBy[POp] = select_by(ppc_cached(), ppc_rules(), ppc_table())
+// What the shared selector selects PowerPC by, made once per thread: reading what every form moves is work for the
+// target, and not for a module.
+@thread_local
+var PPC_SELECT_BY: Option[SelectBy[POp]] = None
+
+ppc_select_by() -> SelectBy[POp]
+    if PPC_SELECT_BY.is_none() then PPC_SELECT_BY = Some(select_by(ppc_cached(), ppc_rules(), ppc_table()))
+
+    PPC_SELECT_BY.unwrap()
 
 // Every function of `m` (legal and flat) selected, with how many operations each source selected.
 ppc_select(m: &Module) -> Result[DescSelected[PpcL], string] = select_desc[PpcL](ppc_cached(), ppc_select_by(), m)

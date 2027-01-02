@@ -1,0 +1,45 @@
+// `select-cost <what> <times> <file.ir>…`: each file compiled `times` times at -O2 as far as selected code for target `what`
+// (`ppc`, `hex`, `rv` or `b8`), no checker on, or only parsed where it is `parse`. What a target refuses is said and left.
+// Run under a counter of instructions: `measure.py` beside it does, for builds of several versions.
+
+import sysl.fs.{read_text}
+import sysl.text.{parse_int}
+import org.emitcode.ir.{Module, parse_module}
+import org.emitcode.opt.{O2}
+import org.emitcode.backend.{Stages, Checks, unchecked, pipeline_compile}
+import org.emitcode.ppc.{PpcT}
+import org.emitcode.hex.{HexT}
+import org.emitcode.rv.{RvT}
+import org.emitcode.b8.{B8T}
+
+private made[T: Stages](m: &Module) -> string
+    var c = unchecked[T]()
+
+    c.opt = O2
+    pipeline_compile[T](m, c) match
+        Ok(mm) -> ""
+        Err(e) -> e
+
+private run(what: string, name: string, text: string, n: int)
+    val bits = if what == "hex" then 32u32 else if what == "b8" then 16u32 else 64u32
+    var why = ""
+
+    for _ in 0..<n
+        parse_module(text, bits) match
+            Err(d) -> why = "parse: " + d.message
+            Ok(m) -> why = what match
+                "ppc" -> made[PpcT](m)
+                "hex" -> made[HexT](m)
+                "rv" -> made[RvT](m)
+                "b8" -> made[B8T](m)
+                _ -> ""
+
+        if why != "" then break
+
+    if why != "" then println(s"refused ${what} ${name}: ${why}")
+
+main(args: []string)
+    val n = parse_int(args[2]).unwrap()
+
+    for k in 3..<args.len
+        run(args[1], args[k], read_text(args[k]).unwrap(), n)
