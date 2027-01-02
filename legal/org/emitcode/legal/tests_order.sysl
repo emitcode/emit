@@ -296,7 +296,7 @@ order_an_offset_is_as_wide_as_a_pointer()
     assert_eq(legalised_on(soft32(), prog),
         "emit 1\n\nfunc @main(%p: ptr, %a: i32 limb 0 of i64, %a.1: i32 limb 1 of i64) {\n    store %a, %p, align 8\n    %0 = ptr.add %p, i32 4\n    store %a.1, %0, align 4\n    ret\n}\n")
 
-// A table whose accesses swap 32 bits and which has no `bswap` of a register, as PowerPC's.
+// A table whose accesses swap 32 bits and which has no `bswap` of a register, as Power's.
 private swapping() -> Bench
     var t = wide64_table()
 

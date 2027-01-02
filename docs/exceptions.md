@@ -41,7 +41,7 @@ Lines of code without tests.
 | `a64` | 8369 | 3317 | 0 | 1143 |
 | `k48` | 1174 | 0 | 0 | 0 |
 | `b8` | 1397 | 0 | 0 | 53 |
-| `ppc` | 1270 | 0 | 0 | 44 |
+| `power` | 1270 | 0 | 0 | 44 |
 | `hex` | 1285 | 0 | 0 | 24 |
 | `rv` | 1034 | 0 | 0 | 16 |
 
@@ -69,7 +69,7 @@ All of them are AArch64's, in files older than the rule, so nothing else was tri
 ## Rules a person wrote
 
 Authored rules, for keys that derivation and the level-1 search leave open. Each is checked against the semantics as a derived one is, so none can be wrong; the question is why the
-search does not find it. No target has any. There were 45 lines, 24 of PowerPC, Hexagon and RISC-V and 21 of Bitty8, which facts of arithmetic in the engine replaced (D3047, D3051,
+search does not find it. No target has any. There were 45 lines, 24 of Power, Hexagon and RISC-V and 21 of Bitty8, which facts of arithmetic in the engine replaced (D3047, D3051,
 D3052). One written again needs a row here.
 
 | code | lines | what they say | why they are written |
@@ -96,8 +96,8 @@ Code that reads or finishes a program and chooses nothing. It is listed so that 
 | `b8/level.sysl` | 24 | the stages handed the shared selector, the rules and the verifier |
 | `b8/finish.sysl` | 15 | the frame hook: a return and an incoming argument's load, once the frame is laid out |
 | `b8/object.sysl` | 14 | each function assembled by the shared assembler |
-| `ppc/level.sysl` | 24 | as Bitty8's |
-| `ppc/show.sysl` | 20 | selected code written and counted, for the corpus |
+| `power/level.sysl` | 24 | as Bitty8's |
+| `power/show.sysl` | 20 | selected code written and counted, for the corpus |
 | `hex/level.sysl` | 24 | as Bitty8's |
 | `rv/level.sysl` | 16 | as Bitty8's |
 

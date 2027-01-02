@@ -120,7 +120,7 @@ between two operations of the chain, so a map over `x`, over `shr x`, and over t
 A result over one of its operands (`insert`, `rlwimi`) is a mover of two registers, one of which is also written. Descriptions already say so and
 allocation keeps the tie, so nothing is added but one instruction where the operand lives on (D3039).
 
-A register wider than its value (PowerPC's words in doublewords) keeps both names: the wide register with its facts, and the word (D3040). An extension reads the wide one.
+A register wider than its value (Power's words in doublewords) keeps both names: the wide register with its facts, and the word (D3040). An extension reads the wide one.
 
 ## Where it stops
 
@@ -158,10 +158,10 @@ them, and no description was changed for them.
 | target | movers found | maps checked against the semantics | maps asked back |
 |---|---|---|---|
 | RISC-V, every extension | 22 | 728 | 726 |
-| PowerPC | 34 | 83,030 | 81,974 |
+| Power | 34 | 83,030 | 81,974 |
 | Hexagon | 35 | 4,219 | 3,961 |
 
-Every map asked for was read back, but for three of Hexagon's, whose immediate is a number added to the sign alone, and one kind of PowerPC's: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
+Every map asked for was read back, but for three of Hexagon's, whose immediate is a number added to the sign alone, and one kind of Power's: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
 register holding a word twice, and the low half of that map, which is a rotate of a word, is found.
 
 **What differs from the design:**
@@ -171,7 +171,7 @@ register holding a word twice, and the low half of that map, which is a rotate o
 - A rule and a mover of one price: the rule is taken. A rule that also leaves the extension some reader wants is taken before one that does not.
 
 **Two mistakes it found.** A receiver that goes by a mark is only right if every sender does. RV64 extends every word by its sign, one marked `zext` too, so the marking covers those as well
-(D3035). And the shared selector extended a word that is a class of its own by zeros where the signature said `sext`, on PowerPC and Bitty8. It goes by the mark now (D3045). Functions made at random showed both.
+(D3035). And the shared selector extended a word that is a class of its own by zeros where the signature said `sext`, on Power and Bitty8. It goes by the mark now (D3045). Functions made at random showed both.
 
 **Three questions the design had to answer:**
 
@@ -188,7 +188,7 @@ register holding a word twice, and the low half of that map, which is a rotate o
    test: both right shifts, both quotients and remainders, the four minima and maxima, both high products, both rotates, and the counts of leading zeros, trailing zeros and ones.
    Sums, differences, products, the three bitwise operations and the left shift pass.
 
-**What it gave**, and what is left, is in the tables of [`riscv.md`](riscv.md), [`ppc.md`](ppc.md) and [`hexagon.md`](hexagon.md).
+**What it gave**, and what is left, is in the tables of [`riscv.md`](riscv.md), [`power.md`](power.md) and [`hexagon.md`](hexagon.md).
 
 **Memory's order.** A map is of a register's bits, and a load or a store is never read through, so no map depends on the byte order. What an access does with the order is said by its form (D3022, D3026).
 A `bswap` in a register is a map like any other. One folded into its load or its store has been made by then, and what is asked of a load's extension is asked of forms that swap nothing.
@@ -201,7 +201,7 @@ described. What is missing is the selector that asks. By what the file does:
 
 | `extend.sysl` | what takes it over |
 |---|---|
-| an unsigned extension of what a `w` instruction wrote (`upper_clear`) | the facts of the wide register behind the value (D3040). A64's descriptions write a `w` result as 32 bits of class `W`, so the form must say what it leaves above, as PowerPC's do with their 64-bit results |
+| an unsigned extension of what a `w` instruction wrote (`upper_clear`) | the facts of the wide register behind the value (D3040). A64's descriptions write a `w` result as 32 bits of class `W`, so the form must say what it leaves above, as Power's do with their 64-bit results |
 | `sbfx` of a shift left and back (`sign_shifts`, `sign_extension`) | a mover, found |
 | a load that extends for its one reader (`load_signed`, `read_by_another`) | the reader's wish, as the other targets' loads do it |
 | an extended and shifted operand of `add`, `sub`, `cmp` (`extended`, `shifted_left`) | derived rules already cover the patterns. What is missing is that the price sees that an extension is free anyhow, which `expected` does |

@@ -22258,6 +22258,13 @@ No selected code changed. Against the version before bit maps a function now cos
 **Not met:** RISC-V and Bitty8 are still over the bar. So is what is spent before the first function: 2.43 times as much for PowerPC, 1.48 for Hexagon, 1.31 for RISC-V, 1.12 for Bitty8. That part is the same for every compile, and belongs in a table made ahead of time.
 **From here:** each step is measured with `tools/select-cost` before it lands.
 **Alternatives:** *A smaller search* — it finds less, and it was not the search that cost. *A hash of maps made ahead for every question* — there is no list of the questions.
+## D3059. The target is Power, by its name today
+*2027-01-02 · `power/`, `tools/power-corpus`, `tools/power-oracle`, `docs/power.md` · Decided (user, 2027-01-02; Claude for what keeps its spelling, D3059)*
+
+**Question:** The target D2989 to D3002 brought in was called PowerPC, `ppc` for short. That was the name of the 1990s: the architecture has been the Power ISA since 2006, and IBM's processors are Power10 and Power11. What is it called here?
+**Choice:** Power ISA for the architecture, Power for the target, and `power` for its member, its module, its tools and its page. What another tool calls it keeps that tool's spelling, for it is typed to them: clang's and LLVM's `powerpc64` triple, QEMU's `ppc64`, ELF's `R_PPC64_ADDR64`. The entries of this log before this one stay as they were written, so where one says `ppc/` read `power/`, and for `docs/ppc.md` read `docs/power.md`.
+**Alternatives:** *`ppc64` as clang and QEMU have it* — one spelling everywhere, but it is the old name. *`powerisa`* — longer, and no other target's name says that it is an instruction set.
+
 ## D3065. The byte swaps of each value are found once in a function
 *2027-01-02 · `backend/…/select_desc.sysl` `find_swaps`, `swap_at` · Decided (Claude, 2027-01-02, D3065)*
 

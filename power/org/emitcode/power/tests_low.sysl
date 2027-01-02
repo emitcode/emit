@@ -1,0 +1,38 @@
+module org.emitcode.power
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.opt.{mpat_text}
+import org.emitcode.backend.{check_low, kept_bits, through_moves}
+
+// What the shared selector reads out of Power's description of rules right on their low bits, and of how much of a
+// register its moves keep (`docs/bitmaps.md`, D3036, D3043).
+
+@test
+power_every_rule_right_on_its_low_bits_is()
+    val lows = power_select_by().lows
+    val r = check_low(power_cached(), lows)
+
+    var names: Buf[string] = buf()
+
+    for l in lows
+        names.push(s"${l.name}: ${mpat_text(l.pat)}")
+
+    assert_eq(names.join("\n"), "PUnR(UExtsb, VD) low 8: trunc.wrap:8(%0:64)\n" +
+        "PUnR(UExtsb, VW) low 8: trunc.wrap:8(%0:32)\n" +
+        "PUnR(UExtsh, VD) low 16: trunc.wrap:16(%0:64)\n" +
+        "PUnR(UExtsh, VW) low 16: trunc.wrap:16(%0:32)\n" +
+        "PRotMaskW(WD) low 32: and(rotl(%0:32, #1:32), #2:32)\n" +
+        "PRotMaskW(WD) sh=0 low 32: and(%0:32, #1:32)")
+    assert_eq((r.errors.join("\n"), r.refused), ("", 0))
+
+@test
+power_what_the_moves_of_each_class_keep()
+    for c in power_cached().classes
+        val n = kept_bits(power_cached(), c.class)
+
+        // Each class is moved whole.
+        assert_eq((c.name, n), (c.name, c.bits))
+
+        for x in [0u64, 0xffffffffffffffff, 0x0123456789abcdef, 0xfedcba9876543210, 0x80000000]
+            assert_eq((through_moves(power_cached(), c.class, x) ^ x) & (if n == 64 then 0xffffffffffffffff else (u64(1) << u64(n)) - 1), 0)

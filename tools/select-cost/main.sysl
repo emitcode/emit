@@ -1,5 +1,5 @@
 // `select-cost <what> <times> <file.ir>…`: each file compiled `times` times at -O2 as far as selected code for target `what`
-// (`ppc`, `hex`, `rv` or `b8`), no checker on, or only parsed where it is `parse`. What a target refuses is said and left.
+// (`power`, `hex`, `rv` or `b8`), no checker on, or only parsed where it is `parse`. What a target refuses is said and left.
 // Run under a counter of instructions: `measure.py` beside it does, for builds of several versions.
 
 import sysl.fs.{read_text}
@@ -7,7 +7,7 @@ import sysl.text.{parse_int}
 import org.emitcode.ir.{Module, parse_module}
 import org.emitcode.opt.{O2}
 import org.emitcode.backend.{Stages, Checks, unchecked, pipeline_compile}
-import org.emitcode.ppc.{PpcT}
+import org.emitcode.power.{PowerT}
 import org.emitcode.hex.{HexT}
 import org.emitcode.rv.{RvT}
 import org.emitcode.b8.{B8T}
@@ -28,7 +28,7 @@ private run(what: string, name: string, text: string, n: int)
         parse_module(text, bits) match
             Err(d) -> why = "parse: " + d.message
             Ok(m) -> why = what match
-                "ppc" -> made[PpcT](m)
+                "power" -> made[PowerT](m)
                 "hex" -> made[HexT](m)
                 "rv" -> made[RvT](m)
                 "b8" -> made[B8T](m)

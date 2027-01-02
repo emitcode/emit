@@ -2,7 +2,7 @@
 // `docs/places.md` is measured with it against the version before, and costs at most 3 % more. No workspace member.
 //
 //     sysl build tools/select-cost -o <out>/now
-//     python3 tools/select-cost/measure.py <cmit> <out> before,now [ppc,hex,rv,b8]
+//     python3 tools/select-cost/measure.py <cmit> <out> before,now [power,hex,rv,b8]
 
 package {
   name    = "select-cost"
@@ -10,7 +10,7 @@ package {
   sysl    = "0.28.0"
 }
 dependencies {
-  ppc { path = "../../ppc" }
+  power { path = "../../power" }
   hex { path = "../../hex" }
   rv { path = "../../rv" }
   b8 { path = "../../b8" }

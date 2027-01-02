@@ -1,0 +1,249 @@
+module org.emitcode.power
+
+import sysl.buf.{Buf}
+import org.emitcode.backend.{immediate, operand, PReg}
+import org.emitcode.ir.{SlotId, Sym}
+
+// Power's instructions as an op type (`docs/power.md`): one variant for each shape of the Power ISA's
+// Book I, chapter 3, and the branch and condition-register instructions of chapter 2, its parameters
+// choosing the operation, its immediates the numbers an instance holds.
+//
+// **Views.** A register is 64 bits and most instructions compute all of them; the low 32 bits of an
+// addition are the addition of the low 32 bits. The engine asks for a form at each width it holds, so an
+// instruction that is right at both widths has a second form, its **word view** (`WW`, `VW`): the same
+// instruction, read and written through the low 32 bits of its registers. A view has no encoding, since
+// the instruction's own form has it.
+
+// The width a form is seen at: the doubleword, which has the encoding, or the word view.
+enum PWidth derives Hash
+    WD
+    WW
+
+// The width a form is seen at, or the doubleword that also compares its result with 0 into field 0
+// (`add.`).
+enum PView derives Hash
+    VD
+    VW
+    VR
+
+// The operations of two registers that write a third. `ASubf` is `rb − ra`.
+enum PAlu derives Hash
+    AAdd
+    ASubf
+    AAnd
+    AOr
+    AXor
+    ANand
+    ANor
+    AEqv
+    AAndc
+    AOrc
+end PAlu
+
+// The operations of one register that are right at both widths.
+enum PUnary derives Hash
+    UNeg
+    UExtsb
+    UExtsh
+
+// The logical immediates: 16 bits, unsigned, in the low half of the word or the high.
+enum PLogic derives Hash
+    LOri
+    LOris
+    LXori
+    LXoris
+
+// Arithmetic with the carry. The first four add, the rest subtract the first operand from the second;
+// `…me` and `…ze` take −1 and 0 for the second.
+enum PCarry derives Hash
+    CAddc
+    CAdde
+    CSubfc
+    CSubfe
+    CAddme
+    CAddze
+    CSubfme
+    CSubfze
+end PCarry
+
+enum PShift derives Hash
+    SShl
+    SShrU
+    SShrS
+
+// The 64-bit rotates by an immediate, each with a mask that one more immediate bounds: `rldicl` keeps the
+// bits from `mb` down, `rldicr` those from the top to `me`, `rldic` those from `mb` to where the rotate
+// began.
+enum PRotD derives Hash
+    DIcl
+    DIcr
+    DIc
+
+// The runs of ones a 64-bit rotate's mask is: the low bits (`rldicl`) or the high ones (`rldicr`).
+enum PRun derives Hash
+    RLow
+    RHigh
+
+// The operations on bits of the condition register.
+enum PCrOp derives Hash
+    CrAnd
+    CrOr
+    CrXor
+    CrNand
+    CrNor
+    CrEqv
+    CrAndc
+    CrOrc
+end PCrOp
+
+// The bits of a condition field, in the order the register holds them: less, greater, equal, and the
+// summary overflow.
+enum PBit derives Hash
+    BLt
+    BGt
+    BEq
+    BSo
+
+// The loads that fill a 64-bit register: a byte, a halfword and a word extended with zeros, a halfword
+// and a word extended with their sign, and a doubleword.
+enum PLoadK derives Hash
+    LBz
+    LHz
+    LHa
+    LWz
+    LWa
+    LD
+
+// The loads that have a word view or an updating form of their own.
+enum PLoadU derives Hash
+    UBz
+    UHz
+    UHa
+    UWz
+    UD
+
+// The loads whose word view is a 32-bit value.
+enum PLoadW derives Hash
+    WBz
+    WHz
+    WHa
+    WWz
+
+enum PStoreK derives Hash
+    SB
+    SH
+    SW
+    SD
+
+// The byte-reversed accesses' widths.
+enum PRev derives Hash
+    RH
+    RW
+    RD
+
+// One Power instruction form.
+enum POp derives Eq, Hash
+    PAluR(op: PAlu, v: PView)
+    PUnR(op: PUnary, v: PView)
+    // `extsw`, a word's sign through a doubleword.
+    PExtsw(rec: bool)
+    PCntlz(w: PWidth)
+    PPopcnt(w: PWidth)
+    // `mulld`; `mullw`, the whole 64-bit product of two signed words; and its word view, the low 32 bits.
+    PMulld
+    PMullw
+    PMullwW
+    PMulh(signed: bool, w: PWidth)
+    PDiv(signed: bool, w: PWidth)
+    // `addi d, a, imm` and `addis`, `a` not r0; and `li` and `lis`, which are those with r0, read as 0.
+    PAddi(w: PWidth, @immediate imm: i64)
+    PAddis(w: PWidth, @immediate imm: i64)
+    PLi(w: PWidth, @immediate imm: i64)
+    PLis(w: PWidth, @immediate imm: i64)
+    PMulli(w: PWidth, @immediate imm: i64)
+    PLogicI(op: PLogic, w: PWidth, @immediate imm: i64)
+    // `andi.` and `andis.`, which always compare with 0.
+    PAndi(high: bool, w: PWidth, @immediate imm: i64)
+    // The immediates that set the carry: `addic`, `addic.` and `subfic`.
+    PAddic(rec: bool, @immediate imm: i64)
+    PSubfic(@immediate imm: i64)
+    PCarryR(op: PCarry)
+    // `slw`, `sld` and their kin, whose count runs to twice the width, and the arithmetic shifts by an
+    // immediate, `srawi` and `sradi`.
+    PShiftR(op: PShift, w: PWidth)
+    PSraI(w: PWidth, @immediate sh: i64)
+    // The rotates as the manual writes them, the mask by the numbers of its first and last bits.
+    PRlwinm(rec: bool, @immediate sh: i64, @immediate mb: i64, @immediate me: i64)
+    PRlwimi(@immediate sh: i64, @immediate mb: i64, @immediate me: i64)
+    PRlwnm(@immediate mb: i64, @immediate me: i64)
+    PRotD(op: PRotD, @immediate sh: i64, @immediate mb: i64)
+    PRldimi(@immediate sh: i64, @immediate mb: i64)
+    PRldcl(@immediate mb: i64)
+    PRldcr(@immediate me: i64)
+    // `rlwinm`, `rldicl` and `rldicr` with the mask as the number the instruction ANDs with, which is what
+    // the two bounds stand for: a second reading of the same operands, with no encoding.
+    PRotMaskW(w: PWidth, @immediate sh: i64, @immediate mask: u64)
+    PRotMaskD(run: PRun, @immediate sh: i64, @immediate mask: u64)
+    // `isel`; and with r0 for its first operand, read as 0.
+    PIsel(w: PWidth)
+    PIselZ(w: PWidth)
+    // The comparisons, each writing a whole condition field.
+    PCmp(signed: bool, w: PWidth)
+    PCmpI(signed: bool, w: PWidth, @immediate imm: i64)
+    // The condition register: an operation on two bits, a bit set or cleared, a field copied, field 0 read
+    // into and written from a general register; and a bit of a field copied, or copied inverted, into a
+    // bit (`crmove`, `crnot`), the bit named by its field and its place there, which has no encoding.
+    PCr(op: PCrOp)
+    PCrSet(on: bool)
+    PMcrf
+    PMfcr0
+    PMtcr0
+    PCrBit(neg: bool, bit: PBit)
+    // Branches: always, on a bit being 1 (`bt`) or 0 (`bf`), the same with the bit named by its field and
+    // its place there (`blt cr1, t`), which has no encoding, and on the count register.
+    PB
+    PBc(on: bool)
+    PBcF(on: bool, bit: PBit)
+    PBdnz(zero: bool)
+    PBl
+    PBlr
+    PBctr
+    PBctrl
+    PTrap
+    PMtctr
+    PMfctr
+    PMtlr
+    PMflr
+    // Memory: a base and an offset, a base and an index, and each with the base moved to the address.
+    PLoad(k: PLoadK, @immediate off: i64)
+    PLoadX(k: PLoadK)
+    PLoadUp(k: PLoadU, @immediate off: i64)
+    PLoadUX(k: PLoadU)
+    PLoadV(k: PLoadW, @immediate off: i64)
+    PLoadVX(k: PLoadW)
+    PLoadRev(k: PRev)
+    // The same at the index alone, the base written as 0, which reads as nothing: a halfword and a word into a word view.
+    PLoadRevZ(k: PRev)
+    PStore(k: PStoreK, @immediate off: i64)
+    PStoreX(k: PStoreK)
+    PStoreUp(k: PStoreK, @immediate off: i64)
+    PStoreUX(k: PStoreK)
+    PStoreRev(k: PRev)
+    PStoreRevZ(k: PRev)
+    // `mr`, a copy.
+    PMr(w: PWidth)
+    // The frame's twins: a word or a doubleword loaded from and stored to `off` bytes into a frame object,
+    // and that address.
+    PLoadF(w: PWidth, @operand s: SlotId, @immediate off: i64)
+    PStoreF(w: PWidth, @operand s: SlotId, @immediate off: i64)
+    PAddrF(@operand s: SlotId, @immediate imm: i64)
+    // The shared selector's pseudo forms: a value arriving in a register, `blr` with its results placed, a
+    // call with its arguments and results placed, a symbol's address, an incoming argument in memory, and
+    // a register's low word.
+    PArg(@operand r: PReg)
+    PRetV(@operand regs: Buf[PReg])
+    PCallV(@operand f: Sym, @operand args: Buf[PReg], @operand results: Buf[PReg], @operand stack: u32)
+    PAddrSym(@operand s: Sym, @immediate add: i64)
+    PLoadIn(w: PWidth, @immediate off: i64)
+    PLow
+end POp

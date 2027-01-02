@@ -1,0 +1,72 @@
+// `power-corpus <clang>`: each corpus function's code from EMIT and from clang, both at -O2, and a last table
+// of the two instruction counts.
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Exited}
+import org.emitcode.opt.{O2}
+import org.emitcode.power.{POWER_CORPUS, CorpusFn, corpus_text, power_compiled, power_written, power_count}
+
+private val FLAGS = ["--target=powerpc64-unknown-linux-gnu", "-mcpu=pwr8", "-mabi=elfv2", "-O2", "-fno-vectorize", "-fno-slp-vectorize",
+    "-fno-unroll-loops", "-fno-asynchronous-unwind-tables", "-S", "-o", "-"]
+
+private fail(message: string) -> never
+    eprints(s"power-corpus: ${message}\n")
+    exit(1)
+
+// The instructions and labels of clang's assembly for its one function, a line each.
+private clang(prog: string, dir: string, c: CorpusFn) -> Buf[string]
+    val file = dir + "/f.c"
+    var args: Buf[string] = buf()
+
+    write_text(file, c.c + "\n").unwrap()
+    args.extend(FLAGS)
+    args.push(file)
+
+    val text = capture(prog, args.view(), stderr = true, timeout = 60000) match
+        Ok(out) ->
+            if out.status != Exited(0) then fail(s"clang refuses ${c.name}")
+
+            out.text
+        Err(e) -> fail(s"${prog}: ${e}")
+    var out: Buf[string] = buf()
+
+    for line in text.lines()
+        if line.starts_with(".LBB") || line.starts_with("\t") && !line.starts_with("\t.") && !line.starts_with("\t#") then out.push(line)
+
+    out
+
+main(args: []string)
+    if args.len != 2 then fail("usage: power-corpus <clang>")
+
+    val dir = temp_dir("power-corpus-").unwrap()
+    var table: Buf[string] = buf()
+
+    for c in POWER_CORPUS
+        println(s"== ${c.name}")
+
+        val ours = power_compiled(corpus_text(c), O2) match
+            Ok(mm) ->
+                print(power_written(mm))
+                s"${power_count(mm.funcs[0])}"
+            Err(e) ->
+                println("refused: " + e)
+                "refused"
+
+        println("-- clang")
+
+        var n = 0
+
+        for line in clang(args[1], dir, c)
+            println(line)
+
+            if line.starts_with("\t") then n += 1
+
+        table.push(s"${c.name}|${ours}|${n}")
+
+    remove_dir_all(dir).unwrap()
+    println("== function|EMIT|clang")
+
+    for row in table
+        println(row)
+end main

@@ -1,6 +1,6 @@
 # EMIT — places
 
-**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and PowerPC found). Step 1 is built.** The direction is agreed (user, 2026-12-26), and so is
+**Status: a proposal (Claude, 2026-12-26; revised 2026-12-27 from what RISC-V, Hexagon and Power found). Step 1 is built.** The direction is agreed (user, 2026-12-26), and so is
 bringing in RISC-V beside it, early. The details are open to change until each step's decisions are in
 [`decisions.md`](decisions.md) (D2900 on).
 
@@ -80,7 +80,7 @@ A form whose semantics computes one place from others is a **production**. On AA
 `a && b` is `select(a, b, false)`, and the production covers it.
 
 **A condition is a testable fact, wherever it is kept.** Machines keep it in different places: AArch64 in one set of flags, RISC-V in a whole
-register, Hexagon in one of four predicates, and PowerPC in one bit of one of eight fields, whose other bits hold the other relations of the same
+register, Hexagon in one of four predicates, and Power in one bit of one of eight fields, whose other bits hold the other relations of the same
 comparison. (Motorola's 88000 kept them so in an ordinary register. It is no target here, having neither a compiler to compare with nor an
 emulator, but the notion should cover it on paper.) So `State(units, p)` is one case of "predicate `p` of some storage", and the storage may be a register that is
 allocated like any other. If one of the four needs
@@ -158,12 +158,12 @@ pass that asks the description which form makes two neighbouring accesses, with 
 
 ## What the first targets found
 
-RISC-V, Hexagon and PowerPC were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
-([`riscv.md`](riscv.md), [`hexagon.md`](hexagon.md) and [`ppc.md`](ppc.md)). EMIT writes 111 instructions to clang's 95 over 32 of Hexagon's 43
-functions, and 103 to 60 over 18 of PowerPC's 27. Of RISC-V's 17 functions four are as short as clang's, and none is refused.
+RISC-V, Hexagon and Power were described with no selection code, compiled a corpus each, and listed what the shared engine could not do
+([`riscv.md`](riscv.md), [`hexagon.md`](hexagon.md) and [`power.md`](power.md)). EMIT writes 111 instructions to clang's 95 over 32 of Hexagon's 43
+functions, and 103 to 60 over 18 of Power's 27. Of RISC-V's 17 functions four are as short as clang's, and none is refused.
 
-**The first evidence for the idea.** Hexagon and PowerPC were measured before RISC-V's needs had been built into the shared engine, and again after. Hexagon's 121 became 111,
-PowerPC's 104 became 103, and six functions refused before now compile. Neither description changed. One thing got worse and was mended: a constant nothing makes had
+**The first evidence for the idea.** Hexagon and Power were measured before RISC-V's needs had been built into the shared engine, and again after. Hexagon's 121 became 111,
+Power's 104 became 103, and six functions refused before now compile. Neither description changed. One thing got worse and was mended: a constant nothing makes had
 no price, so the rule that needed it looked cheapest (D2941).
 
 A gap found on machines that share no description belongs to the engine. Those found on one are at the end. AArch64's column says who does the
@@ -171,7 +171,7 @@ work there today: a hand-written file is the same gap, paid for by hand.
 
 Numbers are the rows of each page's table; RISC-V's are counted from its top.
 
-| ability | RISC-V | Hexagon | PowerPC | AArch64 today | where it goes |
+| ability | RISC-V | Hexagon | Power | AArch64 today | where it goes |
 |---|---|---|---|---|---|
 | what the bits above a value hold, and which bits a reader reads | 1–6 | 16 | 9, 13 | `extend` | bit maps, done |
 | a comparison, sum or logic with a constant: one off, negated, or a bit's number | 7–9 | 4, 5 | 7 | `rules` | alternatives, bit maps |
@@ -193,7 +193,7 @@ on one bit (Hexagon 17) and an amount known to be below 32 (the first of RISC-V'
 
 **Four things change in the design.**
 
-**1. A comparison is a value, and a condition is a reading of it.** PowerPC's `cmpd` answers three questions at once, and so does AArch64's `cmp`. The setter is
+**1. A comparison is a value, and a condition is a reading of it.** Power's `cmpd` answers three questions at once, and so does AArch64's `cmp`. The setter is
 `compare(a, b)`, a pure value like any other and hash-consed like one. What it can leave behind is a few *outcomes*, found by running
 every reader's test over every setting the setter can leave: less, equal and greater. A condition is a set of outcomes. `sge a, b` is {equal, greater}, `sgt b, a`
 is {less} of the same setter, and a joined condition is `and` of two sets where the setter is one. So "one comparison read twice" and "negate the condition" and
@@ -218,7 +218,7 @@ Only the bit maps compute immediates.
 
 Identities that say one operation in *others* are used before any program is seen: the level-1 search takes an entry it finds nothing for apart by them (D3047). A shift modulo the
 width is a masked count and a shift, a remainder what a division leaves, a choice two halves ored. They are in `backend/…/identity.sysl`, name no target, and took the place of every
-rule a person had written for PowerPC, Hexagon and RISC-V.
+rule a person had written for Power, Hexagon and RISC-V.
 
 **4. A result may have to lie over an operand.** `insert`, `rlwimi`, `bfi`, `movk`, `memw(p++#4)` and every instruction under a predicate write a register they also read.
 The production says so (`Reg = c ← select(P, add(Reg, Reg), Reg c)`), and its price has a copy added where `c` lives on. A pattern then needs as many
@@ -230,8 +230,8 @@ that the selector never asked for, a legal table without a byte access, which ma
 by a form that traps there (Hexagon 13, D3011), and a byte order the IR called little-endian and nothing else stated, now a fact of the module that a
 target must agree with (D3020). Left:
 
-- a constant form is one whose immediate *is* the constant, so `lis`, which shifts it, is not one (PowerPC 6);
-- one form, right at every width its low bits are. PowerPC repeats 71 of its 238 forms only to say so. "The low n bits of `add` are `add` of the low n
+- a constant form is one whose immediate *is* the constant, so `lis`, which shifts it, is not one (Power 6);
+- one form, right at every width its low bits are. Power repeats 71 of its 238 forms only to say so. "The low n bits of `add` are `add` of the low n
   bits" is a fact of the vocabulary, to be proved once for each operation.
 
 **On one target only, and left until a second asks:** memory as the place of a result, an effect under a condition, the trip counter, and a
@@ -239,7 +239,7 @@ value in a pair of registers.
 
 **What a price cannot say.** Joining two conditions or branching twice depends on how well each branch is predicted, and on whether the second comparison
 may be made early. The cover prices instructions, so it would always join. The `||` chain that got slower with fewer instructions on AArch64 is this. The choice needs the price of a mispredicted
-branch from the target and a probability from the program, and `ppc.md` gives the inequality. Until the engine has both, a join is made where the second side
+branch from the target and a probability from the program, and `power.md` gives the inequality. Until the engine has both, a join is made where the second side
 costs less than the branch it removes, and never over a load.
 
 ## What stays a target's own
@@ -272,7 +272,7 @@ Each step ends with a hand-written file deleted. [`exceptions.md`](exceptions.md
 allocation, so it belongs beside the pass that orders blocks, and needs of a target only which branch goes to a block by its address.
 
 **What step 1 showed.** The pass needed three facts, and every target states them already: which branch goes to a block by its address, what an operation does beside its values, and
-which results are born in a register of their own. On PowerPC it moves what it should with nothing but the first of them added. It cannot be used there yet, for no target but AArch64 selects a
+which results are born in a register of their own. On Power it moves what it should with nothing but the first of them added. It cannot be used there yet, for no target but AArch64 selects a
 computed branch. Three things are missing on all of them: a rule for `br.label` in the shared selector, a role for the address of a block, and, for a branch with no label among its operands, a number
 of targets that is the function's to say (`desc_targets` counts the labels of the form). And where an ordinary addition writes the flags, as on Bitty8, the pass leaves it in the dispatch, since it moves
 nothing that touches the machine's state.
@@ -313,7 +313,7 @@ whatever the engine does well on both, it does from the idea and not from the fo
 Several rows ask more than AArch64 does: predicates are a small class of registers that must be allocated, and neighbouring registers and a result over an
 operand bind the allocator. clang compiles for it, so the code can be compared. Instructions are written one to a packet, and counted, since filling packets is a scheduler's work.
 
-**PowerPC, now.** Eight condition fields where AArch64 has one set of flags. A comparison writes less, greater and equal at once into the field it names, so one
+**Power, now.** Eight condition fields where AArch64 has one set of flags. A comparison writes less, greater and equal at once into the field it names, so one
 answers several questions, and conditions are allocated. There are instructions that combine single conditions, `rlwinm` (a rotate and a mask in one), accesses that move their
 base, and big-endian memory. clang compiles for it and QEMU runs it.
 
@@ -322,7 +322,7 @@ them and a compiler to compare with. What only an invented one gives is properti
 operands. The engine is then tested over machines nobody has thought of, as the fuzzer tests it over programs. It needs no assembler, since the simulator
 comes from its semantics.
 
-**The result to publish** for RISC-V, Hexagon and PowerPC: the size of the description, the number of authored rules and hooks, and its code beside clang's
+**The result to publish** for RISC-V, Hexagon and Power: the size of the description, the number of authored rules and hooks, and its code beside clang's
 on the first day.
 
 ## What would show this to be wrong

@@ -1,6 +1,6 @@
 // derive-search: the program that writes each target's level-1 table (`docs/optimizer.md § Rules derived
 // from instruction semantics`, D999, D1328–D1333): `b8/org/emitcode/b8/level1.sysl`,
-// `k48/org/emitcode/k48/level1.sysl`, `ppc/org/emitcode/ppc/level1.sysl`, `a64/org/emitcode/a64/level1.sysl`,
+// `k48/org/emitcode/k48/level1.sysl`, `power/org/emitcode/power/level1.sysl`, `a64/org/emitcode/a64/level1.sysl`,
 // `hex/org/emitcode/hex/level1.sysl`, and `level1.sysl` and `level1_32.sysl` of `rv/org/emitcode/rv`. It runs the search of
 // `backend/compose.sysl` against the target's description and legal table and writes what it finds; each
 // member's `tests_level1.sysl` runs the same search and holds the checked-in table to it. It is no
@@ -8,7 +8,7 @@
 //
 //     sysl run tools/derive-search -- b8 b8/org/emitcode/b8/level1.sysl
 //     sysl run tools/derive-search -- k48 k48/org/emitcode/k48/level1.sysl
-//     sysl run tools/derive-search -- ppc ppc/org/emitcode/ppc/level1.sysl
+//     sysl run tools/derive-search -- power power/org/emitcode/power/level1.sysl
 //     sysl run tools/derive-search -- a64 a64/org/emitcode/a64/level1.sysl
 //     sysl run tools/derive-search -- hex hex/org/emitcode/hex/level1.sysl
 //     sysl run tools/derive-search -- rv64 rv/org/emitcode/rv/level1.sysl
@@ -26,7 +26,7 @@ dependencies {
   // The targets' descriptions and legal tables.
   b8 { path = "../../b8" }
   k48 { path = "../../k48" }
-  ppc { path = "../../ppc" }
+  power { path = "../../power" }
   a64 { path = "../../a64" }
   hex { path = "../../hex" }
   rv { path = "../../rv" }

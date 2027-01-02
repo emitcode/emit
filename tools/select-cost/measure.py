@@ -5,7 +5,7 @@ import os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CMIT, DIR, VERSIONS = sys.argv[1], sys.argv[2], sys.argv[3].split(',')
-TARGETS = sys.argv[4].split(',') if len(sys.argv) > 4 else ['ppc', 'hex', 'rv', 'b8']
+TARGETS = sys.argv[4].split(',') if len(sys.argv) > 4 else ['power', 'hex', 'rv', 'b8']
 TIMES = 10
 
 def write(name, text):
@@ -14,13 +14,13 @@ def write(name, text):
         with open(f'{DIR}/fn/{order}/{name}.ir', 'w') as f:
             f.write(text if order == 'little' else text.replace('emit 1\n', 'emit 1\nmemory big\n', 1))
 
-# A module a function: the C beside this file, and PowerPC's corpus.
+# A module a function: the C beside this file, and Power's corpus.
 def functions():
     for c in ('kern', 'small'):
         text = subprocess.run([CMIT, '-O0', '--emit-ir', f'{HERE}/{c}.c', '-o', '/dev/stdout'], capture_output=True, text=True, check=True).stdout
         for fn in re.findall(r'(?ms)^func.*?^}\n', text):
             write(re.search(r'@(\w+)', fn).group(1), 'emit 1\n\n' + fn)
-    corpus = open(f'{HERE}/../../ppc/org/emitcode/ppc/corpus.sysl').read()
+    corpus = open(f'{HERE}/../../power/org/emitcode/power/corpus.sysl').read()
     for name, params, result, body in re.findall(r'CorpusFn\("([^"]*)",\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)"', corpus):
         lines = ''.join(f'    {l}\n' for l in body.split('\\n'))
         write('c-' + name, f'emit 1\nfunc @main({params})' + (f' -> {result}' if result else '') + ' {\n' + lines + '}\n')
@@ -32,7 +32,7 @@ def run(version, what, times, files):
 functions()
 print('target files version    again and again     the first time   before the first')
 for what in TARGETS:
-    at = f"{DIR}/fn/{'big' if what == 'ppc' else 'little'}"
+    at = f"{DIR}/fn/{'big' if what == 'power' else 'little'}"
     files = [f'{at}/{f}' for f in sorted(os.listdir(at))]
     refused = {l.split()[2][:-1] for v in VERSIONS for l in run(v, what, 1, files)[1].splitlines() if l.startswith('refused')}
     files = [f for f in files if f not in refused]
