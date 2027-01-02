@@ -435,14 +435,23 @@ flags_on_legal_ir_a_value_and_its_question_are_written_together()
             ("sub.borrow.over.s %a, %b, %c", "sub.borrow.wrap %a, %b, %c"), ("cmp.borrow.ult %a, %b, %c", "sub.borrow.wrap %a, %b, %c")]
         together(TWO64 + ", %c: i1", q, v)
 
+    // On IR that is not legal yet, and for the overflow of a negation on a target whose subtraction leaves flags.
+    assert(of(TWO64, "i64", split("add.over.s %a, %b", "add.wrap %a, %b")).ends_with("^f:; ret %v"))
+    together(TWO64, "cmp.eq %a, i64 -9223372036854775808", "neg.wrap %a")
+
+    // A negation of several limbs, whose first borrow is a test against 0.
+    val neg2 = back(TWO64, "i64", "%c = cmp.ult i64 0, %a\n%o = cmp.borrow.ult i64 0, %b, %c\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = sub.wrap i64 0, %a\n%w = sub.borrow.wrap i64 0, %b, %c\n%r = xor %v, %w\nret %r\n")
+
+    assert(neg2.contains("neg.wrap %a") && neg2.index_of("neg.wrap %a").unwrap() < neg2.index_of("br.if").unwrap(), neg2)
+    assert(neg2.index_of("sub.borrow.wrap").unwrap() < neg2.index_of("br.if").unwrap(), neg2)
+
     // The question after the value.
     val later = "%v = add.wrap %a, %b\n%c = cmp.slt %v, i64 9\nbr.if %c, ^t, ^f\n^t:\nret i1 0\n^f:\n%o = add.over.u %a, %b\nret %o\n"
 
     assert(back(TWO64, "i1", later).contains("%o = add.over.u %a, %b; %c = ") || back(TWO64, "i1", later).contains("%c = cmp.slt %v, i64 9; %o = "), back(TWO64, "i1", later))
 
 // What stays where it is read: a question where the operation is another or of other operands, a comparison, a subtraction on
-// a target that leaves no borrow, a value read in an arm beside the question's, one in a loop the question is not in,
-// and everything on IR that is not legal yet.
+// a target that leaves no borrow, and a value read in an arm beside the question's.
 @test
 flags_what_is_not_written_together()
     val split = (q: string, v: string) -> s"%o = ${q}\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = ${v}\nret %v\n"
@@ -453,7 +462,11 @@ flags_what_is_not_written_together()
         assert(back(TWO64, "i64", split(q, v)).ends_with(s"; %v = ${v}; ret %v"), back(TWO64, "i64", split(q, v)))
 
     assert_eq(back(TWO64, "i64", split("cmp.ult %a, %b", "sub.wrap %a, %b"), "borrow"), apart("cmp.ult %a, %b", "sub.wrap %a, %b"))
-    assert_eq(of(TWO64, "i64", split("add.over.s %a, %b", "add.wrap %a, %b")), apart("add.over.s %a, %b", "add.wrap %a, %b"))
+    // On IR that is not legal yet a comparison stays apart, and the questions do not.
+    assert_eq(of(TWO64, "i64", split("cmp.ult %a, %b", "sub.wrap %a, %b")), apart("cmp.ult %a, %b", "sub.wrap %a, %b"))
+    assert_eq(of(TWO64, "i64", split("cmp.eq %a, i64 0x8000000000000000", "neg.wrap %a")), apart("cmp.eq %a, i64 -9223372036854775808", "neg.wrap %a"))
+    assert_eq(back(TWO64, "i64", split("cmp.eq %a, i64 1", "neg.wrap %a")), apart("cmp.eq %a, i64 1", "neg.wrap %a"))
+    assert_eq(back(TWO64, "i64", split("cmp.ne %a, i64 0", "neg.wrap %a")), apart("cmp.ne %a, i64 0", "neg.wrap %a"))
 
     val arms = back(TWO64 + ", %c: i1", "i64", "br.if %c, ^t, ^f\n^t:\n%o = add.over.u %a, %b\n%r = ext.u i64, %o\nret %r\n^f:\n%v = add.wrap %a, %b\nret %v\n")
 

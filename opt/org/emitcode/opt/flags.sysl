@@ -35,35 +35,52 @@ answered_here(s: *Session, i: InstId, args: Buf[u32], n: u32, k: u32) -> u32
     s.x.judge(Claim(J_ASKED, P_SCOPE, NONE, NONE, no, no, NONE, n, k, u32(i), 0))
     no
 
-// On legal IR, a value and a question over its operands that were to be written in two places are written in the
-// earlier (D3074): what the target has one operation for it has one instruction for, which gives both, so neither costs
-// more there. A comparison is never moved, since its reader takes it where it stands, and the subtraction goes up to
-// it only on a target whose subtraction leaves a borrow. Neither is moved into or out of a loop.
+// A value and a question over its operands that were to be written in two places are written in the earlier (D3074): a
+// question is answered by making the value, by the legaliser's steps or by the target's one instruction, so the value costs
+// nothing beside it. A comparison is a question only on a target whose subtraction leaves a borrow, and is never
+// moved itself, since its reader takes it where it stands. Neither goes into or out of a loop.
 bring_together(s: *Session)
-    val legal = s.legal match
-        Some(l) -> l
-        None -> return
-
     for q in 0..<s.place.len()
-        if s.place[q] == NONE || s.vals[q].kind != K_NODE then continue
+        if s.place[q] == NONE || node_of(s, u32(q)) == NONE then continue
 
-        val x = s.vals[q]
-        val v = value_beside(s, legal, x)
+        val x = s.vals[usize(node_of(s, u32(q)))]
 
-        if v == NONE then continue
+        for k in values_of(s, x)
+            bring(s, u32(q), k)
 
-        val at = s.place[q]
-        val to = s.place[usize(v)]
+// Writes question `q` and the value of `k`, where that is written, in the earlier of their places.
+private bring(s: *Session, q: u32, k: Key)
+    val v = s.table.get(k) match
+        Some(w) -> s.res[usize(w)]
+        None -> return
+    val n = if s.place[usize(v)] == NONE then NONE else node_of(s, v)
 
-        if at == to || s.forest.depth_of(at) != s.forest.depth_of(to) then continue
+    if n == NONE || s.vals[usize(n)].op != k.op then return
 
-        if s.dom.dominates(at, to) then s.place[usize(v)] = at
-        else if s.dom.dominates(to, at) && !(x.op is OpCmp(_)) then s.place[q] = to
-end bring_together
+    val at = s.place[usize(q)]
+    val to = s.place[usize(v)]
 
-// The value written for the operation that question `x` asks about, or `NONE` where there is none, or the two are not
-// one instruction's.
-private value_beside(s: *Session, legal: Legality, x: GVal) -> u32
+    if s.forest.depth_of(at) != s.forest.depth_of(to) then return
+
+    if s.dom.dominates(at, to)
+        // A machine rule that covers an operand too computes from other operands than the question's.
+        if n != v && !covers_one(s, v)
+            s.place[usize(v)] = NONE
+
+            for j in 0..<s.res.len()
+                if s.res[j] == v then s.res[j] = n
+
+            s.place[usize(n)] = at
+        else s.place[usize(v)] = at
+    else if s.dom.dominates(to, at) && !(s.vals[usize(node_of(s, q))].op is OpCmp(_)) then s.place[usize(q)] = to
+end bring
+
+// The operation that written value `v` is, whether it is written by a rule of the target's or not, or `NONE`.
+private node_of(s: *Session, v: u32) -> u32 =
+    if s.vals[usize(v)].kind == K_NODE then v else if s.vals[usize(v)].kind == K_MACH then s.mroot[usize(v - s.mfirst)] else NONE
+
+// The keys of the operations whose value making the answer of question `x` makes too; none where it is no question.
+private values_of(s: *Session, x: GVal) -> Buf[Key]
     val keys: Buf[Key] = buf()
 
     x.op match
@@ -71,11 +88,13 @@ private value_beside(s: *Session, legal: Legality, x: GVal) -> u32
         OpCarryOver(k, _) -> keys.push(s.key_of(OpCarry(k, OvWrap), x.a, x.b, x.c))
         OpCmpBorrow(CcUlt) -> keys.push(s.key_of(OpCarry(CySub, OvWrap), x.a, x.b, x.c))
         OpCmp(CcUlt) ->
-            if !borrows(s, legal, x.a) then return NONE
+            if !borrows(s, x.a) then return keys
 
             keys.push(s.key_of(OpArith(ArSub, OvWrap), x.a, x.b, NONE))
 
-            // `x − C` is written `x + (−C)`.
+            // `0 − x` is written `−x`, and `x − C` is written `x + (−C)`.
+            if word_of(s, x.a) == Some(0) then keys.push(s.key_of(OpNeg(OvWrap), x.b, NONE, NONE))
+
             val c = s.vals[usize(x.b)]
 
             if c.kind == K_CONST
@@ -87,22 +106,26 @@ private value_beside(s: *Session, legal: Legality, x: GVal) -> u32
                         Some(w) -> keys.push(s.key_of(OpArith(ArAdd, OvWrap), x.a, w, NONE))
                         None -> ()
                     None -> ()
+        // Whether `−x` overflows.
+        OpCmp(CcEq) ->
+            if borrows(s, x.a) && word_of(s, x.b) == Some(u64(1) << u64(s.bits(s.type_of(x.a)) - 1)) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
         _ -> ()
 
-    for k in keys
-        s.table.get(k) match
-            Some(w) ->
-                val v = s.res[usize(w)]
+    keys
+end values_of
 
-                if s.vals[usize(v)].kind == K_NODE && s.vals[usize(v)].op == k.op && s.place[usize(v)] != NONE then return v
-            None -> ()
+// The lowest word of `v` where it is a constant and not poison.
+private word_of(s: *Session, v: u32) -> Option[u64] = s.ival(v) match
+    Some(x) if !x.poison -> Some(x.w[0])
+    _ -> None
 
-    NONE
-end value_beside
-
-// Whether a subtraction of values like `a` leaves its borrow where the next link of a chain reads it.
-private borrows(s: *Session, legal: Legality, a: u32) -> bool
+// Whether this is a session on legal IR for a target whose subtraction of values like `a` leaves its borrow where the
+// next link of a chain reads it.
+private borrows(s: *Session, a: u32) -> bool
     val t = s.type_of(a)
+    val legal = s.legal match
+        Some(l) -> l
+        None -> return false
     val takes = legal.takes
     var types: Buf[TypeId] = buf()
 

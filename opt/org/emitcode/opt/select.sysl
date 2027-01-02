@@ -472,6 +472,9 @@ select_machine(s: *Session)
             None -> rings.put(key, m)
 end select_machine
 
+// Whether machine node `m` covers its root alone.
+covers_one(s: *Session, m: u32) -> bool = single_op(rule_of(s, m).pat)
+
 // Whether `p` is one operation over its operands: a rule covering an operation alone.
 private single_op(p: MPat) -> bool = p match
     MpOp(_, _, args) ->

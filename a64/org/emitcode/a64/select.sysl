@@ -414,7 +414,10 @@ struct Selector
                 Some(p) -> p
                 None -> continue
 
-            if plain == op && self.f.inst_at(at).nresults == 0 && self.same_args(at, args)
+            if plain == op && self.same_args(at, args)
+                // A `negs` made for its flags has the value already.
+                if set == self.f.inst_at(at).op then return Some(self.f.inst_at(at).result(0))
+
                 val l = self.f.fuse(self.f.inst_at(at).loc, self.loc)
                 val i = self.f.inst(self.cur, set, args, [c], [], 0, "", l)
                 val b = self.f.blocks[self.cur.ix()].insts
@@ -570,7 +573,7 @@ struct Selector
         i
 
     emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId
-        if op is MAlu(AlSub, _, _, _) || op is MAluI(AlSub, _, _) || op is MAluI(AlAdd, _, _)
+        if op is MAlu(AlSub, _, _, _) || op is MAluI(AlSub, _, _) || op is MAluI(AlAdd, _, _) || op is MNeg(_, _, false, _)
             self.beside_compare(op, args, c) match
                 Some(r) -> return r
                 None -> ()

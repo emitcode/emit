@@ -58,13 +58,15 @@ impl Selector
 
         self.src.inst_at(i).op match
             OpCmp(cc) ->
-                if borrow && (cc == CcEq || cc == CcNe) && self.imm(self.arg(i, 1)) == Some(0)
+                val below = cc == CcUlt && self.imm(self.arg(i, 0)) == Some(0)
+
+                if borrow && (below || ((cc == CcEq || cc == CcNe) && self.imm(self.arg(i, 1)) == Some(0)))
                     val sz = self.sz(self.aty(i, 0))
 
                     self.pending[i.ix()] = false
 
                     val saved = self.enter(i)
-                    val r = self.reg(self.arg(i, 0))
+                    val r = self.reg(self.arg(i, if below then 1 else 0))
 
                     if cc == CcEq then self.set_flags(MCmpI(sz, 1), [r]) elif !self.negated(sz, r) then self.emit1(MNeg(sz, SkLsl, true, 0), [r], class_of(sz))
 
