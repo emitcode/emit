@@ -114,6 +114,30 @@ order_the_pieces_an_alignment_allows()
     assert_eq(accesses("i128", 8, "memory big\n"), "i64 i64")
     assert_eq(accesses("i128", 4, "memory big\n"), "i32 i32 i32 i32")
 
+// The alignments that the loads, and then the stores, of `ty` at `align` state on that machine, by ascending address.
+private alignments(ty: string, align: u32, order: string) -> string
+    val text = s"emit 1\n${order}func @main(%p: ptr, %q: ptr) {\n    %x = load ${ty}, %p, align ${align}\n    store %x, %q, align ${align}\n    ret\n}\n"
+    val lines = legalised_on(Bench(trapping(wide64_table()), "", 64), text).split("\n")
+    val of = (op: string) -> lines.filter((l) -> l.contains(op)).map((l) -> l.split(", align ")[1]).join(" ")
+
+    of(" = load ") + "; " + of("    store ")
+
+// A piece states all its address is known to be aligned to, not only what its own width needs: the whole's alignment for
+// the first, and for a later one the largest power of two that divides its offset, up to the whole's.
+@test
+order_each_piece_states_what_its_address_has()
+    // Bytes at 0, 1 and 8, a half at 2 and a word at 4: the high limb's one byte, and then the low limb's eight.
+    assert_eq(alignments("i72", 8, "memory big\n"), "8 1 2 4 8; 8 1 2 4 8")
+    // The low limb whole, and a byte at 8.
+    assert_eq(alignments("i72", 8, ""), "8 8; 8 8")
+    assert_eq(alignments("i72", 16, ""), "16 8; 16 8")
+    // A word at 0, bytes at 4 and 5, a half at 6, a word at 8 and a byte at 12: 8 and 12 are aligned to 4 alone.
+    assert_eq(alignments("i100", 4, "memory big\n"), "4 4 1 2 4 4; 4 4 1 2 4 4")
+    // A half at 0 and a byte at 2, in either order.
+    assert_eq(alignments("i24", 4, "memory big\n"), "4 2; 4 2")
+    assert_eq(alignments("i24", 4, ""), "4 2; 4 2")
+    assert_eq(alignments("i128", 16, "memory big\n"), "16 8; 16 8")
+
 // Every width at every distance from an aligned address, on a machine that traps: stored in pieces and read whole at an
 // address of the other parity, in each order.
 @test
