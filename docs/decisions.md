@@ -22250,7 +22250,7 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 **Alternatives:** *Search to six steps* — three over every form take minutes already. *A borrow as a value in the catalogue* — an entry no program has, for what the branch's rule holds already. *Leave them, since Bitty8 is not in use* — each said something true of every machine with no instruction for a comparison's value.
 
 ## D3054. A pure operation has one result, and a question about it is an operation
-*2027-01-02 · `conditions.md` § Questions in the IR · Decided (Claude, 2027-01-02, D3054), not built*
+*2027-01-02 · `conditions.md` § Questions in the IR · Decided (Claude, 2027-01-02, D3054), built (D3070 to D3074)*
 
 **Question:** `add.flag.s` gives a value and an overflow, so it is no node of the graph, and 435 lines of `opt/flags.sysl` do again for it what the graph does for all else. How should the IR say that a sum overflows?
 **Choice:** By an operation over the same operands with an `i1` result, `add.over.s`. The `flag` modes go. An overflow that is a comparison is spelled as one: `sub`'s unsigned overflow is `cmp.ult`, and `neg`'s and `abs`'s are an equality. `cmp.borrow` was of this kind already. The carry stays a value (D2536).
@@ -22284,3 +22284,38 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 **Question:** How do two questions that one instruction answers come to use one instruction?
 **Choice:** In a block a setter is known by its form and operands. In registers it is a value and the allocator keeps it. In flags the selector remembers which setter wrote each unit last; a reader whose setter is gone has it made again, or reads the number. A value and a question over the same operands are priced as one form that gives both.
 **Alternatives:** *Glue, as in LLVM* — every pass must know of it. *Flags as an allocated register* — nothing can move or spill it (D2536).
+
+## D3070. What one computation answers in a block is found by one function of the IR
+*2027-01-02 · `ir/…/asked.sysl` · Decided (Claude, 2027-01-02, D3070)*
+
+**Question:** With a value and its questions apart (D3054), the legaliser must still write one chain of limbs for them, or one product of twice the width, and AArch64 one `adds`. Who finds which operations belong together?
+**Choice:** `asked_groups`, which reads a function once and groups, in each block, a `wrap` operation with the questions over the same operands and the same carry in, in either order where the operation takes them so. Both users ask it. A comparison is in a group only beside another member: `cmp.borrow.ult` always, `cmp.ult` only for integers wider than the caller says, since a narrow one costs nothing apart. A function with no question is read once and has no groups.
+**Alternatives:** *Each user finds its own* — the same search twice, and two places to forget the operands' order. *A mark in the IR that two operations belong together* — it is what D3054 took away, and every pass would have to keep it.
+
+## D3071. A question answered by a comparison is refused by name
+*2027-01-02 · `ir/…/ops.sysl` `over_refusal`, `over_word_refusal` · Decided (Claude, 2027-01-02, D3071)*
+
+**Question:** `sub.over.u`, `neg.over.s`, `abs.over.s`, `sub.borrow.over.u` and `add.over.su` have an obvious meaning and no operation. What does a program that writes one get?
+**Choice:** A refusal that says what to write: the comparison, or the `or` of the two questions. The builder's `over` and `carry_over` take every sign and write that, so a front end need not know which are operations.
+**Alternatives:** *Accept them as other spellings* — two texts for one meaning, and the printer could not give back what it read.
+
+## D3072. Questions are nodes of the optimiser's graph
+*2027-01-02 · `opt/…/rules.sysl`, `flags.sysl`, `smt.sysl`, `facts.sysl` · Decided (Claude, 2027-01-02, D3072), superseding D2850, D2851, D2852 and D2854*
+
+**Question:** What is left of `opt/flags.sysl`, which settled operations of two results beside the graph?
+**Choice:** Its rules are 34 rules of the one table: 15 of overflow, and 19 of links with a known carry in. They are proved by enumeration and by z3 as all are. Constants fold and a repeated question is one node by what the graph does for every node, and a question has a range by a transfer function proved like the others. Two things stay in the file, since both need a place, which a rule never sees: an answer of 0 where the conditions known there say the operation cannot overflow (D2853), and where a question is written (D3074). D2853's other half went: a value that cannot overflow is no longer written in `poison` mode for it, which nothing read.
+**Alternatives:** *Keep the questions out of the graph, as D2850 did, for the sake of selection* — what selection needs is a place, and that is one function.
+
+## D3073. AArch64 answers a group by one instruction
+*2027-01-02 · `a64/…/rules.sysl` `s_asked`, `select.sysl` · Decided (Claude, 2027-01-02, D3073)*
+
+**Question:** AArch64's selector made a value and its flag from one operation. How does it make them from two?
+**Choice:** At the first member of a group (D3070) it writes the instruction that gives them all, and the other members are done. An unsigned overflow of a subtraction is a comparison, which is not in a group at a register's width: there a later `sub` of a comparison's operands takes the comparison's place as `subs`, and a comparison after a `subs` reads its flags. A negation's overflow is a comparison with the least value, or with 0, and is read after `negs` in the same way. A product asked both ways, where one `or` alone reads the answers, keeps its one check by `ccmp` (D2857).
+**Alternatives:** *Every comparison in a group* — a comparison is worth most beside its reader, and moving it to the value would put other instructions between.
+
+## D3074. A value is written beside its question
+*2027-01-02 · `opt/…/flags.sysl` `bring_together` · Decided (Claude, 2027-01-02, D3074)*
+
+**Question:** The graph writes each node at the latest place that serves its readers. `if (add_overflow(a, b, &r)) return 7; return r;` reads the question before the branch and the sum after it, so the sum was made twice: one more instruction in most of the probes of this shape, and a whole chain for 128 bits.
+**Choice:** After the places are chosen, a value and a question over its operands in two places, one above the other and in loops of one depth, are both written in the earlier. Making the answer makes the value, whether by steps of the legaliser or by an instruction. A comparison is such a question only on legal IR where the target's subtraction leaves a borrow, which its table says already by taking `cmp.borrow.ult`, and then only the value moves. The value is written there as the operation asked about, whatever was picked for it alone (`x * 5` as a shifted add): beside the question it costs nothing. `0 − x` goes beside `0 < x` only where a chain reads the borrow, since otherwise that is a test of `x`. It does for programs what they never asked for: `a < b` and then `a − b` is one `subs`.
+**Alternatives:** *A price for the pair* — it comes with the shared selector (D3058), and here the value costs nothing. *Find them across blocks in the selector* — the sum would have to move up after its block was written.

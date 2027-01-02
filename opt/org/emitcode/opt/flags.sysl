@@ -45,17 +45,24 @@ bring_together(s: *Session)
 
         val x = s.vals[usize(node_of(s, u32(q)))]
 
-        for k in values_of(s, x)
-            bring(s, u32(q), k)
+        val keys = values_of(s, x)
 
-// Writes question `q` and the value of `k`, where that is written, in the earlier of their places.
-private bring(s: *Session, q: u32, k: Key)
-    val v = s.table.get(k) match
-        Some(w) -> s.res[usize(w)]
+        for k in keys
+            bring(s, u32(q), k, keys[0])
+
+// Writes question `q` and the value of `k`, where that is written, in the earlier of their places. Whatever was picked
+// to write the value, from other operands or by an operation cheaper alone, gives way to the operation asked about,
+// which is that of `asked`.
+private bring(s: *Session, q: u32, k: Key, asked: Key)
+    val w = s.table.get(k) match
+        Some(w) -> w
         None -> return
-    val n = if s.place[usize(v)] == NONE then NONE else node_of(s, v)
+    val v = s.res[usize(w)]
+    val n = s.table.get(asked) match
+        Some(u) -> if node_by(s, u, asked.op) == NONE then node_by(s, w, k.op) else node_by(s, u, asked.op)
+        None -> node_by(s, w, k.op)
 
-    if n == NONE || s.vals[usize(n)].op != k.op then return
+    if s.place[usize(v)] == NONE || n == NONE then return
 
     val at = s.place[usize(q)]
     val to = s.place[usize(v)]
@@ -63,17 +70,37 @@ private bring(s: *Session, q: u32, k: Key)
     if s.forest.depth_of(at) != s.forest.depth_of(to) then return
 
     if s.dom.dominates(at, to)
-        // A machine rule that covers an operand too computes from other operands than the question's.
-        if n != v && !covers_one(s, v)
+        if !stands_at(s, n, at) then return
+
+        if n != v
             s.place[usize(v)] = NONE
 
             for j in 0..<s.res.len()
                 if s.res[j] == v then s.res[j] = n
 
-            s.place[usize(n)] = at
-        else s.place[usize(v)] = at
+        s.place[usize(n)] = at
     else if s.dom.dominates(to, at) && !(s.vals[usize(node_of(s, q))].op is OpCmp(_)) then s.place[usize(q)] = to
 end bring
+
+// The node of operation `op` in the chain of unions at `w`, or `NONE`.
+private node_by(s: *Session, w: u32, op: Op) -> u32
+    var v = w
+
+    while s.vals[usize(v)].kind == K_UNION
+        v = s.vals[usize(v)].a
+
+    if s.vals[usize(v)].kind == K_NODE && s.vals[usize(v)].op == op then v else NONE
+
+// Whether what node `n` is made of is written at flow node `at` or above it.
+private stands_at(s: *Session, n: u32, at: u32) -> bool
+    val x = s.vals[usize(n)]
+
+    for k in 0..<x.n
+        val o = s.res[usize(if k == 0 then x.a elif k == 1 then x.b else x.c)]
+
+        if is_written(s.vals[usize(o)]) && (s.place[usize(o)] == NONE || !s.dom.dominates(s.place[usize(o)], at)) then return false
+
+    true
 
 // The operation that written value `v` is, whether it is written by a rule of the target's or not, or `NONE`.
 private node_of(s: *Session, v: u32) -> u32 =
@@ -84,28 +111,31 @@ private values_of(s: *Session, x: GVal) -> Buf[Key]
     val keys: Buf[Key] = buf()
 
     x.op match
-        OpOver(k, _) -> keys.push(s.key_of(OpArith(k, OvWrap), x.a, x.b, NONE))
+        OpOver(k, _) ->
+            keys.push(s.key_of(OpArith(k, OvWrap), x.a, x.b, NONE))
+
+            // `x + (−C)` is written `x − C`.
+            if k == ArAdd then negative_of(s, x.b) match
+                Some(w) -> keys.push(s.key_of(OpArith(ArSub, OvWrap), x.a, w, NONE))
+                None -> ()
         OpCarryOver(k, _) -> keys.push(s.key_of(OpCarry(k, OvWrap), x.a, x.b, x.c))
         OpCmpBorrow(CcUlt) -> keys.push(s.key_of(OpCarry(CySub, OvWrap), x.a, x.b, x.c))
         OpCmp(CcUlt) ->
             if !borrows(s, x.a) then return keys
 
+            // `0 − x` is written `−x`. Whether it borrows is whether `x` is 0, which needs no flags but in a chain.
+            if word_of(s, x.a) == Some(0)
+                if in_chain(s, x) then keys.push(s.key_of(OpNeg(OvWrap), x.b, NONE, NONE))
+
+                return keys
+
             keys.push(s.key_of(OpArith(ArSub, OvWrap), x.a, x.b, NONE))
 
-            // `0 − x` is written `−x`, and `x − C` is written `x + (−C)`.
-            if word_of(s, x.a) == Some(0) then keys.push(s.key_of(OpNeg(OvWrap), x.b, NONE, NONE))
+            // `x − C` is written `x + (−C)`.
 
-            val c = s.vals[usize(x.b)]
-
-            if c.kind == K_CONST
-                var one: Buf[ConstId] = buf()
-
-                one.push(ConstId(c.a))
-                folded(s.m, OpNeg(OvWrap), one, c.ty) match
-                    Some(n) -> s.consts.get(n) match
-                        Some(w) -> keys.push(s.key_of(OpArith(ArAdd, OvWrap), x.a, w, NONE))
-                        None -> ()
-                    None -> ()
+            negative_of(s, x.b) match
+                Some(w) -> keys.push(s.key_of(OpArith(ArAdd, OvWrap), x.a, w, NONE))
+                None -> ()
         // Whether `−x` overflows.
         OpCmp(CcEq) ->
             if borrows(s, x.a) && word_of(s, x.b) == Some(u64(1) << u64(s.bits(s.type_of(x.a)) - 1)) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
@@ -113,6 +143,44 @@ private values_of(s: *Session, x: GVal) -> Buf[Key]
 
     keys
 end values_of
+
+// The graph's value for the negative of constant `v`, where it has one.
+private negative_of(s: *Session, v: u32) -> Option[u32]
+    val c = s.vals[usize(v)]
+
+    if c.kind != K_CONST then return None
+
+    var one: Buf[ConstId] = buf()
+
+    one.push(ConstId(c.a))
+
+    folded(s.m, OpNeg(OvWrap), one, c.ty) match
+        Some(n) -> s.consts.get(n)
+        None -> None
+end negative_of
+
+// Whether a written link of a borrow chain takes the answer of comparison `x`.
+private in_chain(s: *Session, x: GVal) -> bool
+    val q = s.table.get(s.key_of(x.op, x.a, x.b, x.c)) match
+        Some(w) -> s.res[usize(w)]
+        None -> return false
+
+    for v in 0..<s.place.len()
+        if s.place[v] == NONE then continue
+
+        val n = node_of(s, u32(v))
+
+        if n == NONE then continue
+
+        val y = s.vals[usize(n)]
+        val takes = y.op match
+            OpCarry(CySub, _) | OpCarryOver(CySub, _) | OpCmpBorrow(_) -> true
+            _ -> false
+
+        if takes && s.res[usize(y.c)] == q then return true
+
+    false
+end in_chain
 
 // The lowest word of `v` where it is a constant and not poison.
 private word_of(s: *Session, v: u32) -> Option[u64] = s.ival(v) match

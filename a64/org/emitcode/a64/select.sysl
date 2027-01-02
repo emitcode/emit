@@ -779,8 +779,11 @@ struct Selector
 
     // The condition `a` is the least value, or 0, under, or is not (`cc`), from the flags of its negation, which overflows
     // for the one and borrows for every value but the other: where `neg` of it stands beside the comparison. Without one
-    // the least value is the one that `cmp a, #1` overflows for, and no constant is made.
+    // the least value is the one that `cmp a, #1` overflows for, and no constant is made. That 0 is below `b` is that `b`
+    // is not 0.
     private as_negation(*self, cc: Cc, sz: Sz, a: ValueId, b: ValueId) -> Option[Cond]
+        if cc == CcUlt && self.imm(a) == Some(0) then return self.as_negation(CcNe, sz, b, a)
+
         val least = u64(1) << u64(sz_bits(sz) - 1)
         val k = self.imm(b)
 

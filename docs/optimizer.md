@@ -239,8 +239,8 @@ from the list above.
 Whether an operation overflows, and a link of a carry chain, are operations of one result (`ir.md` § Questions of
 overflow), so each is a node of the graph, and what the graph does for all nodes it does for these: constants
 fold, the same question asked again is one node, and rules of the table rewrite it (**Decided (Claude,
-2027-01-02, D3072)**, which supersedes D2850, D2851 and D2854). The value and its question are two nodes. Each is
-written where it is read, and a target whose one instruction gives both finds them in a block (D3073).
+2027-01-02, D3072)**, which supersedes D2850, D2851 and D2854). The value and its question are two nodes, and a
+target whose one instruction gives both finds them in a block (D3073).
 
 | question | is | holds for |
 |---|---|---|
@@ -256,10 +256,18 @@ A link whose carry in is the constant 0 is the plain operation, in each mode and
 with a borrow of 1 is the one whose condition takes in equality (`cmp.borrow.ult x, y, 1` is `cmp.ule x, y`).
 The transfer functions give a question's value where the operands' ranges settle it.
 
-`flags.sysl` holds the one thing left, since no rule sees the place an operation stands in: where the conditions known
+`flags.sysl` holds the two things left, since no rule sees the place an operation stands in. The first: where the conditions known
 there say that the operation cannot overflow, the question's answer is 0. What says so is the judgment that makes a
 `trap` that cannot trap `poison`, asked of the same operation in `trap` mode (D2853). The audit works each such answer
 out again, and the samples run the question as written beside what it became.
+
+The second, `bring_together`, is where the two are written (**Decided (Claude, 2027-01-02, D3074)**). Each node goes to
+the latest place that serves its readers, which would part a sum read after a branch from the question the branch asks,
+and the sum would be made twice. So where a value and its question have two places, one above the other and in loops of
+one depth, both are written in the earlier, and the value as the operation asked about: whatever was cheaper for it
+alone is not cheaper than nothing. On legal IR a comparison `a < b` is the question of `a − b`, where the target's
+subtraction leaves a borrow; there only the value moves. Of `0 − x` it is one only in a chain, since alone it asks
+whether `x` is 0, which needs no flags.
 
 ### Memory and effects
 

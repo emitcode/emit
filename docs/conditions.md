@@ -1,6 +1,6 @@
 # EMIT — conditions
 
-**Status: the design of steps 3 and 4 of [`places.md`](places.md) (Claude, 2027-01-02, D3054–D3058). None of it is built yet.**
+**Status: the design of steps 3 and 4 of [`places.md`](places.md) (Claude, 2027-01-02, D3054–D3058). Piece 1, the questions in the IR, is built (D3070–D3074); the rest is not.**
 
 ## In one paragraph
 
@@ -15,8 +15,8 @@ compare-and-branch and no carry flag. It describes its instructions.
 - **AArch64 has 536 lines for this** in `conds`, `carry`, `zero` and `flags`, and about 400 more in `select` and `rules`. Nothing in them serves another target.
 - **The other targets refuse** a branch on two joined conditions, a condition used as a number, and an addition of two words
   ([`ppc.md`](ppc.md), rows 3, 4, 12). They compare twice for `a < b` and `b < a` (row 1).
-- **An operation in a `flag` mode has two results**, so it is no node of the optimiser's graph. `opt/flags.sysl`, 435 lines, does for these what the
-  graph does for everything else: constants, rules, facts, and finding the same operation made earlier.
+- **An operation in a `flag` mode had two results**, so it was no node of the optimiser's graph. `opt/flags.sysl`, 435 lines, did for these what the
+  graph does for everything else: constants, rules, facts, and finding the same operation made earlier. Piece 1 ended this.
 
 ## Questions in the IR (D3054)
 
@@ -50,6 +50,10 @@ whose question nobody asks is a plain addition with no pass to say so. A front e
 
 **What it costs.** Two operations that one instruction makes may drift apart, and then the work is done twice: the answer is right and the code is longer. The
 engine must bring them together (§ One setter, several answers), and it needs that in any case for two comparisons of the same operands.
+
+**They do drift, over the edge of a block.** In `if (add_overflow(a, b, &r)) return 7; return r;` the graph wrote the sum below the branch, and 69 of
+176 small probes were longer on AArch64 at `-O1`. So the optimiser writes a value and its question in one block, the earlier (D3074). Within a block
+AArch64's selector finds them (D3070, D3073), until the shared one does by price.
 
 ## No value with three outcomes (D3055)
 
@@ -134,7 +138,7 @@ has no such form, and the question is a comparison made by itself.
 
 | piece | what | shown by |
 |---|---|---|
-| 1 | the IR's questions: `over`, and the `flag` modes gone, in the parser, printer, verifier, interpreter, legalisation, optimiser and fuzzer | the same answers from `conform` and the fuzzer; fewer lines in `opt/flags.sysl` |
+| 1, built | the IR's questions: `over`, and the `flag` modes gone, in the parser, printer, verifier, interpreter, legalisation, optimiser and fuzzer | the same answers from `conform` and the fuzzer; fewer lines in `opt/flags.sysl` |
 | 2 | the two tables, derived and checked, for every target | a table for each target, read by a person; a broken semantics changes it |
 | 3 | conditions by price in the shared selector: branches on any condition, joined conditions, numbers, immediates, one setter for several readers | `ppc.md` rows 1–4, 7 and 17; Hexagon's ignored tests |
 | 4 | links and overflow: the ledger for flags, a value with its question | two-word addition on PowerPC, Hexagon, Bitty8 and the 48K; `ppc.md` rows 8 and 12 |
