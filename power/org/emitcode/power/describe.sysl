@@ -1,0 +1,698 @@
+module org.emitcode.power
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Desc, OperandDesc, BankDesc, ClassDesc, StateDesc, TargetDesc, ImmPred, Bind, PReg, Sem, SoState, SoSetState, desc,
+    def, use, usedef, imm, pred, label, bind, bind_part, bank_desc, class_desc, state_desc, entry_state, sub_reg, describe_forms, Roles, FrameDesc,
+    reg_named, RegName, copy_role, call_role, slot_role, access_role, frame_role, slot, syntax_desc, def_any, uses, defs, preg, pregs, sym, attr, Placed,
+    FamilyDesc, family}
+import org.emitcode.ir.{SlotId, SymFunc, FuncId, BoBig}
+
+// 64-bit Power as description data (`docs/power.md`): its register file, its states, and each form's
+// operands, syntax, encoding and semantics, from the Power ISA 2.07, Books I and appendices. A form's
+// syntax is the manual's, as `llvm-mc` reads it; its pattern is the instruction word as the manual draws
+// it, the first bit the most significant.
+
+// The register classes: every general register; every one but r0, which an address's base and `addi`'s
+// source read as 0; the same two seen through their low words; a bit of the condition register, one of
+// its eight fields, and field 0 alone, which the recording forms write; and the count register.
+enum PowerCls derives Hash
+    KG
+    KGb
+    KW
+    KWb
+    KBit
+    KField
+    KCr0
+    KCtr
+end PowerCls
+
+// The number of condition field 0 in its bank: the 32 bits come first, bit `4n + k` of the manual's
+// numbering, then the eight fields, each made of four of them.
+val CR_FIELD0: PReg = 32
+
+// The carry; the summary overflow, sticky, which a comparison copies into its field; the link register.
+val CA = "ca"
+val SO = "so"
+val LR = "lr"
+
+private regs(lo: PReg, hi: PReg) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    for r in lo..<hi + 1
+        out.push(r)
+
+    out
+
+private val BIT_NAMES = ["lt", "gt", "eq", "so"]
+
+// The banks, as ELFv2 uses them. General: r1 is the stack pointer, r2 the table of contents' and r13 the
+// thread's; r3 to r12 and r0 are a call's to destroy, r14 to r31 kept. The condition register: fields 2,
+// 3 and 4 are kept. The count register, which a call destroys.
+power_banks() -> Buf[BankDesc]
+    var banks: Buf[BankDesc] = buf()
+    var order: Buf[PReg] = buf()
+    var names: Buf[RegName] = buf()
+
+    // The arguments' registers first, then the rest a call destroys, then the kept ones from the top.
+    order.extend(regs(3, 12).view())
+    order.push(0)
+
+    for k in 0..<18
+        order.push(PReg(31 - k))
+
+    for r in 0..<32
+        names.push(reg_named(PReg(r), s"r${r}"))
+
+    banks.push(bank_desc("gpr", order.view(), [1, 2, 13], regs(14, 31).view()).with_names(names.view()))
+
+    var cr_order: Buf[PReg] = buf()
+    var cr_names: Buf[RegName] = buf()
+    var kept = regs(8, 19)
+
+    for n in [0, 1, 5, 6, 7, 2, 3, 4]
+        cr_order.push(CR_FIELD0 + PReg(n))
+
+    cr_order.extend(regs(0, 31).view())
+    kept.extend(regs(CR_FIELD0 + 2, CR_FIELD0 + 4).view())
+
+    for n in 0..<8
+        for k in 0..<4
+            cr_names.push(reg_named(PReg(4 * n + k), s"4*cr${n}+${BIT_NAMES[k]}"))
+
+        cr_names.push(reg_named(CR_FIELD0 + PReg(n), s"cr${n}"))
+
+    var cr = bank_desc("cr", cr_order.view(), [], kept.view()).with_names(cr_names.view())
+
+    for n in 0..<8
+        val b = PReg(4 * n)
+
+        cr = cr.with_parts(CR_FIELD0 + PReg(n), [sub_reg("lt", b, 3, 1), sub_reg("gt", b + 1, 2, 1), sub_reg("eq", b + 2, 1, 1), sub_reg("so", b + 3, 0, 1)])
+
+    banks.push(cr)
+    banks.push(bank_desc("ctr", [0], [], []).with_names([reg_named(0, "ctr")]))
+    banks
+end power_banks
+
+power_classes() -> Buf[ClassDesc[PowerCls]]
+    var out: Buf[ClassDesc[PowerCls]] = buf()
+
+    out.push(class_desc(KG, "g64", 0, regs(0, 31).view(), 64))
+    out.push(class_desc(KGb, "b64", 0, regs(1, 31).view(), 64))
+    out.push(class_desc(KW, "g32", 0, regs(0, 31).view(), 32))
+    out.push(class_desc(KWb, "b32", 0, regs(1, 31).view(), 32))
+    out.push(class_desc(KBit, "crbit", 1, regs(0, 31).view(), 1))
+    out.push(class_desc(KField, "crf", 1, regs(CR_FIELD0, CR_FIELD0 + 7).view(), 4))
+    out.push(class_desc(KCr0, "cr0", 1, [CR_FIELD0], 4))
+    out.push(class_desc(KCtr, "ctr", 2, [0], 64))
+    out
+
+power_states() -> Buf[StateDesc]
+    var out: Buf[StateDesc] = buf()
+
+    out.push(state_desc(CA, 1))
+    out.push(entry_state(SO, 1))
+    out.push(entry_state(LR, 64))
+    out
+
+// Whether `v` is one run of ones, not round the ends: what `rlwinm`'s two bounds draw in a low word.
+is_run(v: u64) -> bool = v != 0 && (((v | (v -% 1)) +% 1) & v) == 0
+
+// Whether `v` is `n` ones from the bottom up, or from the top of a doubleword down.
+is_low_run(v: u64) -> bool = v != 0 && (v & (v +% 1)) == 0
+is_high_run(v: u64) -> bool = v != 0 && is_low_run(~v) || v == 0xffffffffffffffff
+
+private samples(xs: []const u64) -> Buf[i128]
+    var out: Buf[i128] = buf()
+
+    for x in xs
+        out.push(i128(x))
+
+    out
+
+// The masks a rotate's bounds stand for.
+power_preds() -> Buf[ImmPred]
+    var out: Buf[ImmPred] = buf()
+    val fits = (v: i128) -> v >= 0 && v <= 0xffffffffffffffff
+
+    out.push(ImmPred("run32", (v: i128, bits: u32) -> v >= 0 && v <= 0xffffffff && is_run(u64(v)),
+        samples([1, 0xffffffff, 0x80000000, 0xff0, 0x7fffffff, 0xffff0000])))
+    out.push(ImmPred("low64", (v: i128, bits: u32) -> fits(v) && is_low_run(u64(v)), samples([1, 0xff, 0xffffffff, 0x7fffffffffffffff, 0xffffffffffffffff])))
+    out.push(ImmPred("high64", (v: i128, bits: u32) -> fits(v) && is_high_run(u64(v)),
+        samples([0x8000000000000000, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff])))
+    out
+
+// The roles. A frame object is reached by the twins until it has a place; the call, the return and an
+// argument are the shared selector's pseudo forms.
+power_roles() -> Roles[POp, PowerCls]
+    var r: Roles[POp, PowerCls] = Roles()
+
+    for (c, w) in [(KG, WD), (KGb, WD), (KW, WW), (KWb, WW)]
+        r.spills.push(slot_role(Some(c), PStoreF(w, SlotId(0), 0)))
+        r.reloads.push(slot_role(Some(c), PLoadF(w, SlotId(0), 0)))
+
+    // A copy's operands are of the class it copies exactly, so the classes without r0 have none.
+    r.copies.push(copy_role(Some(KG), Some(KG), PMr(WD)))
+    r.copies.push(copy_role(Some(KW), Some(KW), PMr(WW)))
+    r.copies.push(copy_role(Some(KField), Some(KField), PMcrf))
+    r.jump = Some(PB)
+    r.calls.push(call_role(PBl))
+    r.calls.push(call_role(PBctrl))
+    r.calls.push(call_role(PCallV(SymFunc(FuncId(0)), buf(), buf(), 0), "stack"))
+    r.returns.push(PBlr)
+    r.returns.push(PRetV(buf()))
+    r.sp_moves.push(frame_role(PAddi(WD, 0), "imm").on_sp(["d", "a"]))
+    r.frame_access.push(access_role(PLoadF(WD, SlotId(0), 0), PLoad(LD, 0), "off").on_sp(["base"]).through(PLoad(LD, 0), "base"))
+    r.frame_access.push(access_role(PLoadF(WW, SlotId(0), 0), PLoadV(WWz, 0), "off").on_sp(["base"]).through(PLoadV(WWz, 0), "base"))
+    r.frame_access.push(access_role(PStoreF(WD, SlotId(0), 0), PStore(SD, 0), "off").on_sp(["base"]).through(PStore(SD, 0), "base"))
+    r.frame_access.push(access_role(PStoreF(WW, SlotId(0), 0), PStore(SW, 0), "off").on_sp(["base"]).through(PStore(SW, 0), "base"))
+    r.frame_addr = Some(access_role(PAddrF(SlotId(0), 0), PAddi(WD, 0), "imm").on_sp(["a"]))
+    r.addr_add = Some(frame_role(PAddi(WD, 0), "imm").on_addr(["d", "a"]))
+    r.arg = Some(PArg(0))
+    r.ret = Some(PRetV(buf()))
+    r.call = Some(PCallV(SymFunc(FuncId(0)), buf(), buf(), 0))
+    r.address = Some(PAddrSym(SymFunc(FuncId(0)), 0))
+    r.parts.push(PLow)
+    r
+end power_roles
+
+// The operands an immediate form takes in place of a register (D994).
+power_families() -> Buf[FamilyDesc[POp]]
+    var out: Buf[FamilyDesc[POp]] = buf()
+
+    for (v, w) in [(VD, WD), (VW, WW)]
+        out.push(family(PAluR(AOr, v), "b", [PLogicI(LOri, w, 0)]))
+        out.push(family(PAluR(AXor, v), "b", [PLogicI(LXori, w, 0)]))
+
+    for signed in [false, true]
+        for w in [WD, WW]
+            out.push(family(PCmp(signed, w), "b", [PCmpI(signed, w, 0)]))
+
+    out
+
+// Power, 64-bit. A frame is aligned to 16 bytes, and 288 bytes below the stack pointer are a leaf's;
+// r31 is the frame pointer where a function needs one. The link register is no general register, so the
+// frame's facts have nowhere to name it.
+power_target() -> TargetDesc[POp, PowerCls]
+    var t = TargetDesc("power", power_banks(), power_classes(), describe_forms(op -> power_describe(op)), power_states(), 64)
+
+    // ELFv2 on Linux is little-endian too; what is described here is the big-endian one.
+    t.order = BoBig
+    t.roles = power_roles()
+    t.families = power_families()
+    t.preds = power_preds()
+    t.frame = FrameDesc(16, 288, false, Some(31), None, None, Some(1))
+    t.conventions = power_conventions()
+    t.word_bytes = 4
+
+    // The integers, and the conditions: a bit is an `i1`, and a field is four.
+    for c in [KG, KGb, KW, KWb, KBit, KField, KCr0]
+        t.int_classes.push(c)
+
+    t
+
+// A form's effects on the states are what its semantics reads and sets; a call's are the model's to
+// carry out, so they are stated: it comes back with the link register and the carry changed.
+power_describe(op: POp) -> Desc[PowerCls]
+    val s = power_semantics(op)
+    val d = with_effects(shape(op), s)
+
+    (op match
+        PBl | PBctrl | PCallV(_, _, _, _) -> d.clobbers(CA).clobbers(LR)
+        _ -> d).with_sem(s)
+
+private with_effects(d: Desc[PowerCls], s: Sem) -> Desc[PowerCls]
+    var out = d
+    var seen: Buf[string] = buf()
+
+    for st in s.steps
+        st.op match
+            SoState(n) ->
+                if !seen.contains("r" + n) then out = out.reads(n)
+
+                seen.push("r" + n)
+            SoSetState(n, _) ->
+                if !seen.contains("w" + n) then out = out.sets(n)
+
+                seen.push("w" + n)
+            _ -> ()
+
+    out
+
+// -- patterns --------------------------------------------------------------------------------------------
+
+// `v` in `n` binary digits.
+private bin(v: u64, n: u32) -> string
+    var out = ""
+
+    for i in 0..<n
+        out = out + (if ((v >> u64(n - 1 - i)) & 1) == 1 then "1" else "0")
+
+    out
+
+private rep(c: string, n: u32) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+// The X format: opcode 31, three fields of five, a ten-bit extended opcode and the last bit.
+private x_fmt(t: string, a: string, b: string, xo: u64, last: string = "0") -> string = "011111" + t + a + b + bin(xo, 10) + last
+
+// The D format: an opcode, two fields of five and sixteen bits.
+private d_fmt(opcd: u64, t: string, a: string) -> string = bin(opcd, 6) + t + a + rep("i", 16)
+
+// The DS format: the displacement a multiple of 4, its low two bits an opcode's.
+private ds_fmt(opcd: u64, t: string, a: string, xo: u64) -> string = bin(opcd, 6) + t + a + rep("i", 14) + bin(xo, 2)
+
+private val D5 = "ddddd"
+private val A5 = "aaaaa"
+private val B5 = "bbbbb"
+
+private dst(w: PWidth) -> PowerCls = if w == WD then KG else KW
+private base_cls(w: PWidth) -> PowerCls = if w == WD then KGb else KWb
+
+// `d`, `a` and `b` bound to the fields of their letters.
+private val DAB: []const Bind = [bind("d", "d"), bind("a", "a"), bind("b", "b")]
+private val DA: []const Bind = [bind("d", "d"), bind("a", "a")]
+
+// A condition field's number, whose register is 32 more.
+private field(letter: string, name: string) -> Bind = bind_part(letter, name, 0, 1, false, i64(CR_FIELD0))
+
+private simm() -> OperandDesc[PowerCls] = imm("imm", -32768, 32767)
+private uimm() -> OperandDesc[PowerCls] = imm("imm", 0, 65535)
+
+// A form of two registers into a third: `pattern` where it is the doubleword's, none where a word view.
+private three(word: string, c: PowerCls, pattern: string) -> Desc[PowerCls]
+    val ops = [def("d", c), use("a", c), use("b", c)]
+    val syntax = word + " {d}, {a}, {b}"
+
+    if pattern == "" then syntax_desc(ops, syntax) else desc(ops, syntax, pattern, DAB)
+
+private two(word: string, d: PowerCls, a: PowerCls, pattern: string) -> Desc[PowerCls]
+    if pattern == "" then syntax_desc([def("d", d), use("a", a)], word + " {d}, {a}") else desc([def("d", d), use("a", a)], word + " {d}, {a}", pattern, DA)
+
+// The same description, also writing field 0.
+private recording(d: Desc[PowerCls]) -> Desc[PowerCls]
+    var out = d
+
+    out.operands.push(def("cr0", KCr0))
+    out
+
+private with_imm_field(word: string, d: PowerCls, a: PowerCls, i: OperandDesc[PowerCls], pattern: string) -> Desc[PowerCls]
+    val ops = [def("d", d), use("a", a), i]
+    val syntax = word + " {d}, {a}, {imm}"
+
+    if pattern == "" then syntax_desc(ops, syntax) else desc(ops, syntax, pattern, [bind("d", "d"), bind("a", "a"), bind("i", "imm")])
+
+// -- names and numbers -----------------------------------------------------------------------------------
+
+alu_word(op: PAlu) -> string = op match
+    AAdd -> "add"
+    ASubf -> "subf"
+    AAnd -> "and"
+    AOr -> "or"
+    AXor -> "xor"
+    ANand -> "nand"
+    ANor -> "nor"
+    AEqv -> "eqv"
+    AAndc -> "andc"
+    AOrc -> "orc"
+end alu_word
+
+private alu_num(op: PAlu) -> u64 = op match
+    AAdd -> 266
+    ASubf -> 40
+    AAnd -> 28
+    AOr -> 444
+    AXor -> 316
+    ANand -> 476
+    ANor -> 124
+    AEqv -> 284
+    AAndc -> 60
+    AOrc -> 412
+end alu_num
+
+carry_word(op: PCarry) -> string = op match
+    CAddc -> "addc"
+    CAdde -> "adde"
+    CSubfc -> "subfc"
+    CSubfe -> "subfe"
+    CAddme -> "addme"
+    CAddze -> "addze"
+    CSubfme -> "subfme"
+    CSubfze -> "subfze"
+end carry_word
+
+private carry_num(op: PCarry) -> u64 = op match
+    CAddc -> 10
+    CAdde -> 138
+    CSubfc -> 8
+    CSubfe -> 136
+    CAddme -> 234
+    CAddze -> 202
+    CSubfme -> 232
+    CSubfze -> 200
+end carry_num
+
+cr_word(op: PCrOp) -> string = op match
+    CrAnd -> "crand"
+    CrOr -> "cror"
+    CrXor -> "crxor"
+    CrNand -> "crnand"
+    CrNor -> "crnor"
+    CrEqv -> "creqv"
+    CrAndc -> "crandc"
+    CrOrc -> "crorc"
+end cr_word
+
+private cr_num(op: PCrOp) -> u64 = op match
+    CrAnd -> 257
+    CrOr -> 449
+    CrXor -> 193
+    CrNand -> 225
+    CrNor -> 33
+    CrEqv -> 289
+    CrAndc -> 129
+    CrOrc -> 417
+end cr_num
+
+bit_word(b: PBit) -> string = b match
+    BLt -> "lt"
+    BGt -> "gt"
+    BEq -> "eq"
+    BSo -> "so"
+
+// The branch taken where bit `b` is 1 (`on`) or 0.
+branch_word(on: bool, b: PBit) -> string = b match
+    BLt -> if on then "blt" else "bge"
+    BGt -> if on then "bgt" else "ble"
+    BEq -> if on then "beq" else "bne"
+    BSo -> if on then "bso" else "bns"
+
+private shift_word(op: PShift, w: PWidth) -> string = op match
+    SShl -> if w == WD then "sld" else "slw"
+    SShrU -> if w == WD then "srd" else "srw"
+    SShrS -> if w == WD then "srad" else "sraw"
+
+private shift_num(op: PShift, w: PWidth) -> u64 = op match
+    SShl -> if w == WD then 27 else 24
+    SShrU -> if w == WD then 539 else 536
+    SShrS -> if w == WD then 794 else 792
+
+load_word(k: PLoadK) -> string = k match
+    LBz -> "lbz"
+    LHz -> "lhz"
+    LHa -> "lha"
+    LWz -> "lwz"
+    LWa -> "lwa"
+    LD -> "ld"
+
+// The load a word view reads by.
+private viewed(k: PLoadW) -> PLoadK = k match
+    WBz -> LBz
+    WHz -> LHz
+    WHa -> LHa
+    WWz -> LWz
+
+// The indexed load's extended opcode; the updating one's is 32 more.
+private load_x_num(k: PLoadK) -> u64 = k match
+    LBz -> 87
+    LHz -> 279
+    LHa -> 343
+    LWz -> 23
+    LWa -> 341
+    LD -> 21
+
+// The offset load's opcode where it is a D form; the updating one's is 1 more.
+private load_num(k: PLoadK) -> u64 = k match
+    LBz -> 34
+    LHz -> 40
+    LHa -> 42
+    LWz -> 32
+    LWa | LD -> 58
+
+store_word(k: PStoreK) -> string = k match
+    SB -> "stb"
+    SH -> "sth"
+    SW -> "stw"
+    SD -> "std"
+
+private store_num(k: PStoreK) -> u64 = k match
+    SB -> 38
+    SH -> 44
+    SW -> 36
+    SD -> 62
+
+private store_x_num(k: PStoreK) -> u64 = k match
+    SB -> 215
+    SH -> 407
+    SW -> 151
+    SD -> 149
+
+// The class of the register a store reads: a byte, a halfword and a word are a word view's.
+private store_cls(k: PStoreK) -> PowerCls = if k == SD then KG else KW
+
+private rev_word(k: PRev, load: bool) -> string = k match
+    RH -> if load then "lhbrx" else "sthbrx"
+    RW -> if load then "lwbrx" else "stwbrx"
+    RD -> if load then "ldbrx" else "stdbrx"
+
+private rev_num(k: PRev, load: bool) -> u64 = k match
+    RH -> if load then 790 else 918
+    RW -> if load then 534 else 662
+    RD -> if load then 532 else 660
+
+// -- shapes ----------------------------------------------------------------------------------------------
+
+private alu_shape(o: PAlu, v: PView) -> Desc[PowerCls]
+    val word = alu_word(o)
+    // Arithmetic names its result first and logic its second source's place: the manual's RT and RA.
+    val arith = o == AAdd || o == ASubf
+    val pattern = (last: string) -> if arith then x_fmt(D5, A5, B5, alu_num(o), last) else x_fmt(A5, D5, B5, alu_num(o), last)
+
+    v match
+        VD -> three(word, KG, pattern("0"))
+        VW -> three(word, KW, "")
+        VR -> recording(three(word + ".", KG, pattern("1")))
+
+private unary_shape(o: PUnary, v: PView) -> Desc[PowerCls]
+    val word = if o == UNeg then "neg" elif o == UExtsb then "extsb" else "extsh"
+    val pattern = (last: string) -> o match
+        UNeg -> x_fmt(D5, A5, "00000", 104, last)
+        UExtsb -> x_fmt(A5, D5, "00000", 954, last)
+        UExtsh -> x_fmt(A5, D5, "00000", 922, last)
+
+    v match
+        VD -> two(word, KG, KG, pattern("0"))
+        VW -> two(word, KW, KW, "")
+        VR -> recording(two(word + ".", KG, KG, pattern("1")))
+
+// A memory form's operands: `v`, the base and the offset or the index.
+private mem_shape(word: string, v: OperandDesc[PowerCls], update: bool, x: bool, scale: i64, pattern: string) -> Desc[PowerCls]
+    val base = if update then usedef("base", KGb) else use("base", KGb)
+    val syntax = word + " {" + v.name + "}, " + (if x then "{base}, {index}" else "{off}({base})")
+    val ops = if x then [v, base, use("index", KG)] else [v, base, imm("off", -32768, if scale == 4 then 32764 else 32767, scale)]
+
+    if pattern == "" then return syntax_desc(ops, syntax)
+
+    desc(ops, syntax, pattern, [bind("d", v.name), bind("a", "base"), if x then bind("b", "index") else bind("i", "off")])
+
+// An indexed memory form whose base is written 0: `v` and the index.
+private index_shape(word: string, v: OperandDesc[PowerCls], num: u64) -> Desc[PowerCls] =
+    desc([v, use("index", KG)], word + " {" + v.name + "}, 0, {index}", x_fmt(D5, "00000", B5, num), [bind("d", v.name), bind("b", "index")])
+
+private load_shape(k: PLoadK) -> Desc[PowerCls]
+    val ds = k == LWa || k == LD
+    val pattern = if ds then ds_fmt(58, D5, A5, if k == LWa then 2 else 0) else d_fmt(load_num(k), D5, A5)
+
+    mem_shape(load_word(k), def("d", KG), false, false, if ds then 4 else 1, pattern)
+
+private rot_shape(word: string, sources: []const OperandDesc[PowerCls], pattern: string, binds: []const Bind) -> Desc[PowerCls]
+    var ops: Buf[OperandDesc[PowerCls]] = buf()
+    var syntax = word + " {d}, {a}"
+
+    ops.extend(sources)
+
+    for o in sources
+        if o.name != "d" && o.name != "a" then syntax = syntax + ", {" + o.name + "}"
+
+    desc(ops.view(), syntax, pattern, binds)
+
+private amount(top: i64) -> OperandDesc[PowerCls] = imm("sh", 0, top)
+private bound(name: string, top: i64) -> OperandDesc[PowerCls] = imm(name, 0, top)
+
+// The binds of an MD form: the amount in `n` and `k`, the mask's bound in `m` and `h`.
+private val MD: []const Bind = [bind("s", "a"), bind("d", "d"), bind_part("n", "sh", 0), bind_part("k", "sh", 5), bind_part("m", "mb", 0), bind_part("h", "mb", 5)]
+
+// The branches' reach: 14 and 24 bits of words.
+private near() -> OperandDesc[PowerCls] = label("t", -32768, 32764, 4)
+private far() -> OperandDesc[PowerCls] = label("t", -33554432, 33554428, 4)
+
+private bc_fmt(bo: string, bi: string) -> string = "010000" + bo + bi + rep("t", 14) + "00"
+
+// An extended mnemonic of the special registers' moves: their number's halves are exchanged in the word.
+private spr_fmt(t: string, spr: u64, xo: u64) -> string = "011111" + t + bin(spr & 31, 5) + bin(spr >> 5, 5) + bin(xo, 10) + "0"
+
+private frame_off() -> OperandDesc[PowerCls] = imm("off", 0, 2147483647)
+
+private shape(op: POp) -> Desc[PowerCls] = op match
+    PAluR(o, v) -> alu_shape(o, v)
+    PUnR(o, v) -> unary_shape(o, v)
+    PExtsw(rec) ->
+        val d = two(if rec then "extsw." else "extsw", KG, KW, x_fmt(A5, D5, "00000", 986, if rec then "1" else "0"))
+
+        if rec then recording(d) else d
+    PCntlz(w) -> two(if w == WD then "cntlzd" else "cntlzw", dst(w), dst(w), x_fmt(A5, D5, "00000", if w == WD then 58 else 26))
+    PPopcnt(w) -> two(if w == WD then "popcntd" else "popcntw", dst(w), dst(w), x_fmt(A5, D5, "00000", if w == WD then 506 else 378))
+    PMulld -> three("mulld", KG, x_fmt(D5, A5, B5, 233)).costing(3)
+    PMullw -> desc([def("d", KG), use("a", KW), use("b", KW)], "mullw {d}, {a}, {b}", x_fmt(D5, A5, B5, 235), DAB).costing(3)
+    PMullwW -> three("mullw", KW, "").costing(3)
+    PMulh(signed, w) ->
+        val num: u64 = if w == WD then (if signed then 73 else 9) else if signed then 75 else 11
+
+        three((if w == WD then "mulhd" else "mulhw") + (if signed then "" else "u"), dst(w), x_fmt(D5, A5, B5, num)).costing(3)
+    PDiv(signed, w) ->
+        val num: u64 = if w == WD then (if signed then 489 else 457) else if signed then 491 else 459
+
+        three((if w == WD then "divd" else "divw") + (if signed then "" else "u"), dst(w), x_fmt(D5, A5, B5, num)).costing(20)
+    PAddi(w, _) -> with_imm_field("addi", dst(w), base_cls(w), simm(), if w == WD then d_fmt(14, D5, A5) else "")
+    PAddis(w, _) -> with_imm_field("addis", dst(w), base_cls(w), simm(), if w == WD then d_fmt(15, D5, A5) else "")
+    PLi(w, _) -> load_imm("li", 14, w)
+    PLis(w, _) -> load_imm("lis", 15, w)
+    PMulli(w, _) -> with_imm_field("mulli", dst(w), dst(w), simm(), if w == WD then d_fmt(7, D5, A5) else "").costing(3)
+    PLogicI(o, w, _) ->
+        val (word, num) = o match
+            LOri -> ("ori", u64(24))
+            LOris -> ("oris", 25)
+            LXori -> ("xori", 26)
+            LXoris -> ("xoris", 27)
+
+        with_imm_field(word, dst(w), dst(w), uimm(), if w == WD then d_fmt(num, A5, D5) else "")
+    PAndi(high, w, _) ->
+        recording(with_imm_field(if high then "andis." else "andi.", dst(w), dst(w), uimm(), if w == WD then d_fmt(if high then 29 else 28, A5, D5) else ""))
+    PAddic(rec, _) ->
+        val d = with_imm_field(if rec then "addic." else "addic", KG, KG, simm(), d_fmt(if rec then 13 else 12, D5, A5))
+
+        if rec then recording(d) else d
+    PSubfic(_) -> with_imm_field("subfic", KG, KG, simm(), d_fmt(8, D5, A5))
+    PCarryR(o) -> o match
+        CAddme | CAddze | CSubfme | CSubfze -> two(carry_word(o), KG, KG, x_fmt(D5, A5, "00000", carry_num(o)))
+        _ -> three(carry_word(o), KG, x_fmt(D5, A5, B5, carry_num(o)))
+    PShiftR(o, w) -> three(shift_word(o, w), dst(w), x_fmt(A5, D5, B5, shift_num(o, w)))
+    PSraI(w, _) ->
+        val ops = [def("d", dst(w)), use("a", dst(w)), amount(if w == WD then 63 else 31)]
+
+        if w == WD
+            desc(ops, "sradi {d}, {a}, {sh}", "011111" + A5 + D5 + "nnnnn" + bin(413, 9) + "k0", [bind("d", "d"), bind("a", "a"), bind_part("n", "sh", 0), bind_part("k", "sh", 5)])
+        else desc(ops, "srawi {d}, {a}, {sh}", x_fmt(A5, D5, "nnnnn", 824), [bind("d", "d"), bind("a", "a"), bind("n", "sh")])
+    PRlwinm(rec, _, _, _) ->
+        val d = rot_shape(if rec then "rlwinm." else "rlwinm", [def("d", KG), use("a", KW), amount(31), bound("mb", 31), bound("me", 31)],
+            "010101" + A5 + D5 + "nnnnnmmmmmeeeee" + (if rec then "1" else "0"), [bind("d", "d"), bind("a", "a"), bind("n", "sh"), bind("m", "mb"), bind("e", "me")])
+
+        if rec then recording(d) else d
+    PRlwimi(_, _, _) ->
+        rot_shape("rlwimi", [usedef("d", KG), use("a", KW), amount(31), bound("mb", 31), bound("me", 31)], "010100" + A5 + D5 + "nnnnnmmmmmeeeee0",
+            [bind("d", "d"), bind("a", "a"), bind("n", "sh"), bind("m", "mb"), bind("e", "me")])
+    PRlwnm(_, _) ->
+        rot_shape("rlwnm", [def("d", KG), use("a", KW), use("b", KW), bound("mb", 31), bound("me", 31)], "010111" + A5 + D5 + B5 + "mmmmmeeeee0",
+            [bind("d", "d"), bind("a", "a"), bind("b", "b"), bind("m", "mb"), bind("e", "me")])
+    PRotD(o, _, _) ->
+        val (word, num) = o match
+            DIcl -> ("rldicl", u64(0))
+            DIcr -> ("rldicr", 1)
+            DIc -> ("rldic", 2)
+
+        rot_shape(word, [def("d", KG), use("a", KG), amount(63), bound("mb", 63)], md_word(num), MD)
+    PRldimi(_, _) -> rot_shape("rldimi", [usedef("d", KG), use("a", KG), amount(63), bound("mb", 63)], md_word(3), MD)
+    PRldcl(_) -> rldc("rldcl", "mb", 8)
+    PRldcr(_) -> rldc("rldcr", "me", 9)
+    PRotMaskW(w, _, _) -> syntax_desc([def("d", dst(w)), use("a", KW), amount(31), pred("mask", "run32")], "rlwinm {d}, {a}, {sh}, {mask:hex}")
+    PRotMaskD(run, _, _) ->
+        syntax_desc([def("d", KG), use("a", KG), amount(63), pred("mask", if run == RLow then "low64" else "high64")],
+            (if run == RLow then "rldicl" else "rldicr") + " {d}, {a}, {sh}, {mask:hex}")
+    PIsel(w) ->
+        val ops = [def("d", dst(w)), use("a", base_cls(w)), use("b", dst(w)), use("c", KBit)]
+
+        if w == WD then desc(ops, "isel {d}, {a}, {b}, {c}", "011111" + D5 + A5 + B5 + "ccccc011110", [bind("d", "d"), bind("a", "a"), bind("b", "b"), bind("c", "c")])
+        else syntax_desc(ops, "isel {d}, {a}, {b}, {c}")
+    PIselZ(w) ->
+        val ops = [def("d", dst(w)), use("b", dst(w)), use("c", KBit)]
+
+        if w == WD then desc(ops, "isel {d}, 0, {b}, {c}", "011111" + D5 + "00000" + B5 + "ccccc011110", [bind("d", "d"), bind("b", "b"), bind("c", "c")])
+        else syntax_desc(ops, "isel {d}, 0, {b}, {c}")
+    PCmp(signed, w) ->
+        desc([def("cr", KField), use("a", dst(w)), use("b", dst(w))], (if signed then "cmp" else "cmpl") + (if w == WD then "d" else "w") + " {cr}, {a}, {b}",
+            "011111fff0" + (if w == WD then "1" else "0") + A5 + B5 + bin(if signed then 0 else 32, 10) + "0", [field("f", "cr"), bind("a", "a"), bind("b", "b")])
+    PCmpI(signed, w, _) ->
+        desc([def("cr", KField), use("a", dst(w)), if signed then simm() else uimm()],
+            (if signed then "cmp" else "cmpl") + (if w == WD then "di" else "wi") + " {cr}, {a}, {imm}",
+            bin(if signed then 11 else 10, 6) + "fff0" + (if w == WD then "1" else "0") + A5 + rep("i", 16), [field("f", "cr"), bind("a", "a"), bind("i", "imm")])
+    PCr(o) -> desc([def("d", KBit), use("a", KBit), use("b", KBit)], cr_word(o) + " {d}, {a}, {b}", "010011" + D5 + A5 + B5 + bin(cr_num(o), 10) + "0", DAB)
+    PCrSet(on) -> syntax_desc([def("d", KBit)], if on then "crset {d}" else "crclr {d}")
+    PMcrf -> desc([def("d", KField), use("a", KField)], "mcrf {d}, {a}", "010011ddd00aaa000000000000000000", [field("d", "d"), field("a", "a")])
+    PMfcr0 -> desc([def("d", KG), use("cr0", KCr0)], "mfocrf {d}, 128", "011111ddddd110000000000000100110", [bind("d", "d")])
+    PMtcr0 -> desc([def("cr0", KCr0), use("a", KW)], "mtocrf 128, {a}", "011111aaaaa110000000000100100000", [bind("a", "a")])
+    PCrBit(neg, b) -> syntax_desc([def("d", KBit), use("a", KField)], (if neg then "crnot" else "crmove") + s" {d}, 4*{a}+${bit_word(b)}")
+    PB -> desc([far()], "b {t}", "010010" + rep("t", 24) + "00", [bind("t", "t")])
+    PBc(on) -> desc([use("c", KBit), near()], (if on then "bt" else "bf") + " {c}, {t}", bc_fmt(if on then "01100" else "00100", "ccccc"), [bind("c", "c"), bind("t", "t")])
+    PBcF(on, b) -> syntax_desc([use("cr", KField), near()], branch_word(on, b) + " {cr}, {t}")
+    PBdnz(zero) -> desc([usedef("ctr", KCtr), near()], (if zero then "bdz" else "bdnz") + " {t}", bc_fmt(if zero then "10010" else "10000", "00000"), [bind("t", "t")])
+    PBl -> desc([far()], "bl {t}", "010010" + rep("t", 24) + "01", [bind("t", "t")])
+    PBlr -> desc([], "blr", "010011" + "10100" + "00000" + "00000" + bin(16, 10) + "0", [])
+    PBctr -> desc([use("ctr", KCtr)], "bctr", "010011" + "10100" + "00000" + "00000" + bin(528, 10) + "0", [])
+    PBctrl -> desc([use("ctr", KCtr)], "bctrl", "010011" + "10100" + "00000" + "00000" + bin(528, 10) + "1", [])
+    PTrap -> desc([], "trap", bin(0x7fe00008, 32), [])
+    PMtctr -> desc([def("ctr", KCtr), use("a", KG)], "mtctr {a}", spr_fmt(A5, 9, 467), [bind("a", "a")])
+    PMfctr -> desc([def("d", KG), use("ctr", KCtr)], "mfctr {d}", spr_fmt(D5, 9, 339), [bind("d", "d")])
+    PMtlr -> desc([use("a", KG)], "mtlr {a}", spr_fmt(A5, 8, 467), [bind("a", "a")])
+    PMflr -> desc([def("d", KG)], "mflr {d}", spr_fmt(D5, 8, 339), [bind("d", "d")])
+    PLoad(k, _) -> load_shape(k)
+    PLoadX(k) -> mem_shape(load_word(k) + "x", def("d", KG), false, true, 1, x_fmt(D5, A5, B5, load_x_num(k)))
+    PLoadUp(k, _) ->
+        val p = plain_load(k)
+
+        mem_shape(load_word(p) + "u", def("d", KG), true, false, if k == UD then 4 else 1, if k == UD then ds_fmt(58, D5, A5, 1) else d_fmt(load_num(p) + 1, D5, A5))
+    PLoadUX(k) -> mem_shape(load_word(plain_load(k)) + "ux", def("d", KG), true, true, 1, x_fmt(D5, A5, B5, load_x_num(plain_load(k)) + 32))
+    PLoadV(k, _) -> mem_shape(load_word(viewed(k)), def("d", KW), false, false, 1, "")
+    PLoadVX(k) -> mem_shape(load_word(viewed(k)) + "x", def("d", KW), false, true, 1, "")
+    PLoadRev(k) -> mem_shape(rev_word(k, true), def("d", KG), false, true, 1, x_fmt(D5, A5, B5, rev_num(k, true)))
+    PLoadRevZ(k) -> index_shape(rev_word(k, true), def("d", if k == RD then KG else KW), rev_num(k, true))
+    PStore(k, _) ->
+        mem_shape(store_word(k), use("v", store_cls(k)), false, false, if k == SD then 4 else 1, if k == SD then ds_fmt(62, D5, A5, 0) else d_fmt(store_num(k), D5, A5))
+    PStoreX(k) -> mem_shape(store_word(k) + "x", use("v", store_cls(k)), false, true, 1, x_fmt(D5, A5, B5, store_x_num(k)))
+    PStoreUp(k, _) ->
+        mem_shape(store_word(k) + "u", use("v", store_cls(k)), true, false, if k == SD then 4 else 1,
+            if k == SD then ds_fmt(62, D5, A5, 1) else d_fmt(store_num(k) + 1, D5, A5))
+    PStoreUX(k) -> mem_shape(store_word(k) + "ux", use("v", store_cls(k)), true, true, 1, x_fmt(D5, A5, B5, store_x_num(k) + 32))
+    PStoreRev(k) -> mem_shape(rev_word(k, false), use("v", if k == RD then KG else KW), false, true, 1, x_fmt(D5, A5, B5, rev_num(k, false)))
+    PStoreRevZ(k) -> index_shape(rev_word(k, false), use("v", if k == RD then KG else KW), rev_num(k, false))
+    PMr(w) -> syntax_desc([def("d", dst(w)), use("a", dst(w))], "mr {d}, {a}")
+    PLoadF(w, _, _) -> syntax_desc([def("d", dst(w)), slot[PowerCls]("s"), frame_off()], (if w == WD then "ld" else "lwz") + " {d}, {off}({s})")
+    PStoreF(w, _, _) -> syntax_desc([use("v", dst(w)), slot[PowerCls]("s"), frame_off()], (if w == WD then "std" else "stw") + " {v}, {off}({s})")
+    PAddrF(_, _) -> syntax_desc([def("d", KG), slot[PowerCls]("s"), imm("imm", 0, 2147483647)], "addi {d}, {s}, {imm}")
+    PArg(_) -> syntax_desc([def_any[PowerCls]("d"), preg("r", KG)], "arg {r}", [Placed("d", "r")])
+    PRetV(_) -> syntax_desc([uses[PowerCls]("a"), pregs("regs", KG)], "blr {a@regs}", [Placed("a", "regs")])
+    PCallV(_, _, _, _) ->
+        syntax_desc([uses[PowerCls]("a"), pregs("args", KG), defs[PowerCls]("r"), pregs("results", KG), sym[PowerCls]("f"), attr[PowerCls]("stack")],
+            "bl {f}({a@args}){? -> {results}}", [Placed("a", "args"), Placed("r", "results")])
+    // Two instructions, `addis` and `addi` against the table of contents.
+    PAddrSym(_, _) -> syntax_desc([def("d", KG), sym[PowerCls]("s"), imm("add", 0, 2147483647)], "la {d}, {s}+{add}").costing(2)
+    PLoadIn(w, _) -> syntax_desc([def("d", dst(w)), frame_off()], (if w == WD then "ld" else "lwz") + " {d}, {off}(args)")
+    PLow -> syntax_desc([def("d", KW), use("a", KG)], "low {d}, {a}")
+end shape
+
+private load_imm(word: string, opcd: u64, w: PWidth) -> Desc[PowerCls]
+    val ops = [def("d", dst(w)), simm()]
+
+    if w == WD then desc(ops, word + " {d}, {imm}", d_fmt(opcd, D5, "00000"), [bind("d", "d"), bind("i", "imm")]) else syntax_desc(ops, word + " {d}, {imm}")
+
+// The MD format, a 64-bit rotate of `s` into `d` by an immediate: its amount's high bit stands last but
+// one, and its mask's bound has its high bit after the other five.
+private md_word(xo: u64) -> string = "011110" + "sssss" + D5 + "nnnnn" + "mmmmm" + "h" + bin(xo, 3) + "k0"
+
+// A 64-bit rotate by a register, its mask's bound named `m`.
+private rldc(word: string, m: string, xo: u64) -> Desc[PowerCls]
+    rot_shape(word, [def("d", KG), use("a", KG), use("b", KG), bound(m, 63)], "011110" + A5 + D5 + B5 + "mmmmm" + "h" + bin(xo, 4) + "0",
+        [bind("d", "d"), bind("a", "a"), bind("b", "b"), bind_part("m", m, 0), bind_part("h", m, 5)])

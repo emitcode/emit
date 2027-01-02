@@ -96,8 +96,15 @@ b8_rules() -> Buf[Derived[BOp]]
 
     B8_RULES.unwrap()
 
-// What the shared selector selects Bitty8 by.
-b8_select_by() -> SelectBy[BOp] = select_by(b8_cached(), b8_rules(), bitty8_table())
+// What the shared selector selects Bitty8 by, made once per thread: reading what every form moves is work for the
+// target, and not for a module.
+@thread_local
+var B8_SELECT_BY: Option[SelectBy[BOp]] = None
+
+b8_select_by() -> SelectBy[BOp]
+    if B8_SELECT_BY.is_none() then B8_SELECT_BY = Some(select_by(b8_cached(), b8_rules(), bitty8_table()))
+
+    B8_SELECT_BY.unwrap()
 
 // Every function of `m` (legal and flat) selected, with how many operations each source selected.
 b8_select(m: &Module) -> Result[DescSelected[B8L], string] = select_desc[B8L](b8_cached(), b8_select_by(), m)

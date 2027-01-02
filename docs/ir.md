@@ -80,7 +80,7 @@ Types and layouts are interned in the module: two equal types have one `TypeId`.
 D9):** the float set; vectors of fixed length; aggregates only as memory layouts, never as SSA values
 (LLVM's first-class aggregates — `insertvalue`, struct-typed loads — are a long-standing source of
 poor code and special cases). **Decided (Claude, 2026-12-10, D10):** `f80` joins the float set when
-an x86 target arrives, as the x87 extended format; PowerPC's double-double never does. **Decided
+an x86 target arrives, as the x87 extended format; Power's double-double never does. **Decided
 (Claude, 2026-12-10, D11):** scalable vectors, when an SVE or RVV target arrives, are a type kind of
 their own with no static size, taking an explicit active length beside the mask. **Decided (Claude,
 2026-12-10, D16):** a vector of `i1` is the mask; there is no mask type (Vectors).

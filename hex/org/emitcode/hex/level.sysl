@@ -96,8 +96,15 @@ hex_rules() -> Buf[Derived[HxOp]]
 
     HEX_RULES.unwrap()
 
-// What the shared selector selects Hexagon by.
-hex_select_by() -> SelectBy[HxOp] = select_by(hex_cached(), hex_rules(), hex_table())
+// What the shared selector selects Hexagon by, made once per thread: reading what every form moves is work for the
+// target, and not for a module.
+@thread_local
+var HEX_SELECT_BY: Option[SelectBy[HxOp]] = None
+
+hex_select_by() -> SelectBy[HxOp]
+    if HEX_SELECT_BY.is_none() then HEX_SELECT_BY = Some(select_by(hex_cached(), hex_rules(), hex_table()))
+
+    HEX_SELECT_BY.unwrap()
 
 // Every function of `m` (legal and flat) selected, with how many operations each source selected.
 hex_select(m: &Module) -> Result[DescSelected[HexL], string] = select_desc[HexL](hex_cached(), hex_select_by(), m)

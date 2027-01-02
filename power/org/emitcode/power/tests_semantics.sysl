@@ -1,0 +1,364 @@
+module org.emitcode.power
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.BoBig
+import org.emitcode.backend.{SemHost, SemEnd, SeNext, SeGo, SeJump, SeTrap, SeModel, SeFault, SemFloat, FrameBase, bind_sem, eval_sem, reads_value,
+    writes_value, desc_of}
+
+// What each Power form does, worked by hand from the Power ISA and run on a small machine: the values
+// the instance reads by name; the carry, the summary overflow and the link register; and 64 bytes of memory
+// at 0x1000 holding 0x80, 0x81, … 0xbf. A condition field reads 8 for less, 4 for greater, 2 for equal and
+// 1 for the summary overflow.
+
+private struct PowerHost
+    args: Buf[u64]
+    outs: Buf[string]
+    // The states in the order the description lists them.
+    states: [3]u64
+    mem: Buf[u8]
+    log: Buf[string]
+
+impl SemHost for PowerHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+
+    sem_put(*self, k: u32, v: u64) = self.log.push(f"${self.outs[usize(k)]} = ${v}%x")
+
+    sem_state(*self, i: u32) -> u64 = self.states[usize(i)]
+
+    sem_set_state(*self, i: u32, v: u64)
+        self.states[usize(i)] = v
+        self.log.push(f"${power_states()[usize(i)].name} = ${v}%x")
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+        if addr < 0x1000 || addr + u64(bytes) > 0x1040 then return Err(f"no memory at ${addr}%x")
+
+        var v: u128 = 0
+
+        for k in 0..<bytes
+            v = v | (u128(self.mem[usize(addr - 0x1000) + usize(k)]) << u128(8 * BoBig.place(u64(bytes), u64(k))))
+
+        Ok(v)
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        if addr < 0x1000 || addr + u64(bytes) > 0x1040 then return f"no memory at ${addr}%x"
+
+        self.log.push(f"store ${bytes} at ${addr}%x = ${v}%x")
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0x1000 + off
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0x5000 + off
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+
+    sem_fault(*self, kind: string) -> string = kind
+
+    sem_pc(*self) -> Option[u64] = Some(0x2000)
+
+    sem_next(*self) -> Option[u64] = Some(0x2004)
+
+// Runs `op` with the operands `names` holding `vals` and the states `states` (carry, summary overflow, link):
+// what it wrote, in order, then how it ended where it did not go on.
+private run(op: POp, names: []const string, vals: []const u64, states: [3]u64 = [0, 0, 0x3000]) -> string
+    val t = power_cached()
+    val d = desc_of(t, op)
+    var args: Buf[u64] = buf()
+    var outs: Buf[string] = buf()
+
+    for o in d.operands
+        if reads_value(o)
+            var v: u64 = 0xdead
+
+            for i in 0..<names.len
+                if names[i] == o.name then v = vals[i]
+
+            args.push(v)
+
+        if writes_value(o) then outs.push(o.name)
+
+    var mem: Buf[u8] = buf()
+
+    for i in 0..<64
+        mem.push(u8(0x80 + i))
+
+    val s = bind_sem(d.sem.unwrap(), d, op, t.states)
+    var h = PowerHost(args, outs, states, mem, buf())
+    var steps: Buf[u128] = buf()
+
+    for _ in 0..<2 * s.steps.len()
+        steps.push(0)
+
+    val end = eval_sem(s, &h, steps) match
+        SeNext -> ""
+        SeGo(_) -> "taken"
+        SeJump(a) -> f"jump ${a}%x"
+        SeTrap(_) -> "trap"
+        SeModel -> "model"
+        SeFault(why) -> "fault " + why
+
+    if end != "" then h.log.push(end)
+
+    h.log.join(", ")
+end run
+
+private ab(op: POp, a: u64, b: u64, states: [3]u64 = [0, 0, 0x3000]) -> string = run(op, ["a", "b"], [a, b], states)
+private one(op: POp, a: u64, states: [3]u64 = [0, 0, 0x3000]) -> string = run(op, ["a"], [a], states)
+
+@test
+power_sem_arithmetic_and_logic()
+    assert_eq(ab(PAluR(AAdd, VD), 0xffffffffffffffff, 2), "d = 1")
+    assert_eq(ab(PAluR(AAdd, VW), 0xffffffff, 2), "d = 1")
+    // `subf` takes its first source from its second.
+    assert_eq(ab(PAluR(ASubf, VD), 3, 10), "d = 7")
+    assert_eq(ab(PAluR(AAnd, VD), 12, 10), "d = 8")
+    assert_eq(ab(PAluR(AOr, VD), 12, 10), "d = e")
+    assert_eq(ab(PAluR(AXor, VD), 12, 10), "d = 6")
+    assert_eq(ab(PAluR(ANand, VW), 12, 10), "d = fffffff7")
+    assert_eq(ab(PAluR(ANor, VW), 12, 10), "d = fffffff1")
+    assert_eq(ab(PAluR(AEqv, VW), 12, 10), "d = fffffff9")
+    assert_eq(ab(PAluR(AAndc, VD), 12, 10), "d = 4")
+    assert_eq(ab(PAluR(AOrc, VW), 12, 10), "d = fffffffd")
+
+// A recording form compares its whole doubleword with 0, and copies the summary overflow.
+@test
+power_sem_a_recording_form_writes_field_0()
+    assert_eq(ab(PAluR(AAdd, VR), 1, 1), "d = 2, cr0 = 4")
+    assert_eq(ab(PAluR(ASubf, VR), 1, 1), "d = 0, cr0 = 2")
+    assert_eq(ab(PAluR(ASubf, VR), 2, 1), "d = ffffffffffffffff, cr0 = 8")
+    assert_eq(ab(PAluR(ASubf, VR), 1, 1, [0, 1, 0]), "d = 0, cr0 = 3")
+    assert_eq(ab(PAluR(AAdd, VR), 0x7fffffff, 1), "d = 80000000, cr0 = 4")
+    assert_eq(one(PAndi(false, WD, 128), 0xff), "d = 80, cr0 = 4")
+    assert_eq(one(PAndi(true, WD, 128), 0xff), "d = 0, cr0 = 2")
+
+@test
+power_sem_one_register()
+    assert_eq(one(PUnR(UNeg, VD), 1), "d = ffffffffffffffff")
+    assert_eq(one(PUnR(UExtsb, VW), 0x180), "d = ffffff80")
+    assert_eq(one(PUnR(UExtsh, VD), 0x17fff), "d = 7fff")
+    assert_eq(one(PExtsw(false), 0x80000000), "d = ffffffff80000000")
+    assert_eq(one(PExtsw(true), 0x80000000), "d = ffffffff80000000, cr0 = 8")
+    assert_eq(one(PCntlz(WD), 1), "d = 3f")
+    assert_eq(one(PCntlz(WW), 0), "d = 20")
+    assert_eq(one(PPopcnt(WW), 0xff), "d = 8")
+
+@test
+power_sem_products_and_quotients()
+    assert_eq(ab(PMullw, 0xffffffff, 2), "d = fffffffffffffffe")
+    assert_eq(ab(PMullwW, 0xffffffff, 2), "d = fffffffe")
+    assert_eq(ab(PMulh(true, WD), 0xffffffffffffffff, 2), "d = ffffffffffffffff")
+    assert_eq(ab(PMulh(false, WD), 0xffffffffffffffff, 2), "d = 1")
+    assert_eq(ab(PMulh(false, WW), 0xffffffff, 0xffffffff), "d = fffffffe")
+    assert_eq(ab(PDiv(true, WD), 0xfffffffffffffff9, 2), "d = fffffffffffffffd")
+    assert_eq(ab(PDiv(false, WW), 0xfffffff9, 2), "d = 7ffffffc")
+
+@test
+power_sem_immediates()
+    assert_eq(one(PAddi(WD, -1), 5), "d = 4")
+    assert_eq(one(PAddis(WD, 1), 5), "d = 10005")
+    assert_eq(run(PLis(WD, -1), [], []), "d = ffffffffffff0000")
+    assert_eq(run(PLi(WW, -1), [], []), "d = ffffffff")
+    assert_eq(one(PMulli(WD, 3), 5), "d = f")
+    assert_eq(one(PLogicI(LOri, WD, 0x8001), 0x10), "d = 8011")
+    assert_eq(one(PLogicI(LOris, WD, 0x8001), 0x10), "d = 80010010")
+    assert_eq(one(PLogicI(LXori, WD, 1), 0x11), "d = 10")
+    assert_eq(one(PLogicI(LXoris, WD, 1), 0x10000), "d = 0")
+
+// The carry is that of an addition, so a subtraction's is 1 where nothing was borrowed.
+@test
+power_sem_the_carry()
+    val set: [3]u64 = [1, 0, 0]
+
+    assert_eq(ab(PCarryR(CAddc), 0xffffffffffffffff, 1), "d = 0, ca = 1")
+    assert_eq(ab(PCarryR(CAddc), 1, 1), "d = 2, ca = 0")
+    assert_eq(ab(PCarryR(CSubfc), 1, 1), "d = 0, ca = 1")
+    assert_eq(ab(PCarryR(CSubfc), 2, 1), "d = ffffffffffffffff, ca = 0")
+    assert_eq(ab(PCarryR(CAdde), 1, 1, set), "d = 3, ca = 0")
+    assert_eq(ab(PCarryR(CAdde), 0xffffffffffffffff, 0, set), "d = 0, ca = 1")
+    assert_eq(ab(PCarryR(CSubfe), 1, 5, set), "d = 4, ca = 1")
+    assert_eq(ab(PCarryR(CSubfe), 1, 5), "d = 3, ca = 1")
+    assert_eq(one(PCarryR(CAddme), 5), "d = 4, ca = 1")
+    assert_eq(one(PCarryR(CAddme), 0), "d = ffffffffffffffff, ca = 0")
+    assert_eq(one(PCarryR(CAddze), 0xffffffffffffffff, set), "d = 0, ca = 1")
+    assert_eq(one(PCarryR(CSubfme), 0, set), "d = ffffffffffffffff, ca = 1")
+    assert_eq(one(PCarryR(CSubfze), 0, set), "d = 0, ca = 1")
+    assert_eq(run(PSubfic(5), ["a", "imm"], [3, 5]), "d = 2, ca = 1")
+    assert_eq(run(PAddic(false, -1), ["a", "imm"], [0, 0xffffffffffffffff]), "d = ffffffffffffffff, ca = 0")
+    assert_eq(run(PAddic(true, -1), ["a", "imm"], [1, 0xffffffffffffffff]), "d = 0, ca = 1, cr0 = 2")
+
+// A count reads one bit more than the width takes, and what is above that is ignored.
+@test
+power_sem_shifts_past_the_width()
+    assert_eq(ab(PShiftR(SShl, WW), 1, 31), "d = 80000000")
+    assert_eq(ab(PShiftR(SShl, WW), 1, 32), "d = 0")
+    assert_eq(ab(PShiftR(SShl, WW), 1, 63), "d = 0")
+    assert_eq(ab(PShiftR(SShl, WW), 1, 64), "d = 1")
+    assert_eq(ab(PShiftR(SShrU, WD), 0x8000000000000000, 63), "d = 1")
+    assert_eq(ab(PShiftR(SShrU, WD), 0x8000000000000000, 64), "d = 0")
+    // The carry says a negative number lost a one.
+    assert_eq(ab(PShiftR(SShrS, WW), 0x80000001, 1), "d = c0000000, ca = 1")
+    assert_eq(ab(PShiftR(SShrS, WW), 0x80000000, 1), "d = c0000000, ca = 0")
+    assert_eq(ab(PShiftR(SShrS, WW), 0x80000000, 40), "d = ffffffff, ca = 1")
+    assert_eq(ab(PShiftR(SShrS, WW), 0x7fffffff, 40), "d = 0, ca = 0")
+    assert_eq(run(PSraI(WD, 4), ["a", "sh"], [0xfffffffffffffff8, 4]), "d = ffffffffffffffff, ca = 1")
+    assert_eq(run(PSraI(WW, 0), ["a", "sh"], [0x80000001, 0]), "d = 80000001, ca = 0")
+
+
+// A word rotate writes the rotated word twice and masks from bit `mb + 32` to `me + 32`; a mask that wraps
+// round keeps the high word.
+@test
+power_sem_rotates()
+    assert_eq(one(PRlwinm(false, 8, 24, 31), 0x12345678), "d = 12")
+    assert_eq(one(PRlwinm(false, 0, 16, 23), 0x12345678), "d = 5600")
+    assert_eq(one(PRlwinm(false, 0, 0, 31), 0x12345678), "d = 12345678")
+    assert_eq(one(PRlwinm(false, 0, 31, 0), 0x12345678), "d = 1234567800000000")
+    assert_eq(one(PRlwinm(true, 0, 0, 0), 0x80000000), "d = 80000000, cr0 = 4")
+    assert_eq(run(PRlwimi(8, 16, 23), ["d", "a"], [0xffffffff11223344, 0xab]), "d = ffffffff1122ab44")
+    assert_eq(ab(PRlwnm(28, 31), 0x12345678, 36), "d = 1")
+    assert_eq(one(PRotD(DIcl, 8, 56), 0x123456789abcdef0), "d = 12")
+    assert_eq(one(PRotD(DIcr, 0, 7), 0x123456789abcdef0), "d = 1200000000000000")
+    assert_eq(one(PRotD(DIc, 8, 40), 0x123456789abcdef0), "d = def000")
+    assert_eq(run(PRldimi(8, 48), ["d", "a"], [0x1122334455667788, 0xab]), "d = 112233445566ab88")
+    assert_eq(ab(PRldcl(56), 0x123456789abcdef0, 72), "d = 12")
+    assert_eq(ab(PRldcr(3), 0x123456789abcdef0, 4), "d = 2000000000000000")
+
+// A mask given as a number is the mask its two bounds draw: at every pair of bounds whose mask does not wrap,
+// the view does what the instruction does.
+@test
+power_sem_a_mask_by_number_is_the_mask_by_its_bounds()
+    val a: u64 = 0x9234567f
+
+    for mb in 0..<32
+        for me in mb..<32
+            var mask: u64 = 0
+
+            for k in mb..<me + 1
+                mask = mask | (u64(1) << u64(31 - k))
+
+            assert(is_run(mask))
+            assert_eq(one(PRotMaskW(WD, 5, mask), a), one(PRlwinm(false, 5, i64(mb), i64(me)), a))
+
+    val d: u64 = 0x923456789abcdef1
+
+    for k in 0..<64
+        val low = u64(0xffffffffffffffff) >> u64(k)
+        val high = u64(0xffffffffffffffff) << u64(63 - k)
+
+        assert(is_low_run(low) && is_high_run(high))
+        assert_eq(one(PRotMaskD(RLow, 9, low), d), one(PRotD(DIcl, 9, i64(k)), d))
+        assert_eq(one(PRotMaskD(RHigh, 9, high), d), one(PRotD(DIcr, 9, i64(k)), d))
+
+@test
+power_sem_comparisons_write_a_field()
+    assert_eq(ab(PCmp(true, WD), 0xffffffffffffffff, 1), "cr = 8")
+    assert_eq(ab(PCmp(false, WD), 0xffffffffffffffff, 1), "cr = 4")
+    assert_eq(ab(PCmp(true, WW), 7, 7), "cr = 2")
+    assert_eq(ab(PCmp(true, WW), 7, 7, [0, 1, 0]), "cr = 3")
+    assert_eq(run(PCmpI(true, WW, -1), ["a", "imm"], [0, 0xffffffff]), "cr = 4")
+    assert_eq(run(PCmpI(false, WD, 9), ["a", "imm"], [0, 9]), "cr = 8")
+
+@test
+power_sem_condition_bits()
+    for (op, truth) in [(CrAnd, "0001"), (CrOr, "0111"), (CrXor, "0110"), (CrNand, "1110"), (CrNor, "1000"), (CrEqv, "1001"), (CrAndc, "0010"), (CrOrc, "1011")]
+        for k in 0..<4
+            assert_eq(ab(PCr(op), u64(k / 2), u64(k % 2)), "d = " + truth[k..<k + 1])
+
+    assert_eq(run(PCrSet(true), [], []), "d = 1")
+    assert_eq(run(PCrSet(false), [], []), "d = 0")
+    assert_eq(one(PMcrf, 9), "d = 9")
+
+    for (b, f) in [(BLt, u64(8)), (BGt, 4), (BEq, 2), (BSo, 1)]
+        assert_eq(one(PCrBit(false, b), f), "d = 1")
+        assert_eq(one(PCrBit(true, b), f), "d = 0")
+        assert_eq(one(PCrBit(false, b), 15 - f), "d = 0")
+
+    assert_eq(run(PMtcr0, ["a"], [0xa0000000]), "cr0 = a")
+
+@test
+power_sem_selects()
+    assert_eq(run(PIsel(WD), ["c", "a", "b"], [1, 5, 6]), "d = 5")
+    assert_eq(run(PIsel(WW), ["c", "a", "b"], [0, 5, 6]), "d = 6")
+    assert_eq(run(PIselZ(WD), ["c", "b"], [1, 6]), "d = 0")
+    assert_eq(run(PIselZ(WD), ["c", "b"], [0, 6]), "d = 6")
+
+@test
+power_sem_branches()
+    assert_eq(run(PB, [], []), "taken")
+    assert_eq(run(PBc(true), ["c"], [1]), "taken")
+    assert_eq(run(PBc(true), ["c"], [0]), "")
+    assert_eq(run(PBc(false), ["c"], [0]), "taken")
+
+    for (b, f) in [(BLt, u64(8)), (BGt, 4), (BEq, 2), (BSo, 1)]
+        assert_eq(run(PBcF(true, b), ["cr"], [f]), "taken")
+        assert_eq(run(PBcF(false, b), ["cr"], [f]), "")
+
+    // The count is taken down before it is tested.
+    assert_eq(run(PBdnz(false), ["ctr"], [2]), "ctr = 1, taken")
+    assert_eq(run(PBdnz(false), ["ctr"], [1]), "ctr = 0")
+    assert_eq(run(PBdnz(false), ["ctr"], [0]), "ctr = ffffffffffffffff, taken")
+    assert_eq(run(PBdnz(true), ["ctr"], [1]), "ctr = 0, taken")
+    assert_eq(run(PBlr, [], []), "jump 3000")
+    assert_eq(run(PBctr, ["ctr"], [0x4000]), "jump 4000")
+    assert_eq(run(PTrap, [], []), "trap")
+    assert_eq(run(PBl, [], []), "model")
+
+@test
+power_sem_the_special_registers()
+    assert_eq(one(PMtctr, 7), "ctr = 7")
+    assert_eq(run(PMfctr, ["ctr"], [7]), "d = 7")
+    assert_eq(one(PMtlr, 8), "lr = 8")
+    assert_eq(run(PMflr, [], []), "d = 3000")
+
+// The machine reads the most significant byte first, as its description says (D3020): a word at 0x1008 is 88898a8b, and
+// `lwbrx` reads it the other way round.
+@test
+power_sem_loads_and_their_updates()
+    val at = (op: POp) -> run(op, ["base", "index"], [0x1000, 8])
+
+    assert_eq(at(PLoad(LBz, 4)), "d = 84")
+    assert_eq(at(PLoad(LHz, 4)), "d = 8485")
+    assert_eq(at(PLoad(LHa, 4)), "d = ffffffffffff8485")
+    assert_eq(at(PLoad(LWa, 4)), "d = ffffffff84858687")
+    assert_eq(at(PLoadX(LWz)), "d = 88898a8b")
+    assert_eq(at(PLoadX(LD)), "d = 88898a8b8c8d8e8f")
+    assert_eq(at(PLoadUp(UWz, 4)), "d = 84858687, base = 1004")
+    assert_eq(at(PLoadUX(UBz)), "d = 88, base = 1008")
+    assert_eq(at(PLoadV(WHa, 4)), "d = ffff8485")
+    assert_eq(at(PLoadVX(WBz)), "d = 88")
+    assert_eq(at(PLoadRev(RH)), "d = 8988")
+    assert_eq(at(PLoadRev(RW)), "d = 8b8a8988")
+    assert_eq(at(PLoadRev(RD)), "d = 8f8e8d8c8b8a8988")
+
+    // The index alone: the base is no operand, and a word fills a word view.
+    val z = (op: POp) -> run(op, ["index"], [0x1008])
+
+    assert_eq(z(PLoadRevZ(RH)), "d = 8988")
+    assert_eq(z(PLoadRevZ(RW)), "d = 8b8a8988")
+    assert_eq(z(PLoadRevZ(RD)), "d = 8f8e8d8c8b8a8988")
+
+@test
+power_sem_stores_and_their_updates()
+    val at = (op: POp) -> run(op, ["v", "base", "index"], [0x11223344, 0x1000, 8])
+
+    assert_eq(at(PStore(SB, 4)), "store 1 at 1004 = 44")
+    assert_eq(at(PStore(SH, -2)), "fault no memory at ffe")
+    assert_eq(at(PStore(SH, 4)), "store 2 at 1004 = 3344")
+    assert_eq(at(PStoreX(SW)), "store 4 at 1008 = 11223344")
+    assert_eq(at(PStoreX(SD)), "store 8 at 1008 = 11223344")
+    assert_eq(at(PStoreUp(SW, 4)), "store 4 at 1004 = 11223344, base = 1004")
+    assert_eq(at(PStoreUX(SB)), "store 1 at 1008 = 44, base = 1008")
+    assert_eq(at(PStoreRev(RH)), "store 2 at 1008 = 4433")
+    assert_eq(at(PStoreRev(RW)), "store 4 at 1008 = 44332211")
+    assert_eq(at(PStoreRev(RD)), "store 8 at 1008 = 4433221100000000")
+
+    val z = (op: POp) -> run(op, ["v", "index"], [0x11223344, 0x1010])
+
+    assert_eq(z(PStoreRevZ(RH)), "store 2 at 1010 = 4433")
+    assert_eq(z(PStoreRevZ(RW)), "store 4 at 1010 = 44332211")
+    assert_eq(z(PStoreRevZ(RD)), "store 8 at 1010 = 4433221100000000")
+
+@test
+power_sem_the_word_views_and_the_twins()
+    assert_eq(one(PMr(WW), 7), "d = 7")
+    assert_eq(one(PLow, 0x1122334455667788), "d = 55667788")
+    assert_eq(run(PRetV(buf()), [], []), "jump 3000")

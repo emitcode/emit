@@ -1,0 +1,123 @@
+module org.emitcode.power
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+    op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, select_desc, address_costs_of}
+import org.emitcode.legal.{LegalTable}
+import org.emitcode.opt.{Costs, Pick}
+
+// Power's level of the skeleton and its place in the stage pipeline (`docs/power.md`): `Func[PowerL]` is a
+// function of Power's forms on virtual registers typed by class, and every fact the verifier asks of an
+// operation — its effects, its targets, its values' classes, its immediates — is read from the
+// description, so the level is the description's and nothing of its own. Selection is the shared
+// selector's, over the derived rules and the level-1 table (D1510, D3047).
+
+struct PowerL
+end PowerL
+
+type PowerFunc = Func[PowerL]
+
+// The description `PowerT` answers from, made once per thread on first use (D900). Nothing changes it.
+@thread_local
+var POWER_DESC: Option[TargetDesc[POp, PowerCls]] = None
+
+power_cached() -> TargetDesc[POp, PowerCls]
+    if POWER_DESC.is_none() then POWER_DESC = Some(power_target())
+
+    POWER_DESC.unwrap()
+
+impl Level for PowerL
+    type Op = POp
+    type Ty = PowerCls
+    // How many values an operation writes, outside a list.
+    type Rule = u32
+    // The IR module it was selected from: its functions, globals and slots' names.
+    type Env = &Module
+
+    desc(op: POp) -> OpDesc[u32] = desc_op_desc(power_cached(), op, u32(value_names_of(desc_of(power_cached(), op), true).len()))
+
+    word(op: POp) -> string = op_word(desc_of(power_cached(), op), op)
+
+    ty_text(env: &Module, t: PowerCls) -> string = class_text(t)
+
+    refers(c: *Checker[PowerL], i: InstId) -> string = desc_refers(power_cached(), c.env, c.f, c.f.inst_at(i).op)
+
+    check(c: *Checker[PowerL], b: BlockId, i: InstId) =
+        desc_check(power_cached(), c, b, i, c.f.inst_at(i).op, c.types_of(c.f.args(i)), c.results_of(i), k -> s"`${class_text(k)}`")
+end Level
+
+// A class as the text names it, by its description's name.
+class_text(k: PowerCls) -> string
+    for c in power_cached().classes
+        if c.class == k then return c.name
+
+    "?"
+
+// Every error of `f` at Power's level, one a line, or "": the skeleton's and the level's, then, where they
+// hold, every use of the flags finding a value (D1180, D1182).
+verify_power(m: &Module, f: &PowerFunc) -> string
+    var errs: Buf[VerifyError] = buf()
+
+    verify_func(m, f, errs)
+
+    if errs.is_empty()
+        for sf in stateFaults[PowerT](f, false)
+            val n = f.inst_at(sf.inst)
+            val loc = if n.loc.ix() < f.locs.len() then f.loc_at(n.loc) else Loc(0, 0, 0)
+
+            errs.push(VerifyError(f.name, Some(sf.inst), PowerL.word(n.op), loc, sf.message))
+
+    var out: Buf[string] = buf()
+
+    for e in errs
+        out.push(error_text(e))
+
+    out.join("\n")
+
+// Power as a target of the shared passes.
+struct PowerT
+end PowerT
+
+impl Target for PowerT
+    type L = PowerL
+
+    description() -> TargetDesc[POp, PowerCls] = power_cached()
+end Target
+
+// Every rule the shared selector selects Power by, derived once per thread: level 0, and then the
+// level-1 table.
+@thread_local
+var POWER_RULES: Option[Buf[Derived[POp]]] = None
+
+power_rules() -> Buf[Derived[POp]]
+    if POWER_RULES.is_none()
+        POWER_RULES = Some(derive_all(power_cached(), power_table(), POWER_LEVEL1).rules)
+
+    POWER_RULES.unwrap()
+
+// What the shared selector selects Power by, made once per thread: reading what every form moves is work for the
+// target, and not for a module.
+@thread_local
+var POWER_SELECT_BY: Option[SelectBy[POp]] = None
+
+power_select_by() -> SelectBy[POp]
+    if POWER_SELECT_BY.is_none() then POWER_SELECT_BY = Some(select_by(power_cached(), power_rules(), power_table()))
+
+    POWER_SELECT_BY.unwrap()
+
+// Every function of `m` (legal and flat) selected, with how many operations each source selected.
+power_select(m: &Module) -> Result[DescSelected[PowerL], string] = select_desc[PowerL](power_cached(), power_select_by(), m)
+
+impl Stages for PowerT
+    legal_table() -> LegalTable = power_table()
+
+    address_costs() -> Costs = address_costs_of(power_cached())
+
+    // The shared selector, which reads no picks: the back session's choices are the same rules' (D1516).
+    select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&PowerFunc], string] = Ok(power_select(m)?.funcs)
+
+    verify_func(m: &Module, f: &PowerFunc) -> string = verify_power(m, f)
+
+    final_check(f: &PowerFunc, regs: Buf[PReg]) -> string = ""
+end Stages

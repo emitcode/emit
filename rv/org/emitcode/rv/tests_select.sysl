@@ -301,3 +301,14 @@ rv_a_mask_the_shift_makes_itself_is_dropped()
     for (op, word) in [("shl.poison", "sll"), ("shr.u.poison", "srl"), ("shr.s.poison", "sra")]
         assert_eq(rv_body([], s"emit 1\nfunc @f(%a: i64, %b: i64) -> i64 {\n    %n = and %b, i64 63\n    %r = ${op} %a, %n\n    ret %r\n}\n"),
             s"%r:x = ${word} %r, %a, %b\nret a0: %r")
+
+// No access of RISC-V swaps its bytes, so nothing is looked at for one (D3065).
+@test
+rv_select_looks_for_no_swapped_access()
+    rv_use(["rv64", "zbb"]).unwrap()
+
+    val m = parse_module(rv_func("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r"), 64).unwrap()
+    val sel = rv_selected(m).unwrap()
+
+    assert_eq((sel.looks, sel.funcs.len()), (0, 1))
+    assert_eq(rv_body(["rv64", "zbb"], rv_func("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r")), "%x:x = ld %x, 0(%p)\n%r:x = rev8 %r, %x\nret a0: %r")

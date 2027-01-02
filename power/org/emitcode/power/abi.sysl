@@ -1,0 +1,37 @@
+module org.emitcode.power
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{CallConv, call_conv, cc_pool, cc_rule, any_int, any_float, any_struct, on_regs, on_stack, through_hidden, NOREG, PReg}
+
+// ELFv2's C convention as data, for integers, pointers and structs, with floating point in software: the
+// first eight doublewords of arguments in r3 to r10, a struct as doublewords of its own, the rest on the
+// stack, a doubleword each; a result of up to two doublewords in r3 and r4, and a larger one through an
+// address the caller passes first.
+//
+// Two facts of the ABI have no words here, so what crosses in them differs from it. A struct may be
+// split between the last registers and the stack, where this places it whole on the stack. An argument's
+// stack slot is counted as though the registers' arguments had slots too, after a header of 32 bytes. An
+// integer narrower than a doubleword is extended by whoever sends it, as its mark says.
+power_c() -> CallConv[PowerCls]
+    var args: Buf[PReg] = buf()
+
+    for r in 3..<11
+        args.push(PReg(r))
+
+    val word = on_stack(8, 8, 16)
+    val named = [cc_rule(any_int().up_to(16), on_regs("a", true)), cc_rule(any_float().up_to(16), on_regs("a", true)),
+        cc_rule(any_struct().up_to(64), on_regs("a", true)), cc_rule(any_int(), word), cc_rule(any_float(), word), cc_rule(any_struct(), word)]
+    var c = call_conv("c", [cc_pool("a", KG, args.view()), cc_pool("r", KG, [3, 4])], named, named,
+        [cc_rule(any_struct().up_to(16), on_regs("r")), cc_rule(any_struct(), through_hidden(NOREG, 3)), cc_rule(any_int().up_to(16), on_regs("r")),
+            cc_rule(any_float().up_to(16), on_regs("r")), cc_rule(any_int(), through_hidden(NOREG, 3)), cc_rule(any_float(), through_hidden(NOREG, 3))])
+
+    c.va_align = 8
+    c.stack_align = 16
+    c
+end power_c
+
+power_conventions() -> Buf[CallConv[PowerCls]]
+    var out: Buf[CallConv[PowerCls]] = buf()
+
+    out.push(power_c())
+    out

@@ -1,0 +1,50 @@
+module org.emitcode.power
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.legal.{LegalTable, Row, Routine, FmMul, FmDiv, FmShift, FmShiftConst, FmClz, FmCtz, FmPopcnt, FmFAdd, FmFSub,
+    FmFMul, FmFDiv, SoftFloat, CmpRoutine, libgcc_convs, native, routine, widths}
+
+// Power's table: an `i32` and an `i64` are held in a register, narrower integers in an `i32`, and an
+// `i1` is a condition. Multiplication, division, the shifts, `clz` and `popcnt` are instructions at both
+// widths; `ctz` is expanded, since the instruction came with a later architecture. Loads and stores are of
+// 8 to 64 bits. Floating point is in software, by libgcc's routines, since the description has no
+// floating-point register.
+power_table() -> LegalTable
+    var rows: Buf[Row] = buf()
+
+    for f in [FmMul, FmShift, FmShiftConst, FmClz, FmPopcnt]
+        rows.push(native(f, [32, 64]))
+
+    var div: Buf[Routine] = buf()
+
+    div.push(routine(128, ["__divti3", "__udivti3", "__modti3", "__umodti3"], "c"))
+    rows.push(Row(FmDiv, widths([32, 64]), div, true, buf()))
+    rows.push(Row(FmCtz, buf(), buf(), true, buf()))
+
+    for (f, s, d) in [(FmFAdd, "__addsf3", "__adddf3"), (FmFSub, "__subsf3", "__subdf3"), (FmFMul, "__mulsf3", "__muldf3"),
+            (FmFDiv, "__divsf3", "__divdf3")]
+        var rs: Buf[Routine] = buf()
+
+        rs.push(routine(32, [s], "c"))
+        rs.push(routine(64, [d], "c"))
+        rows.push(Row(f, buf(), rs, false, buf()))
+
+    var t = LegalTable("power", widths([32, 64]), widths([8, 16, 32, 64]), true, rows, buf(), buf(), 8, buf())
+
+    t.soft = power_soft()
+    // `lwbrx`, `stwbrx`, `ldbrx` and `stdbrx`. No instruction reverses a register's bytes, and no row says to write that out.
+    t.swap_mem = widths([32, 64])
+    t
+end power_table
+
+power_soft() -> SoftFloat
+    var s = SoftFloat()
+
+    for (b, m) in [(u32(32), "sf"), (u32(64), "df")]
+        s.formats.push(b)
+        s.compares.push(CmpRoutine(b, s"__le${m}2", "c", 32, -1, 0, 1, 1))
+        s.compares.push(CmpRoutine(b, s"__ge${m}2", "c", 32, -1, 0, 1, -1))
+        s.compares.push(CmpRoutine(b, s"__unord${m}2", "c", 32, 0, 0, 0, 1))
+
+    s.convs = libgcc_convs([32, 64], [32, 64], (_, _) -> "c")
+    s

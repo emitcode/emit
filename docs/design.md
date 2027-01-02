@@ -260,7 +260,7 @@ The specification is in `docs/`:
 | [`conditions.md`](conditions.md) | conditions: questions as operations, what an instruction answers, and where an answer is kept |
 | [`exceptions.md`](exceptions.md) | the code in the targets that is more than facts, held to the code by a test: the measure of places.md |
 | [`riscv.md`](riscv.md) | RISC-V, a target that is data alone: what the description gives and what the engine lacks |
-| [`hexagon.md`](hexagon.md), [`ppc.md`](ppc.md) | Hexagon and 64-bit PowerPC, data alone too: what each measures beside clang, and its gaps |
+| [`hexagon.md`](hexagon.md), [`power.md`](power.md) | Hexagon and 64-bit Power, data alone too: what each measures beside clang, and its gaps |
 | [`cmit.md`](cmit.md) | lowering C to the IR |
 | [`c17.md`](c17.md) | cmit's C17 plan: every C11/C17 change, its design on EMIT, and the parts |
 | [`interpreter.md`](interpreter.md) | the reference interpreter, and what a comparison checks |

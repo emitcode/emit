@@ -2,7 +2,7 @@ module org.emitcode.hex
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{movers_of, check_movers, unread_maps}
+import org.emitcode.backend.{movers_of, check_movers, unread_maps, least_cost, map_source, map_const, map_and, map_or, plan_moves, plan_text}
 
 // The forms that only move bits (D3031), found with none named: what each moves where is what its semantics does, and
 // every map one can make is read back to immediates that make it.
@@ -24,3 +24,46 @@ every_mover_s_map_is_its_semantics()
         assert(l.starts_with("HImmSh(MAdd, true) [429496729"), l)
 
     assert_eq((missed.len(), asked), (6, 3961))
+
+// The selector is made once: what one module asked of the movers is there for the next (D3053).
+@test
+plans_are_kept_from_one_module_to_the_next()
+    val made = (x: string) -> !hex_selected(hex_func("%a: i32, %b: i32", "i32", x)).contains("no ")
+
+    hex_select_by().plans.clear()
+    assert(made("%k = and %a, i32 -65281\n%s = shl.mod %b, i32 8\n%f = and %s, i32 65280\n%r = or %k, %f\nret %r"))
+
+    val n = hex_select_by().plans.len()
+
+    assert(n > 0)
+    assert(made("%k = and %a, i32 -65281\n%s = shl.mod %b, i32 8\n%f = and %s, i32 65280\n%r = or %k, %f\nret %r"))
+    assert_eq(hex_select_by().plans.len(), n)
+
+// A way that costs no more than the cheapest mover is not looked past: an addition asks for no plan, and nor does a mask
+// that a rule makes in one instruction.
+@test
+plans_are_not_asked_for_where_none_could_win()
+    hex_select_by().plans.clear()
+    assert_eq(least_cost(hex_select_by().movers), 1)
+    assert(!hex_selected(hex_func("%a: i32, %b: i32", "i32", "%r = add.wrap %a, %b\nret %r")).contains("no "))
+    assert_eq(hex_select_by().plans.len(), 0)
+    assert(!hex_selected(hex_func("%a: i32", "i32", "%r = and %a, i32 -4096\nret %r")).contains("no "))
+    assert_eq(hex_select_by().plans.len(), 0)
+
+// An insertion keeps one register and takes a field of the other: whichever of the two is named first, it is found.
+@test
+plans_ask_for_two_registers_in_either_order()
+    val widths: Buf[u32] = buf()
+
+    widths.push(32)
+    widths.push(32)
+
+    val made = (low: u32, high: u32) ->
+        val m = map_or(map_and(map_source(low, 32), map_const(1, 32)).unwrap(), map_and(map_source(high, 32), map_const(0x1fe, 32)).unwrap()).unwrap()
+
+        plan_moves(hex_select_by().movers, m, 0xff, 32, widths, (s: u32, w: u32) -> w == 32, 1000) match
+            Some(p) -> plan_text(hex_select_by().movers, p)
+            None -> "none"
+
+    assert_eq(made(0, 1), "HIns[w=1 o=0] => %1<<0 & 0xfffffffe | %0<<0 & 0x1 :32")
+    assert_eq(made(1, 0), "HIns[w=1 o=0] => %0<<0 & 0xfffffffe | %1<<0 & 0x1 :32")

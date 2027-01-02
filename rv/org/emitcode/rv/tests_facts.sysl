@@ -306,6 +306,16 @@ facts_two_movers_in_a_row()
     assert_eq(planned(map_ashr(map_shl(x, 40), 48), all), "RShI(HSlli)[amount=40] ; RShI(HSrai)[amount=48] => %0<<56 & 0xffff | %0[23] & 0xffffffffffff0000 :64")
     assert_eq((planned(map_and(x, map_const(0xff0ff0ff00, 64)).unwrap(), all), planned(map_const(5, 64), all)), ("none", "none"))
 
+// Two last steps can want the same bits of the first and not care about the same others: what the first step can be is
+// found for each (D3053).
+@test
+facts_a_first_step_is_asked_for_by_the_bits_it_is_read_on()
+    rv_use(["rv64"]).unwrap()
+
+    val m = map_and(map_lshr(map_source(0, 64), 1), map_const(0x700, 64)).unwrap()
+
+    assert_eq(planned(m, ~u64(0)), "RShI(HSrli)[amount=1] ; RAluI(IAndi)[imm=1792] => %0<<63 & 0x700 :64")
+
 // Where nobody reads above a mask, an immediate that is 1s all the way up makes it.
 @test
 facts_a_mask_reaches_over_bits_nobody_reads()

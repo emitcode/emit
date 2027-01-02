@@ -1,0 +1,25 @@
+// power-corpus: the program behind the measurements of `docs/power.md`. It compiles each function of Power's
+// corpus (`power/org/emitcode/power/corpus.sysl`) with EMIT at -O2 as far as selected code, and its C with
+// clang at -O2, without vectors and without unrolling, and prints both and their instruction counts. It is
+// no workspace member: it needs clang, and nothing else builds it.
+//
+//     sysl run tools/power-corpus -- /opt/homebrew/opt/llvm/bin/clang
+
+package {
+  name    = "power-corpus"
+  version = "0.1.0"
+  sysl    = "0.28.0"
+}
+
+dependencies {
+  // The target and its corpus.
+  power { path = "../../power" }
+  // The optimisation level.
+  opt { path = "../../opt" }
+}
+
+// **`os`** to run clang; **`heap`** for the code and the text.
+requires {
+  os   = true
+  heap = true
+}

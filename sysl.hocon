@@ -28,7 +28,7 @@
 //   description data — its forms' operands, syntax in `b8as`'s dialect, encodings and semantics, its
 //   register file with D made of A and B, the flags as units and SP as state — held to `b8as`'s bytes,
 //   and its semantics to `b8emu`'s steps, by tables they generated.
-// - **`ppc/`**, the library `ppc` (module `org.emitcode.ppc`): 64-bit PowerPC (`docs/ppc.md`) as
+// - **`power/`**, the library `power` (module `org.emitcode.power`): 64-bit Power (`docs/power.md`) as
 //   description data — its integer forms' operands, syntax in the manual's dialect, encodings and
 //   semantics, its condition register as eight fields made of bits — held to `llvm-mc`'s bytes by a table
 //   it generated. It selects and does not yet allocate.
@@ -80,4 +80,4 @@
 //
 //     sysl test .
 
-workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "ppc", "hex", "rv", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array", "arrayrun"]
+workspace = ["cmit", "ir", "interp", "opt", "legal", "backend", "a64", "k48", "b8", "power", "hex", "rv", "obj", "ld", "objdump", "driver", "bench", "fuzz", "builtins", "conform", "extsuite", "array", "arrayrun"]

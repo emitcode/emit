@@ -14,7 +14,7 @@ compare-and-branch and no carry flag. It describes its instructions.
 
 - **AArch64 has 536 lines for this** in `conds`, `carry`, `zero` and `flags`, and about 400 more in `select` and `rules`. Nothing in them serves another target.
 - **The other targets refuse** a branch on two joined conditions, a condition used as a number, and an addition of two words
-  ([`ppc.md`](ppc.md), rows 3, 4, 12). They compare twice for `a < b` and `b < a` (row 1).
+  ([`power.md`](power.md), rows 3, 4, 12). They compare twice for `a < b` and `b < a` (row 1).
 - **An operation in a `flag` mode had two results**, so it was no node of the optimiser's graph. `opt/flags.sysl`, 435 lines, did for these what the
   graph does for everything else: constants, rules, facts, and finding the same operation made earlier. Piece 1 ended this.
 
@@ -60,7 +60,7 @@ AArch64's selector finds them (D3070, D3073), until the shared one does by price
 An *order* type, with `less`, `equal` and `greater` read from it, would say in the IR that `a < b` and `b < a` are one comparison. It is not taken:
 
 - It says so of comparisons alone. Overflow, carry and the sign of a sum need the same thing, and would each need a type.
-- It would say one thing where machines differ. `cmp` on AArch64 answers the signed and the unsigned order at once, `cmpd` on PowerPC the signed one only, and
+- It would say one thing where machines differ. `cmp` on AArch64 answers the signed and the unsigned order at once, `cmpd` on Power the signed one only, and
   RISC-V's `slt` one question.
 - Every pass would meet a type that is no number, and look through two operations to see one comparison.
 
@@ -101,7 +101,7 @@ Each condition is priced in the places its readers can read it:
 
 | place | on | a reader |
 |---|---|---|
-| predicate `p` of some stored bits | flags (AArch64, Bitty8, the 48K); a condition field (PowerPC); a predicate register (Hexagon) | a conditional branch, a select, a link |
+| predicate `p` of some stored bits | flags (AArch64, Bitty8, the 48K); a condition field (Power); a predicate register (Hexagon) | a conditional branch, a select, a link |
 | a number, 0 or 1 | every machine | arithmetic, a store, a call |
 | the branch itself | RISC-V's `blt`, AArch64's `cbz` and `tbz`, Hexagon's jump on a register | the branch |
 
@@ -118,20 +118,20 @@ The price of a condition in a place is the least over these, and each may be tak
 search must end, and it belongs to the engine.
 
 **Joining or branching twice** is not decided here. Two tests joined in the IR are joined in the code. The choice is made earlier, where the program's branches
-still are, with the two prices a target owes it ([`ppc.md`](ppc.md) § Joining conditions).
+still are, with the two prices a target owes it ([`power.md`](power.md) § Joining conditions).
 
 ## One setter, several answers (D3058)
 
 Within a block, a setter is known by its form and its operands, as a pure value is. A question whose answer a setter already made costs only its reading.
 
-- **Kept in registers** (PowerPC, Hexagon) there is nothing more to it: the field is a value, and the allocator keeps it while it is read. Reading one bit of it is
+- **Kept in registers** (Power, Hexagon) there is nothing more to it: the field is a value, and the allocator keeps it while it is read. Reading one bit of it is
   naming a part of a register, and costs no instruction.
 - **Kept in flags**, there is one set of them. The selector keeps a *ledger*: which setter each unit was last written by. A reader that finds its setter there
   reads it. One that does not has the setter made again just before it, or reads the number if one was made, whichever is cheaper. So a wrong guess
   costs an instruction and never an answer, and the state verifier proves it as it does now (D1181).
 
 **A value and its question.** When `add.wrap a, b` is chosen and a question with the same operands is still waiting, the form that answers both is priced against
-the two apart. `adds` wins on AArch64, where it costs what `add` does. `add.` wins on PowerPC only where field 0 is free up to the last reader. RISC-V
+the two apart. `adds` wins on AArch64, where it costs what `add` does. `add.` wins on Power only where field 0 is free up to the last reader. RISC-V
 has no such form, and the question is a comparison made by itself.
 
 ## What is built, in order
@@ -140,8 +140,8 @@ has no such form, and the question is a comparison made by itself.
 |---|---|---|
 | 1, built | the IR's questions: `over`, and the `flag` modes gone, in the parser, printer, verifier, interpreter, legalisation, optimiser and fuzzer | the same answers from `conform` and the fuzzer; fewer lines in `opt/flags.sysl` |
 | 2 | the two tables, derived and checked, for every target | a table for each target, read by a person; a broken semantics changes it |
-| 3 | conditions by price in the shared selector: branches on any condition, joined conditions, numbers, immediates, one setter for several readers | `ppc.md` rows 1–4, 7 and 17; Hexagon's ignored tests |
-| 4 | links and overflow: the ledger for flags, a value with its question | two-word addition on PowerPC, Hexagon, Bitty8 and the 48K; `ppc.md` rows 8 and 12 |
+| 3 | conditions by price in the shared selector: branches on any condition, joined conditions, numbers, immediates, one setter for several readers | `power.md` rows 1–4, 7 and 17; Hexagon's ignored tests |
+| 4 | links and overflow: the ledger for flags, a value with its question | two-word addition on Power, Hexagon, Bitty8 and the 48K; `power.md` rows 8 and 12 |
 | 5 | AArch64 on the same | `conds`, `zero`, `flags` and `carry` deleted |
 
 **The bar** is `places.md`'s for each step, and the cost of compiling is measured before a piece lands, not after. The tables are facts of a target, so they belong with what will
@@ -156,7 +156,7 @@ question side by side, as `adds` and one reading. That is the one place where th
 - A target needs a line that names a condition code, other than in the semantics of a form.
 - After piece 1 a program runs more instructions on AArch64, because a sum and its overflow were not brought together.
 - The price of a condition takes longer to work out than the 3 % allows.
-- A machine keeps an answer in a way that is no predicate of stored bits. PowerPC's summary overflow, which stays set until it is cleared, is the nearest: it answers a question
+- A machine keeps an answer in a way that is no predicate of stored bits. Power's summary overflow, which stays set until it is cleared, is the nearest: it answers a question
   about every addition since. It is left out.
 
 ## Open

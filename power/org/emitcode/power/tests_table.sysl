@@ -1,0 +1,118 @@
+module org.emitcode.power
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.text.{parse_long}
+import org.emitcode.backend.{Decoded, encode_form, decode_form}
+
+// Every case `power_cases` makes, held to the word `llvm-mc` wrote for it (`tests_table_data.sysl`, written
+// by `tools/power-oracle`): each prints as the text `llvm-mc` read, encodes to its word, and decodes back to
+// its form and operands; and every form with an encoding is in the table.
+
+// One row of the table.
+private struct Row
+    form: usize
+    vals: Buf[i64]
+    text: string
+    hex: string
+
+private rows() -> Buf[Row]
+    val t = power_cached()
+    var out: Buf[Row] = buf()
+
+    for line in POWER_TABLE.lines()
+        if line == "" then continue
+
+        val cols = line.split("|")
+        var form = t.forms.len()
+
+        for f in 0..<t.forms.len()
+            if t.forms[f].form.name == cols[0] then form = f
+
+        assert(form < t.forms.len())
+
+        var vals: Buf[i64] = buf()
+
+        if cols[1] != ""
+            for v in cols[1].split(",")
+                vals.push(parse_long(v).unwrap())
+
+        out.push(Row(form, vals, cols[2], cols[3]))
+
+    out
+
+@test
+power_the_table_is_every_case()
+    val cs = power_cases(power_cached())
+    val rs = rows()
+
+    assert_eq(rs.len(), POWER_TABLE_ROWS)
+    assert_eq(cs.len(), rs.len())
+
+    for i in 0..<rs.len()
+        assert(cs[i] == PowerCase(rs[i].form, rs[i].vals))
+
+@test
+power_every_case_is_written_as_llvm_mc_reads_it()
+    for r in rows()
+        assert_eq(power_text(power_cached().forms[r.form], r.vals.view()), r.text)
+
+@test
+power_every_case_encodes_to_llvm_mcs_word()
+    val t = power_cached()
+
+    for r in rows()
+        val e = encode_form(t, t.forms[r.form], r.vals.view()).unwrap()
+
+        assert_eq(e.width, 32)
+        assert_eq(r.text + ": " + fmt.hex(u64(e.bits), 8), r.text + ": " + r.hex)
+
+@test
+power_every_case_decodes_to_itself()
+    val t = power_cached()
+
+    for r in rows()
+        val e = encode_form(t, t.forms[r.form], r.vals.view()).unwrap()
+
+        assert(decode_form(t, e.bits, e.width) == Some(Decoded(r.form, e.index, r.vals)), r.text)
+
+// The forms without an encoding are the views: another reading of an instruction whose own form has the
+// encoding, a frame object's access, and the selector's pseudo forms.
+@test
+power_the_table_has_every_form_with_an_encoding()
+    val t = power_cached()
+    var seen: Buf[usize] = buf()
+    var views: Buf[string] = buf()
+
+    for r in rows()
+        if !seen.contains(r.form) then seen.push(r.form)
+
+    for f in 0..<t.forms.len()
+        assert_eq((t.forms[f].form.name, seen.contains(f)), (t.forms[f].form.name, !t.forms[f].desc.encodings.is_empty()))
+
+        if t.forms[f].desc.encodings.is_empty() then views.push(t.forms[f].form.name)
+
+    assert_eq((t.forms.len(), seen.len(), views.len()), (238, 167, 71))
+
+// An update that would load over its own base is undefined, so it is no case; a store may store its base.
+@test
+power_an_updating_load_never_loads_its_base()
+    val t = power_cached()
+    var loads = 0
+
+    for c in power_cases(t)
+        t.forms[c.form].form.op match
+            PLoadUp(_, _) | PLoadUX(_) ->
+                assert(c.vals[0] != c.vals[1])
+                loads += 1
+            _ -> ()
+
+    assert(loads > 0)
+
+    for fd in t.forms
+        if fd.form.op is PLoadUX(UD)
+            assert(!power_legal(fd.form.op, fd.desc, [4, 4, 5]))
+            assert(power_legal(fd.form.op, fd.desc, [4, 5, 4]))
+
+        if fd.form.op is PStoreUX(SD) then assert(power_legal(fd.form.op, fd.desc, [4, 4, 5]))

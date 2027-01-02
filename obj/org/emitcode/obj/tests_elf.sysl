@@ -473,7 +473,7 @@ elf_only_elf_lists_what_runs_after()
 // -- a big-endian object ------------------------------------------------------------------------------
 
 // The object of a big-endian module: ELFDATA2MSB in the header, every number of the file most significant byte first,
-// and the data as its module lays it out. The machine is PowerPC's 64-bit, 21, whose ABI's second version is flags 2.
+// and the data as its module lays it out. The machine is Power's 64-bit, 21, whose ABI's second version is flags 2.
 @test
 elf_a_big_endian_object()
     var o = new_object(BoBig)
