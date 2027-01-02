@@ -11,7 +11,7 @@ import org.emitcode.opt.{OptLevel, O0, O1}
 
 // The instructions of `@main` before allocation, on one line, without their classes and its arguments.
 private code_at(params: string, result: string, body: string, l: OptLevel) -> string
-    val m = parse_module(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n", 64).unwrap()
+    val m = parse_module(asked_text(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n"), 64).unwrap()
     var out: Buf[string] = buf()
 
     for line in print_mir(compile_with(m, Checks(true, None, l)).unwrap()).split("\n")
@@ -29,13 +29,13 @@ private val BRANCH: string = "br.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\nret %v"
 
 // Each operation of 64 bits, what sets its flags and the condition an overflow is.
 private val OPS: [7](string, string, string) = [
-    ("add.flag.s %a, %b", "%v = adds.x %a, %b; ", "vs"),
-    ("add.flag.u %a, %b", "%v = adds.x %a, %b; ", "hs"),
-    ("sub.flag.s %a, %b", "%v = subs.x %a, %b; ", "vs"),
-    ("sub.flag.u %a, %b", "%v = subs.x %a, %b; ", "lo"),
-    ("neg.flag.s %a", "%v = negs.x %a; ", "vs"),
-    ("neg.flag.u %a", "%v = negs.x %a; ", "lo"),
-    ("mul.flag.s %a, %b", "%0 = smulh %a, %b; %v = mul.x %a, %b; cmp.x %0, %v, asr 63; ", "ne")]
+    ("add.over.s %a, %b", "%v = adds.x %a, %b; ", "vs"),
+    ("add.over.u %a, %b", "%v = adds.x %a, %b; ", "hs"),
+    ("sub.over.s %a, %b", "%v = subs.x %a, %b; ", "vs"),
+    ("sub.over.u %a, %b", "%v = subs.x %a, %b; ", "lo"),
+    ("neg.over.s %a", "%v = negs.x %a; ", "vs"),
+    ("neg.over.u %a", "%v = negs.x %a; ", "lo"),
+    ("mul.over.s %a, %b", "%0 = smulh %a, %b; %v = mul.x %a, %b; cmp.x %0, %v, asr 63; ", "ne")]
 
 private opposite(c: string) -> string = c match
     "vs" -> "vc"
@@ -68,22 +68,22 @@ end flags_each_reader_reads_the_condition
 // Every reader but a value takes the flags, and the `cset` goes with the last; a value among them keeps it.
 @test
 flags_two_readers_read_the_same_flags()
-    val two = code(TWO, "i64", "%v, %o = add.flag.s %a, %b\n%x = select %o, %a, %v\n%y = select %o, %x, %b\nret %y")
+    val two = code(TWO, "i64", "%v, %o = add.over.s %a, %b\n%x = select %o, %a, %v\n%y = select %o, %x, %b\nret %y")
 
     assert_eq(two, "%v = adds.x %a, %b; %x = csel.x %a, %v, vs; %y = csel.x %x, %b, vs; ret x0: %y")
 
-    val value = code(TWO, "(i64, i1)", "%v, %o = add.flag.s %a, %b\n%x = select %o, %a, %v\nret %x, %o")
+    val value = code(TWO, "(i64, i1)", "%v, %o = add.over.s %a, %b\n%x = select %o, %a, %v\nret %x, %o")
 
     assert_eq(value, "%v = adds.x %a, %b; %o = cset.w vs; %x = csel.x %a, %v, vs; ret x0: %x, w1: %o")
 
 // What writes the flags between, whatever it is, leaves a reader the register.
 @test
 flags_a_clobber_leaves_the_register()
-    for between in ["%x = cmp.slt %a, %b\n%z = ext.u i64, %x\n", "%z, %p = sub.flag.s %b, %a\n%q = ext.u i64, %p\n%z2 = xor %z, %q\n", "%z = abs.wrap %b\n", "%z = max.s %a, %b\n", "%z = call @g(%a)\n",
+    for between in ["%x = cmp.slt %a, %b\n%z = ext.u i64, %x\n", "%z, %p = sub.over.s %b, %a\n%q = ext.u i64, %p\n%z2 = xor %z, %q\n", "%z = abs.wrap %b\n", "%z = max.s %a, %b\n", "%z = call @g(%a)\n",
             "%z, %p = cmpxchg seq_cst seq_cst %m, %a, %b, align 8\n"]
         val last = if between.contains("%z2") then "%z2" else "%z"
-        val text = s"emit 1\ndecl @g(i64) -> i64\nfunc @main(%a: i64, %b: i64, %m: ptr) -> i64 export {\n%v, %o = add.flag.s %a, %b\n${between}%w = xor %v, ${last}\n%r = select %o, %a, %w\nret %r\n}\n"
-        val got = print_mir(compile_with(parse_module(text, 64).unwrap(), Checks(true, None, O0)).unwrap())
+        val text = s"emit 1\ndecl @g(i64) -> i64\nfunc @main(%a: i64, %b: i64, %m: ptr) -> i64 export {\n%v, %o = add.over.s %a, %b\n${between}%w = xor %v, ${last}\n%r = select %o, %a, %w\nret %r\n}\n"
+        val got = print_mir(compile_with(parse_module(asked_text(text), 64).unwrap(), Checks(true, None, O0)).unwrap())
 
         assert(got.contains("= cset.w vs"), got)
         assert(got.contains("cmp.w %o, 0"), got)
@@ -95,7 +95,7 @@ flags_a_clobber_leaves_the_register()
 flags_a_second_name_of_a_flag_keeps_its_register()
     val branch = "br.if %o, ^t, ^f\n^t:\nret %y\n^f:\n%e = ext.u i64, %o\nret %e"
 
-    for op in ["add.flag.s %a, %b", "mul.flag.u %a, %b", "sub.flag.u %a, %b"]
+    for op in ["add.over.s %a, %b", "mul.over.u %a, %b", "sub.over.u %a, %b"]
         for tail in ["%x = select %z, %a, %v\n%y = select %z, %x, %b\n" + branch, "%x = select %z, %a, %v\n%y = select %o, %x, %b\n%e = ext.u i64, %z\n%s = xor %y, %e\nret %s"]
             for l in [O0, O1]
                 runs(func_text(TWO, "i64", s"%v, %o = ${op}\n%z = freeze %o\n${tail}"), pairs(64))
@@ -103,15 +103,15 @@ flags_a_second_name_of_a_flag_keeps_its_register()
 
     // A second name by way of a wider type, whose one reader is the branch.
     for l in [O0, O1]
-        runs(func_text(TWO, "i64", "%v, %o = mul.flag.u %a, %b\n%w = ext.u i32, %o\n%z = trunc.wrap i1, %w\nbr.if %z, ^t, ^f\n^t:\nret %v\n^f:\n%e = ext.u i64, %o\nret %e"), pairs(64))
+        runs(func_text(TWO, "i64", "%v, %o = mul.over.u %a, %b\n%w = ext.u i32, %o\n%z = trunc.wrap i1, %w\nbr.if %z, ^t, ^f\n^t:\nret %v\n^f:\n%e = ext.u i64, %o\nret %e"), pairs(64))
 
     // The carry of a link is read the same way.
-    runs(func_text(TWO, "i64", "%v, %o = add.flag.u %a, %b\n%z = freeze %o\n%x = add.carry.wrap %a, %b, %z\n%y = add.carry.wrap %x, %v, %z\n" + branch), pairs(64))
+    runs(func_text(TWO, "i64", "%v, %o = add.over.u %a, %b\n%z = freeze %o\n%x = add.carry.wrap %a, %b, %z\n%y = add.carry.wrap %x, %v, %z\n" + branch), pairs(64))
 
 // Another block does not see the flags, though nothing writes them on the way.
 @test
 flags_another_block_reads_the_register()
-    val got = code(TWO + ", %c: i1", "i64", "%v, %o = add.flag.s %a, %b\nbr.if %c, ^m, ^f\n^m:\n%r = select %o, %a, %v\nret %r\n^f:\nret %v")
+    val got = code(TWO + ", %c: i1", "i64", "%v, %o = add.over.s %a, %b\nbr.if %c, ^m, ^f\n^m:\n%r = select %o, %a, %v\nret %r\n^f:\nret %v")
 
     assert(got.contains("%o = cset.w vs"), got)
     assert(got.contains("cmp.w %o, 0; %r = csel.x %a, %v, ne"), got)
@@ -119,7 +119,7 @@ flags_another_block_reads_the_register()
 // A sum of constants in registers, stores, and moves between write no flags.
 @test
 flags_what_writes_none_does_not_matter()
-    val got = code(TWO + ", %m: ptr", "i64", "%v, %o = add.flag.s %a, %b\n%x = add.wrap %a, i64 7\nstore %x, %m, align 8\n%y = shl.mod %x, i64 3\n%z = mul.wrap %y, %v\n%r = select %o, %z, %a\nret %r")
+    val got = code(TWO + ", %m: ptr", "i64", "%v, %o = add.over.s %a, %b\n%x = add.wrap %a, i64 7\nstore %x, %m, align 8\n%y = shl.mod %x, i64 3\n%z = mul.wrap %y, %v\n%r = select %o, %z, %a\nret %r")
 
     assert_eq(count(got, "cset"), 0)
     assert(got.ends_with("%r = csel.x %z, %a, vs; ret x0: %r"), got)
@@ -127,7 +127,7 @@ flags_what_writes_none_does_not_matter()
 // An unsigned product's high half against 0 is one `cbnz` where a branch alone asks, and a comparison elsewhere.
 @test
 flags_an_unsigned_product_branches_on_its_high_half()
-    val line = "%v, %o = mul.flag.u %a, %b\n"
+    val line = "%v, %o = mul.over.u %a, %b\n"
 
     assert(code(TWO, "i64", line + BRANCH).starts_with("%0 = umulh %a, %b; %v = mul.x %a, %b; cbnz.x %0, ^t, ^f; "))
     assert(code(TWO, "i64", line + "%n = not %o\nbr.if %n, ^t, ^f\n^t:\nret i64 1\n^f:\nret %v").starts_with("%0 = umulh %a, %b; %v = mul.x %a, %b; cbz.x %0, ^t, ^f; "))
@@ -145,7 +145,7 @@ flags_an_unsigned_product_branches_on_its_high_half()
 // 32 bits: the 64-bit product against its own low half, or its high half against 0; and `su` both, by a `ccmp`.
 @test
 flags_products_of_32_bits_and_of_both_signs()
-    val at = (n: string, s: string) -> code(s"%a: i${n}, %b: i${n}", s"i${n}", s"%v, %o = mul.flag.${s} %a, %b\n%r = select %o, %a, %v\nret %r")
+    val at = (n: string, s: string) -> code(s"%a: i${n}, %b: i${n}", s"i${n}", s"%v, %o = mul.over.${s} %a, %b\n%r = select %o, %a, %v\nret %r")
 
     assert_eq(at("32", "s"), "%0 = smull %a, %b; cmp.fit %0, sxtw; %v = copy %0; %r = csel.w %a, %v, ne; ret w0: %r")
     assert(at("32", "u").contains("tst.x %0, 0xffffffff00000000; %v = copy %0; %r = csel.w %a, %v, ne"), at("32", "u"))
@@ -157,7 +157,7 @@ flags_products_of_32_bits_and_of_both_signs()
 @test
 flags_a_sum_of_both_signs_joins_two()
     for op in ["add", "sub"]
-        val got = code(TWO, "i64", s"%v, %o = ${op}.flag.su %a, %b\n${BRANCH}")
+        val got = code(TWO, "i64", s"%v, %o = ${op}.over.su %a, %b\n${BRANCH}")
 
         assert_eq(count(got, "cset"), 2)
         assert(got.contains("cbnz.w"), got)
@@ -165,12 +165,12 @@ flags_a_sum_of_both_signs_joins_two()
 // An overflow among conditions joined comes first, where the flags still hold it, and the others are `ccmp`s.
 @test
 flags_a_chain_starts_from_the_flags()
-    val got = code(FOUR, "i64", "%v, %o1 = add.flag.s %a, %b\n%x = cmp.slt %c, %d\n%o = or %o1, %x\n" + BRANCH)
+    val got = code(FOUR, "i64", "%v, %o1 = add.over.s %a, %b\n%x = cmp.slt %c, %d\n%o = or %o1, %x\n" + BRANCH)
 
     assert(got.contains("ccmp.x %c, %d, "), got)
     assert_eq(count(got, "cset") + count(got, "orr"), 0)
 
-    val both = code(FOUR, "i64", "%v, %o1 = add.flag.s %a, %b\n%x = cmp.slt %c, %d\n%o = and %x, %o1\n" + BRANCH)
+    val both = code(FOUR, "i64", "%v, %o1 = add.over.s %a, %b\n%x = cmp.slt %c, %d\n%o = and %x, %o1\n" + BRANCH)
 
     assert(both.contains("ccmp.x %c, %d, "), both)
     assert_eq(count(both, "cset"), 0)
@@ -180,7 +180,7 @@ flags_a_chain_starts_from_the_flags()
 @test
 flags_wide_and_narrow_overflows()
     for (op, last) in [("add", "adcs.x"), ("sub", "sbcs.x")]
-        val got = code("%a: i128, %b: i128", "i128", s"%v, %o = ${op}.flag.s %a, %b\n%r = select %o, %a, %v\nret %r")
+        val got = code("%a: i128, %b: i128", "i128", s"%v, %o = ${op}.over.s %a, %b\n%r = select %o, %a, %v\nret %r")
 
         assert(got.contains(last), got)
         assert(got.contains(", vs"), got)
@@ -189,7 +189,7 @@ flags_wide_and_narrow_overflows()
     for n in [8, 16]
         for op in ["add", "sub", "mul"]
             for s in ["s", "u"]
-                val got = code_at(s"%a: i${n}, %b: i${n}", s"i${n}", s"%v, %o = ${op}.flag.${s} %a, %b\n%r = select %o, %a, %v\nret %r", O1)
+                val got = code_at(s"%a: i${n}, %b: i${n}", s"i${n}", s"%v, %o = ${op}.over.${s} %a, %b\n%r = select %o, %a, %v\nret %r", O1)
 
                 assert_eq(count(got, "cset"), 0)
                 assert_eq(count(got, "cmp.w") + count(got, "tst.w"), 1)
@@ -206,9 +206,9 @@ flags_every_reader_runs_as_the_ir_does()
             for s in ["s", "u", "su"]
                 for tail in [s"%r = select %o, ${t} 1, %v\nret %r", s"%n = not %o\n%r = select %n, %v, %b\nret %r", s"br.if %o, ^t, ^f\n^t:\nret ${t} 77\n^f:\nret %v",
                         s"%c = cmp.slt %a, %b\n%p = or %o, %c\n%r = select %p, ${t} 3, %v\nret %r", s"%m = max.s %a, %v\n%r = select %o, %m, %v\nret %r"]
-                    runs(func_text(s"%a: ${t}, %b: ${t}", t, s"%v, %o = ${op}.flag.${s} %a, %b\n${tail}"), pairs(n))
+                    runs(func_text(s"%a: ${t}, %b: ${t}", t, s"%v, %o = ${op}.over.${s} %a, %b\n${tail}"), pairs(n))
 
-        for op in ["neg.flag.s", "neg.flag.u", "abs.flag.s"]
+        for op in ["neg.over.s", "neg.over.u", "abs.over.s"]
             for tail in [s"%r = select %o, ${t} 1, %v\nret %r", s"br.if %o, ^t, ^f\n^t:\nret ${t} 77\n^f:\nret %v"]
                 runs(func_text(s"%a: ${t}", t, s"%v, %o = ${op} %a\n${tail}"), singles(n))
 end flags_every_reader_runs_as_the_ir_does
@@ -243,4 +243,4 @@ flags_the_product_that_just_fits()
         cases.push(row)
 
     for s in ["s", "u", "su"]
-        runs(func_text("%a: i32, %b: i32", "i32", s"%v, %o = mul.flag.${s} %a, %b\n%r = select %o, i32 5, %v\nret %r"), cases)
+        runs(func_text("%a: i32, %b: i32", "i32", s"%v, %o = mul.over.${s} %a, %b\n%r = select %o, i32 5, %v\nret %r"), cases)

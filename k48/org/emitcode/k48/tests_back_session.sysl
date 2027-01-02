@@ -17,7 +17,7 @@ private val ADD_HIGH = one("i32", "    %x = ext.u i64, %a\n    %y = add.wrap %x,
 
 @test
 back_k48_i64_add_of_a_constant_high_limb_before()
-    assert_eq(legal_text(T, ADD_HIGH, 32), "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    %y, %0 = add.flag.u %a, i32 0\n    %1 = add.wrap i32 0, i32 1\n"
+    assert_eq(legal_text(T, ADD_HIGH, 32), "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    %y = add.wrap %a, i32 0\n    %0 = add.over.u %a, i32 0\n    %1 = add.wrap i32 0, i32 1\n"
         + "    %2 = ext.u i32, %0\n    %y.1 = add.wrap %1, %2\n    %3 = and i32 32, i32 63\n    %4 = shr.u.mod %3, i32 5\n    %5 = and %3, i32 31\n"
         + "    %6 = sub.wrap i32 31, %5\n    %7 = cmp.eq %4, i32 1\n    %8 = select %7, %y.1, i32 0\n    %9 = cmp.eq %4, i32 0\n"
         + "    %10 = select %9, %y, %8\n    %11 = cmp.eq %4, i32 1\n    %12 = select %11, i32 0, i32 0\n    %13 = cmp.eq %4, i32 0\n"
@@ -36,7 +36,7 @@ private val ADD_TWO = two("i32", "    %x = ext.u i64, %a\n    %y = ext.u i64, %b
 
 @test
 back_k48_i64_add_carry_into_zero_limbs_after()
-    assert_eq(back_text(T, ADD_TWO, 32), "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %s, %0 = add.flag.u %a, %b\n    %s.1 = ext.u i32, %0\n    ret %s.1\n}\n")
+    assert_eq(back_text(T, ADD_TWO, 32), "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 {\n    %0 = add.over.u %a, %b\n    %s.1 = ext.u i32, %0\n    ret %s.1\n}\n")
 
 @test
 back_k48_i64_add_carry_into_zero_limbs_runs()

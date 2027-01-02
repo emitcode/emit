@@ -110,9 +110,13 @@ struct Key derives Eq, Hash
 // Whether the graph holds operations of `op`'s kind when they have no effect. Anything not listed
 // stays in the skeleton: `freeze` (a choice, D255), and every operation added after this list.
 graph_kind(op: Op) -> bool = op match
-    OpArith(_, m) -> !(m is OvFlag(_))
-    OpNeg(m) -> !(m is OvFlag(_))
-    OpAbs(m) -> !(m is OvFlag(_))
+    OpArith(_, _) -> true
+    OpOver(_, _) -> true
+    OpCarry(_, _) -> true
+    OpCarryOver(_, _) -> true
+    OpCmpBorrow(_) -> true
+    OpNeg(_) -> true
+    OpAbs(_) -> true
     OpDiv(_, _) -> true
     OpMulHigh(_) -> true
     OpBit(_) -> true
@@ -158,6 +162,7 @@ pure_op(m: &Module, f: &Function, i: InstId) -> bool
 // prints at `-O2` what it prints at `-O0`. A division has no such mode, and a poison operand is poison in each.
 fold_mode(op: Op) -> Op = op match
     OpArith(k, OvPoison(_)) -> OpArith(k, OvWrap)
+    OpCarry(k, OvPoison(_)) -> OpCarry(k, OvWrap)
     OpNeg(OvPoison(_)) -> OpNeg(OvWrap)
     OpAbs(OvPoison(_)) -> OpAbs(OvWrap)
     OpShift(k, AmPoison) -> OpShift(k, AmMod)
@@ -189,6 +194,10 @@ end folded
 // Whether the interpreter's integer semantics give `op` over constants.
 int_op(op: Op) -> bool = op match
     OpArith(_, _) -> true
+    OpOver(_, _) -> true
+    OpCarry(_, _) -> true
+    OpCarryOver(_, _) -> true
+    OpCmpBorrow(_) -> true
     OpNeg(_) -> true
     OpAbs(_) -> true
     OpDiv(_, _) -> true
@@ -345,15 +354,6 @@ struct Session
     loose: bool = false
     // Whether the rule being matched takes its operations in every mode (`Rule.any_mode`, D2784).
     any_mode: bool = false
-    // Flag operations (`flags.sysl`, D2850): by `InstId`, the operation one that stays in the skeleton is
-    // written as; what each became, for the checks; the rules, made where a function has such an operation;
-    // by `ValueId`, how many operations read a value; and by key, the operation a later twin takes its
-    // results from, with the flow node it is in.
-    recast: Map[u32, Recast] = map()
-    flagged: Buf[Flagged] = buf()
-    flag_rules: Buf[FlagRule] = buf()
-    reads: Buf[u32] = buf()
-    flag_sites: Map[Key, (u32, u32)] = map()
 
     // Selection by extraction on a session held as a reference (`select.sysl`): its machine nodes added,
     // how often value `v`'s place runs, and what writing node `v` by hand costs.
@@ -1045,39 +1045,6 @@ struct Session
         true
     end applies
 
-    // Flag operation `op` over the graph values `args` as rule `r` rewrites its flag (`flags.sysl`), where the
-    // rule matches it: the operands in the order given, then exchanged where they may be.
-    flag_by(*self, r: Rule, op: Op, args: Buf[u32]) -> Option[FlagSide]
-        val ts = r.lhs match
-            XOp(p, ts) -> if p == op && ts.len() == args.len() then ts else return None
-            _ -> return None
-        val outer = self.root_ty
-        val turns = if desc(op).commutative && args.len() == 2 then 2 else 1
-        var made: Option[FlagSide] = None
-
-        self.loose = false
-        self.any_mode = false
-
-        for turn in 0..<turns
-            var b: Buf[u32] = buf_filled(6, NONE)
-            val x = args[usize(turn)]
-            val y = if args.len() == 2 then args[usize(1 - turn)] else NONE
-
-            if made.is_none() && self.matches_args(ts, x, y, NONE, b) && self.applies(r, b, self.m.bool_type(), false)
-                made = Some(r.rhs match
-                    XOp(to, us) if flag_mode(to).is_some() ->
-                        var over: Buf[u32] = buf()
-
-                        for u in us
-                            over.push(self.build(u, b, self.type_of(args[0])))
-
-                        FlagSide(NONE, to, over)
-                    _ -> FlagSide(self.build(r.rhs, b, self.m.bool_type()), op, args))
-
-        self.root_ty = outer
-        made
-    end flag_by
-
     // -- the build -----------------------------------------------------------------------------------
 
     // Every pure operation a path reaches becomes a value of the graph, and every use of a value by
@@ -1110,19 +1077,16 @@ struct Session
 
                         self.loc = x.loc
                         self.depth = 0
-                        self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
-                    else
-                        if !self.settled_pinned(i, n, u32(k)) && !settled_flag(self, i, n, u32(k)) && !self.redundant(i, n, u32(k), ver) && !self.forwards(i, n, u32(k))
-                            self.recast.get(u32(i)) match
-                                Some(r) ->
-                                    for g in r.args
-                                        self.use(g, n, 0)
-                                None ->
-                                    for j in 0..<x.args_len
-                                        val g = self.operand(i, j, n, u32(k))
+                        val known = answered_here(self, i, args, n, u32(k))
 
-                                        self.use(g, n, address_bytes(self.m, self.f, i, j))
-                                        self.read_by(i, j, g)
+                        self.of[x.result(0).ix()] = if known != NONE then known else self.node(x.op, args, self.f.type_of(x.result(0)))
+                    else
+                        if !self.settled_pinned(i, n, u32(k)) && !self.redundant(i, n, u32(k), ver) && !self.forwards(i, n, u32(k))
+                            for j in 0..<x.args_len
+                                val g = self.operand(i, j, n, u32(k))
+
+                                self.use(g, n, address_bytes(self.m, self.f, i, j))
+                                self.read_by(i, j, g)
 
                             // A settled branch does not read what it passes the side it does not
                             // take. Its condition is a constant, which costs nothing to read.
@@ -1277,7 +1241,9 @@ struct Session
 
                 val n = x.args_len
 
-                Some(self.key_of(x.op, self.gval(self.f.arg(i, 0)), if n > 1 then self.gval(self.f.arg(i, 1)) else NONE, NONE))
+                val at = (k: u32) -> if n > k then self.gval(self.f.arg(i, k)) else NONE
+
+                Some(self.key_of(x.op, at(0), at(1), at(2)))
 
     // Whether pinned operation `i`, operation `k` of flow node `n`, which finds memory at the versions
     // `ver`, is not written where it stands: a site that dominates it makes it redundant — an earlier
@@ -2022,12 +1988,6 @@ struct Session
     end inst
 
     private plain(*self, i: InstId, op: Op)
-        self.recast.get(u32(i)) match
-            Some(r) ->
-                self.plain_recast(i, r)
-                return
-            None -> ()
-
         val x = self.f.inst_at(i)
         val args = x.op match
             OpContinue(r) -> carried_args(self, self.f.region_at(r).entry(), self.f.args(i), Some(i))
@@ -2055,23 +2015,6 @@ struct Session
         for k in 0..<x.nresults
             self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
     end plain
-
-    // Skeleton operation `i` written as the operation it was recast to, with the results that one has.
-    private plain_recast(*self, i: InstId, r: Recast)
-        val x = self.f.inst_at(i)
-        var args: Buf[ValueId] = buf()
-        var ts: Buf[TypeId] = buf()
-
-        for g in r.args
-            args.push(self.emit(self.res[usize(g)]))
-
-        for k in 0..<r.results
-            ts.push(self.f.type_of(x.result(k)))
-
-        val j = self.g.inst(self.at, r.op, args.view(), ts.view(), [], 0, "", self.skeleton_loc(i))
-
-        for k in 0..<r.results
-            self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
 
     private structured(*self, i: InstId)
         val x = self.f.inst_at(i)
@@ -2301,10 +2244,6 @@ struct Session
                     if lane_rewrite(self, root) != x.b then return s"g${v}: following lanes does not make g${x.b} of g${root}"
                 else if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
-        val flagged = flags_audit(self)
-
-        if flagged != "" then return flagged
-
         val reached = reach_audit(self)
 
         if reached != "" then reached else memory_audit(self)
@@ -2491,10 +2430,6 @@ struct Session
             val laned = lanes_sampled(self, k, known, got)
 
             if laned != "" then return laned
-
-            val flagged = flags_sampled(self, k, known, got)
-
-            if flagged != "" then return flagged
 
             val judged = claims_sampled(self, k, known, got)
 

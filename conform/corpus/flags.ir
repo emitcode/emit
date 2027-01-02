@@ -1,5 +1,5 @@
-// The overflow-flag modes, which C reaches only through builtins: `add`, `sub` and `mul` in
-// `flag.s`, `flag.u` and `flag.su`, `neg` in `flag.s` and `flag.u`, and `abs.flag.s`, at i8,
+// Whether an operation overflows, which C asks only through builtins: of `add`, `sub` and `mul`
+// read as signed, as unsigned and as either, of `neg` as signed and as unsigned, and of `abs`, at i8,
 // i16, i32 and i64, on every pair of seventeen boundary operands. The C twin that recorded the
 // expectation uses clang's `__builtin_*_overflow`.
 
@@ -34,18 +34,23 @@ func @hex(%v: i64) {
 func @f8(%x: i64, %y: i64) -> i64 {
     %a = trunc.wrap i8, %x
     %b = trunc.wrap i8, %y
-    %v0, %f0 = add.flag.s %a, %b
-    %v1, %f1 = add.flag.u %a, %b
-    %v2, %f2 = add.flag.su %a, %b
-    %v3, %f3 = sub.flag.s %a, %b
-    %v4, %f4 = sub.flag.u %a, %b
-    %v5, %f5 = sub.flag.su %a, %b
-    %v6, %f6 = mul.flag.s %a, %b
-    %v7, %f7 = mul.flag.u %a, %b
-    %v8, %f8 = mul.flag.su %a, %b
-    %v9, %f9 = neg.flag.s %a
-    %v10, %f10 = neg.flag.u %a
-    %v11, %f11 = abs.flag.s %a
+    %v0 = add.wrap %a, %b
+    %f0 = add.over.s %a, %b
+    %f1 = add.over.u %a, %b
+    %f2 = or %f0, %f1
+    %v3 = sub.wrap %a, %b
+    %f3 = sub.over.s %a, %b
+    %f4 = cmp.ult %a, %b
+    %f5 = or %f3, %f4
+    %v6 = mul.wrap %a, %b
+    %f6 = mul.over.s %a, %b
+    %f7 = mul.over.u %a, %b
+    %f8 = or %f6, %f7
+    %v9 = neg.wrap %a
+    %f9 = cmp.eq %a, i8 -128
+    %f10 = cmp.ne %a, i8 0
+    %v11 = abs.wrap %a
+    %f11 = cmp.eq %a, i8 -128
     %e0 = ext.u i64, %v0
     %e3 = ext.u i64, %v3
     %e6 = ext.u i64, %v6
@@ -103,18 +108,23 @@ func @f8(%x: i64, %y: i64) -> i64 {
 func @f16(%x: i64, %y: i64) -> i64 {
     %a = trunc.wrap i16, %x
     %b = trunc.wrap i16, %y
-    %v0, %f0 = add.flag.s %a, %b
-    %v1, %f1 = add.flag.u %a, %b
-    %v2, %f2 = add.flag.su %a, %b
-    %v3, %f3 = sub.flag.s %a, %b
-    %v4, %f4 = sub.flag.u %a, %b
-    %v5, %f5 = sub.flag.su %a, %b
-    %v6, %f6 = mul.flag.s %a, %b
-    %v7, %f7 = mul.flag.u %a, %b
-    %v8, %f8 = mul.flag.su %a, %b
-    %v9, %f9 = neg.flag.s %a
-    %v10, %f10 = neg.flag.u %a
-    %v11, %f11 = abs.flag.s %a
+    %v0 = add.wrap %a, %b
+    %f0 = add.over.s %a, %b
+    %f1 = add.over.u %a, %b
+    %f2 = or %f0, %f1
+    %v3 = sub.wrap %a, %b
+    %f3 = sub.over.s %a, %b
+    %f4 = cmp.ult %a, %b
+    %f5 = or %f3, %f4
+    %v6 = mul.wrap %a, %b
+    %f6 = mul.over.s %a, %b
+    %f7 = mul.over.u %a, %b
+    %f8 = or %f6, %f7
+    %v9 = neg.wrap %a
+    %f9 = cmp.eq %a, i16 -32768
+    %f10 = cmp.ne %a, i16 0
+    %v11 = abs.wrap %a
+    %f11 = cmp.eq %a, i16 -32768
     %e0 = ext.u i64, %v0
     %e3 = ext.u i64, %v3
     %e6 = ext.u i64, %v6
@@ -172,18 +182,23 @@ func @f16(%x: i64, %y: i64) -> i64 {
 func @f32(%x: i64, %y: i64) -> i64 {
     %a = trunc.wrap i32, %x
     %b = trunc.wrap i32, %y
-    %v0, %f0 = add.flag.s %a, %b
-    %v1, %f1 = add.flag.u %a, %b
-    %v2, %f2 = add.flag.su %a, %b
-    %v3, %f3 = sub.flag.s %a, %b
-    %v4, %f4 = sub.flag.u %a, %b
-    %v5, %f5 = sub.flag.su %a, %b
-    %v6, %f6 = mul.flag.s %a, %b
-    %v7, %f7 = mul.flag.u %a, %b
-    %v8, %f8 = mul.flag.su %a, %b
-    %v9, %f9 = neg.flag.s %a
-    %v10, %f10 = neg.flag.u %a
-    %v11, %f11 = abs.flag.s %a
+    %v0 = add.wrap %a, %b
+    %f0 = add.over.s %a, %b
+    %f1 = add.over.u %a, %b
+    %f2 = or %f0, %f1
+    %v3 = sub.wrap %a, %b
+    %f3 = sub.over.s %a, %b
+    %f4 = cmp.ult %a, %b
+    %f5 = or %f3, %f4
+    %v6 = mul.wrap %a, %b
+    %f6 = mul.over.s %a, %b
+    %f7 = mul.over.u %a, %b
+    %f8 = or %f6, %f7
+    %v9 = neg.wrap %a
+    %f9 = cmp.eq %a, i32 -2147483648
+    %f10 = cmp.ne %a, i32 0
+    %v11 = abs.wrap %a
+    %f11 = cmp.eq %a, i32 -2147483648
     %e0 = ext.u i64, %v0
     %e3 = ext.u i64, %v3
     %e6 = ext.u i64, %v6
@@ -241,18 +256,23 @@ func @f32(%x: i64, %y: i64) -> i64 {
 func @f64(%x: i64, %y: i64) -> i64 {
     %a = or %x, i64 0
     %b = or %y, i64 0
-    %v0, %f0 = add.flag.s %a, %b
-    %v1, %f1 = add.flag.u %a, %b
-    %v2, %f2 = add.flag.su %a, %b
-    %v3, %f3 = sub.flag.s %a, %b
-    %v4, %f4 = sub.flag.u %a, %b
-    %v5, %f5 = sub.flag.su %a, %b
-    %v6, %f6 = mul.flag.s %a, %b
-    %v7, %f7 = mul.flag.u %a, %b
-    %v8, %f8 = mul.flag.su %a, %b
-    %v9, %f9 = neg.flag.s %a
-    %v10, %f10 = neg.flag.u %a
-    %v11, %f11 = abs.flag.s %a
+    %v0 = add.wrap %a, %b
+    %f0 = add.over.s %a, %b
+    %f1 = add.over.u %a, %b
+    %f2 = or %f0, %f1
+    %v3 = sub.wrap %a, %b
+    %f3 = sub.over.s %a, %b
+    %f4 = cmp.ult %a, %b
+    %f5 = or %f3, %f4
+    %v6 = mul.wrap %a, %b
+    %f6 = mul.over.s %a, %b
+    %f7 = mul.over.u %a, %b
+    %f8 = or %f6, %f7
+    %v9 = neg.wrap %a
+    %f9 = cmp.eq %a, i64 -9223372036854775808
+    %f10 = cmp.ne %a, i64 0
+    %v11 = abs.wrap %a
+    %f11 = cmp.eq %a, i64 -9223372036854775808
     %e0 = or %v0, i64 0
     %e3 = or %v3, i64 0
     %e6 = or %v6, i64 0

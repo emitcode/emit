@@ -208,21 +208,54 @@ smt_every_assignment_of_the_widths_where_the_types_fit()
     assert_eq(rule_queries(t[6], SOLVER_WIDTHS).len(), 5)
     assert_eq(SOLVER_HEADER, "(set-logic QF_BV)\n(set-option :rlimit 400000000)\n")
 
-// An operation in a `flag` mode is its flag (D2851): 1 where the exact result does not fit, by the sign or by either.
+// A question whether an operation overflows is 1 where the exact result does not fit, by its sign.
 @test
-smt_a_flag_is_encoded()
-    val at = (s: Sign) -> rule_query(rule("r", two(OpArith(ArAdd, OvFlag(s)), XVar(0), XVar(1)), XLit(0), 2), ws([2, 2]))
+smt_a_question_is_encoded()
+    val at = (s: Sign) -> rule_query(rule("r", two(OpOver(ArAdd, s), XVar(0), XVar(1)), XLit(0), 2), ws([2, 2]))
     val signed = "(distinct (bvadd ((_ sign_extend 2) x0) ((_ sign_extend 2) x1)) ((_ sign_extend 2) (bvadd x0 x1)))"
     val unsigned = "(distinct (bvadd ((_ zero_extend 2) x0) ((_ zero_extend 2) x1)) ((_ zero_extend 2) (bvadd x0 x1)))"
 
     assert(at(SgS).contains(s"(ite ${signed} #b1 #b0)"), at(SgS))
     assert(at(SgU).contains(s"(ite ${unsigned} #b1 #b0)"), at(SgU))
-    assert(at(SgSU).contains(s"(ite (or ${signed} ${unsigned}) #b1 #b0)"), at(SgSU))
-    // The flag is poison where an operand is, and nowhere else.
+    // It is poison where an operand is, and nowhere else.
     assert(at(SgS).contains("(assert (not (or p0 p1)))"), at(SgS))
 
-    val neg = (m: Ovf) -> rule_query(rule("r", one(OpNeg(m), XVar(0)), XLit(0), 1), ws([2]))
+    val times = rule_query(rule("r", two(OpOver(ArMul, SgS), XVar(0), XVar(1)), XLit(0), 2), ws([3, 3]))
 
-    assert(neg(OvFlag(SgS)).contains("(ite (distinct (bvsub ((_ sign_extend 2) #b00) ((_ sign_extend 2) x0)) ((_ sign_extend 2) (bvsub #b00 x0))) #b1 #b0)"), neg(OvFlag(SgS)))
-    assert(neg(OvFlag(SgU)).contains("(ite (distinct (bvsub ((_ zero_extend 2) #b00) ((_ zero_extend 2) x0)) ((_ zero_extend 2) (bvsub #b00 x0))) #b1 #b0)"), neg(OvFlag(SgU)))
-    assert_eq(rule_query(rule("r", one(OpAbs(OvFlag(SgS)), XVar(0)), XLit(0), 1), ws([2])), "")
+    assert(times.contains("(ite (distinct (bvmul ((_ sign_extend 3) x0) ((_ sign_extend 3) x1)) ((_ sign_extend 3) (bvmul x0 x1))) #b1 #b0)"), times)
+    // Operands of two widths have no answer.
+    assert_eq(rule_query(rule("r", two(OpOver(ArAdd, SgS), XVar(0), XVar(1)), XLit(0), 2), ws([2, 3])), "")
+
+private three(op: Op) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.extend([XVar(0), XVar(1), XVar(2)])
+
+    XOp(op, ts)
+
+// A link of a chain takes a carry of one bit, and is exact two bits wider than its operands.
+@test
+smt_a_link_is_encoded()
+    val at = (op: Op, n: u32) -> rule_query(rule("r", three(op), XLit(0), 3), ws([n, n, 1]))
+    val whole = (op: string, by: string) -> s"(${op} (${op} ((_ ${by} 2) x0) ((_ ${by} 2) x1)) ((_ zero_extend 3) x2))"
+    val misfits = (op: string, by: string) -> s"(distinct ${whole(op, by)} ((_ ${by} 2) ((_ extract 1 0) ${whole(op, by)})))"
+    val has = (op: Op, n: u32, text: string) -> assert(at(op, n).contains(text), at(op, n))
+
+    has(OpCarry(CyAdd, OvWrap), 2, "(bvadd (bvadd x0 x1) ((_ zero_extend 1) x2))")
+    has(OpCarry(CySub, OvWrap), 2, "(bvsub (bvsub x0 x1) ((_ zero_extend 1) x2))")
+    has(OpCarry(CyAdd, OvWrap), 1, "(bvadd (bvadd x0 x1) x2)")
+    has(OpCarry(CyAdd, OvPoison(SgS)), 2, misfits("bvadd", "sign_extend"))
+    has(OpCarry(CySub, OvPoison(SgU)), 2, misfits("bvsub", "zero_extend"))
+    has(OpCarry(CyAdd, OvPoison(SgSU)), 2, s"(or ${misfits("bvadd", "sign_extend")} ${misfits("bvadd", "zero_extend")})")
+    has(OpCarryOver(CyAdd, SgS), 2, s"(ite ${misfits("bvadd", "sign_extend")} #b1 #b0)")
+    has(OpCarryOver(CyAdd, SgU), 2, s"(ite ${misfits("bvadd", "zero_extend")} #b1 #b0)")
+    has(OpCarryOver(CySub, SgS), 2, s"(ite ${misfits("bvsub", "sign_extend")} #b1 #b0)")
+    has(OpCmpBorrow(CcSlt), 2, "(ite (bvslt ((_ sign_extend 2) x0) (bvadd ((_ sign_extend 2) x1) ((_ zero_extend 3) x2))) #b1 #b0)")
+    has(OpCmpBorrow(CcUge), 2, "(ite (bvuge ((_ zero_extend 2) x0) (bvadd ((_ zero_extend 2) x1) ((_ zero_extend 3) x2))) #b1 #b0)")
+
+    // A carry is one bit, and a link that traps is no node.
+    for op in [OpCarry(CyAdd, OvWrap), OpCarryOver(CyAdd, SgU), OpCmpBorrow(CcUlt)]
+        assert_eq(rule_query(rule("r", three(op), XLit(0), 3), ws([2, 2, 2])), "")
+
+    assert_eq(at(OpCarry(CyAdd, OvTrap(SgS)), 2), "")
+end smt_a_link_is_encoded

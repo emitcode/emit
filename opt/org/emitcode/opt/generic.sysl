@@ -361,7 +361,7 @@ private struct Types
                 else
                     at = self.one(at, x)?
 
-            Ok(if op is OpCmp(_) then BOOL else at)
+            Ok(if gives_truth(op) then BOOL else at)
         _ -> Ok(NONE)
 end Types
 

@@ -354,7 +354,7 @@ vectorise_a_load_keeps_whether_it_reads_unwritten_bytes()
 vectorise_no_loop_with_another_effect()
     for x in ["%z = call @ext(i32 1)\n", "%z = load.volatile i32, %r, align 4\n", "store.volatile i32 1, %r, align 4\n", "%z = load.atomic relaxed i32, %r, align 4\n",
             "store.atomic relaxed i32 1, %r, align 4\n", "%z = rmw.add relaxed %r, i32 1, align 4\n", "fence seq_cst\n", "%z = freeze %x\n", "%z = add.trap.s %x, i32 1\n",
-            "copy %r, %q, i64 4, align 1\n", "fill %r, i8 0, i64 4, align 1\n", "%z, %f = add.flag.s %x, i32 1\n"]
+            "copy %r, %q, i64 4, align 1\n", "fill %r, i8 0, i64 4, align 1\n"]
         becomes(counted(COPY + x), "no plan")
 
     // Volatile accesses of element after element, which nothing else is wrong with.

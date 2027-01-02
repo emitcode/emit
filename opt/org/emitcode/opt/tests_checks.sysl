@@ -75,7 +75,9 @@ checks_every_rule_of_the_table_fires_somewhere()
             for d in 0..<digits
                 widths.push(WIDTHS[at[d]])
 
-            if rule_query(t[k], widths) != "" && fires(k, widths) then fired = true
+            if rule_query(t[k], widths) != ""
+                for c in [None, Some(0i64), Some(1i64), Some(2i64)]
+                    if !fired && fires(k, widths, c) then fired = true
 
             var d: usize = 0
 

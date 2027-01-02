@@ -712,29 +712,23 @@ struct Gen
     // `a` and `mask`, a value that may not be poison.
     masked(*self, a: Arg, n: u32, mask: u128) -> Arg = self.def2(TInt(n), false, "and {0}, {1}", a, int_const(n, mask))
 
-    // `add`, `sub` or `mul` in a mode; with `flag`, in a `flag` mode, giving the value and its flag.
+    // `add`, `sub` or `mul` in a mode; with `flag`, in `wrap`, with whether it overflows beside it.
     private arith(*self, flag: bool)
         val n = self.width()
         val t = TInt(n)
         val k = ["add", "sub", "mul"][usize(self.below(3))]
         val sign = ["s", "u", "su"][usize(self.below(3))]
-        val kind = if flag then 3u64 else self.below(3)
+        val kind = if flag then 0u64 else self.below(3)
         val mode = kind match
             0 -> "wrap"
             1 -> "trap." + sign
-            2 -> "poison." + sign
-            _ -> "flag." + sign
+            _ -> "poison." + sign
         val (a0, ma) = self.pick(t)
         val (b0, mb) = self.pick(t)
 
         if flag
-            val v = self.fresh(t)
-            val f = self.fresh(TInt(1))
-            var rs: Buf[Val] = buf()
+            val (v, f) = valued(self, n, k, sign, [a0, b0])
 
-            rs.push(v)
-            rs.push(f)
-            self.emit(op(rs, s"${k}.${mode} {0}, {1}", buf(), two(a0, b0)))
             self.scope.push(Avail(v, ma || mb))
             self.scope.push(Avail(f, ma || mb))
             return
@@ -789,16 +783,11 @@ struct Gen
             0 -> "wrap"
             1 -> "trap." + sign
             2 -> "poison." + sign
-            _ -> "flag." + sign
+            _ -> "over"
 
-        if mode.starts_with("flag")
-            val v = self.fresh(t)
-            val f = self.fresh(TInt(1))
-            var rs: Buf[Val] = buf()
+        if mode == "over"
+            val (v, f) = valued(self, n, k, sign, [a0])
 
-            rs.push(v)
-            rs.push(f)
-            self.emit(op(rs, s"${k}.${mode} {0}", buf(), one(a0)))
             self.scope.push(Avail(v, ma))
             self.scope.push(Avail(f, ma))
             return

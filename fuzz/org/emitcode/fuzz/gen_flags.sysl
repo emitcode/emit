@@ -29,28 +29,59 @@ private operand(g: *Gen, n: u32) -> (Arg, bool)
     else (a, mp)
 end operand
 
-// One operation with a flag over operands of `n` bits, and its results, `carry` going into a link where it is one.
+// The value of operation `word` over `args` of `n` bits, in `wrap`, and whether it overflows by `sign`: the question, the
+// comparison that answers it where the IR has no question of that name, or for `su` the `or` of two. Neither is in scope.
+valued(g: *Gen, n: u32, word: string, sign: string, args: []const Arg) -> (Val, Val)
+    val slots = ["{0}", "{0}, {1}", "{0}, {1}, {2}"][args.len - 1]
+    val v = g.fresh(TInt(n))
+
+    g.emit(op(one_val(v), s"${word}.wrap ${slots}", buf(), args_of(args)))
+
+    if sign == "su"
+        val s = question(g, n, word, "s", args)
+        val u = question(g, n, word, "u", args)
+        val f = g.fresh(TInt(1))
+
+        g.emit(op(one_val(f), "or {0}, {1}", buf(), two(AVal(s), AVal(u))))
+        return (v, f)
+
+    (v, question(g, n, word, sign, args))
+end valued
+
+private question(g: *Gen, n: u32, word: string, sign: string, args: []const Arg) -> Val
+    val f = g.fresh(TInt(1))
+    val (form, to) = (word, sign) match
+        ("sub", "u") -> ("cmp.ult {0}, {1}", args_of(args))
+        ("sub.borrow", "u") -> ("cmp.borrow.ult {0}, {1}, {2}", args_of(args))
+        ("neg", "u") -> ("cmp.ne {0}, {1}", two(args[0], int_const(n, 0)))
+        ("neg", _) -> ("cmp.eq {0}, {1}", two(args[0], int_const(n, u128(1) << u128(n - 1))))
+        ("abs", _) -> ("cmp.eq {0}, {1}", two(args[0], int_const(n, u128(1) << u128(n - 1))))
+        _ -> (s"${word}.over.${sign} " + (if args.len == 2 then "{0}, {1}" else "{0}, {1}, {2}"), args_of(args))
+
+    g.emit(op(one_val(f), form, buf(), to))
+    f
+end question
+
+private args_of(args: []const Arg) -> Buf[Arg]
+    var out: Buf[Arg] = buf()
+
+    out.extend(args)
+    out
+
+// One operation and whether it overflows, over operands of `n` bits, `carry` going into a link where it is one.
 private checked(g: *Gen, n: u32, carry: Option[(Arg, bool)]) -> (Val, Val, bool)
     val sign = ["s", "u", "su"][usize(g.below(3))]
     val (a, ma) = operand(g, n)
     val (b0, mb) = operand(g, n)
     // An operand twice is a rule of its own.
     val b = if g.chance(8) then a else b0
-    val v = g.fresh(TInt(n))
-    val f = g.fresh(TInt(1))
-    var mp = ma || mb
+    val (c, mc) = carry.unwrap_or((a, false))
+    val (v, f) = if carry.is_some() then valued(g, n, if g.chance(50) then "add.carry" else "sub.borrow", sign, [a, b, c]) else g.below(8) match
+        0 -> valued(g, n, "neg", if sign == "su" then "u" else sign, [a])
+        1 -> valued(g, n, "abs", "s", [a])
+        k -> valued(g, n, if k < 4 then "add" else if k < 6 then "sub" else "mul", sign, [a, b])
 
-    if carry.is_some()
-        val (c, mc) = carry.unwrap()
-
-        mp = mp || mc
-        g.emit(op(two_vals(v, f), s"${if g.chance(50) then "add.carry" else "sub.borrow"}.flag.${sign} {0}, {1}, {2}", buf(), three(a, b, c)))
-    else g.below(8) match
-        0 -> g.emit(op(two_vals(v, f), s"neg.flag.${if sign == "su" then "u" else sign} {0}", buf(), one(a)))
-        1 -> g.emit(op(two_vals(v, f), "abs.flag.s {0}", buf(), one(a)))
-        k -> g.emit(op(two_vals(v, f), s"${if k < 4 then "add" else if k < 6 then "sub" else "mul"}.flag.${sign} {0}, {1}", buf(), two(a, b)))
-
-    (v, f, mp)
+    (v, f, ma || mb || mc)
 end checked
 
 // A carry in: 0, 1, or a condition there is.

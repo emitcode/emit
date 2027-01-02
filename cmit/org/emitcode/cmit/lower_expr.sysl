@@ -2244,7 +2244,8 @@ impl Lowerer
         val a = self.resize(av.v, self.signed(av.ty), wide)
         val b = self.resize(bv.v, self.signed(bv.ty), wide)
         val k = if name == "__builtin_add_overflow" then ir.ArAdd elif name == "__builtin_sub_overflow" then ir.ArSub else ir.ArMul
-        val (res, flag) = self.b.arith_flag(k, if any_signed then ir.SgS else ir.SgU, a, b)
+        val res = self.b.arith(k, ir.OvWrap, a, b)
+        val flag = self.b.over(k, if any_signed then ir.SgS else ir.SgU, a, b)
         val rb = self.bits_of(rt)
         var over = flag
         var out = res

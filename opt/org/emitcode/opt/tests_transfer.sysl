@@ -158,7 +158,7 @@ transfer_the_widths_facts_are_proved_at()
 transfer_the_operations_the_solver_tier_covers()
     val ops = fact_ops()
 
-    assert_eq(ops.len(), 64)
+    assert_eq(ops.len(), 78)
 
     for op in ops
         assert(fact_op(op))
@@ -170,7 +170,8 @@ transfer_the_operations_the_solver_tier_covers()
 
     // Skeleton-only modes, and what makes no facts from operands.
     assert(!fact_op(OpArith(ArAdd, OvTrap(SgS))))
-    assert(!fact_op(OpArith(ArAdd, OvFlag(SgU))))
+    assert(!fact_op(OpCarry(CyAdd, OvTrap(SgU))))
+    assert(!fact_op(OpCarry(CySub, OvPoison(SgS))))
     assert(!fact_op(OpNeg(OvTrap(SgU))))
     assert(!fact_op(OpNeg(OvPoison(SgSU))))
     assert(!fact_op(OpAbs(OvPoison(SgU))))
@@ -222,7 +223,7 @@ transfer_a_part_is_used_only_where_its_proof_is_recorded()
 
             if top != 128 then short = short + s"${name} ${part_name(p)} ${top}, "
 
-    assert_eq(short, "mul.wrap bits 8, mul.wrap range 8, mul.poison.s bits 8, mul.poison.s range 8, mul.poison.s sound 13, mul.poison.u bits 13, mul.poison.u range 8, mul.poison.u sound 16, mul.poison.su bits 13, mul.poison.su range 8, mul.poison.su sound 16, popcnt range 32, div.u.poison range 13, rem.u.poison bits 16, rem.u.poison range 16, ")
+    assert_eq(short, "mul.wrap bits 8, mul.wrap range 8, mul.poison.s bits 8, mul.poison.s range 8, mul.poison.s sound 13, mul.poison.u bits 13, mul.poison.u range 8, mul.poison.u sound 16, mul.poison.su bits 13, mul.poison.su range 8, mul.poison.su sound 16, mul.over.s range 13, mul.over.u range 16, popcnt range 32, div.u.poison range 13, rem.u.poison bits 16, rem.u.poison range 16, ")
 
     for name in ["narrow", "union"]
         for p in [PtBits, PtRange, PtSound]

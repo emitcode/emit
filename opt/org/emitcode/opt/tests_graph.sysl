@@ -290,9 +290,10 @@ graph_a_widened_value_that_is_no_condition_is_compared()
 graph_operations_with_an_effect_keep_their_place_and_order()
     assert_eq(body("%r = call @ext(%a)\n%x = add.wrap %a, %b\n%s = call @ext(%b)\n%t = call @ext(%x)\n%z = add.wrap %r, %s\n%w = add.wrap %z, %t\nret %w\n"), "func @main(%a: i8, %b: i8) -> i8 {; %r = call @ext(%a); %s = call @ext(%b); %x = add.wrap %a, %b; %t = call @ext(%x); %z = add.wrap %r, %s; %w = add.wrap %t, %z; ret %w; }; ")
 
+// A value and the question about it are two nodes, each placed where it is read.
 @test
-graph_a_flag_mode_stays_in_the_skeleton()
-    assert_eq(body("%x, %o = add.flag.s %a, %b\n%y = call @ext(%a)\n%z = select %o, %x, %y\nret %z\n"), "func @main(%a: i8, %b: i8) -> i8 {; %x, %o = add.flag.s %a, %b; %y = call @ext(%a); %z = select %o, %x, %y; ret %z; }; ")
+graph_a_question_is_a_node_of_its_own()
+    assert_eq(body("%x = add.wrap %a, %b\n%o = add.over.s %a, %b\n%y = call @ext(%a)\n%z = select %o, %x, %y\nret %z\n"), "func @main(%a: i8, %b: i8) -> i8 {; %y = call @ext(%a); %x = add.wrap %a, %b; %o = add.over.s %a, %b; %z = select %o, %x, %y; ret %z; }; ")
 
 @test
 graph_a_value_used_on_two_paths_is_written_once_before_them()

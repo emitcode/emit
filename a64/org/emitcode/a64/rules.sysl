@@ -111,14 +111,59 @@ end select_patterns
 private sz_at(c: *Selector, i: InstId, k: u32) -> Sz = c.sz(c.aty(i, k))
 
 // A result in the mode asked for: `wrap` and `poison` alone; `trap` branching to a trap block where
-// the overflow says; `flag` with the overflow as its second result.
+// the overflow says.
 finish(c: *Selector, i: InstId, m: Ovf, r: ValueId, o: OvAt)
     c.bind_result(i, 0, r)
 
-    m match
-        OvTrap(_) -> c.trap_on(o, BRK_OVERFLOW)
-        OvFlag(_) -> c.bind_result(i, 1, c.flag_of(o))
-        _ -> ()
+    if m is OvTrap(_) then c.trap_on(o, BRK_OVERFLOW)
+
+// A value and the questions over its operands (`asked_groups`, D3073) by the one instruction that gives them all, each
+// answer that something reads put in a register, as `flags.sysl` takes them from the flags again.
+s_asked(c: *Selector, g: Asked) -> string
+    val i = g.lead
+    val op = c.src.inst_at(i).op
+    val (k, chained) = op match
+        OpArith(k, _) -> (k, false)
+        OpOver(k, _) -> (k, false)
+        OpCarry(k, _) -> (if k == CyAdd then ArAdd else ArSub, true)
+        OpCarryOver(k, _) -> (if k == CyAdd then ArAdd else ArSub, true)
+        _ -> (ArSub, op is OpCmpBorrow(_))
+    val sz = sz_at(c, i, 0)
+    val a = c.arg(i, 0)
+    val b = c.arg(i, 1)
+
+    for m in [g.value, g.signed, g.unsigned]
+        if m.is_some() then c.loc = c.f.fuse(c.loc, c.src.inst_at(m.unwrap()).loc)
+
+    if k == ArMul
+        for (q, s) in [(g.signed, SgS), (g.unsigned, SgU)]
+            if !wanted(c, q) then continue
+
+            val (r, o) = mul_overflow(c, s, sz, a, b, s == SgS || (wanted(c, g.value) && !wanted(c, g.signed)))
+
+            if g.value.is_some() && (s == SgS || !wanted(c, g.signed)) then c.bind_result(g.value.unwrap(), 0, r)
+
+            c.bind_result(q.unwrap(), 0, c.flag_of(o))
+
+        if g.value.is_some() && !wanted(c, g.signed) && !wanted(c, g.unsigned) then c.bind_result(g.value.unwrap(), 0, plain_arith(c, k, sz, a, b))
+
+        return ""
+
+    val add = k == ArAdd
+    val r = if chained then c.link(!add, true, sz, a, b, c.arg(i, 2)) else c.alu(if add then AlAdds else AlSubs, sz, a, b)
+
+    if g.value.is_some() then c.bind_result(g.value.unwrap(), 0, r)
+
+    for (q, s) in [(g.signed, SgS), (g.unsigned, SgU)]
+        if wanted(c, q) then c.bind_result(q.unwrap(), 0, c.flag_of(overflow_at(c, add, s)))
+
+    ""
+end s_asked
+
+// Whether there is an operation `i`, and something reads its result.
+private wanted(c: *Selector, i: Option[InstId]) -> bool = i match
+    Some(j) -> c.uses[c.result(j, 0).ix()] != 0
+    None -> false
 
 s_arith(c: *Selector, i: InstId) -> string
     val (k, m) = c.src.inst_at(i).op match
@@ -133,7 +178,7 @@ s_arith(c: *Selector, i: InstId) -> string
         return ""
 
     val s = ovf_sign(m).unwrap()
-    val (r, o) = if k == ArMul then mul_overflow(c, s, sz, a, b, c.uses[c.result(i, 0).ix()] != 0) else add_overflow(c, k == ArAdd, s, sz, a, b)
+    val (r, o) = if k == ArMul then mul_overflow(c, s, sz, a, b, c.uses[c.result(i, 0).ix()] != 0) else (c.alu(if k == ArAdd then AlAdds else AlSubs, sz, a, b), overflow_at(c, k == ArAdd, s))
 
     finish(c, i, m, r, o)
     ""
@@ -153,14 +198,8 @@ private plain_arith(c: *Selector, k: Arith, sz: Sz, a: ValueId, b: ValueId) -> V
 
     c.emit1(MMul(sz), [rx, ry], class_of(sz))
 
-// `adds`/`subs`, and where the flags say it overflowed: `vs` signed; the carry for an unsigned add, its
-// absence (a borrow) for an unsigned subtract; either, caught in registers, for `su`.
-private add_overflow(c: *Selector, add: bool, s: Sign, sz: Sz, a: ValueId, b: ValueId) -> (ValueId, OvAt)
-    val r = c.alu(if add then AlAdds else AlSubs, sz, a, b)
-
-    (r, overflow_at(c, add, s))
-
-// Where the flags an add or a subtraction, with a carry in or without, just set say it overflowed.
+// Where the flags an add or a subtraction, with a carry in or without, just set say it overflowed: `vs` signed; the
+// carry for an unsigned add, its absence (a borrow) for an unsigned subtract; either, caught in registers, for `su`.
 overflow_at(c: *Selector, add: bool, s: Sign) -> OvAt
     val carry = if add then CoHs else CoLo
 
@@ -176,8 +215,8 @@ overflow_at(c: *Selector, add: bool, s: Sign) -> OvAt
 // The product, and where it overflowed. 64 bits: the high half from `smulh` or `umulh`, against the low half's
 // sign or zero; the high half first, so that the low one may take a factor's register. 32 bits: the 64-bit
 // `smull` against its own low half extended, or `umull`'s upper 32 bits against zero. `su` asks both, the second
-// by a `ccmp` that compares where the first found nothing and says "not equal" elsewhere (D2857). An unsigned
-// product nobody reads (`read` false) needs no low half.
+// by a `ccmp` that compares where the first found nothing and says "not equal" elsewhere (D2857). Where nobody reads
+// the product (`read` false) an unsigned one needs no low half.
 private mul_overflow(c: *Selector, s: Sign, sz: Sz, a: ValueId, b: ValueId, read: bool) -> (ValueId, OvAt)
     val ra = c.reg(a)
     val rb = c.reg(b)

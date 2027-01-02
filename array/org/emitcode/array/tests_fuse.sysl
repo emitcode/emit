@@ -141,17 +141,20 @@ fuse_three_failure_points()
     assert_eq(fuse_text(raw"""
         (%x: [i32; %n], %y: [i32; %n], %o: out [i32; %n]) order first {
             %ts = map (%a = %x) -> i32 {
-                %t, %f1 = mul.flag.s %a, i32 3
+                %t = mul.wrap %a, i32 3
+                %f1 = mul.over.s %a, i32 3
                 fail.if %f1, 1 (%a)
                 yield %t
             }
             %us = map (%b = %y) -> i32 {
-                %u, %f2 = mul.flag.s %b, i32 5
+                %u = mul.wrap %b, i32 5
+                %f2 = mul.over.s %b, i32 5
                 fail.if %f2, 2 (%b)
                 yield %u
             }
             %rs = map (%c = %ts, %d = %us) -> i32 {
-                %r, %f3 = add.flag.s %c, %d
+                %r = add.wrap %c, %d
+                %f3 = add.over.s %c, %d
                 fail.if %f3, 3 (%c, %d)
                 yield %r
             }
@@ -161,11 +164,14 @@ fuse_three_failure_points()
         """), raw"""
         (%x: [i32; %n], %y: [i32; %n], %o: out [i32; %n]) order first {
             %rs = map (%a = %x, %b = %y) -> i32 {
-                %t, %f1 = mul.flag.s %a, i32 3
+                %t = mul.wrap %a, i32 3
+                %f1 = mul.over.s %a, i32 3
                 fail.if %f1, 1 (%a)
-                %u, %f2 = mul.flag.s %b, i32 5
+                %u = mul.wrap %b, i32 5
+                %f2 = mul.over.s %b, i32 5
                 fail.if %f2, 2 (%b)
-                %r, %f3 = add.flag.s %t, %u
+                %r = add.wrap %t, %u
+                %f3 = add.over.s %t, %u
                 fail.if %f3, 3 (%t, %u)
                 yield %r
             }

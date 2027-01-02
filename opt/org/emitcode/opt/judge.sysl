@@ -30,7 +30,8 @@ import org.emitcode.interp.{IVal, eval_int, RVals, RTrap, same, op_name}
 //   (D694);
 // - `J_UNFREEZE`: a `freeze` of a value that is never poison dropped (D694);
 // - `J_CONST`: a use of the skeleton reading a condition known where it stands as its constant (D697);
-// - `J_SETTLED`: a branch whose condition the session settles keeping one side (D750).
+// - `J_SETTLED`: a branch whose condition the session settles keeping one side (D750);
+// - `J_ASKED`: a question whether an operation overflows answered 0 where it stands (`flags.sysl`, D3072).
 val J_REC: u8 = 1
 val J_SHARE: u8 = 2
 val J_EXIT: u8 = 3
@@ -39,6 +40,7 @@ val J_UNTRAP: u8 = 5
 val J_UNFREEZE: u8 = 6
 val J_CONST: u8 = 7
 val J_SETTLED: u8 = 8
+val J_ASKED: u8 = 9
 
 // What a judgment relied on.
 // - `P_TRUTH`: entry `why` of the known conditions (`Phase.known`);
@@ -81,7 +83,8 @@ no_premise() -> Premise = Premise(P_NONE, NONE)
 // - `J_UNFREEZE`: `a` the operand, never poison;
 // - `J_CONST`: `a` the condition, `b` the constant it is read as, `c` the operand, `k` 0 or 1;
 // - `J_SETTLED`: `a` the condition as the session writes it, `b` the constant it reads as, `c` the
-//   condition as the program computes it, `k` the side taken.
+//   condition as the program computes it, `k` the side taken;
+// - `J_ASKED`: `a` and `b` the 0 the question is.
 struct Claim
     kind: u8
     by: u8
@@ -152,6 +155,8 @@ claims_audit(s: *Session) -> string
 
             if r != NONE && poison_mode(x.op) != x.op && s.vals[usize(r)].kind != K_LEAF && by_inst[k] == NONE then return s"operation ${k}: its trap was made poison with no judgment"
 
+        if s.inst_node[k] != NONE && by_inst[k] == NONE && !asked_plainly(s, i) then return s"operation ${k}: its question was answered with no judgment"
+
         for j in 0..<x.args_len
             if s.x.settled_args.get((u64(k) << 16) | u64(j)).is_some() && uses.get((u64(k) << 16) | u64(j)).is_none() then return s"operation ${k}: operand ${j} is read as a constant with no judgment"
 
@@ -171,7 +176,7 @@ private claim_error(s: *Session, c: Claim, uses: Map[u64, u32]) -> string
 
     if c.kind == J_KNOWN then return known_error(s, c)
 
-    if c.kind == J_UNTRAP || c.kind == J_UNFREEZE then return pinned_error(s, c)
+    if c.kind == J_UNTRAP || c.kind == J_UNFREEZE || c.kind == J_ASKED then return pinned_error(s, c)
 
     if c.kind == J_CONST then return const_error(s, c)
 
@@ -528,10 +533,9 @@ private pinned_error(s: *Session, c: Claim) -> string
     val i = InstId(c.inst)
     val x = s.f.inst_at(i)
 
-    // A `flag`-mode operation that cannot overflow is judged as its `trap` twin is, its flag then 0 (D2853).
-    val flags = settles(x.op) && c.kind == J_UNTRAP
+    if c.kind == J_ASKED then return asked_error(s, c)
 
-    if !s.dropped[usize(c.inst)] || (x.nresults != 1 && !flags) || s.of[x.result(0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
+    if !s.dropped[usize(c.inst)] || x.nresults != 1 || s.of[x.result(0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
 
     if c.kind == J_UNFREEZE
         if x.op != OpFreeze || s.of[s.f.arg(i, 0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
@@ -540,25 +544,11 @@ private pinned_error(s: *Session, c: Claim) -> string
 
         return ""
 
-    var op = poison_mode(x.op)
+    val op = poison_mode(x.op)
     var args: Buf[u32] = buf()
 
     for v in s.f.args(i)
         args.push(s.of[v.ix()])
-
-    if flags
-        val flag = s.ival(s.of[x.result(1).ix()])
-        var found = false
-
-        if flag.is_none() || flag.unwrap().poison || flag.unwrap().w[0] != 0 then return s"operation ${c.inst}: it cannot overflow, and its flag is not 0"
-
-        for t in s.flagged
-            if t.inst == c.inst && t.how == FlScope
-                op = in_mode(t.op, OvPoison(flag_mode(t.op).unwrap()))
-                args = t.args
-                found = true
-
-        if !found then return s"operation ${c.inst}: its judgment is not what the operation became"
 
     if op == x.op || c.by != P_SCOPE || !computes(s, c.a, op, args) then return s"operation ${c.inst}: g${c.a} is not ${op_name(op)} of its operands"
 
@@ -760,10 +750,10 @@ private claim_sampled(s: *Session, c: Claim, k: u32, known: Buf[bool], got: Buf[
 
         return ""
 
-    if c.kind == J_UNTRAP
+    if c.kind == J_UNTRAP || c.kind == J_ASKED
         val i = InstId(c.inst)
         val x = s.f.inst_at(i)
-        val n = s.width(s.f.type_of(x.result(0)))
+        val n = s.width(s.f.type_of(s.f.arg(i, 0)))
         var args: Buf[IVal] = buf()
 
         for v in s.f.args(i)
@@ -775,11 +765,9 @@ private claim_sampled(s: *Session, c: Claim, k: u32, known: Buf[bool], got: Buf[
 
         if n == 0 || !in_force(s, c.at, c.pos, known, got) then return ""
 
-        // A `flag`-mode operation is taken in its `trap` mode.
-        val checked = if settles(x.op) then in_mode(x.op, OvTrap(carry_sign(x.op))) else x.op
-
-        return eval_int(checked, args, n) match
-            RTrap(kind) -> s"operation ${c.inst} traps (${kind}) on sample ${k}, where it was made poison"
+        // A question is answered 0 as the operation that traps where it is 1 is made poison.
+        return eval_int(trap_of(x.op).unwrap_or(x.op), args, n) match
+            RTrap(kind) -> s"operation ${c.inst} traps (${kind}) on sample ${k}, where it was ${if c.kind == J_ASKED then "said not to" else "made poison"}"
             _ -> ""
 
     if c.kind == J_SETTLED
@@ -799,7 +787,7 @@ end claim_sampled
 // -- the judgments as text ---------------------------------------------------------------------------
 
 // What judgment kind `k` is called.
-claim_kind_name(k: u8) -> string = if k == J_REC then "recurrence" else if k == J_SHARE then "share" else if k == J_EXIT then "exit" else if k == J_KNOWN then "known" else if k == J_UNTRAP then "untrap" else if k == J_UNFREEZE then "unfreeze" else if k == J_CONST then "constant" else if k == J_SETTLED then "settled" else "none"
+claim_kind_name(k: u8) -> string = if k == J_REC then "recurrence" else if k == J_SHARE then "share" else if k == J_EXIT then "exit" else if k == J_KNOWN then "known" else if k == J_UNTRAP then "untrap" else if k == J_UNFREEZE then "unfreeze" else if k == J_CONST then "constant" else if k == J_SETTLED then "settled" else if k == J_ASKED then "asked" else "none"
 
 // What premise kind `p` is called.
 premise_name(p: u8) -> string = if p == P_TRUTH then "truth" else if p == P_FACTS then "facts" else if p == P_ACCESS then "access" else if p == P_FOLD then "fold" else if p == P_SCOPE then "scope" else if p == P_REC then "recurrence" else if p == P_EXIT then "exit" else if p == P_CLASS then "class" else if p == P_USE then "use" else "none"
@@ -827,10 +815,3 @@ claims_text(s: *Session) -> string
 
     out
 end claims_text
-
-// The sign that `op`, a `flag`-mode operation or link, overflows by.
-private carry_sign(op: Op) -> Sign = op match
-    OpCarry(_, OvFlag(s)) -> s
-    _ -> flag_mode(op) match
-        Some(s) -> s
-        None -> SgS

@@ -552,6 +552,9 @@ t_node_range[W: Word](op: Op, a: KFacts[W], b: KFacts[W], c: KFacts[W], wa: u32,
     OpTrunc(_, _) -> if wa == 0 then t_full(w) else t_range_trunc(a.range, wa, w)
     OpSelect -> t_hull(b.range, c.range, w)
     OpMinMax(k) -> t_range_min_max(k, a.range, b.range, w)
+    // A question is 0 where the operation fits for every value its operands may be.
+    OpOver(k, s) -> if wa == 0 || wb == 0 then t_full(w) else
+        pick_range(t_exact_arith(k, OvPoison(s), a.range, b.range, wa), t_range_u(zero(w), zero(w), w), t_full(w))
     OpCount(k) -> if wa == 0 then t_full(w) else t_range_count(k, a.bits, w)
     OpDiv(k, _) -> t_range_div(k, a.range, b.range, w)
     OpShift(k, m) -> if k == ShShrU && wb != 0 then t_range_shr_u(m, a.range, b.range, w) else t_full(w)
@@ -563,8 +566,10 @@ t_node_range[W: Word](op: Op, a: KFacts[W], b: KFacts[W], c: KFacts[W], wa: u32,
 // known of its operands' values: by its mode alone. What a node of a type that keeps no facts is.
 wide_exact(op: Op) -> bool = op match
     OpArith(_, m) -> m == OvWrap
+    OpCarry(_, m) -> m == OvWrap
     OpNeg(m) -> m == OvWrap
     OpAbs(m) -> m == OvWrap
+    OpOver(_, _) | OpCarryOver(_, _) | OpCmpBorrow(_) -> true
     OpBit(_) | OpNot | OpCmp(_) | OpSelect | OpMinMax(_) | OpMulHigh(_) | OpCount(_) | OpExt(_, _) -> true
     OpTrunc(m, _) -> m == TrWrap
     OpShift(_, m) -> m == AmMod

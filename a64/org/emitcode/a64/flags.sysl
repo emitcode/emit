@@ -3,10 +3,9 @@ module org.emitcode.a64
 import org.emitcode.ir.*
 
 // Conditions the flags hold already (`docs/aarch64.md § Conditions`, D2855): the overflow of an `adds`, a `subs`, a
-// `negs` or a product's check, and a comparison made for an earlier reader.
+// `negs` or a product's check, and a comparison made for an earlier reader, or made by the subtraction beside it.
 //
-// An operation in a `flag` mode puts its flag in a register, by `cset`, as an operation with two results must. A
-// reader that wants a condition, and finds that nothing since that `cset` wrote the flags, takes the `cset`'s
+// A question whether an operation overflows puts its answer in a register, by `cset`, beside the value. A reader that wants a condition, and finds that nothing since that `cset` wrote the flags, takes the `cset`'s
 // own condition instead, and the last such reader takes the `cset` away. Where something did write them the
 // reader compares the register with 0, so a clobber costs an instruction and can never cost the right answer,
 // and the state verifier proves that what is read is what was set (D1181).
@@ -16,7 +15,7 @@ private val ALIAS_REACH: u32 = 4
 
 impl Selector
     // Where in the current block the `cset` of `v` is, and its condition, where the flags still are what it read.
-    private stood(self, v: ValueId) -> Option[(usize, Cond)]
+    stood(self, v: ValueId) -> Option[(usize, Cond)]
         if self.vals[v.ix()] == NO_ID then return None
 
         val r = ValueId(self.vals[v.ix()])

@@ -1,435 +1,61 @@
 module org.emitcode.opt
 
-import sysl.buf.{Buf, buf, buf_filled}
+import sysl.buf.Buf
 import org.emitcode.ir.*
-import org.emitcode.interp.{IVal, eval_int, RVals, same, op_name}
 
-// Operations with a flag (`docs/optimizer.md § Flags`, D2850 to D2854): `add`, `sub`, `mul`, `neg` and `abs` in a
-// `flag` mode, and the links of a carry chain, `add.carry`, `sub.borrow` and `cmp.borrow`.
-//
-// Such an operation gives two results, so it is no node of the graph: it stays in the skeleton, where a target's
-// condition flags are still what it left when its reader comes. Its first result is always the wrapping
-// operation's value, though, which is a node. So wherever the flag is known, is not read, or is a value by
-// itself, the operation is not written: the first result is that node, and the flag its constant or its own
-// node. Each of these says when it holds:
-//
-// - over constants, both results are what the interpreter gives;
-// - a carry in that is 0 makes a link the plain operation, and a `cmp.borrow` the plain comparison;
-// - a rule of `flag_table` gives the flag, or another operation with the same two results;
-// - where facts and conditions say the operation cannot overflow where it stands, the flag is 0;
-// - an earlier operation of the same key in a place that dominates this one has both results already. Not on
-//   legal IR, where a carry held over other code costs the register the chain saved.
+// Questions whether an operation overflows (`docs/optimizer.md § Flags`, D3072). Each is a node of the graph as any
+// operation is: a repeated one is one node, constants fold it, and rules of the table rewrite it. One thing is left
+// for this file, since it needs the place a question stands in, which a rule never sees: where the conditions known
+// there, with the operands' facts, say that the operation cannot overflow, the answer is 0. What says so is what
+// makes a `trap` a `poison` (`cannot_trap`, D694), asked of the operation in its `trap` mode.
 
-// What a rule makes of a flag: the value `flag`, or, where that is `NONE`, the operation `op` over `args`.
-struct FlagSide
-    flag: u32
-    op: Op
-    args: Buf[u32]
+// The operation that traps exactly where question `op`'s answer is 1.
+trap_of(op: Op) -> Option[Op] = op match
+    OpOver(k, s) -> Some(OpArith(k, OvTrap(s)))
+    _ -> None
 
-// A skeleton operation written as `op` over the graph values `args`, with the first `results` of its results.
-struct Recast
-    op: Op
-    args: Buf[u32]
-    results: u32
+// The graph's 0 where operation `i`, operation `k` of flow node `n`, over the graph values `args`, asks about an
+// operation that cannot overflow there, with the judgment that it is; else `NONE`.
+answered_here(s: *Session, i: InstId, args: Buf[u32], n: u32, k: u32) -> u32
+    val trap = trap_of(s.f.inst_at(i).op) match
+        Some(t) -> t
+        None -> return NONE
 
-// How a flag operation was settled.
-// - `FlFolded`: over constants;
-// - `FlUnread`: nothing reads its flag;
-// - `FlRule`: a rule gave the flag;
-// - `FlScope`: it cannot overflow where it stands, by a judgment (`J_UNTRAP`);
-// - `FlSame`: an earlier operation gave both;
-// - `FlRecast`: it is written as another operation.
-enum FlagHow
-    FlFolded
-    FlUnread
-    FlRule
-    FlScope
-    FlSame
-    FlRecast
-
-// What operation `inst`, operation `pos` of flow node `at`, became: its results `value` and `flag`, each a graph
-// value or `NONE` where nothing reads it or the operation is written. `op` over `args` is what it was rewritten
-// to before that, and `from` the earlier operation of `FlSame`.
-struct Flagged
-    inst: u32
-    at: u32
-    pos: u32
-    how: FlagHow
-    value: u32
-    flag: u32
-    op: Op
-    args: Buf[u32]
-    from: u32 = NONE
-
-// Whether the session looks at `op` here.
-settles(op: Op) -> bool = flag_mode(op).is_some() || (op match
-    OpCarry(_, m) -> !(m is OvTrap(_))
-    OpCmpBorrow(_) -> true
-    _ -> false)
-
-// How many operands and successor arguments of the function read `v`.
-private reads_of(s: *Session, v: ValueId) -> u32
-    if s.reads.is_empty()
-        s.reads = buf_filled(s.f.values.len(), 0)
-
-        for b in s.f.blocks
-            for i in b.insts
-                for a in s.f.args(i)
-                    s.reads[a.ix()] += 1
-
-                for k in 0..<s.f.inst_at(i).succ_len
-                    for a in s.f.succ_args(s.f.succ(i, k))
-                        s.reads[a.ix()] += 1
-
-    s.reads[v.ix()]
-end reads_of
-
-// `op` over the constants `args` as the interpreter gives it, each result a constant; empty where an operand is
-// no integer constant, or a result is of a type the target does not hold. A link that would give poison for a
-// result that does not fit gives the wrapped one, as `fold_mode` has it.
-private both_folded(s: *Session, op: Op, args: Buf[u32], types: Buf[TypeId]) -> Buf[u32]
-    var out: Buf[u32] = buf()
-    var xs: Buf[IVal] = buf()
-
-    for t in types
-        if !s.held(t) then return out
+    var known = true
 
     for a in args
-        val c = s.const_in(a)
-        val x = if c == NONE then None else s.ival(c)
+        if s.const_in(a) == NONE then known = false
 
-        if x.is_none() then return out
+    // Over constants the interpreter answers.
+    if known || !cannot_trap(s, trap, args, n, k) then return NONE
 
-        xs.push(x.unwrap())
+    val no = s.const_int(s.m.bool_type(), 0)
 
-    val whole = op match
-        OpCarry(k, OvPoison(_)) -> OpCarry(k, OvWrap)
-        _ -> op
+    s.x.judge(Claim(J_ASKED, P_SCOPE, NONE, NONE, no, no, NONE, n, k, u32(i), 0))
+    no
 
-    eval_int(whole, xs, s.bits(types[0])) match
-        RVals(vs) ->
-            for k in 0..<types.len()
-                out.push(s.constant(if vs[k].poison then s.m.poison(types[k]) else s.m.constant(CInt(types[k], vs[k].w))))
-        _ -> ()
+// Why judgment `c`, that the operation question `c.inst` asks about cannot overflow where it stands, is not what the
+// session made of it, or "". That it holds there is the samples' to hold, as of a `trap` made `poison`.
+asked_error(s: *Session, c: Claim) -> string
+    val x = s.f.inst_at(InstId(c.inst))
+    val no = s.ival(c.a)
 
-    out
-end both_folded
+    if trap_of(x.op).is_none() || s.of[x.result(0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the question became"
 
-// Link or comparison `op` over `args` where its carry in is a constant: the operation without one, over the
-// operands that leaves. A link whose carry in is 1 has none.
-private without_carry(s: *Session, op: Op, args: Buf[u32]) -> Option[(Op, Buf[u32])]
-    if args.len() != 3 then return None
-
-    val c = s.const_in(args[2])
-    val x = if c == NONE then None else s.ival(c)
-
-    if x.is_none() || x.unwrap().poison then return None
-
-    val one = x.unwrap().w[0] & 1 == 1
-    val to = op match
-        OpCarry(k, m) -> if one then return None else OpArith(if k == CyAdd then ArAdd else ArSub, m)
-        // `x < y + 1` is `x <= y`, with nothing lost where `y` is the greatest.
-        OpCmpBorrow(cc) -> OpCmp(if !one then cc else cc match
-            CcSlt -> CcSle
-            CcUlt -> CcUle
-            CcSge -> CcSgt
-            _ -> CcUgt)
-        _ -> return None
-    var rest: Buf[u32] = buf()
-
-    rest.push(args[0])
-    rest.push(args[1])
-    Some((to, rest))
-end without_carry
-
-// Whether the target takes `op` over operands like `args`, on legal IR; anywhere else, whatever it is.
-private taken_as(s: *Session, op: Op, args: Buf[u32]) -> bool
-    var types: Buf[TypeId] = buf()
-
-    for a in args
-        types.push(s.type_of(a))
-
-    s.legal match
-        Some(l) ->
-            val takes = l.takes
-
-            takes(op, types, None)
-        None -> true
-
-// What rule of the table rewrites `op` over `args`, `alone` where nothing reads its first result: the rule's
-// index and what it makes.
-private by_rule(s: *Session, op: Op, args: Buf[u32], alone: bool) -> Option[(usize, FlagSide)]
-    if s.flag_rules.is_empty() then s.flag_rules = flag_table()
-
-    for k in 0..<s.flag_rules.len()
-        val r = s.flag_rules[k]
-
-        if r.when == FwAlone && (!alone || s.legal.is_some()) then continue
-
-        s.flag_by(r.rule, op, args) match
-            Some(to) -> if r.when != FwRecast || taken_as(s, to.op, to.args) then return Some((k, to))
-            None -> ()
-
-    None
-end by_rule
-
-// The flag `op` over `args` is written as in the skeleton: the key an equal operation has too.
-private flag_key(s: *Session, op: Op, args: Buf[u32]) -> Key = s.key_of(op, args[0], if args.len() > 1 then args[1] else NONE, if args.len() > 2 then args[2] else NONE)
-
-// Whether operation `i`, operation `k` of flow node `n`, is one of these and is not written where it stands: its
-// results are then values of the graph. One that is written may first be recast.
-settled_flag(s: *Session, i: InstId, n: u32, k: u32) -> bool
-    val x = s.f.inst_at(i)
-
-    if !settles(x.op) then return false
-
-    val ty = s.f.type_of(x.result(0))
-    val unread = x.nresults == 2 && reads_of(s, x.result(1)) == 0
-    var args: Buf[u32] = buf()
-    var types: Buf[TypeId] = buf()
-    var op = x.op
-
-    for v in s.f.args(i)
-        args.push(s.gval(v))
-
-    for r in 0..<x.nresults
-        types.push(s.f.type_of(x.result(r)))
-
-    s.loc = x.loc
-    s.depth = 0
-
-    // The rules, the facts and the constants below are of scalars.
-    val vector = s.m.is_vec(s.type_of(args[0]))
-
-    if !vector
-        val both = both_folded(s, op, args, types)
-
-        if !both.is_empty() then return finished(s, i, n, k, FlFolded, both[0], if x.nresults == 2 then both[1] else NONE, op, args)
-
-        without_carry(s, op, args) match
-            Some((to, rest)) ->
-                if x.nresults == 1 then return finished(s, i, n, k, FlUnread, s.node(to, rest, ty), NONE, to, rest)
-
-                if taken_as(s, to, rest)
-                    op = to
-                    args = rest
-            None -> ()
-
-    if unread
-        if flag_mode(op).is_some() then return finished(s, i, n, k, FlUnread, s.node(in_mode(op, OvWrap), args, ty), NONE, op, args)
-
-        val to = in_mode(op, OvWrap)
-
-        if taken_as(s, to, args) then recast(s, i, n, k, to, args, 1)
-
-        return false
-
-    if x.nresults == 1 || vector then return false
-
-    // A recast is of an operation no other rule took, and no recast gives one that is recast again, so the
-    // second turn is the last.
-    for _ in 0..<2
-        if flag_mode(op).is_none() then break
-
-        by_rule(s, op, args, reads_of(s, x.result(0)) == 0) match
-            Some((_, to)) ->
-                if to.flag != NONE then return finished(s, i, n, k, FlRule, s.node(in_mode(op, OvWrap), args, ty), to.flag, op, args)
-
-                op = to.op
-                args = to.args
-            None -> break
-
-    if flag_mode(op).is_some()
-        val trapping = in_mode(op, OvTrap(flag_mode(op).unwrap()))
-
-        if cannot_trap(s, trapping, args, n, k)
-            val made = s.node(poison_mode(trapping), args, ty)
-
-            finished(s, i, n, k, FlScope, made, s.const_int(s.m.bool_type(), 0), op, args)
-            s.x.untrapped += 1
-            s.x.judge(Claim(J_UNTRAP, P_SCOPE, NONE, NONE, made, made, NONE, n, k, u32(i), 0))
-            return true
-
-        if s.legal.is_none()
-            val key = flag_key(s, op, args)
-
-            s.flag_sites.get(key) match
-                Some((first, where)) ->
-                    if s.sees(n, where)
-                        val y = s.f.inst_at(InstId(first))
-
-                        s.merged += 1
-                        s.merge_loc(s.gval(y.result(0)), x.loc)
-                        finished(s, i, n, k, FlSame, s.gval(y.result(0)), s.gval(y.result(1)), op, args)
-                        s.flagged[s.flagged.len() - 1].from = first
-                        return true
-                None -> ()
-
-            s.flag_sites.put(key, (u32(i), n))
-
-    if op != x.op then recast(s, i, n, k, op, args, 2)
-
-    false
-end settled_flag
-
-// Operation `i` is not written: its results are `value` and `flag`.
-private finished(s: *Session, i: InstId, n: u32, k: u32, how: FlagHow, value: u32, flag: u32, op: Op, args: Buf[u32]) -> bool
-    val x = s.f.inst_at(i)
-
-    s.of[x.result(0).ix()] = value
-
-    if flag != NONE then s.of[x.result(1).ix()] = flag
-
-    s.dropped[i.ix()] = true
-    s.flagged.push(Flagged(u32(i), n, k, how, value, flag, op, args))
-    true
-
-// Operation `i` is written as `op` over `args`, with the first `results` of its results.
-private recast(s: *Session, i: InstId, n: u32, k: u32, op: Op, args: Buf[u32], results: u32)
-    s.recast.put(u32(i), Recast(op, args, results))
-    s.flagged.push(Flagged(u32(i), n, k, FlRecast, NONE, NONE, op, args))
-
-// -- the checks -------------------------------------------------------------------------------------
-
-// The operands of operation `i` as graph values, as the build read them.
-private read_args(s: *Session, i: InstId) -> Buf[u32]
-    var out: Buf[u32] = buf()
-
-    for v in s.f.args(i)
-        out.push(s.of[v.ix()])
-
-    out
-
-// Whether `op` over `args` is what operation `t.inst` may have been rewritten to: itself, itself without its carry
-// in, its first result alone, or what one rule after another makes of it.
-private derived(s: *Session, t: Flagged) -> bool
-    var op = s.f.inst_at(InstId(t.inst)).op
-    var args = read_args(s, InstId(t.inst))
-
-    if same_values(op, args, t.op, t.args) then return true
-
-    without_carry(s, op, args) match
-        Some((to, rest)) ->
-            op = to
-            args = rest
-        None -> ()
-
-    if same_values(op, args, t.op, t.args) || same_values(in_mode(op, OvWrap), args, t.op, t.args) then return true
-
-    if flag_mode(op).is_none() then return false
-
-    by_rule(s, op, args, false) match
-        Some((_, to)) -> to.flag == NONE && same_values(to.op, to.args, t.op, t.args)
-        None -> false
-end derived
-
-private same_values(p: Op, xs: Buf[u32], q: Op, ys: Buf[u32]) -> bool
-    if p != q || xs.len() != ys.len() then return false
-
-    for k in 0..<xs.len()
-        if xs[k] != ys[k] then return false
-
-    true
-
-// Why what a flag operation of `s` became is not what this file may make of it, or "": each is worked out again
-// from the operation, and an operation that is dropped has a reason recorded. That one cannot overflow is a judgment,
-// which `claims_audit` holds to its place and its result.
-flags_audit(s: *Session) -> string
-    var why: Buf[bool] = buf_filled(s.f.insts.len(), false)
-
-    for t in s.flagged
-        why[usize(t.inst)] = true
-
-        val i = InstId(t.inst)
-        val x = s.f.inst_at(i)
-        val wrong = s"operation ${t.inst}: its flag is not what it was settled to"
-
-        if !derived(s, t) then return s"operation ${t.inst}: ${op_name(t.op)} is not what it may be written as"
-
-        if t.how == FlRecast
-            if s.dropped[usize(t.inst)] || s.recast.get(t.inst).is_none() then return s"operation ${t.inst}: it was recast and is not written"
-
-            continue
-
-        if s.of[x.result(0).ix()] != t.value || (t.flag != NONE && s.of[x.result(1).ix()] != t.flag) then return wrong
-
-        if x.nresults == 2 && t.flag == NONE && reads_of(s, x.result(1)) != 0 then return s"operation ${t.inst}: its flag is read, and nothing gives it"
-
-        if t.how == FlScope
-            var judged = false
-
-            for c in s.x.claims
-                if c.kind == J_UNTRAP && c.inst == t.inst then judged = true
-
-            if !judged then return s"operation ${t.inst}: it cannot overflow, with no judgment"
-
-        if t.how == FlRule
-            by_rule(s, t.op, t.args, reads_of(s, x.result(0)) == 0) match
-                Some((_, to)) -> if to.flag != t.flag then return wrong
-                None -> return wrong
-
-        if t.how == FlSame
-            // The operation it was found to repeat, which a later one of the same key may have replaced in the map.
-            val y = s.f.inst_at(InstId(t.from))
-            var op = y.op
-            var args = read_args(s, InstId(t.from))
-
-            s.recast.get(t.from) match
-                Some(r) ->
-                    op = r.op
-                    args = r.args
-                None -> ()
-
-            if s.dropped[usize(t.from)] || flag_key(s, op, args) != flag_key(s, t.op, t.args) then return wrong
-
-            if !s.sees(t.at, s.inst_node[usize(t.from)]) || s.of[y.result(1).ix()] != t.flag then return wrong
-
-    for k in 0..<s.f.insts.len()
-        if s.dropped[k] && settles(s.f.insts[k].op) && !why[k] then return s"operation ${k}: its flag was settled with no reason"
+    if c.by != P_SCOPE || no.is_none() || no.unwrap().poison || no.unwrap().w[0] != 0 then return s"operation ${c.inst}: it cannot overflow, and its answer is not 0"
 
     ""
-end flags_audit
 
-// Why sample `k` of the values, `got` where `known`, is against what a flag operation became, or "": wherever its
-// operands are no poison, its results are the interpreter's for it, or the interpreter's for what it was recast
-// to. One that cannot overflow where it stands is `claims_sampled`'s, which knows where that is.
-flags_sampled(s: *Session, k: u32, known: Buf[bool], got: Buf[IVal]) -> string
-    for t in s.flagged
-        val i = InstId(t.inst)
-        val x = s.f.inst_at(i)
+// Whether question `i`, which no judgment is of, became what the graph makes of its operands.
+asked_plainly(s: *Session, i: InstId) -> bool
+    val x = s.f.inst_at(i)
 
-        if t.how == FlScope || t.how == FlSame then continue
+    if trap_of(x.op).is_none() then return true
 
-        val was = sampled_results(s, x.op, read_args(s, i), s.f.type_of(x.result(0)), known, got)
+    val got = s.of[x.result(0).ix()]
 
-        if was.is_empty() then continue
+    if got == NONE then return true
 
-        val now = if t.how == FlRecast then sampled_results(s, t.op, t.args, s.f.type_of(x.result(0)), known, got) else buf()
+    val made = s.made(x.op, s.of[s.f.arg(i, 0).ix()], s.of[s.f.arg(i, 1).ix()])
 
-        for r in 0..<was.len()
-            val v = if r == 0 then t.value else t.flag
-            val is = if r < now.len() then Some(now[r]) elif v != NONE && known[usize(v)] then Some(got[usize(v)]) else None
-
-            is match
-                Some(y) -> if !was[r].poison && (y.poison || !same(y.w, was[r].w)) then return s"operation ${t.inst}: result ${r} of ${op_name(x.op)} is not what it became on sample ${k}"
-                None -> ()
-
-    ""
-end flags_sampled
-
-// The results of `op`, whose first is of type `ty`, over `args` on a sample; empty where an operand is not known
-// there, or is poison.
-private sampled_results(s: *Session, op: Op, args: Buf[u32], ty: TypeId, known: Buf[bool], got: Buf[IVal]) -> Buf[IVal]
-    var xs: Buf[IVal] = buf()
-
-    for a in args
-        if !known[usize(a)] || got[usize(a)].poison then return buf()
-
-        xs.push(got[usize(a)])
-
-    if s.bits(ty) == 0 then return buf()
-
-    eval_int(op, xs, s.bits(ty)) match
-        RVals(vs) -> vs
-        _ -> buf()
-end sampled_results
+    made != NONE && root_of(s, made) == root_of(s, got)

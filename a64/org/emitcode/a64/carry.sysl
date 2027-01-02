@@ -41,23 +41,15 @@ impl Selector
         // C after `cmp r, #1` is `r ≥ 1`; after `negs r` it is `0 ≥ r`.
         if borrow then self.emit1(MNeg(SzW, SkLsl, true, 0), [r], RcGpr32) else self.emit0(MCmpI(SzW, 1), [r])
 
-    // Whether C is the carry (or, for `borrow`, the absent borrow) `v`: the `u` flag of an operation of
-    // that kind whose instruction was the last of the block to write C.
-    private carry_held(self, v: ValueId, borrow: bool) -> bool = self.src.value_at(v).def match
-        DResult(j, r) ->
-            val made = self.src.inst_at(j).op match
-                OpArith(ArAdd, OvFlag(SgU)) -> !borrow
-                OpArith(ArSub, OvFlag(SgU)) -> borrow
-                OpNeg(OvFlag(SgU)) -> borrow
-                OpCarry(k, OvFlag(SgU)) -> (k == CySub) == borrow
-                _ -> false
-
-            if r != 1 || !made || self.vals[v.ix()] == NO_ID then false
-            else self.wrote_carry_last(ValueId(self.vals[self.result(j, 0).ix()]))
-        _ -> false
+    // Whether C is the carry (or, for `borrow`, the absent borrow) `v`: the flags still stand that a `cset` put `v` in
+    // a register from, by the condition that reads C for it.
+    private carry_held(self, v: ValueId, borrow: bool) -> bool = self.stood(v) match
+        Some((_, c)) -> c == (if borrow then CoLo else CoHs)
+        None -> false
 
     // Whether `v` is a waiting comparison whose own instruction leaves it in C, which is then emitted: `ult`
-    // is a borrow, and `uge` the C an add's carry is.
+    // is a borrow, and `uge` the C an add's carry is. So is a borrow from 0, which is that the operand is not 0, and
+    // one of 1, which is that it is.
     private compared(*self, v: ValueId, borrow: bool) -> bool
         val i = self.pending_def(v) match
             Some(i) -> i
@@ -66,6 +58,19 @@ impl Selector
 
         self.src.inst_at(i).op match
             OpCmp(cc) ->
+                if borrow && (cc == CcEq || cc == CcNe) && self.imm(self.arg(i, 1)) == Some(0)
+                    val sz = self.sz(self.aty(i, 0))
+
+                    self.pending[i.ix()] = false
+
+                    val saved = self.enter(i)
+                    val r = self.reg(self.arg(i, 0))
+
+                    if cc == CcEq then self.set_flags(MCmpI(sz, 1), [r]) elif !self.negated(sz, r) then self.emit1(MNeg(sz, SkLsl, true, 0), [r], class_of(sz))
+
+                    self.leave(saved)
+                    return true
+
                 if cc != want then return false
 
                 self.pending[i.ix()] = false
@@ -84,21 +89,6 @@ impl Selector
                 true
             _ -> false
     end compared
-
-    // Whether the last instruction of the current block to write C made `v`.
-    private wrote_carry_last(self, v: ValueId) -> bool
-        val insts = self.f.block_at(self.cur).insts
-        var k = insts.len()
-
-        while k > 0
-            k -= 1
-
-            val n = self.f.inst_at(insts[k])
-
-            if op_state(n.op).writes(FLAG_C) then return n.nresults > 0 && n.result(0) == v
-
-        false
-    end wrote_carry_last
 
     // Takes back the instruction of the current block that made `v`, which nothing is to read.
     unmake(*self, v: ValueId)
@@ -275,7 +265,7 @@ s_carry(c: *Selector, i: InstId) -> string
     val a = c.arg(i, 0)
     val b = c.arg(i, 1)
     val cin = c.arg(i, 2)
-    val plain = m == OvWrap || m is OvPoison(_)
+    val plain = !(m is OvTrap(_))
 
     if plain && !sub && c.imm(a) == Some(0) && c.imm(b) == Some(0)
         c.bind_result(i, 0, c.carry_alone(sz, cin))

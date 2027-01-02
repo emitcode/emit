@@ -59,7 +59,7 @@ val PPC_CORPUS: []const CorpusFn = [
     CorpusFn("and-not", "%a: i64, %b: i64", "i64", "%n = not %b\n%r = and %a, %n\nret %r", "unsigned long f(unsigned long a, unsigned long b) { return a & ~b; }"),
     CorpusFn("subtract-from-a-constant", "%a: i64", "i64", "%r = sub.wrap i64 5, %a\nret %r", "unsigned long f(unsigned long a) { return 5 - a; }"),
     CorpusFn("add-two-doublewords", "%a: i64, %b: i64, %c: i64, %d: i64", "i64",
-        "%l, %k = add.flag.u %a, %c\n%h = add.carry.wrap %b, %d, %k\n%r = xor %l, %h\nret %r",
+        "%l = add.wrap %a, %c\n%k = add.over.u %a, %c\n%h = add.carry.wrap %b, %d, %k\n%r = xor %l, %h\nret %r",
         "unsigned long f(unsigned long a, unsigned long b, unsigned long c, unsigned long d) { unsigned __int128 x = ((unsigned __int128)b << 64 | a) + ((unsigned __int128)d << 64 | c); return (unsigned long)x ^ (unsigned long)(x >> 64); }"),
     // Memory.
     CorpusFn("load-a-byte", "%p: ptr", "i64", "%v = load i8, %p, align 1\n%r = ext.u i64, %v\nret %r", "unsigned long f(unsigned char *p) { return *p; }"),

@@ -36,7 +36,7 @@ fast_map_of_three_axes()
 
 // Three points in one body: the first in the text that any element fails at, and the first element that does.
 private points(i: string) -> string =
-    s"        %a = cmp.eq %e, i32 7\n        fail.if %a, 1 (${i})\n        %b, %bf = mul.flag.s %e, i32 3\n        fail.if %bf, 2 (${i}, %e)\n        %c = cmp.eq %e, %g\n        fail.if %c, 3 (${i}, %b)\n"
+    s"        %a = cmp.eq %e, i32 7\n        fail.if %a, 1 (${i})\n        %b = mul.wrap %e, i32 3\n        %bf = mul.over.s %e, i32 3\n        fail.if %bf, 2 (${i}, %e)\n        %c = cmp.eq %e, %g\n        fail.if %c, 3 (${i}, %b)\n"
 
 @test
 fast_map_that_fails()
@@ -136,7 +136,7 @@ fast_folds_that_fail()
         in_each_order(first -> s"(%x: [i32; %n], %y: [i32; %n]) -> i32 order ${first} {\n    %r = fold at (%i) (%e = %x, %g = %y) -> i32 over(all) order(${order}) init i32 0 {\n${points("%i")}        yield %b\n    } with (%s, %t) {\n        %u = add.wrap %s, %t\n        yield %u\n    }\n    ret %r\n}")
 
     // Where joining may fail, or be undefined for what a failing element gives, it is all lowered plainly.
-    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 0", "", "%u, %v = add.flag.s %s, %t\n        fail.if %v, 4 (%s, %t)")}    ret %r\n}")
+    in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 0", "", "%u = add.wrap %s, %t\n        %v = add.over.s %s, %t\n       fail.if %v, 4 (%s, %t)")}    ret %r\n}")
     in_each_order(first -> s"(%x: [i32; %n]) -> i32 order ${first} {\n${fold("i32", "", "all", "seq", "i32 9", "        %a = cmp.eq %e, i32 0\n        fail.if %a, 1\n", "%v = cmp.sgt %s, %t\n        %u = if %v -> i32 {\n            yield %s\n        } else {\n            yield %t\n        }")}    ret %r\n}")
 
     // So it is where the body itself would do something undefined after it has failed: `%p` is poison for just the elements

@@ -3,6 +3,7 @@ module org.emitcode.a64
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Module, parse_module, verify_text, type_text, TypeId, TFloat, float_bits}
+import org.emitcode.legal.asked_text
 import org.emitcode.interp.{run_func, default_options, IVal, EReturned, ETrapped, EUndefined}
 
 // What the selection tests share: a module compiled (legalised, flattened, selected) and printed as
@@ -78,7 +79,7 @@ func_text(params: string, result: string, lines: string) -> string
     for l in lines.split("\n")
         if l != "" then b = b + "    " + l + "\n"
 
-    b + "}\n"
+    asked_text(b + "}\n")
 
 // The bits of a value of type `t`, and whether it is a float.
 private width_of(m: &Module, t: TypeId) -> (u32, bool) = m.type_at(t) match
@@ -282,7 +283,7 @@ agrees(text: string, cases: Buf[Buf[u64]]) = assert_eq(disagreements(text, cases
 // A two-operand `@main` of type `ty` whose result is `op %a, %b` at 2:5.
 bin(op: string, ty: string) -> string = func_text(s"%a: ${ty}, %b: ${ty}", ty, s"%r = ${op} %a, %b  #2:5\nret %r")
 
-// The same with a `flag` mode's two results.
+// The same with the value and whether it overflows (`asked_text`).
 binf(op: string, ty: string) -> string = func_text(s"%a: ${ty}, %b: ${ty}", s"(${ty}, i1)", s"%r, %o = ${op} %a, %b  #2:5\nret %r, %o")
 
 // A one-operand `@main`.

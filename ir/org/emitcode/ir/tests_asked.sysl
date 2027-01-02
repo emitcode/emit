@@ -1,0 +1,104 @@
+module org.emitcode.ir
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Which operations of a block one computation answers together (`asked.sysl`, D3070).
+
+// The groups of `body`, in a function of parameters `params`, as `value signed unsigned` by the place of each operation in
+// the text, `-` where there is none. `wide` is the width a plain comparison must be above to be in one.
+private groups(params: string, body: string, wide: u32 = 64) -> string
+    val m = parse_module(s"emit 1\nfunc @f(${params}) {\n${body}\nret\n}\n", 64) match
+        Ok(m) -> m
+        Err(d) -> return d.message
+    val why = verify_text(m)
+
+    if why != "" then return why
+
+    val f = m.functions[0]
+    val g = asked_groups(m, f, wide)
+    val at = (i: Option[InstId]) -> i match
+        Some(i) -> s"${i.ix()}"
+        None -> "-"
+    var out = ""
+    var seen: Buf[u32] = buf()
+
+    for i in 0..<f.insts.len()
+        g.group_of(InstId(u32(i))) match
+            Some(a) ->
+                if seen.view().contains(u32(a.lead)) then continue
+
+                seen.push(u32(a.lead))
+                out = out + (if out == "" then "" else ", ") + s"${at(a.value)} ${at(a.signed)} ${at(a.unsigned)}"
+            None -> ()
+
+    out
+end groups
+
+private val TWO = "%a: i64, %b: i64"
+
+@test
+asked_a_value_and_its_questions_are_one_group()
+    assert_eq(groups(TWO, "%r = add.wrap %a, %b\n%s = add.over.s %a, %b\n%u = add.over.u %a, %b"), "0 1 2")
+    assert_eq(groups(TWO, "%r = mul.wrap %a, %b\n%s = mul.over.s %a, %b\n%u = mul.over.u %a, %b"), "0 1 2")
+    assert_eq(groups(TWO, "%r = sub.wrap %a, %b\n%s = sub.over.s %a, %b"), "0 1 -")
+    // The first in the text leads, whichever it is.
+    assert_eq(groups(TWO, "%u = add.over.u %a, %b\n%s = add.over.s %a, %b\n%r = add.wrap %a, %b"), "2 1 0")
+
+@test
+asked_a_question_alone_is_a_group_and_a_value_alone_is_none()
+    assert_eq(groups(TWO, "%s = add.over.s %a, %b"), "- 0 -")
+    assert_eq(groups(TWO, "%s = mul.over.u %a, %b"), "- - 0")
+    assert_eq(groups(TWO, "%r = add.wrap %a, %b"), "")
+    // Another mode is another computation.
+    assert_eq(groups(TWO, "%r = add.trap.s %a, %b\n%u = add.over.u %a, %b"), "- - 1")
+    assert_eq(groups(TWO, "%r = add.poison.s %a, %b\n%u = add.over.u %a, %b"), "- - 1")
+
+@test
+asked_operands_in_either_order_are_the_same_where_the_operation_says_so()
+    assert_eq(groups(TWO, "%r = add.wrap %b, %a\n%u = add.over.u %a, %b"), "0 - 1")
+    assert_eq(groups(TWO, "%r = mul.wrap %b, %a\n%u = mul.over.s %a, %b"), "0 1 -")
+    assert_eq(groups(TWO, "%r = sub.wrap %b, %a\n%u = sub.over.s %a, %b"), "- 1 -")
+    // Other operands, and another operation of the same.
+    assert_eq(groups("%a: i64, %b: i64, %c: i64", "%r = add.wrap %a, %c\n%u = add.over.u %a, %b"), "- - 1")
+    assert_eq(groups(TWO, "%r = mul.wrap %a, %b\n%u = add.over.u %a, %b"), "- - 1")
+    assert_eq(groups(TWO, "%r = add.wrap %a, i64 5\n%u = add.over.u %a, i64 5"), "0 - 1")
+
+// What `cmp.ult` asks is whether a subtraction borrows, which is worth one computation only where comparing is the
+// subtraction's work again: for integers in parts.
+@test
+asked_a_comparison_is_in_a_group_where_it_is_wide_and_beside_another()
+    val both = "%r = sub.wrap %a, %b\n%u = cmp.ult %a, %b"
+
+    assert_eq(groups("%a: i128, %b: i128", both), "0 - 1")
+    assert_eq(groups("%a: i65, %b: i65", both), "0 - 1")
+    assert_eq(groups(TWO, both), "")
+    assert_eq(groups("%a: i33, %b: i33", both, 32), "0 - 1")
+    assert_eq(groups("%a: i32, %b: i32", both, 32), "")
+    assert_eq(groups("%a: i128, %b: i128", both, 0xffffffff), "")
+    assert_eq(groups("%a: i128, %b: i128", "%u = cmp.ult %a, %b"), "")
+    assert_eq(groups("%a: i128, %b: i128", "%r = sub.wrap %a, %b\n%u = cmp.ult %b, %a"), "")
+    assert_eq(groups("%a: i128, %b: i128", "%r = sub.wrap %a, %b\n%u = cmp.ugt %a, %b"), "")
+    // The signed question takes no comparison of 64 bits with it.
+    assert_eq(groups(TWO, "%r = sub.wrap %a, %b\n%s = sub.over.s %a, %b\n%u = cmp.ult %a, %b"), "0 1 -")
+
+@test
+asked_the_links_of_a_chain_are_grouped_by_their_carry_in_too()
+    val three = "%a: i64, %b: i64, %c: i1, %d: i1"
+
+    assert_eq(groups(three, "%r = add.carry.wrap %a, %b, %c\n%s = add.carry.over.s %a, %b, %c\n%u = add.carry.over.u %a, %b, %c"), "0 1 2")
+    assert_eq(groups(three, "%r = sub.borrow.wrap %a, %b, %c\n%s = sub.borrow.over.s %a, %b, %c\n%u = cmp.borrow.ult %a, %b, %c"), "0 1 2")
+    assert_eq(groups(three, "%r = sub.borrow.wrap %a, %b, %c\n%u = cmp.borrow.ult %a, %b, %c"), "0 - 1")
+    assert_eq(groups(three, "%r = add.carry.wrap %a, %b, %c\n%u = add.carry.over.u %a, %b, %d"), "- - 1")
+    assert_eq(groups(three, "%r = add.wrap %a, %b\n%u = add.carry.over.u %a, %b, %c"), "- - 1")
+    assert_eq(groups(three, "%u = cmp.borrow.ult %a, %b, %c"), "")
+    assert_eq(groups(three, "%r = sub.borrow.wrap %a, %b, %c\n%u = cmp.borrow.slt %a, %b, %c"), "")
+
+// A question asked twice is two, the second with what comes after it.
+@test
+asked_a_place_taken_begins_another_group()
+    assert_eq(groups(TWO, "%r = add.wrap %a, %b\n%u = add.over.u %a, %b\n%v = add.over.u %a, %b\n%t = add.wrap %a, %b"), "0 - 1, 3 - 2")
+
+@test
+asked_a_group_is_of_one_block()
+    assert_eq(groups(TWO, "%r = add.wrap %a, %b\nbr ^n\n^n:\n%u = add.over.u %a, %b"), "- - 2")

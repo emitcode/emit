@@ -14,7 +14,7 @@ import org.emitcode.opt.{OptLevel, O0, O1, O2}
 // `@main(params) -> result` with `body` compiled at `l` as far as selection: its instructions, the
 // arguments' arrivals left out, joined by `; `, without the results' classes.
 private code_at(params: string, result: string, body: string, l: OptLevel) -> string
-    val m = parse_module(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n", 64).unwrap()
+    val m = parse_module(asked_text(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n"), 64).unwrap()
     var out: Buf[string] = buf()
 
     for line in print_mir(compile_with(m, Checks(true, None, l)).unwrap()).split("\n")
@@ -58,7 +58,7 @@ neg_a_checked_subtraction_from_zero_is_negs()
     for l in [O0, O1]
         assert_eq(code_at("%a: i32", "i32", "%r = sub.trap.s i32 0, %a\nret %r", l), "%r = negs.w %a; b.vs ^trap, ^0; ret w0: %r; brk 2")
         assert_eq(code_at("%a: i64", "i64", "%r = sub.trap.u i64 0, %a\nret %r", l), "%r = negs.x %a; b.lo ^trap, ^0; ret x0: %r; brk 2")
-        assert_eq(code_at("%a: i64", "(i64, i1)", "%r, %o = sub.flag.u i64 0, %a\nret %r, %o", l), "%r = negs.x %a; %o = cset.w lo; ret x0: %r, w1: %o")
+        assert_eq(code_at("%a: i64", "(i64, i1)", "%r, %o = sub.over.u i64 0, %a\nret %r, %o", l), "%r = negs.x %a; %o = cset.w lo; ret x0: %r, w1: %o")
 
 @test
 neg_of_a_shifted_operand_is_one_instruction()
@@ -280,9 +280,9 @@ ngc_reads_the_borrow_of_any_subtraction()
         val t = s"%h = sub.borrow.wrap ${ty} 0, %c, %f\nret %d, %h"
         val params = s"%a: ${ty}, %b: ${ty}, %c: ${ty}"
 
-        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = sub.flag.u %a, %b\n${t}"), s"%d = subs.${s} %a, %b; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
-        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = sub.flag.u %a, ${ty} 5\n${t}"), s"%d = subs.${s} %a, 5; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
-        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = neg.flag.u %a\n${t}"), s"%d = negs.${s} %a; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
+        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = sub.over.u %a, %b\n${t}"), s"%d = subs.${s} %a, %b; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
+        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = sub.over.u %a, ${ty} 5\n${t}"), s"%d = subs.${s} %a, 5; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
+        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = neg.over.u %a\n${t}"), s"%d = negs.${s} %a; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
 
 // Three registers: the middle one is `ngcs`, which hands its borrow on.
 @test
@@ -331,13 +331,13 @@ ngc_runs_as_the_ir_does()
         for op in ["neg.wrap %x", "neg.poison.s %x", s"sub.wrap i${n} 0, %x", "neg.trap.s %x  #2:5", "neg.trap.u %x  #2:5"]
             agrees(two_registers(n, s"%r = ${op}"), pairs(64))
 
-        agrees(two_registers(n, "%r, %o = neg.flag.s %x\n%v = ext.u i64, %o"), pairs(64))
+        agrees(two_registers(n, s"%r, %o = sub.over.s i${n} 0, %x\n%v = ext.u i64, %o"), pairs(64))
 
 // The upper half read with a shifted value under the negation, which `neg` alone would have folded.
 @test
 ngc_of_a_shifted_operand_runs_as_the_ir_does()
     for sh in ["shl.mod", "shr.u.mod", "shr.s.mod"]
-        val body = s"%d, %f = sub.flag.u i64 0, %a\n%s = ${sh} %b, i64 7\n%h = sub.borrow.wrap i64 0, %s, %f\nret %d, %h"
+        val body = s"%d, %f = sub.over.u i64 0, %a\n%s = ${sh} %b, i64 7\n%h = sub.borrow.wrap i64 0, %s, %f\nret %d, %h"
 
         assert(code("%a: i64, %b: i64", "(i64, i64)", body).contains("ngc.x"))
         agrees(func_text("%a: i64, %b: i64", "(i64, i64)", body), pairs(64))
@@ -348,7 +348,7 @@ ngc_after_each_subtraction_runs_as_the_ir_does()
     for ty in ["i32", "i64"]
         val n: u32 = if ty == "i32" then 32 else 64
 
-        for sub in ["sub.flag.u %a, %b", s"sub.flag.u %a, ${ty} 5", "neg.flag.u %a", s"sub.flag.u ${ty} 0, %a"]
+        for sub in ["sub.over.u %a, %b", s"sub.over.u %a, ${ty} 5", "neg.over.u %a", s"sub.over.u ${ty} 0, %a"]
             val body = s"%d, %f = ${sub}\n%h = sub.borrow.wrap ${ty} 0, %c, %f\nret %d, %h"
 
             agrees(func_text(s"%a: ${ty}, %b: ${ty}, %c: ${ty}", s"(${ty}, ${ty})", body), triples(n))
@@ -356,9 +356,9 @@ ngc_after_each_subtraction_runs_as_the_ir_does()
 // `ngcs` run by its semantics: the selected `ngc` made to set the flags, and the four read back after it.
 @test
 ngc_ngcs_sets_the_flags_sbcs_from_zero_would()
-    val text = "emit 1\nfunc @main(%a: i64, %b: i64, %c: i64) -> (i64, i64, i64, i64, i64, i64) export {\n%d, %f = sub.flag.u %a, %b\n" +
+    val text = "emit 1\nfunc @main(%a: i64, %b: i64, %c: i64) -> (i64, i64, i64, i64, i64, i64) export {\n%d, %f = sub.over.u %a, %b\n" +
         "%h = sub.borrow.wrap i64 0, %c, %f\nret %d, %h, %a, %a, %a, %a\n}\n"
-    val mm = compile_with(parse_module(text, 64).unwrap(), Checks(true, None, O1)).unwrap()
+    val mm = compile_with(parse_module(asked_text(text), 64).unwrap(), Checks(true, None, O1)).unwrap()
     val f = mm.funcs[0]
     val e = f.entry()
     val old = f.blocks[e.ix()].insts.pop().unwrap()
@@ -492,5 +492,5 @@ neg_checked_from_zero_runs_as_the_ir_does()
         for m in ["trap.s", "trap.u", "trap.su", "wrap"]
             agrees(func_text(s"%a: ${ty}", ty, s"%r = sub.${m} ${ty} 0, %a  #2:5\nret %r"), singles(n))
 
-        for m in ["flag.s", "flag.u", "flag.su"]
+        for m in ["over.s", "over.u", "over.su"]
             agrees(func_text(s"%a: ${ty}", s"(${ty}, i1)", s"%r, %o = sub.${m} ${ty} 0, %a  #2:5\nret %r, %o"), singles(n))

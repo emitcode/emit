@@ -866,8 +866,6 @@ derived(s: *Session, v: u32) -> Option[Rec]
 
     x.op match
         OpArith(k, m) ->
-            if m is OvFlag(_) then return None
-
             if ra != NONE && rb != NONE
                 if k is ArMul then return None
 

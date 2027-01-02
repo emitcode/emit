@@ -144,13 +144,13 @@ private applied(op: Op, args: Buf[IVal], to: u32) -> Ev
         OpAbs(_) -> true
         OpNot -> true
         OpCount(k) -> if k == CtRotl || k == CtRotr then args[1].bits == a else true
+        OpCarry(_, _) | OpCarryOver(_, _) | OpCmpBorrow(_) -> args.len() == 3 && args[1].bits == a && args[2].bits == 1
         _ -> args.len() == 2 && args[1].bits == a
 
     if !fits then return ill()
 
-    // A `flag`-mode operation stands for its flag (D2851).
     eval_int(op, args, to) match
-        RVals(vs) -> Ev(false, vs[vs.len() - 1])
+        RVals(vs) -> Ev(false, vs[0])
         _ -> ill()
 
 // Whether 2ᵃ is a multiple of `b`, a width: `b` is a power of two, and at most 2ᵃ.
@@ -695,6 +695,9 @@ rule_table() -> Buf[Rule]
     t.push(Rule("trunc.wrap (trunc.wrap x) => trunc.wrap x", op1(OpTrunc(TrWrap, to1), op1(OpTrunc(TrWrap, to0), x)), op1(OpTrunc(TrWrap, to1), x), buf(), 1, 2, 0))
     conditions(t)
 
+    questions(t)
+    links(t)
+
     for r in fact_rules()
         t.push(r)
 
@@ -860,114 +863,81 @@ fact_rules() -> Buf[Rule]
     t
 end fact_rules
 
-// -- flags ------------------------------------------------------------------------------------------
+// -- questions --------------------------------------------------------------------------------------
 
-// A `flag`-mode operation in a rule stands for its second result, the flag; the first is always the
-// wrapping operation's value, and needs no rule (D2851).
-
-// When a rule of the flags applies.
-// - `FwAlways`: it gives the flag as a value, and the first result is the wrapping operation;
-// - `FwAlone`: the same, only where nothing reads the first result, before legalisation. Where something does,
-//   one instruction gives both, and the rule's comparison would be another;
-// - `FwRecast`: its right side is a `flag`-mode operation, whose two results stand for the left side's.
-enum FlagWhen
-    FwAlways
-    FwAlone
-    FwRecast
-
-struct FlagRule
-    when: FlagWhen
-    rule: Rule
-
-// The overflow mode's sign of `op`, where it is an `add`, a `sub`, a `mul`, a `neg` or an `abs` in a `flag` mode.
-flag_mode(op: Op) -> Option[Sign] = op match
-    OpArith(_, OvFlag(s)) -> Some(s)
-    OpNeg(OvFlag(s)) -> Some(s)
-    OpAbs(OvFlag(s)) -> Some(s)
-    _ -> None
-
-// `op` in mode `m`, where it is one of those that have an overflow mode.
-in_mode(op: Op, m: Ovf) -> Op = op match
-    OpArith(k, _) -> OpArith(k, m)
-    OpNeg(_) -> OpNeg(m)
-    OpAbs(_) -> OpAbs(m)
-    OpCarry(k, _) -> OpCarry(k, m)
-    _ -> op
-
-// `t` with each `flag`-mode operation wrapping: what the first results of the two sides of a recast are.
-private wrapped(t: Term) -> Term = t match
-    XOp(op, ts) ->
-        var to: Buf[Term] = buf()
-
-        for x in ts
-            to.push(wrapped(x))
-
-        XOp(if flag_mode(op).is_some() then in_mode(op, OvWrap) else op, to)
-    _ -> t
-
-// The rule that recast `r` needs beside itself: its two sides' first results are one value.
-first_results(r: Rule) -> Rule
-    var out = r
-
-    out.name = r.name + ", the value"
-    out.lhs = wrapped(r.lhs)
-    out.rhs = wrapped(r.rhs)
-    out
-
-// The rules of the flags (`flags.sysl`, D2850 to D2852), in the order they are tried.
-flag_table() -> Buf[FlagRule]
-    var t: Buf[FlagRule] = buf()
+// The questions whether an operation overflows (D2851, D3072): where the answer is known, and where a comparison gives
+// it with no more work.
+private questions(t: Buf[Rule])
     val x = XVar(0)
-    val y = XVar(1)
     val c = XConst(1)
     val zero = XLit(0)
     val shl = OpShift(ShShl, AmMod)
     val up = op1(OpCount(CtCtz), c)
+    // The least value, written by way of `C`, which gives each literal its type: -1 moved up by the width and -1.
+    val ones = op2(OpBit(BwOr), c, XLit(-1))
+    val least = op2(shl, ones, op2(OpArith(ArAdd, OvWrap), XWidth(0), ones))
     val above = (cc: Cc, k: i64) -> CTrue(op2(OpCmp(cc), c, XLit(k)))
-    val add = (w: FlagWhen, r: Rule) ->
-        var solved = r
+    val dif = OpOver(ArSub, SgS)
 
-        solved.solver = 64
-        t.push(FlagRule(w, solved))
+    for s in [SgS, SgU]
+        val n = s"over.${sign_name(s)}"
+        val (sum, mul) = (OpOver(ArAdd, s), OpOver(ArMul, s))
 
-    for s in [SgS, SgU, SgSU]
-        val m = OvFlag(s)
-        val n = ovf_name(m)
-        val (sum, dif, mul) = (OpArith(ArAdd, m), OpArith(ArSub, m), OpArith(ArMul, m))
-
-        add(FwAlways, rule(s"add.${n} x, 0 => 0", op2(sum, x, zero), zero, 1))
-        add(FwAlways, rule(s"sub.${n} x, 0 => 0", op2(dif, x, zero), zero, 1))
-        add(FwAlways, rule(s"sub.${n} x, x => 0", op2(dif, x, x), zero, 1))
-        add(FwAlways, rule(s"mul.${n} x, 0 => 0", op2(mul, x, zero), zero, 1))
+        t.push(rule(s"add.${n} x, 0 => 0", op2(sum, x, zero), zero, 1))
+        t.push(rule(s"mul.${n} x, 0 => 0", op2(mul, x, zero), zero, 1))
 
         // The 1 of an `i1` is -1 read signed, and -1 times -1 does not fit.
-        if s == SgU then add(FwAlways, rule(s"mul.${n} x, 1 => 0", op2(mul, x, XLit(1)), zero, 1))
-        else add(FwAlways, rule_all(s"mul.${n} x, C => 0 if C is 1 and above 0", op2(mul, x, c), zero, [above(CcEq, 1), above(CcSgt, 0)], 2, 0))
+        if s == SgU then t.push(rule(s"mul.${n} x, 1 => 0", op2(mul, x, XLit(1)), zero, 1))
+        else t.push(rule_all(s"mul.${n} x, C => 0 if C is 1 and above 0", op2(mul, x, c), zero, [above(CcEq, 1), above(CcSgt, 0)], 2, 0))
 
         // Of a type of three bits or more read signed and of two read unsigned, which hold a 2.
         val conds: Buf[Cond] = buf()
 
         conds.extend([above(CcEq, 2), above(CcUgt, 1)])
 
-        if s != SgU then conds.push(above(CcSgt, 0))
+        if s == SgS then conds.push(above(CcSgt, 0))
 
-        add(FwRecast, rule_all(s"mul.${n} x, C => add.${n} x, x if C is 2", op2(mul, x, c), op2(sum, x, x), conds.view(), 2, 0))
+        t.push(rule_all(s"mul.${n} x, C => add.${n} x, x if C is 2", op2(mul, x, c), op2(sum, x, x), conds.view(), 2, 0))
+
+    t.push(rule("sub.over.s x, 0 => 0", op2(dif, x, zero), zero, 1))
+    t.push(rule("sub.over.s x, x => 0", op2(dif, x, x), zero, 1))
+
+    // As `sub.wrap x, C` is `add.wrap x, -C`, the one form of both. The least value is its own negation.
+    t.push(rule_all("sub.over.s x, C => add.over.s x, -C if C is not the least", op2(dif, x, c), op2(OpOver(ArAdd, SgS), x, op1(OpNeg(OvWrap), c)),
+        [CTrue(op2(OpCmp(CcNe), c, least))], 2, 0))
+
+    // A negation overflows for the least value alone.
+    t.push(rule_if("sub.over.s C, x => cmp.eq x, the least if C is 0", op2(dif, c, x), op2(OpCmp(CcEq), x, least), above(CcEq, 0), 2, 0))
+    t.push(rule_if("mul.over.s x, C => cmp.eq x, the least if C is -1", op2(OpOver(ArMul, SgS), x, c), op2(OpCmp(CcEq), x, least), above(CcEq, -1), 2, 0))
 
     // A power of two is a shift, which overflows where a bit it moves out was set, or, read signed, where
     // shifting back does not give the operand.
-    add(FwAlways, rule_all("mul.flag.u x, C => cmp.ne (x >> the width - ctz C), 0 if pow2 C above 1", op2(OpArith(ArMul, OvFlag(SgU)), x, c),
+    t.push(rule_all("mul.over.u x, C => cmp.ne (x >> the width - ctz C), 0 if pow2 C above 1", op2(OpOver(ArMul, SgU), x, c),
         op2(OpCmp(CcNe), op2(OpShift(ShShrU, AmMod), x, op2(OpArith(ArSub, OvWrap), XWidth(0), up)), zero), [pow2(1), above(CcUgt, 1)], 2, 0))
-    add(FwAlways, rule_all("mul.flag.s x, C => cmp.ne ((x << ctz C) >> ctz C), x if pow2 C above 1", op2(OpArith(ArMul, OvFlag(SgS)), x, c),
+    t.push(rule_all("mul.over.s x, C => cmp.ne ((x << ctz C) >> ctz C), x if pow2 C above 1", op2(OpOver(ArMul, SgS), x, c),
         op2(OpCmp(CcNe), op2(OpShift(ShShrS, AmMod), op2(shl, x, up), up), x), [pow2(1), above(CcSgt, 1)], 2, 0))
+end questions
 
-    add(FwRecast, rule("mul.flag.s x, -1 => neg.flag.s x", op2(OpArith(ArMul, OvFlag(SgS)), x, XLit(-1)), op1(OpNeg(OvFlag(SgS)), x), 1))
+// A link of a chain whose carry in is known: with a 0 it is the plain operation, and a comparison with a borrow of 1
+// takes in the equal operands too, with nothing lost where the second is the greatest: `x < y + 1` is `x <= y`.
+private links(t: Buf[Rule])
+    val x = XVar(0)
+    val y = XVar(1)
+    val c = XConst(2)
+    val known = (k: i64) -> CTrue(op2(OpCmp(CcEq), c, XLit(k)))
 
-    for s in [SgS, SgU]
-        val n = ovf_name(OvFlag(s))
+    for (k, plain) in [(CyAdd, ArAdd), (CySub, ArSub)]
+        for m in modes()
+            t.push(rule_if(s"${carry_name(k)}.${ovf_name(m)} x, y, C => ${arith_name(plain)}.${ovf_name(m)} x, y if C is 0", op3(OpCarry(k, m), x, y, c),
+                op2(OpArith(plain, m), x, y), known(0), 3, 0))
 
-        add(FwRecast, rule(s"sub.${n} 0, x => neg.${n} x", op2(OpArith(ArSub, OvFlag(s)), zero, x), op1(OpNeg(OvFlag(s)), x), 1))
+        for s in [SgS, SgU]
+            if k == CySub && s == SgU then continue
 
-    add(FwAlone, rule("sub.flag.u x, y => cmp.ult x, y", op2(OpArith(ArSub, OvFlag(SgU)), x, y), op2(OpCmp(CcUlt), x, y), 2))
-    add(FwAlone, rule("neg.flag.u x => cmp.ne x, 0", op1(OpNeg(OvFlag(SgU)), x), op2(OpCmp(CcNe), x, zero), 1))
-    t
-end flag_table
+            t.push(rule_if(s"${carry_over_name(k, s)} x, y, C => ${over_name(plain, s)} x, y if C is 0", op3(OpCarryOver(k, s), x, y, c), op2(OpOver(plain, s), x, y),
+                known(0), 3, 0))
+
+    for (cc, with) in [(CcSlt, CcSle), (CcUlt, CcUle), (CcSge, CcSgt), (CcUge, CcUgt)]
+        for (k, to) in [(0, cc), (1, with)]
+            t.push(rule_if(s"cmp.borrow.${cc_name(cc)} x, y, C => cmp.${cc_name(to)} x, y if C is ${k}", op3(OpCmpBorrow(cc), x, y, c), op2(OpCmp(to), x, y), known(k), 3, 0))
+end links

@@ -315,8 +315,12 @@ has_vectors(m: &Module) -> bool
     false
 
 // The nodes `x` counts as where every node is one. No target divides the lanes of integers, so such a
-// division is one of each lane, with the lane taken out and put back (D2641).
-node_weight(m: &Module, x: GVal) -> u64 = if x.op is OpDiv(_, _) && m.is_vec(x.ty) then 3 * u64(m.lanes(x.ty).0) else 1
+// division is one of each lane, with the lane taken out and put back (D2641). Whether a product overflows is three: its
+// high half or its exact form, what that is where it fits, and a comparison.
+node_weight(m: &Module, x: GVal) -> u64 = x.op match
+    OpDiv(_, _) -> if m.is_vec(x.ty) then 3 * u64(m.lanes(x.ty).0) else 1
+    OpOver(ArMul, _) -> 3
+    _ -> 1
 
 private over(op: Op, args: []const Term) -> Term
     var ts: Buf[Term] = buf()

@@ -73,9 +73,11 @@ private stencil() -> Kernel = kernel("stencil", "%a: [f64; %m], %w: f64, %o: out
 // `x + y - z`, where neither may overflow, and it may not be negative.
 private ints() -> Kernel = kernel("ints", "%x: [i64; %n], %y: [i64; %n], %z: [i64; %n], %o: out [i64; %n] noalias", """
         %r = map at (%i) (%xe = %x, %ye = %y, %ze = %z) -> i64 {
-            %s, %sf = add.flag.s %xe, %ye
+            %s = add.wrap %xe, %ye
+            %sf = add.over.s %xe, %ye
             fail.if %sf, 1 (%i)
-            %d, %df = sub.flag.s %s, %ze
+            %d = sub.wrap %s, %ze
+            %df = sub.over.s %s, %ze
             fail.if %df, 2 (%i)
             %low = cmp.slt %d, i64 0
             fail.if %low, 3 (%i)

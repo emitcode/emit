@@ -158,10 +158,12 @@ fact_solver_width(w: u32) -> bool
     false
 
 // Whether the solver tier has transfer functions for node `op`: every operation the graph holds a node
-// of whose facts are made from its operands', in each mode a node takes. `trap` and `flag` modes are
-// skeleton operations, never nodes.
+// of whose facts are made from its operands', in each mode a node takes, but a link that may be poison, of which
+// nothing is said. An operation in a `trap` mode is the skeleton's, never a node.
 fact_op(op: Op) -> bool = op match
     OpArith(_, m) -> m == OvWrap || m is OvPoison(_)
+    OpCarry(_, m) -> m == OvWrap
+    OpOver(_, _) | OpCarryOver(_, _) | OpCmpBorrow(_) -> true
     OpNeg(m) -> m == OvWrap || m == OvPoison(SgS) || m == OvPoison(SgU)
     OpAbs(m) -> m == OvWrap || m == OvPoison(SgS)
     OpDiv(_, m) -> m == DmPoison
@@ -181,6 +183,18 @@ fact_ops() -> Buf[Op]
     for k in [ArAdd, ArSub, ArMul]
         for m in [OvWrap, OvPoison(SgS), OvPoison(SgU), OvPoison(SgSU)]
             out.push(OpArith(k, m))
+
+    for (k, s) in [(ArAdd, SgS), (ArAdd, SgU), (ArSub, SgS), (ArMul, SgS), (ArMul, SgU)]
+        out.push(OpOver(k, s))
+
+    for k in [CyAdd, CySub]
+        out.push(OpCarry(k, OvWrap))
+        out.push(OpCarryOver(k, SgS))
+
+    out.push(OpCarryOver(CyAdd, SgU))
+
+    for cc in [CcSlt, CcSge, CcUlt, CcUge]
+        out.push(OpCmpBorrow(cc))
 
     for m in [OvWrap, OvPoison(SgS), OvPoison(SgU)]
         out.push(OpNeg(m))
@@ -235,8 +249,8 @@ fact_solver(key: string, part: Part) -> u32 = part match
         else 128
     PtRange ->
         if key == "mul.wrap" || key == "mul.poison.s" || key == "mul.poison.u" || key == "mul.poison.su" then 8
-        else if key == "div.u.poison" then 13
-        else if key == "rem.u.poison" then 16
+        else if key == "div.u.poison" || key == "mul.over.s" then 13
+        else if key == "rem.u.poison" || key == "mul.over.u" then 16
         else if key == "popcnt" then 32
         else 128
     PtSound ->

@@ -240,7 +240,7 @@ selfcalls_a_chain_of_joins_of_one_kind()
 @test
 selfcalls_what_is_no_join_stays_a_call()
     for t in ["%t = add.wrap %s, %s\n", "%t = add.trap.s %s, %n\n", "%t = add.trap.u %s, %n\n", "%t = mul.trap.s %s, %n\n", "%t = sub.trap.s %s, %n\n",
-        "%t, %o = add.flag.s %s, %n\n", "%t = shl.mod %s, i32 1\n", "%t = neg.wrap %s\n", "%a = add.wrap %s, %n\n%t = add.wrap %a, %s\n",
+        "%o = add.over.s %s, %n\n%t = ext.u i32, %o\n", "%t = shl.mod %s, i32 1\n", "%t = neg.wrap %s\n", "%a = add.wrap %s, %n\n%t = add.wrap %a, %s\n",
         "%a = add.wrap %s, %n\n%t = add.wrap %a, %a\n", "%t = freeze %s\n", "%c2 = cmp.eq %s, i32 3\n%t = select %c2, i32 1, %n\n"]
         assert_eq(left(joined(t)), "1")
 

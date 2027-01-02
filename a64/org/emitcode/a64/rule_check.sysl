@@ -2,7 +2,7 @@ module org.emitcode.a64
 
 import sysl.buf.{Buf, buf, buf_filled}
 import org.emitcode.ir.{Module, InstId, DConst, parse_module, verify_text}
-import org.emitcode.legal.{Patterns, patterns}
+import org.emitcode.legal.{Patterns, patterns, asked_text}
 import org.emitcode.backend.{RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleSucc, RuleOut, RoValue, StateEntry, TrapKind, ModelRule,
     TargetDesc, FloatOp}
 
@@ -209,7 +209,7 @@ private tpl(params: string, result: string, lines: string) -> string
     for l in lines.split("\n")
         if l != "" then b = b + (if l.starts_with("^") then "" else "    ") + l + "\n"
 
-    b + "}\n"
+    asked_text(b + "}\n")
 
 // `op` of two `ty` operands, returning `result`.
 private two(op: string, ty: string, result: string) -> string = tpl(s"%a: ${ty}, %b: ${ty}", result, s"%r = ${op} %a, %b\nret %r")
@@ -247,7 +247,7 @@ private consts(ty: string) -> Buf[string]
 
 private val ARITH: []const string = ["add", "sub", "mul"]
 private val MODES: []const string = ["wrap", "poison.s", "poison.u", "poison.su", "trap.s", "trap.u", "trap.su"]
-private val FLAGS: []const string = ["flag.s", "flag.u", "flag.su"]
+private val FLAGS: []const string = ["over.s", "over.u", "over.su"]
 private val CCS: []const string = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
 private val DIVS: []const string = ["div.s", "div.u", "rem.s", "rem.u"]
 private val PREDS: []const string = ["oeq", "one", "olt", "ole", "ogt", "oge", "ord", "ueq", "une", "ult", "ule", "ugt", "uge", "uno"]
@@ -282,20 +282,20 @@ private int_templates(out: Buf[(string, string)])
             for k in ["1", "-1", "4096", "2", "0"]
                 out.push((s"${op}.trap.s ${ty} %a, ${k}", with_k(s"${op}.trap.s", ty, k, false, ty)))
                 out.push((s"${op}.trap.u ${ty} %a, ${k}", with_k(s"${op}.trap.u", ty, k, false, ty)))
-                out.push((s"${op}.flag.su ${ty} %a, ${k}", flagged_k(s"${op}.flag.su", ty, k)))
+                out.push((s"${op}.over.su ${ty} %a, ${k}", flagged_k(s"${op}.over.su", ty, k)))
 
         carry_templates(out, ty)
 
         for m in ["wrap", "poison.s", "poison.u", "trap.s", "trap.u"]
             out.push((s"neg.${m} ${ty}", one(s"neg.${m}", ty, ty)))
 
-        for m in ["flag.s", "flag.u"]
+        for m in ["over.s", "over.u"]
             out.push((s"neg.${m} ${ty}", flagged_one(s"neg.${m}", ty)))
 
         for m in ["wrap", "poison.s", "trap.s"]
             out.push((s"abs.${m} ${ty}", one(s"abs.${m}", ty, ty)))
 
-        out.push((s"abs.flag.s ${ty}", flagged_one("abs.flag.s", ty)))
+        out.push((s"abs.over.s ${ty}", flagged_one("abs.over.s", ty)))
 
         for d in DIVS
             for m in ["trap", "poison"]
@@ -387,13 +387,13 @@ private carry_templates(out: Buf[(string, string)], ty: string)
             for m in ["wrap", "trap.s"]
                 out.push((s"${op}.${m} ${ty} ${what}", tpl(s"%a: ${ty}, %c: i1", ty, s"%r = ${op}.${m} ${args}, %c\nret %r")))
 
-            out.push((s"${op}.flag.u ${ty} ${what}", tpl(s"%a: ${ty}, %c: i1", s"(${ty}, i1)", s"%r, %o = ${op}.flag.u ${args}, %c\nret %r, %o")))
+            out.push((s"${op}.over.u ${ty} ${what}", tpl(s"%a: ${ty}, %c: i1", s"(${ty}, i1)", s"%r, %o = ${op}.over.u ${args}, %c\nret %r, %o")))
 
         for k in ["0", "1"]
             out.push((s"${op}.wrap ${ty} carrying ${k}", tpl(s"%a: ${ty}, %b: ${ty}", ty, s"%r = ${op}.wrap %a, %b, i1 ${k}\nret %r")))
 
         // The carry of each operation that leaves one in C, of the kind the link reads and of the other.
-        for from in ["add.flag.u %a, %b", "sub.flag.u %a, %b", "neg.flag.u %a", "add.carry.flag.u %a, %b, i1 1", "sub.borrow.flag.u %a, %b, i1 1"]
+        for from in ["add.over.u %a, %b", "sub.over.u %a, %b", "neg.over.u %a", "add.carry.over.u %a, %b, i1 1", "sub.borrow.over.u %a, %b, i1 1"]
             out.push((s"${op}.wrap ${ty} after ${from}", tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = ${from}\n%r = ${op}.wrap %b, %a, %f\nret %d, %r")))
             out.push((s"${op}.wrap ${ty} 0, 0 after ${from}", tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = ${from}\n%r = ${op}.wrap ${ty} 0, ${ty} 0, %f\nret %d, %r")))
 
@@ -402,13 +402,13 @@ private carry_templates(out: Buf[(string, string)], ty: string)
             out.push((s"${op}.wrap ${ty} after cmp.${cc} 5, %b", tpl(s"%a: ${ty}, %b: ${ty}", ty, s"%f = cmp.${cc} ${ty} 5, %b\n%r = ${op}.wrap %b, %a, %f\nret %r")))
 
     out.push((s"sub.borrow ${ty} with the borrow read twice",
-        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, i1)", s"%d, %f = sub.flag.u %a, %b\n%r = sub.borrow.wrap %b, %a, %f\nret %d, %r, %f")))
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, i1)", s"%d, %f = sub.over.u %a, %b\n%r = sub.borrow.wrap %b, %a, %f\nret %d, %r, %f")))
     out.push((s"sub.borrow ${ty} with the flags written between",
-        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, i1, i1)", s"%d, %f = sub.flag.u %a, %b\n%e = cmp.eq %a, ${ty} 1\n%r = sub.borrow.wrap %b, %a, %f\nret %d, %r, %e, %e")))
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, i1, i1)", s"%d, %f = sub.over.u %a, %b\n%e = cmp.eq %a, ${ty} 1\n%r = sub.borrow.wrap %b, %a, %f\nret %d, %r, %e, %e")))
     out.push((s"add.carry ${ty} of an operand that writes the flags",
-        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = add.flag.u %a, %b\n%m = min.s %a, %b\n%r = add.carry.wrap %m, %a, %f\nret %d, %r")))
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = add.over.u %a, %b\n%m = min.s %a, %b\n%r = add.carry.wrap %m, %a, %f\nret %d, %r")))
     out.push((s"a chain of three ${ty}",
-        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, ${ty})", s"%x, %f = add.flag.u %a, %b\n%y, %g = add.carry.flag.u %b, %b, %f\n%z = add.carry.wrap %a, ${ty} 0, %g\nret %x, %y, %z")))
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, ${ty})", s"%x, %f = add.over.u %a, %b\n%y, %g = add.carry.over.u %b, %b, %f\n%z = add.carry.wrap %a, ${ty} 0, %g\nret %x, %y, %z")))
 
     for cc in ["slt", "sge", "ult", "uge"]
         out.push((s"cmp.borrow.${cc} ${ty}", tpl(s"%a: ${ty}, %b: ${ty}, %c: i1", "i1", s"%r = cmp.borrow.${cc} %a, %b, %c\nret %r")))

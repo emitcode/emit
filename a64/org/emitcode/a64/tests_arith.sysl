@@ -174,10 +174,10 @@ arith_mul_trap_32()
         """)
     assert_eq(line_of(body(bin("mul.trap.u", "i32")), 3), "    tst.x %0, 0xffffffff00000000  #2:5")
 
-// `flag` modes: the overflow as the second result, `cset` of the condition.
+// A value and whether it overflows, by one instruction and a `cset` of the condition.
 @test
-arith_flag_modes_give_the_overflow()
-    assert_eq(body(binf("add.flag.u", "i32")), raw"""
+arith_a_question_is_answered_beside_the_value()
+    assert_eq(body(binf("add.over.u", "i32")), raw"""
             %a:gpr32 = arg w0
             %b:gpr32 = arg w1
             %r:gpr32 = adds.w %a, %b  #2:5
@@ -192,7 +192,7 @@ arith_neg_in_each_mode()
     assert_eq(line_of(body(un("neg.trap.s", "i64")), 1), "    %r:gpr64 = negs.x %a  #2:5")
     assert_eq(line_of(body(un("neg.trap.s", "i64")), 2), "    b.vs ^trap, ^0  #2:5")
     assert_eq(line_of(body(un("neg.trap.u", "i64")), 2), "    b.lo ^trap, ^0  #2:5")
-    assert_eq(line_of(body(unf("neg.flag.u", "i32")), 2), "    %o:gpr32 = cset.w lo  #2:5")
+    assert_eq(line_of(body(unf("neg.over.u", "i32")), 2), "    %o:gpr32 = cset.w lo  #2:5")
 
 // `abs`: `negs`, then the operand where its negation is negative.
 @test
@@ -217,18 +217,18 @@ arith_runs_as_the_ir_does()
                 agrees(bin(s"${op}.${mode}", ty), pairs(n))
 
             for s in ["s", "u", "su"]
-                agrees(binf(s"${op}.flag.${s}", ty), pairs(n))
+                agrees(binf(s"${op}.over.${s}", ty), pairs(n))
 
         for mode in ["wrap", "trap.s", "trap.u", "poison.s"]
             agrees(un(s"neg.${mode}", ty), singles(n))
 
-        agrees(unf("neg.flag.s", ty), singles(n))
-        agrees(unf("neg.flag.u", ty), singles(n))
+        agrees(unf("neg.over.s", ty), singles(n))
+        agrees(unf("neg.over.u", ty), singles(n))
 
         for mode in ["wrap", "trap.s", "poison.s"]
             agrees(un(s"abs.${mode}", ty), singles(n))
 
-        agrees(unf("abs.flag.s", ty), singles(n))
+        agrees(unf("abs.over.s", ty), singles(n))
 
 // Constants as either operand: every edge value, as an immediate or made in a register.
 @test

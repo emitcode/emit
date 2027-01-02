@@ -289,7 +289,8 @@ end Known
 
 // An operation whose results are defined wherever its operands are.
 private keeps_defined(op: ArrayOp) -> bool = op match
-    AoIr(OpArith(_, m)) -> m is OvWrap || m is OvFlag(_)
+    AoIr(OpArith(_, m)) -> m is OvWrap
+    AoIr(OpOver(_, _)) -> true
     AoIr(OpBit(_)) -> true
     AoIr(OpNot) -> true
     AoIr(OpCmp(_)) -> true

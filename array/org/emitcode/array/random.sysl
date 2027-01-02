@@ -59,7 +59,8 @@ private struct Weaver
 
             self.r.below(9) match
                 0 ->
-                    self.line(s"    ${t}, ${o} = mul.flag.s ${last}, i32 3")
+                    self.line(s"    ${t} = mul.wrap ${last}, i32 3")
+                    self.line(s"    ${o} = mul.over.s ${last}, i32 3")
                     self.line(s"    fail.if ${o}, ${self.code()} (${last})")
                 1 ->
                     self.line(s"    ${o} = cmp.eq ${last}, ${other}")

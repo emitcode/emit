@@ -782,7 +782,8 @@ lower_add_overflow_in_i65()
             %8 = load ptr, %7, align 8  #1:94
             %9 = ext.s i65, %4  #1:65
             %10 = ext.u i65, %6  #1:65
-            %11, %12 = add.flag.s %9, %10  #1:65
+            %11 = add.wrap %9, %10  #1:65
+            %12 = add.over.s %9, %10  #1:65
             %13 = trunc.wrap i64, %11  #1:65
             %14 = ext.s i65, %13  #1:65
             %15 = cmp.ne %14, %11  #1:65
@@ -816,7 +817,8 @@ lower_sub_and_mul_overflow()
             %5 = addr $b  #1:67
             %6 = load i32, %5, align 4  #1:67
             %7 = addr $r  #1:71
-            %8, %9 = sub.flag.s %4, %6  #1:41
+            %8 = sub.wrap %4, %6  #1:41
+            %9 = sub.over.s %4, %6  #1:41
             store %8, %7, align 4  #1:41
             %10 = addr $a  #1:99
             %11 = load i32, %10, align 4  #1:99
@@ -825,7 +827,8 @@ lower_sub_and_mul_overflow()
             %14 = addr $r  #1:118
             %15 = ext.s i33, %11  #1:76
             %16 = ext.s i33, %13  #1:76
-            %17, %18 = mul.flag.s %15, %16  #1:76
+            %17 = mul.wrap %15, %16  #1:76
+            %18 = mul.over.s %15, %16  #1:76
             %19 = trunc.wrap i32, %17  #1:76
             %20 = ext.u i33, %19  #1:76
             %21 = cmp.ne %20, %17  #1:76
@@ -838,10 +841,10 @@ lower_sub_and_mul_overflow()
         }
         """)
 
-// The operations of an overflow builtin whose operands are `a` and `b` and whose result is a `to`.
+// What asks whether an overflow builtin overflows, whose operands are `a` and `b` and whose result is a `to`.
 private overflow_op(op: string, params: string, a: string, b: string, to: string) -> string
     for l in lowered(s"int f(${params}) { ${to} r; return __builtin_${op}_overflow(${a}, ${b}, &r); }\n").split("\n")
-        if l.contains(".flag.") then return l[l.index_of(" = ").unwrap() + 3..<l.index_of("  #").unwrap()]
+        if l.contains(".over.") || l.contains("cmp.ult") then return l[l.index_of(" = ").unwrap() + 3..<l.index_of("  #").unwrap()]
 
     "none"
 
@@ -849,18 +852,18 @@ private overflow_op(op: string, params: string, a: string, b: string, to: string
 // `unsigned` is, one too great for the other operand's type widens, and a negative one still asks for a sign.
 @test
 lower_overflow_of_a_constant_is_no_wider_than_its_value()
-    assert_eq(overflow_op("mul", "unsigned a", "a", "60", "unsigned"), "mul.flag.u %2, i32 60")
-    assert_eq(overflow_op("add", "unsigned long a", "a", "1", "unsigned long"), "add.flag.u %2, i64 1")
-    assert_eq(overflow_op("sub", "unsigned long a", "0", "a", "unsigned long"), "sub.flag.u i64 0, %2")
-    assert_eq(overflow_op("add", "int a", "a", "5u", "int"), "add.flag.s %2, i32 5")
-    assert_eq(overflow_op("add", "int a", "a", "2147483647", "int"), "add.flag.s %2, i32 2147483647")
+    assert_eq(overflow_op("mul", "unsigned a", "a", "60", "unsigned"), "mul.over.u %2, i32 60")
+    assert_eq(overflow_op("add", "unsigned long a", "a", "1", "unsigned long"), "add.over.u %2, i64 1")
+    assert_eq(overflow_op("sub", "unsigned long a", "0", "a", "unsigned long"), "cmp.ult i64 0, %2")
+    assert_eq(overflow_op("add", "int a", "a", "5u", "int"), "add.over.s %2, i32 5")
+    assert_eq(overflow_op("add", "int a", "a", "2147483647", "int"), "add.over.s %2, i32 2147483647")
     // 2^31 takes 32 bits and an `int` a sign, so 33.
-    assert(overflow_op("add", "int a", "a", "2147483648u", "int").starts_with("add.flag.s %4, i33 "))
-    assert(overflow_op("add", "unsigned a", "a", "4294967296", "unsigned").starts_with("add.flag.u %4, i33 "))
+    assert(overflow_op("add", "int a", "a", "2147483648u", "int").starts_with("add.over.s %4, i33 "))
+    assert(overflow_op("add", "unsigned a", "a", "4294967296", "unsigned").starts_with("add.over.u %4, i33 "))
     // -1 beside an `unsigned`.
-    assert(overflow_op("add", "unsigned a", "a", "-1", "unsigned").starts_with("add.flag.s %4, i33 -1"))
-    assert_eq(overflow_op("add", "long a", "a", "-1", "long"), "add.flag.s %2, i64 -1")
-    assert_eq(overflow_op("sub", "int a", "a", "-2147483647-1", "int"), "sub.flag.s %2, i32 -2147483648")
+    assert(overflow_op("add", "unsigned a", "a", "-1", "unsigned").starts_with("add.over.s %4, i33 -1"))
+    assert_eq(overflow_op("add", "long a", "a", "-1", "long"), "add.over.s %2, i64 -1")
+    assert_eq(overflow_op("sub", "int a", "a", "-2147483647-1", "int"), "sub.over.s %2, i32 -2147483648")
 
 @test
 run_overflow_of_constants()

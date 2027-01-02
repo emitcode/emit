@@ -902,8 +902,8 @@ private struct Packer
 
     // The second operand with which the operation of `i` gives its first.
     private nothing_for(self, i: InstId) -> Option[i64] = self.f.inst_at(i).op match
-        OpArith(ArMul, m) -> if m is OvTrap(_) | OvFlag(_) then None else Some(1)
-        OpArith(_, m) -> if m is OvTrap(_) | OvFlag(_) then None else Some(0)
+        OpArith(ArMul, m) -> if m is OvTrap(_) then None else Some(1)
+        OpArith(_, m) -> if m is OvTrap(_) then None else Some(0)
         OpBit(BwAnd) -> Some(-1)
         OpBit(_) -> Some(0)
         OpShift(_, _) -> Some(0)

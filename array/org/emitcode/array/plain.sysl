@@ -604,9 +604,9 @@ private[array] struct Plain
         var over = self.b.int(1, 0)
 
         for n in by
-            val (x, o) = self.b.arith_flag(ArMul, SgS, bytes, n)
+            val o = self.b.over(ArMul, SgS, bytes, n)
 
-            bytes = x
+            bytes = self.b.mul(OvWrap, bytes, n)
             over = self.either(over, o)
 
         // An extent of 0 makes the size 0, whatever the others are.

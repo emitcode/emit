@@ -263,7 +263,7 @@ rules_a_clean_width_is_compared_whole()
 // A form writing two values, the second the template's flag.
 @test
 rules_a_form_with_two_outputs()
-    val ir = fn2("i64", "(i64, i1)", "    %r, %o = add.flag.u %a, %b\n    ret %r, %o\n")
+    val ir = fn2("i64", "(i64, i1)", "    %r = add.wrap %a, %b\n    %o = add.over.u %a, %b\n    ret %r, %o\n")
 
     assert_eq(check([case_of("adc", "add@x", ir, straight([qi(QAddc, [0, 1], [2, 3])], 4, [0, 1], [RoValue(2), RoValue(3)]))]), "")
     // The outputs swapped.
@@ -274,7 +274,7 @@ rules_a_form_with_two_outputs()
 // The flag as one unit of a state (D991): the template's output is that unit.
 @test
 rules_an_output_in_a_state_unit()
-    val ir = fn2("i64", "(i64, i1)", "    %r, %o = add.flag.u %a, %b\n    ret %r, %o\n")
+    val ir = fn2("i64", "(i64, i1)", "    %r = add.wrap %a, %b\n    %o = add.over.u %a, %b\n    ret %r, %o\n")
 
     assert_eq(check([case_of("adds", "add@x", ir, straight([qi(QAdds, [0, 1], [2])], 3, [0, 1], [RoValue(2), RoUnit("f.c")]))]), "")
     // Unit 1 is the zero flag, not the carry.
@@ -286,7 +286,7 @@ rules_an_output_in_a_state_unit()
 // have, and a state the target does not declare are each refused by name.
 @test
 rules_an_output_names_a_declared_unit()
-    val ir = fn2("i64", "(i64, i1)", "    %r, %o = add.flag.u %a, %b\n    ret %r, %o\n")
+    val ir = fn2("i64", "(i64, i1)", "    %r = add.wrap %a, %b\n    %o = add.over.u %a, %b\n    ret %r, %o\n")
     val at = (o: string) -> straight([qi(QAdds, [0, 1], [2])], 3, [0, 1], [RoValue(2), RoUnit(o)])
 
     assert_eq(check([case_of("adds", "add@x", ir, at("f"))]), "case 'adds' (add@x): an output names 'f', a whole state, not one of its units\n")

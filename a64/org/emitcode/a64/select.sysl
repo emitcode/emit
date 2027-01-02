@@ -203,6 +203,8 @@ struct Selector
     filled: Buf[u32] = buf()
     // By IR `ValueId`: a float lane in `filled` whose one reader as a scalar copies it where it reads it.
     late: Buf[bool] = buf()
+    // The values and the questions over the same operands that one instruction gives (D3073).
+    asks: AskedGroups = AskedGroups()
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -262,6 +264,11 @@ struct Selector
     aty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.src.arg(i, k))
     result(self, i: InstId, k: u32) -> ValueId = self.src.inst_at(i).result(k)
     rty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.result(i, k))
+
+    // Whether operation `i` is answered by the instruction selected for an earlier one of its group.
+    answered(self, i: InstId) -> bool = self.asks.group_of(i) match
+        Some(g) -> g.lead != i
+        None -> false
 
     // The refusal of IR operation `i` for `why`.
     refuse(self, i: InstId, why: string) -> string = s"@${self.src.name}: ${op_word(self.src.inst_at(i).op)}: ${why}"
@@ -326,19 +333,33 @@ struct Selector
     // Emits `op`, which does nothing but set the flags, unless they are still what the same comparison of the
     // same registers left them (D2610): then the instruction that did stands for both, and has the place of each.
     set_flags(*self, op: MOp, args: []const ValueId)
-        self.flags_from(op, args) match
-            Some(i) ->
-                val l = self.f.inst_at(i).loc
+        if !self.flags_shared(op, args) then self.emit0(op, args)
 
-                if !self.f.holds(l, self.loc) then self.f.insts[i.ix()].loc = self.f.fuse(l, self.loc)
-            None -> self.emit0(op, args)
+    // Whether an instruction not far back in this block sets the flags as `op` of `args` does, or does from now on.
+    private flags_shared(*self, op: MOp, args: []const ValueId) -> bool
+        val (i, as_is) = self.flags_from(op, args) match
+            Some(p) -> p
+            None -> return false
+        val l = self.f.inst_at(i).loc
+
+        if !self.f.holds(l, self.loc) then self.f.insts[i.ix()].loc = self.f.fuse(l, self.loc)
+
+        if !as_is then self.f.insts[i.ix()].op = sub_of(op).unwrap().1
+
+        true
 
     // Whether the flags are still what `op` of `args`, made not far back in this block, left them.
-    flags_stand(self, op: MOp, args: []const ValueId) -> bool = self.flags_from(op, args).is_some()
+    flags_stand(self, op: MOp, args: []const ValueId) -> bool = self.flags_from(op, args) match
+        Some((_, as_is)) -> as_is
+        None -> false
 
-    // The instruction `op` of `args`, made not far back in this block, whose flags still stand.
-    private flags_from(self, op: MOp, args: []const ValueId) -> Option[InstId]
+    // The instruction `op` of `args`, made not far back in this block, whose flags still stand, or the one that makes a
+    // value and sets them as `op` does (`sub_of`), and whether it does as it is: one that makes the value alone may set
+    // them too, where nothing since reads the flags from before it.
+    private flags_from(self, op: MOp, args: []const ValueId) -> Option[(InstId, bool)]
         val insts = self.f.block_at(self.cur).insts
+        val made = sub_of(op)
+        var read = false
         var k = insts.len()
 
         while k > 0 && k + FLAGS_REACH > insts.len()
@@ -346,20 +367,63 @@ struct Selector
 
             val n = self.f.inst_at(insts[k])
 
-            if n.op == op && n.args_len == u32(args.len)
-                var same = true
+            if self.same_args(insts[k], args)
+                if n.op == op then return Some((insts[k], true))
 
-                for j in 0..<args.len
-                    if self.f.arg(insts[k], u32(j)) != args[j] then same = false
+                made match
+                    Some((plain, set)) ->
+                        if n.op == set then return Some((insts[k], true))
 
-                if same then return Some(insts[k])
+                        if n.op == plain && !read then return Some((insts[k], false))
+                    None -> ()
 
             val st = op_state(n.op)
 
             if !st.sets.is_empty() || !st.clobbers.is_empty() then return None
 
+            read = read || !st.uses.is_empty()
+
         None
     end flags_from
+
+    // Whether instruction `i` is of the registers `args`.
+    private same_args(self, i: InstId, args: []const ValueId) -> bool
+        if self.f.inst_at(i).args_len != u32(args.len) then return false
+
+        for j in 0..<args.len
+            if self.f.arg(i, u32(j)) != args[j] then return false
+
+        true
+
+    // Whether the flags are those of 0 less register `r`, which a negation not far back in this block made.
+    negated(*self, sz: Sz, r: ValueId) -> bool = self.flags_shared(MNeg(sz, SkLsl, true, 0), [r])
+
+    // The value of `op`, a subtraction or an `add` of a constant, by an instruction in the place of the comparison not
+    // far back in this block that it is of: what reads that comparison's flags reads the same ones. `None` where there
+    // is no such comparison.
+    private beside_compare(*self, op: MOp, args: []const ValueId, c: RegClass) -> Option[ValueId]
+        val insts = self.f.block_at(self.cur).insts
+        var k = insts.len()
+
+        while k > 0 && k + FLAGS_REACH > insts.len()
+            k -= 1
+
+            val at = insts[k]
+            val (plain, set) = sub_of(self.f.inst_at(at).op) match
+                Some(p) -> p
+                None -> continue
+
+            if plain == op && self.f.inst_at(at).nresults == 0 && self.same_args(at, args)
+                val l = self.f.fuse(self.f.inst_at(at).loc, self.loc)
+                val i = self.f.inst(self.cur, set, args, [c], [], 0, "", l)
+                val b = self.f.blocks[self.cur.ix()].insts
+
+                b.pop()
+                b[k] = i
+                return Some(self.f.inst_at(i).result(0))
+
+        None
+    end beside_compare
 
     // The pending operation defining IR value `v`, if it waits for its user.
     pending_def(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
@@ -504,7 +568,13 @@ struct Selector
 
         i
 
-    emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId = self.f.inst_at(self.emit(op, args, [c])).result(0)
+    emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId
+        if op is MAlu(AlSub, _, _, _) || op is MAluI(AlSub, _, _) || op is MAluI(AlAdd, _, _)
+            self.beside_compare(op, args, c) match
+                Some(r) -> return r
+                None -> ()
+
+        self.f.inst_at(self.emit(op, args, [c])).result(0)
 
     emit0(*self, op: MOp, args: []const ValueId)
         self.emit(op, args, [])
@@ -688,6 +758,12 @@ struct Selector
                 return c
             None -> ()
 
+        self.as_negation(cc, sz, a, b) match
+            Some(c) ->
+                self.leave(saved)
+                return c
+            None -> ()
+
         val swap = self.imm(b).is_none() && (self.imm(a).is_some() || (self.taken_in(a) && !self.taken_in(b)))
         val joined = (cc == CcEq || cc == CcNe) && self.imm(b) == Some(0) && self.same_all(a, sz)
 
@@ -696,6 +772,28 @@ struct Selector
         self.leave(saved)
         cc_cond(if swap then cc_swap(cc) else cc)
     end compare
+
+    // The condition `a` is the least value, or 0, under, or is not (`cc`), from the flags of its negation, which overflows
+    // for the one and borrows for every value but the other: where `neg` of it stands beside the comparison. Without one
+    // the least value is the one that `cmp a, #1` overflows for, and no constant is made.
+    private as_negation(*self, cc: Cc, sz: Sz, a: ValueId, b: ValueId) -> Option[Cond]
+        val least = u64(1) << u64(sz_bits(sz) - 1)
+        val k = self.imm(b)
+
+        if (cc != CcEq && cc != CcNe) || (k != Some(0) && k != Some(least)) then return None
+
+        // An operand that waits has no register yet, so nothing negated it; what is 0 may be tested in its own way.
+        if k == Some(0) && self.vals[a.ix()] == NO_ID then return None
+
+        val r = self.reg(a)
+        val beside = self.negated(sz, r)
+
+        if k == Some(0) then return if !beside then None elif cc == CcEq then Some(CoHs) else Some(CoLo)
+
+        if !beside then self.set_flags(MCmpI(sz, 1), [r])
+
+        Some(if cc == CcEq then CoVs else CoVc)
+    end as_negation
 
     // Sets the flags so that the returned condition holds exactly when the `i1` `v` is 1: a pending
     // comparison is folded, and so is a chain of them (`conds.sysl`); a pending `not` inverts the condition
@@ -874,6 +972,14 @@ struct Selector
     // back session picked one for it, else by the hand rules.
     select(*self, i: InstId) -> string
         val before = self.emitted
+
+        self.asks.group_of(i) match
+            Some(g) ->
+                val e = s_asked(self, g)
+
+                self.by_hand += self.emitted - before
+                return e
+            None -> ()
 
         // A chain of comparisons is dearer as the operations it is made of, whatever forms they take.
         if self.chain_value(i)
@@ -1147,6 +1253,15 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
     var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
         chosen, picks, rules)
 
+    c.asks = asked_groups(m, f, NO_ID)
+
+    // A group's operands are read once, by its first member.
+    for b in order
+        for i in f.block_at(b).insts
+            if c.answered(i)
+                for v in f.args(i)
+                    c.uses[v.ix()] -= 1
+
     c.shared = share_comparisons(&c, order)
     share_lanes(&c, order)
     c.named = buf_filled(f.values.len(), 0)
@@ -1190,6 +1305,8 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
         for i in f.block_at(b).insts
             val n = f.inst_at(i)
 
+            if c.answered(i) then continue
+
             if deferred(&c, b, i)
                 val d = wait_depth(&c, deep.view(), i)
 
@@ -1227,6 +1344,15 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
 
     Ok((g, c.by_rule, c.by_hand))
 end select_counted
+
+// The instruction that makes the value comparison `op` takes the flags of, and that instruction setting them: a
+// comparison is a subtraction whose value nobody keeps.
+private sub_of(op: MOp) -> Option[(MOp, MOp)] = op match
+    MCmp(sz, k, by) -> Some((MAlu(AlSub, sz, k, by), MAlu(AlSubs, sz, k, by)))
+    MCmpI(sz, v) -> Some((MAluI(AlSub, sz, v), MAluI(AlSubs, sz, v)))
+    MCmnI(sz, v) -> Some((MAluI(AlAdd, sz, v), MAluI(AlAdds, sz, v)))
+    MNeg(sz, k, true, by) -> Some((MNeg(sz, k, false, by), op))
+    _ -> None
 
 // How far back `set_flags` looks for the comparison that set the flags.
 val FLAGS_REACH: usize = 16
@@ -1300,7 +1426,7 @@ private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
     if n.nresults != 1 || !desc(n.op).pure() then return false
 
     // A link of a chain stands right after the one whose carry it takes, where C still holds it (D2538).
-    if n.op is OpCarry(_, _) then return false
+    if n.op is OpCarry(_, _) || c.asks.group_of(i).is_some() then return false
 
     if c.shared[i.ix()] != 0 then return true
 

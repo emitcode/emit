@@ -61,6 +61,19 @@ private wider(x: string, by: u32, signed: bool) -> string = s"((_ ${if signed th
 private overflows(op: string, a: string, b: string, w: u32, signed: bool) -> string =
     s"(distinct (${op} ${wider(a, w, signed)} ${wider(b, w, signed)}) ${wider(s"(${op} ${a} ${b})", w, signed)})"
 
+private ring_smt(k: Arith) -> string = k match
+    ArAdd -> "bvadd"
+    ArSub -> "bvsub"
+    ArMul -> "bvmul"
+
+// Whether the link `op` (`bvadd` or `bvsub`) of `xs`, two operands of one width and the carry in, overflows read as
+// signed or as unsigned: the result two bits wider is not the extension of its low bits.
+private link_misfits(op: string, xs: Buf[Sm], signed: bool) -> string
+    val w = xs[0].w
+    val whole = s"(${op} (${op} ${wider(xs[0].v, 2, signed)} ${wider(xs[1].v, 2, signed)}) ${wider(xs[2].v, w + 1, false)})"
+
+    s"(distinct ${whole} ${wider(s"((_ extract ${w - 1} 0) ${whole})", 2, signed)})"
+
 // How many of `a`'s `w` bits are set, and how many zeros are below its lowest set bit, as `w` bits.
 private popcount(a: string, w: u32) -> string
     var out = bv(0, w)
@@ -124,21 +137,38 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
         poison = either(poison, x.p)
 
     op match
+        OpOver(k, s) ->
+            if xs.len() != 2 || xs[1].w != w then return no()
+
+            Sm(false, s"(ite ${overflows(ring_smt(k), a.v, xs[1].v, w, s == SgS)} #b1 #b0)", poison, 1)
+        // A link is exact two bits wider, where neither its sum nor the operand with its borrow wraps.
+        OpCarry(k, m) ->
+            if xs.len() != 3 || xs[1].w != w || xs[2].w != 1 then return no()
+
+            val name = ring_smt(if k == CyAdd then ArAdd else ArSub)
+            val by = if w == 1 then xs[2].v else wider(xs[2].v, w - 1, false)
+            val on = m match
+                OvWrap -> "false"
+                OvPoison(SgSU) -> either(link_misfits(name, xs, true), link_misfits(name, xs, false))
+                OvPoison(s) -> link_misfits(name, xs, s == SgS)
+                _ -> return no()
+
+            Sm(false, s"(${name} (${name} ${a.v} ${xs[1].v}) ${by})", either(poison, on), w)
+        OpCarryOver(k, s) ->
+            if xs.len() != 3 || xs[1].w != w || xs[2].w != 1 then return no()
+
+            Sm(false, s"(ite ${link_misfits(ring_smt(if k == CyAdd then ArAdd else ArSub), xs, s == SgS)} #b1 #b0)", poison, 1)
+        OpCmpBorrow(cc) ->
+            if xs.len() != 3 || xs[1].w != w || xs[2].w != 1 then return no()
+
+            val signed = cc == CcSlt || cc == CcSge
+
+            Sm(false, s"(ite (${cc_smt(cc)} ${wider(a.v, 2, signed)} (bvadd ${wider(xs[1].v, 2, signed)} ${wider(xs[2].v, w + 1, false)})) #b1 #b0)", poison, 1)
         OpArith(k, m) ->
             if xs.len() != 2 || xs[1].w != w then return no()
 
-            val name = k match
-                ArAdd -> "bvadd"
-                ArSub -> "bvsub"
-                ArMul -> "bvmul"
+            val name = ring_smt(k)
             val b = xs[1].v
-
-            // A `flag`-mode operation stands for its flag (D2851).
-            if m is OvFlag(_)
-                val s = ovf_sign(m).unwrap()
-                val f = if s == SgSU then either(overflows(name, a.v, b, w, true), overflows(name, a.v, b, w, false)) else overflows(name, a.v, b, w, s == SgS)
-
-                return Sm(false, s"(ite ${f} #b1 #b0)", poison, 1)
 
             val on = m match
                 OvWrap -> "false"
@@ -154,7 +184,6 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
             OvWrap -> Sm(false, s"(bvneg ${a.v})", poison, w)
             OvPoison(SgS) -> Sm(false, s"(bvneg ${a.v})", either(poison, overflows("bvsub", bv(0, w), a.v, w, true)), w)
             OvPoison(SgU) -> Sm(false, s"(bvneg ${a.v})", either(poison, overflows("bvsub", bv(0, w), a.v, w, false)), w)
-            OvFlag(s) -> Sm(false, s"(ite ${overflows("bvsub", bv(0, w), a.v, w, s == SgS)} #b1 #b0)", poison, 1)
             _ -> no()
         // `abs` of the least signed value is itself, or poison with `poison.s`.
         OpAbs(m) ->
@@ -643,8 +672,13 @@ end fact_query_by
 private operands_of(op: Op) -> u32 = op match
     OpNot | OpNeg(_) | OpAbs(_) | OpExt(_, _) | OpTrunc(_, _) | OpPtrAddr -> 1
     OpCount(k) -> if k == CtRotl || k == CtRotr then 2 else 1
-    OpSelect -> 3
+    OpSelect | OpCarry(_, _) | OpCarryOver(_, _) | OpCmpBorrow(_) -> 3
     _ -> 2
+
+// Whether node `op` gives an `i1` whatever its operands are.
+gives_truth(op: Op) -> bool = op match
+    OpCmp(_) | OpCmpBorrow(_) | OpOver(_, _) | OpCarryOver(_, _) -> true
+    _ -> false
 
 // Every query of `part` of node `op`'s facts as `transfer` makes them, over `among`, each with the
 // widest width it involves: one width for the operands and the result (a `select`'s condition is
@@ -672,9 +706,9 @@ fact_queries_by(transfer: Transfer, op: Op, part: Part, among: []const u32) -> B
                 _ ->
                     if from == to
                         for k in 0..<operands_of(op)
-                            ws.push(if op == OpSelect && k == 0 then 1 else from)
+                            ws.push(if op == OpSelect && k == 0 || k == 2 && op != OpSelect then 1 else from)
 
-                        add(ws, if op is OpCmp(_) then 1 else from, from)
+                        add(ws, if gives_truth(op) then 1 else from, from)
 
     out
 end fact_queries_by

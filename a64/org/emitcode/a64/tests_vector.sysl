@@ -69,8 +69,8 @@ vector_comparisons_run()
 @test(timeout: 200000)
 vector_carry_chains_run()
     for (ty, _) in WIDTHS
-        ints(ty, "%l, %k = add.flag.u %x, %y\n%h = add.carry.wrap %y, %x, %k\n%r = xor %l, %h\n")
-        ints(ty, "%l, %k = sub.flag.u %x, %y\n%h = sub.borrow.wrap %y, %x, %k\n%r = xor %l, %h\n")
+        ints(ty, "%l, %k = add.over.u %x, %y\n%h = add.carry.wrap %y, %x, %k\n%r = xor %l, %h\n")
+        ints(ty, "%l, %k = sub.over.u %x, %y\n%h = sub.borrow.wrap %y, %x, %k\n%r = xor %l, %h\n")
         ints(ty, "%k = cmp.ult %x, %y\n%m = cmp.borrow.slt %y, %x, %k\n%r = select %m, %x, %y\n")
 
 @test(timeout: 200000)

@@ -158,7 +158,7 @@ select_a_wrap_pattern_takes_every_poison_mode_and_nothing_else()
         assert(mach_like(OpArith(k, OvWrap), OpArith(k, OvPoison(SgU))))
         assert(mach_like(OpArith(k, OvWrap), OpArith(k, OvPoison(SgSU))))
         assert(!mach_like(OpArith(k, OvWrap), OpArith(k, OvTrap(SgS))))
-        assert(!mach_like(OpArith(k, OvWrap), OpArith(k, OvFlag(SgU))))
+        assert(!mach_like(OpArith(k, OvWrap), OpOver(k, SgU)))
         assert(!mach_like(OpArith(k, OvPoison(SgS)), OpArith(k, OvWrap)))
 
     assert(!mach_like(OpArith(ArAdd, OvWrap), OpArith(ArSub, OvWrap)))
