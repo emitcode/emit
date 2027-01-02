@@ -628,7 +628,7 @@ a_trap_is_the_first_lane_s()
 
 @test
 an_overflow_flag_is_a_mask() =
-    assert_eq(vdiff(["<2 x i32>", "<2 x i32>"], "<2 x i32>", "    %r, %o = add.flag.s %a0, %a1\n    %e = ext.u <2 x i32>, %o\n    %x = xor %r, %e\n    ret %x\n",
+    assert_eq(vdiff(["<2 x i32>", "<2 x i32>"], "<2 x i32>", "    %r = add.wrap %a0, %a1\n    %o = add.over.s %a0, %a1\n    %e = ext.u <2 x i32>, %o\n    %x = xor %r, %e\n    ret %x\n",
         ["2147483647, 9, 1, 11"], "ret i32 -2147483647, i32 20"), "")
 
 // The links of a carry chain over vectors are each lane's own, by the target's carry where it has one and
@@ -643,9 +643,9 @@ the_links_of_a_carry_chain_go_by_lanes()
 
     bs.push(("carry", Bench(native_carry, "", 64)))
 
-    assert_eq(each_int_on(bs, (_) -> "    %l, %c = add.flag.u %a0, %a1\n    %h, %d = add.carry.flag.u %a1, %a0, %c\n" +
+    assert_eq(each_int_on(bs, (_) -> "    %l = add.wrap %a0, %a1\n    %c = add.over.u %a0, %a1\n    %h = add.carry.wrap %a1, %a0, %c\n    %d = add.carry.over.u %a1, %a0, %c\n" +
         "    %t = add.carry.wrap %l, %h, %d\n    ret %t\n"), "")
-    assert_eq(each_int_on(bs, (_) -> "    %l, %c = sub.flag.u %a0, %a1\n    %h, %d = sub.borrow.flag.u %a1, %a0, %c\n" +
+    assert_eq(each_int_on(bs, (_) -> "    %l = sub.wrap %a0, %a1\n    %c = cmp.ult %a0, %a1\n    %h = sub.borrow.wrap %a1, %a0, %c\n    %d = cmp.borrow.ult %a1, %a0, %c\n" +
         "    %t = sub.borrow.wrap %l, %h, %d\n    ret %t\n"), "")
 
     for cc in ["ult", "uge", "slt", "sge"]

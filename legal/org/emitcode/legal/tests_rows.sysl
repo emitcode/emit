@@ -425,14 +425,14 @@ an_optional_family_is_written_out_where_its_row_says()
     val two = ["min.s", "min.u", "max.s", "max.u", "rotl", "rotr", "add.trap.s", "add.trap.u", "sub.trap.s", "sub.trap.su", "mul.trap.s", "mul.trap.u",
         "add.trap.su", "sub.trap.u", "mul.trap.su"]
     val one = ["abs.wrap", "abs.trap.s", "abs.poison.s", "neg.trap.s", "neg.trap.u", "bitrev"]
-    val flags = ["add.flag.s", "add.flag.u", "add.flag.su", "sub.flag.s", "sub.flag.u", "sub.flag.su", "mul.flag.s", "mul.flag.u", "mul.flag.su"]
+    val flags = ["add.over.s", "add.over.u", "add.over.su", "sub.over.s", "sub.over.u", "sub.over.su", "mul.over.s", "mul.over.u", "mul.over.su"]
     val b = with_optional([])
     val swaps: []const u32 = [16, 32, 64]
 
     assert_eq(lines_on(b, two, bin, 2, RW), lines(two, bin, 2, RW))
     assert_eq(lines_on(b, one, un, 1, RW), lines(one, un, 1, RW))
     assert_eq(lines_on(b, flags, binf, 2, RW), lines(flags, binf, 2, RW))
-    assert_eq(lines_on(b, ["neg.flag.s", "neg.flag.u", "abs.flag.s"], unf, 1, RW), lines(["neg.flag.s", "neg.flag.u", "abs.flag.s"], unf, 1, RW))
+    assert_eq(lines_on(b, ["neg.over.s", "neg.over.u", "abs.over.s"], unf, 1, RW), lines(["neg.over.s", "neg.over.u", "abs.over.s"], unf, 1, RW))
     assert_eq(lines_on(b, ["bswap"], un, 1, swaps), lines(["bswap"], un, 1, swaps))
 
 // The step's own text for each, at a register's width.
@@ -459,14 +459,14 @@ an_optional_family_s_expansions()
     // An amount of 0, or of the width, leaves the value.
     assert_eq(body("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = rotl %a, i64 0  #2:5\n    ret %r\n}\n"), "")
     assert_eq(body("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = rotr %a, i64 64  #2:5\n    ret %r\n}\n"), "")
-    assert_eq(body(binf("add.flag.u", "i64")), "%r = add.wrap %a, %b  #2:5\n%f = cmp.ult %r, %a  #2:5")
-    assert_eq(body(binf("sub.flag.u", "i64")), "%r = sub.wrap %a, %b  #2:5\n%f = cmp.ult %a, %b  #2:5")
+    assert_eq(body(binf("add.over.u", "i64")), "%r = add.wrap %a, %b  #2:5\n%f = cmp.ult %r, %a  #2:5")
+    assert_eq(body(binf("sub.over.u", "i64")), "%r = sub.wrap %a, %b  #2:5\n%f = cmp.ult %a, %b  #2:5")
 
 // Where the row has an instruction, and where there is no row, the operation stays.
 @test
 an_optional_family_with_an_instruction_stays()
-    for t in [bin("min.s", "i64"), bin("max.u", "i32"), bin("rotl", "i32"), un("bswap", "i64"), un("bitrev", "i32"), un("abs.wrap", "i64"), binf("add.flag.s", "i64"),
-            binf("mul.flag.u", "i32"), bin("sub.trap.u", "i64")]
+    for t in [bin("min.s", "i64"), bin("max.u", "i32"), bin("rotl", "i32"), un("bswap", "i64"), un("bitrev", "i32"), un("abs.wrap", "i64"), binf("add.over.s", "i64"),
+            binf("mul.over.u", "i32"), bin("sub.trap.u", "i64")]
         val left = legalised(t)
 
         assert_eq(legalised_on(with_optional([32, 64]), t), left)

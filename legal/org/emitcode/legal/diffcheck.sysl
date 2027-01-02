@@ -613,14 +613,45 @@ end soft_body
 // `@main(%a, %b)` returning `op %a, %b` of type `ty`, at 2:5.
 bin(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> ${ty} {\n    %r = ${op} %a, %b  #2:5\n    ret %r\n}\n"
 
-// The same for a `flag` mode, returning the value and the flag.
-binf(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> (${ty}, i1) {\n    %r, %f = ${op} %a, %b  #2:5\n    ret %r, %f\n}\n"
+// The lines that make `%r`, an operation on `args` of type `ty` in `wrap`, and `%f`, whether it overflows. `op` is the
+// question (`add.over.s`, `sub.borrow.over.u`, `neg.over.s`), which a comparison answers where the IR has no operation of
+// that name; for `su` it is the `or` of the two.
+asked_lines(op: string, ty: string, args: string) -> string
+    val parts = op.split(".over.")
+    val (word, sign) = (parts[0], parts[1])
+    val x = args.split(",")[0]
+    val ask = (s: string) -> (word, s) match
+        ("sub", "u") -> s"cmp.ult ${args}"
+        ("sub.borrow", "u") -> s"cmp.borrow.ult ${args}"
+        ("neg", "u") -> s"cmp.ne ${x}, ${ty} 0"
+        ("neg", _) -> s"cmp.eq ${x}, ${ty} ${minimum_text(ty)}"
+        ("abs", _) -> s"cmp.eq ${x}, ${ty} ${minimum_text(ty)}"
+        _ -> s"${word}.over.${s} ${args}"
+    val value = s"    %r = ${word}.wrap ${args}  #2:5\n"
+
+    if sign == "su" then s"${value}    %fs = ${ask("s")}  #2:5\n    %fu = ${ask("u")}  #2:5\n    %f = or %fs, %fu  #2:5\n"
+    else s"${value}    %f = ${ask(sign)}  #2:5\n"
+end asked_lines
+
+// The least signed value of integer type `ty`, as the IR writes it.
+minimum_text(ty: string) -> string
+    var bits: u32 = 0
+
+    for k in 1..<ty.len
+        bits = bits * 10 + u32(ty[k] - u8('0'))
+
+    val zeros = "0".repeat(usize((bits - 1) / 4))
+
+    s"0x${1 << ((bits - 1) % 4)}${zeros}"
+
+// `bin` of the value and the question `op` of it (`asked_lines`), returning both.
+binf(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> (${ty}, i1) {\n${asked_lines(op, ty, "%a, %b")}    ret %r, %f\n}\n"
 
 // `@main(%a)` returning `op %a`.
 un(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}) -> ${ty} {\n    %r = ${op} %a  #2:5\n    ret %r\n}\n"
 
-// The same for a `flag` mode.
-unf(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}) -> (${ty}, i1) {\n    %r, %f = ${op} %a  #2:5\n    ret %r, %f\n}\n"
+// `un` of the value and the question `op` of it (`asked_lines`), returning both.
+unf(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}) -> (${ty}, i1) {\n${asked_lines(op, ty, "%a")}    ret %r, %f\n}\n"
 
 // `@main(%a, %b)` returning the `i1` of `op %a, %b`.
 pred(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> i1 {\n    %r = ${op} %a, %b  #2:5\n    ret %r\n}\n"

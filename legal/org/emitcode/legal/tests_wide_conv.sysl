@@ -411,8 +411,9 @@ wide_ftoi_is_one_conversion()
         "    %9 = ftoi.s.trap.rne.observe i64, %8  #2:5\n    %10 = fabs %a  #2:5\n    %11 = select %7, f32 0, %10  #2:5\n    %12 = select %6, %11, %a  #2:5\n" +
         "    %13 = ftoi.u.poison.rne.observe i64, %12  #2:5\n    %14 = shr.u.mod %4, i64 23  #2:5\n    %15 = sub.wrap %14, i64 191  #2:5\n    %16 = shl.mod %4, i64 40  #2:5\n" +
         "    %17 = or %16, i64 -9223372036854775808  #2:5\n    %18 = xor %15, i64 63  #2:5\n    %19 = shr.u.mod %17, %18  #2:5\n    %20 = shl.mod %4, i64 41  #2:5\n" +
-        "    %21 = shl.mod %20, %15  #2:5\n    %22 = select %7, %21, %13  #2:5\n    %23 = select %7, %19, i64 0  #2:5\n    %24, %25 = sub.flag.u i64 0, %22  #2:5\n" +
-        "    %26, %27 = sub.flag.u i64 0, %23  #2:5\n    %28 = ext.u i64, %25  #2:5\n    %29, %30 = sub.flag.u %26, %28  #2:5\n    %31 = or %27, %30  #2:5\n" +
+        "    %21 = shl.mod %20, %15  #2:5\n    %22 = select %7, %21, %13  #2:5\n    %23 = select %7, %19, i64 0  #2:5\n    %24 = sub.wrap i64 0, %22  #2:5\n    %25 = cmp.ult i64 0, %22  #2:5\n" +
+        "    %26 = sub.wrap i64 0, %23  #2:5\n    %27 = cmp.ult i64 0, %23  #2:5\n    %28 = ext.u i64, %25  #2:5\n    %29 = sub.wrap %26, %28  #2:5\n" +
+        "    %30 = cmp.ult %26, %28  #2:5\n    %31 = or %27, %30  #2:5\n" +
         "    %r = select %3, %24, %22  #2:5\n    %r.1 = select %3, %29, %23  #2:5\n    ret %r, %r.1\n}\n")
 
 // Under `nnan` and `ninf` a NaN and an infinity give poison, not a trap, and a number out of range still

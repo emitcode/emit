@@ -44,9 +44,10 @@ op_int_family(m: &Module, op: Op, a0: TypeId, by_constant: bool) -> Option[(Fam,
 
     op match
         OpArith(ArMul, _) -> Some((FmMul, w))
-        OpArith(_, OvFlag(_)) -> Some((FmFlag, w))
+        OpOver(ArMul, _) -> Some((FmMul, w))
+        OpOver(_, _) -> Some((FmFlag, w))
+        OpCarryOver(_, _) -> Some((FmCarry, w))
         OpArith(_, OvTrap(_)) -> Some((FmFlag, w))
-        OpNeg(OvFlag(_)) -> Some((FmFlag, w))
         OpNeg(OvTrap(_)) -> Some((FmFlag, w))
         OpAbs(_) -> Some((FmAbs, w))
         OpMinMax(_) -> Some((FmMinMax, w))
@@ -177,7 +178,7 @@ op_covered(m: &Module, t: LegalTable, op: Op, a0: TypeId, amount: Option[u64]) -
             if !t.covers(fam, w) then return false
 
             // A product whose overflow is asked for is the flags' matter too.
-            if fam == FmMul && asks_flag(op_ovf(op)) && !t.leaves(FmFlag, w) then return false
+            if fam == FmMul && asks_over(op) && !t.leaves(FmFlag, w) then return false
 
             if fam != FmShiftConst then return true
 
@@ -561,12 +562,11 @@ private one_value(v: ValueId) -> Buf[ValueId]
 private stays(c: *Legaliser, i: InstId) -> bool = covered(c.m, c.t, c.src, i, c.used)
 
 // `mul` at a register width no instruction covers. In `wrap` and `poison` (whose overflow may give any
-// value) the low product, by the wider instruction or the routine; in `trap` and `flag` the full
-// product at twice the width, whose bits above it must be the extension of the result (D1205).
+// value) the low product, by the wider instruction or the routine; in `trap` the full product's (`asked_mul`).
 r_mul(c: *Legaliser, i: InstId) -> string
     if stays(c, i) then return copy_plain(c, i)
 
-    if !(c.src.inst_at(i).op is OpArith(ArMul, _)) then return r_flag(c, i)
+    if !(c.src.inst_at(i).op is OpArith(ArMul, _)) then return r_checked(c, i)
 
     val op = c.src.inst_at(i).op
     val mode = op match
@@ -584,54 +584,85 @@ r_mul(c: *Legaliser, i: InstId) -> string
         c.bind_result(i, 0, one_value(v))
         return ""
 
-    val s = ovf_sign(mode).unwrap()
-    val (p, f) = s match
-        SgS ->
-            val p = c.full_product(a, b, n, true) match
-                Ok(p) -> p
-                Err(e) -> return c.refuse(i, e)
+    val on = ovf_sign(mode).unwrap()
+    val (v, fs, fu) = c.asked_mul(a, b, n, on != SgU, on != SgS) match
+        Ok(t) -> t
+        Err(e) -> return c.refuse(i, e)
 
-            val m = c.product_misfits(p, n, true) match
-                Ok(m) -> m
-                Err(e) -> return c.refuse(i, e)
-
-            (p, m)
-        SgU ->
-            val p = c.full_product(a, b, n, false) match
-                Ok(p) -> p
-                Err(e) -> return c.refuse(i, e)
-            val m = c.product_misfits(p, n, false) match
-                Ok(m) -> m
-                Err(e) -> return c.refuse(i, e)
-
-            (p, m)
-        SgSU ->
-            val ps = c.full_product(a, b, n, true) match
-                Ok(p) -> p
-                Err(e) -> return c.refuse(i, e)
-            val pu = c.full_product(a, b, n, false) match
-                Ok(p) -> p
-                Err(e) -> return c.refuse(i, e)
-            val ms = c.product_misfits(ps, n, true) match
-                Ok(m) -> m
-                Err(e) -> return c.refuse(i, e)
-            val mu = c.product_misfits(pu, n, false) match
-                Ok(m) -> m
-                Err(e) -> return c.refuse(i, e)
-
-            (ps, c.or(ms, mu))
-    val v = c.narrow(p[0], n)
-
-    mode match
-        OvTrap(_) ->
-            c.raise_ovf(op, f, n)
-            c.bind_result(i, 0, one_value(v))
-        _ ->
-            c.bind_result(i, 0, one_value(v))
-            c.bind_result(i, 1, one_value(f))
-
+    c.raise_ovf(op, c.either(fs, fu), n)
+    c.bind_result(i, 0, one_value(v))
     ""
 end r_mul
+
+impl Legaliser
+    // The product of `n`-bit `a` and `b`, and whether it overflows as a signed and as an unsigned one, each where it is asked,
+    // one of them at least: the full product at twice the width, whose bits above it must be the extension of the
+    // result (D1205).
+    private asked_mul(*self, a: ValueId, b: ValueId, n: u32, s: bool, u: bool) -> Result[(ValueId, Option[ValueId], Option[ValueId]), string]
+        val ps = if s then Some(self.full_product(a, b, n, true)?) else None
+        val pu = if u then Some(self.full_product(a, b, n, false)?) else None
+        val fs = ps match
+            Some(p) -> Some(self.product_misfits(p, n, true)?)
+            None -> None
+        val fu = pu match
+            Some(p) -> Some(self.product_misfits(p, n, false)?)
+            None -> None
+        val p = ps match
+            Some(p) -> p
+            None -> pu.unwrap()
+
+        Ok((self.narrow(p[0], n), fs, fu))
+
+    // `x` ± `y` ± the carry `c` with no instruction for a link, and its overflows as `asked_mul` says: `y` first, then the
+    // carry. The two overflow in opposite directions or one of them does not, so the whole overflows exactly when one
+    // of them does and the other does not.
+    private asked_link(*self, k: Arith, x: ValueId, y: ValueId, c: ValueId, n: u32, s: bool, u: bool) -> (ValueId, Option[ValueId], Option[ValueId])
+        val by = self.widen(false, c, n)
+        val r = self.b.arith(k, OvWrap, x, y)
+        val over = (on: Sign) -> self.xor(self.b.over(k, on, x, y), self.b.over(k, on, r, by))
+
+        (self.b.arith(k, OvWrap, r, by), if s then Some(over(SgS)) else None, if u then Some(over(SgU)) else None)
+
+    // `x` ± `y` with no instruction that says whether it overflows (D2939), and its overflows as `asked_mul` says. An unsigned
+    // sum overflows when it is below an operand, a difference when it borrows; signed, when the result's sign is not the
+    // exact one's, which is where it differs from both operands' of a sum, and from the first of two that differ.
+    private asked_sum_at(*self, add: bool, x: ValueId, y: ValueId, n: u32, s: bool, u: bool) -> (ValueId, Option[ValueId], Option[ValueId])
+        val r = if add then self.b.add(OvWrap, x, y) else self.b.sub(OvWrap, x, y)
+        val signed = () -> self.b.cmp(CcSlt, self.and(self.xor(x, r), if add then self.xor(y, r) else self.xor(x, y)), self.int(n, 0))
+        val unsigned = () -> if add then self.b.cmp(CcUlt, r, x) else self.b.cmp(CcUlt, x, y)
+
+        (r, if s then Some(signed()) else None, if u then Some(unsigned()) else None)
+end Legaliser
+
+// A sum, a difference, a product or a link at a register width and the questions about it that are asked beside it, where
+// some member of the group has no instruction; each where it stands, if all have one.
+r_asked(c: *Legaliser, i: InstId) -> string
+    val g = c.asked.group_of(i).unwrap()
+    var all = true
+
+    for m in [g.value, g.signed, g.unsigned]
+        m match
+            Some(j) -> all = all && stays(c, j)
+            None -> ()
+
+    if all then return copy_plain(c, i)
+
+    if g.lead != i then return ""
+
+    val (k, link) = asked_about(c.src.inst_at(i).op)
+    val n = c.bits(c.arg_ty(i, 0))
+    val x = c.one(c.src.arg(i, 0))
+    val y = c.one(c.src.arg(i, 1))
+    val (s, u) = (g.signed.is_some(), g.unsigned.is_some())
+    val (r, fs, fu) =
+        if link then c.asked_link(k, x, y, c.one(c.src.arg(i, 2)), n, s, u)
+        else if k != ArMul then c.asked_sum_at(k == ArAdd, x, y, n, s, u)
+        else c.asked_mul(x, y, n, s, u) match
+            Ok(t) -> t
+            Err(e) -> return c.refuse(i, e)
+
+    c.answer(g, one_value(r), fs, fu)
+end r_asked
 
 private two_values(a: ValueId, b: ValueId) -> Buf[ValueId]
     var out: Buf[ValueId] = buf()
@@ -756,9 +787,7 @@ r_count(c: *Legaliser, i: InstId) -> string
     c.bind_result(i, 0, one_value(v))
     ""
 
-// `add.carry` and `sub.borrow` at a register width with no instruction for them: `y` first, then the carry.
-// The two overflow in opposite directions or one of them does not, so the whole overflows exactly when one
-// of them does and the other does not.
+// `add.carry` and `sub.borrow` at a register width with no instruction for them (`asked_link`).
 r_carry(c: *Legaliser, i: InstId) -> string
     if stays(c, i) then return copy_plain(c, i)
 
@@ -773,24 +802,10 @@ r_carry(c: *Legaliser, i: InstId) -> string
         c.bind_result(i, 0, one_value(c.link_last(k, x, y, Some(cin))))
         return ""
 
-    val by = c.widen(false, cin, n)
-    val both = (s: Sign) ->
-        val (r, f1) = c.b.arith_flag(k, s, x, y)
-        val (r2, f2) = c.b.arith_flag(k, s, r, by)
+    val on = ovf_sign(mode).unwrap()
+    val (r, fs, fu) = c.asked_link(k, x, y, cin, n, on != SgU, on != SgS)
 
-        (r2, c.xor(f1, f2))
-    val (r, f) = ovf_sign(mode).unwrap() match
-        SgSU ->
-            val (r, fs) = both(SgS)
-            val (_, fu) = both(SgU)
-
-            (r, c.or(fs, fu))
-        s -> both(s)
-
-    mode match
-        OvTrap(_) -> c.raise_ovf(op, f, n)
-        _ -> c.bind_result(i, 1, one_value(f))
-
+    c.raise_ovf(op, c.either(fs, fu), n)
     c.bind_result(i, 0, one_value(r))
     ""
 end r_carry
@@ -806,53 +821,28 @@ r_cmp_borrow(c: *Legaliser, i: InstId) -> string
     c.bind_result(i, 0, one_value(c.below(cc, c.one(c.src.arg(i, 0)), c.one(c.src.arg(i, 1)), c.one(c.src.arg(i, 2)))))
     ""
 
-// Whether mode `m` asks whether the operation overflowed: answered or raised, and not left undefined.
-private asks_flag(m: Ovf) -> bool = m match
-    OvFlag(_) -> true
-    OvTrap(_) -> true
+// Whether `op` needs to know whether it overflowed: it is asked, or raises it.
+private asks_over(op: Op) -> bool = op match
+    OpOver(_, _) -> true
+    OpArith(_, OvTrap(_)) -> true
     _ -> false
 
-// The mode of an addition, a subtraction, a product or a negation, `wrap` for any other operation.
-private op_ovf(op: Op) -> Ovf = op match
-    OpArith(_, m) -> m
-    OpNeg(m) -> m
-    OpAbs(m) -> m
-    _ -> OvWrap
-
-// Binds operation `i`'s value `r`, whose overflow is `f`, as its mode asks: raised, answered, or neither.
-private bind_ovf(c: *Legaliser, i: InstId, r: ValueId, f: ValueId, n: u32)
-    val op = c.src.inst_at(i).op
-
-    op_ovf(op) match
-        OvTrap(_) -> c.raise_ovf(op, f, n)
-        OvFlag(_) -> c.bind_result(i, 1, one_value(f))
-        _ -> ()
-
-    c.bind_result(i, 0, one_value(r))
-
-// `add`, `sub` and `neg` whose overflow is asked for, at a register width with no instruction that says it
-// (D2939). An unsigned sum overflows when it is below an operand, a difference when it borrows; signed, when the
-// result's sign is not the exact one's, which is where it differs from both operands' of a sum, and from the
-// first of two that differ.
-r_flag(c: *Legaliser, i: InstId) -> string
+// `add`, `sub` and `neg` that trap, at a register width with no instruction that says whether they overflow
+// (`asked_sum_at`).
+r_checked(c: *Legaliser, i: InstId) -> string
     if stays(c, i) then return copy_plain(c, i)
 
     val op = c.src.inst_at(i).op
     val n = c.bits(c.arg_ty(i, 0))
-    val zero = c.int(n, 0)
-    val (add, x, y) = op match
-        OpArith(ArAdd, _) -> (true, c.one(c.src.arg(i, 0)), c.one(c.src.arg(i, 1)))
-        OpNeg(_) -> (false, zero, c.one(c.src.arg(i, 0)))
-        _ -> (false, c.one(c.src.arg(i, 0)), c.one(c.src.arg(i, 1)))
-    val r = if add then c.b.add(OvWrap, x, y) else c.b.sub(OvWrap, x, y)
-    val unsigned = () -> if add then c.b.cmp(CcUlt, r, x) else c.b.cmp(CcUlt, x, y)
-    val signed = () -> c.b.cmp(CcSlt, c.and(c.xor(x, r), if add then c.xor(y, r) else c.xor(x, y)), zero)
-    val f = ovf_sign(op_ovf(op)).unwrap() match
-        SgS -> signed()
-        SgU -> unsigned()
-        SgSU -> c.or(signed(), unsigned())
+    val (add, x, y, mode) = op match
+        OpArith(k, m) -> (k == ArAdd, c.one(c.src.arg(i, 0)), c.one(c.src.arg(i, 1)), m)
+        OpNeg(m) -> (false, c.int(n, 0), c.one(c.src.arg(i, 0)), m)
+        _ -> return copy_plain(c, i)
+    val on = ovf_sign(mode).unwrap()
+    val (r, fs, fu) = c.asked_sum_at(add, x, y, n, on != SgU, on != SgS)
 
-    bind_ovf(c, i, r, f, n)
+    c.raise_ovf(op, c.either(fs, fu), n)
+    c.bind_result(i, 0, one_value(r))
     ""
 
 // `abs` at a register width with no instruction for it (D2939): the sign spread over the word, the value turned over
@@ -867,12 +857,10 @@ r_abs(c: *Legaliser, i: InstId) -> string
         Err(e) -> return c.refuse(i, e)
     val r = c.b.sub(OvWrap, c.xor(x, s), s)
 
-    // No flag is made where the mode does not ask.
-    if !asks_flag(op_ovf(c.src.inst_at(i).op))
-        c.bind_result(i, 0, one_value(r))
-        return ""
+    // Whether it is negative is asked only to raise it.
+    if c.src.inst_at(i).op is OpAbs(OvTrap(_)) then c.raise_ovf(c.src.inst_at(i).op, c.b.cmp(CcSlt, r, c.int(n, 0)), n)
 
-    bind_ovf(c, i, r, c.b.cmp(CcSlt, r, c.int(n, 0)), n)
+    c.bind_result(i, 0, one_value(r))
     ""
 
 // `min` and `max` at a register width with no instruction for them (D2939): the comparison, and a `select` by it.
@@ -974,7 +962,8 @@ row_patterns() -> Patterns[Legaliser, Key]
     ps.add("rows: div/rem", Key(FaDiv, KLegal), r_div)
     ps.add("rows: shift", Key(FaShift, KLegal), r_shift)
     ps.add("rows: count", Key(FaCount, KLegal), r_count)
-    ps.add("rows: neg", Key(FaNeg, KLegal), r_flag)
+    ps.add("rows: a question", Key(FaAsked, KLegal), r_asked)
+    ps.add("rows: neg", Key(FaNeg, KLegal), r_checked)
     ps.add("rows: abs", Key(FaAbs, KLegal), r_abs)
     ps.add("rows: min/max", Key(FaMinMax, KLegal), r_min_max)
     ps.add("rows: rotate", Key(FaRotate, KLegal), r_rotate)

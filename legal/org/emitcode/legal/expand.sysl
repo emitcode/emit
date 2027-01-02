@@ -52,24 +52,27 @@ impl Legaliser
             None ->
                 if self.carries() && self.known_zero(y) then return (x, None)
 
-                val (r, c) = self.b.arith_flag(k, SgU, x, y)
-
-                (r, Some(c))
+                (self.b.arith(k, OvWrap, x, y), Some(self.b.over(k, SgU, x, y)))
             Some(c) ->
                 if self.carries() && k == ArAdd && self.known_zero(x) && self.known_zero(y) then return (self.b.carry(CyAdd, OvWrap, x, y, c), None)
 
-                val (r, out) = if self.carries() then self.b.carry_flag(carry_of(k), SgU, x, y, c) else self.link_out(k, x, y, c)
+                if !self.carries()
+                    val (r, out) = self.link_out(k, x, y, c)
 
-                (r, Some(out))
+                    return (r, Some(out))
+
+                (self.b.carry(carry_of(k), OvWrap, x, y, c), Some(self.b.carry_over(carry_of(k), SgU, x, y, c)))
     end link
 
     // `x` ± `y` ± `c` and the carry out, for a target with no instruction for it: the two operands, then
     // the carry in; at most one of the two carries out.
     link_out(*self, k: Arith, x: ValueId, y: ValueId, c: ValueId) -> (ValueId, ValueId)
-        val (r, c1) = self.b.arith_flag(k, SgU, x, y)
-        val (r2, c2) = self.b.arith_flag(k, SgU, r, self.widen(false, c, self.bits(self.b.f.type_of(x))))
+        val r = self.b.arith(k, OvWrap, x, y)
+        val c1 = self.b.over(k, SgU, x, y)
+        val by = self.widen(false, c, self.bits(self.b.f.type_of(x)))
+        val r2 = self.b.arith(k, OvWrap, r, by)
 
-        (r2, self.or(c1, c2))
+        (r2, self.or(c1, self.b.over(k, SgU, r, by)))
 
     // The last limb of a chain, whose carry out nothing reads.
     link_last(*self, k: Arith, x: ValueId, y: ValueId, cin: Option[ValueId]) -> ValueId = cin match
@@ -95,38 +98,38 @@ impl Legaliser
     // Bit `t − 1` of limb `x`, as an `i1`.
     bit_at(*self, x: ValueId, t: u32) -> ValueId = self.b.cmp(CcSlt, self.up(x, t, self.t.limb()), self.int(self.t.limb(), 0))
 
-    // `a` ± `b` ± the carry in (`n` bits, as limbs) in `mode`, a trap raised as `raise` would raise it: the limbs, and
-    // for a `flag` mode the flag after them. The sum is the carry chain's; its overflows are read off
+    // `a` ± `b` ± the carry in (`n` bits, as limbs) in `mode`, a trap raised as `raise` would raise it. An overflow in a
+    // `poison` mode may give any value, so the wrapped one stands.
+    add_sub(*self, k: Arith, mode: Ovf, raise: Op, a: Buf[ValueId], b: Buf[ValueId], cin: Option[ValueId], n: u32) -> Buf[ValueId]
+        val on = if mode is OvTrap(_) then ovf_sign(mode) else None
+        val (vs, s, u) = self.asked_sum(k, a, b, cin, n, on == Some(SgS) || on == Some(SgSU), on == Some(SgU) || on == Some(SgSU))
+
+        self.raised(mode, raise, vs, s, u)
+
+    // `a` ± `b` ± the carry in (`n` bits, as limbs), and whether it overflows as a signed and as an unsigned operation,
+    // each where it is asked. The sum is the carry chain's; its overflows are read off
     // the top bit of the operands' and the result's top limbs, as a full adder's are: signed when the
     // operands' signs agree (for `sub`, differ) and the result's differs from the first's; unsigned
     // when the top bit carries out (`a·b | (a|b)·¬r`) or borrows (`¬a·b | (¬a|b)·r`). A top limb that is
-    // whole overflows as the last link does, where the target has one. An overflow in a `poison` mode may
-    // give any value, so the wrapped one stands.
-    add_sub(*self, k: Arith, mode: Ovf, raise: Op, a: Buf[ValueId], b: Buf[ValueId], cin: Option[ValueId], n: u32) -> Buf[ValueId]
+    // whole overflows as the last link does, where the target has one.
+    asked_sum(*self, k: Arith, a: Buf[ValueId], b: Buf[ValueId], cin: Option[ValueId], n: u32, s: bool, u: bool) -> (Buf[ValueId], Option[ValueId], Option[ValueId])
         val (l, kk, t) = self.shape(n)
         val (lo, carry) = self.chain(k, a, b, cin)
         val at = usize(kk - 1)
         val x = a[at]
         val y = b[at]
-        val plain = mode == OvWrap || mode is OvPoison(_)
+        val r = self.link_last(k, x, y, carry)
         var out: Buf[ValueId] = buf()
 
         out.extend(lo.view())
-
-        if !plain && t == l && self.carries()
-            val s = ovf_sign(mode).unwrap()
-            val (r, f) = carry match
-                Some(c) -> self.b.carry_flag(carry_of(k), s, x, y, c)
-                None -> self.b.arith_flag(k, s, x, y)
-
-            out.push(r)
-            return self.by_mode(mode, raise, out, f)
-
-        val r = self.link_last(k, x, y, carry)
-
         out.push(r)
 
-        if plain then return out
+        if t == l && self.carries()
+            val over = (on: Sign) -> carry match
+                Some(c) -> self.b.carry_over(carry_of(k), on, x, y, c)
+                None -> self.b.over(k, on, x, y)
+
+            return (out, if s then Some(over(SgS)) else None, if u then Some(over(SgU)) else None)
 
         val add = k == ArAdd
         val signed = () -> self.bit_at(if add then self.and(self.xor(x, r), self.xor(y, r)) else self.and(self.xor(x, y), self.xor(x, r)), t)
@@ -135,29 +138,23 @@ impl Legaliser
             val other = if add then self.b.bit_not(r) else r
 
             self.bit_at(self.or(self.and(nx, y), self.and(self.or(nx, y), other)), t)
-        val f = ovf_sign(mode).unwrap() match
-            SgS -> signed()
-            SgU -> unsigned()
-            SgSU -> self.or(signed(), unsigned())
 
-        self.by_mode(mode, raise, out, f)
-    end add_sub
+        (out, if s then Some(signed()) else None, if u then Some(unsigned()) else None)
+    end asked_sum
 
-    // Limbs `vs` of a result whose overflow is `f`, in `mode`: after the trap `raise` raises for `trap`, with
-    // `f` after them for `flag`, and as they are for `wrap` and for `poison`, which may give any value where
-    // it overflows (D2540), so that an operation in either asks for no `f`.
-    by_mode(*self, mode: Ovf, raise: Op, vs: Buf[ValueId], f: ValueId) -> Buf[ValueId] = mode match
-        OvWrap -> vs
-        OvPoison(_) -> vs
-        OvTrap(_) ->
-            self.raise_ovf(raise, f, self.t.limb())
-            vs
-        OvFlag(_) ->
-            var out: Buf[ValueId] = buf()
+    // Limbs `vs` of a result in `mode`, which overflows where `s` or `u` holds: after the trap `raise` raises for `trap`, and
+    // as they are for `wrap` and for `poison`, which may give any value where it overflows (D2540), so that an
+    // operation in either asks for no overflow.
+    raised(*self, mode: Ovf, raise: Op, vs: Buf[ValueId], s: Option[ValueId], u: Option[ValueId]) -> Buf[ValueId]
+        if mode is OvTrap(_) then self.raise_ovf(raise, self.either(s, u), self.t.limb())
 
-            out.extend(vs.view())
-            out.push(f)
-            out
+        vs
+
+    // Whether `s` or `u` holds, one of them at least being there.
+    either(*self, s: Option[ValueId], u: Option[ValueId]) -> ValueId = (s, u) match
+        (Some(a), Some(b)) -> self.or(a, b)
+        (Some(a), None) -> a
+        _ -> u.unwrap()
 
     // -- multiply ---------------------------------------------------------------------------------
 
@@ -227,17 +224,15 @@ impl Legaliser
 
                     r[at] match
                         Some(y) ->
-                            val (s1, c1) = self.b.arith_flag(ArAdd, SgU, y, lo)
-
-                            s = s1
-                            hi = self.absorb(hi, c1)
+                            s = self.b.add(OvWrap, y, lo)
+                            hi = self.absorb(hi, self.b.over(ArAdd, SgU, y, lo))
                         None -> ()
 
                     carry match
                         Some(cy) ->
-                            val (s2, c2) = self.b.arith_flag(ArAdd, SgU, s, cy)
+                            val c2 = self.b.over(ArAdd, SgU, s, cy)
 
-                            s = s2
+                            s = self.b.add(OvWrap, s, cy)
                             hi = self.absorb(hi, c2)
                         None -> ()
 
@@ -444,8 +439,7 @@ unsigned_cc(cc: Cc) -> Cc = cc match
 
 // -- the patterns ---------------------------------------------------------------------------------
 
-// Binds the limbs `vs` of original operation `i`'s results: each result's limbs in turn, and a flag
-// result as the one value after them.
+// Binds the limbs `vs` of original operation `i`'s results: each result's limbs in turn.
 private bind_limbs(c: *Legaliser, i: InstId, vs: Buf[ValueId])
     val nd = c.src.inst_at(i)
     var at: usize = 0
@@ -543,37 +537,60 @@ x_arith(c: *Legaliser, i: InstId) -> string
     ""
 end x_arith
 
-// `mul`: the low limbs of the product in `wrap` and `poison`; in the other modes the product of the operands
-// extended to twice the limbs, by each sign the mode judges, whose bits above the width must be the
-// extension of the result for it to fit.
+// `mul`: the low limbs of the product in `wrap` and `poison`, and in a `trap` mode those of the one that says whether it
+// overflows.
 private x_mul(c: *Legaliser, mode: Ovf, op: Op, a: Buf[ValueId], b: Buf[ValueId], n: u32) -> Buf[ValueId]
-    val (_, k, _) = c.shape(n)
+    if mode == OvWrap || mode is OvPoison(_)
+        val (_, k, _) = c.shape(n)
 
-    if mode == OvWrap || mode is OvPoison(_) then return c.mul_limbs(a, b, k)
+        return c.mul_limbs(a, b, k)
 
-    val h = HExpand(k)
-    val product = (signed: bool) -> c.mul_limbs(c.extend_to(c.canon(a, n, h, signed), 2 * k, signed), c.extend_to(c.canon(b, n, h, signed), 2 * k, signed), 2 * k)
-    val (p, f) = ovf_sign(mode).unwrap() match
-        SgS ->
-            val p = product(true)
+    val on = ovf_sign(mode).unwrap()
+    val (low, s, u) = c.asked_product(a, b, n, on != SgU, on != SgS)
 
-            (p, c.product_overflows(p, n, true))
-        SgU ->
-            val p = product(false)
+    c.raised(mode, op, low, s, u)
 
-            (p, c.product_overflows(p, n, false))
-        SgSU ->
-            val ps = product(true)
-            val pu = product(false)
+impl Legaliser
+    // The low limbs of the product of `n`-bit `a` and `b`, and whether it overflows as a signed and as an unsigned product,
+    // each where it is asked, one of them at least: the product of the operands extended to twice the limbs
+    // by that sign, whose bits above the width must be the extension of the result for it to fit.
+    private asked_product(*self, a: Buf[ValueId], b: Buf[ValueId], n: u32, s: bool, u: bool) -> (Buf[ValueId], Option[ValueId], Option[ValueId])
+        val (_, k, _) = self.shape(n)
+        val h = HExpand(k)
+        var low: Buf[ValueId] = buf()
+        val over = (signed: bool) ->
+            val x = self.extend_to(self.canon(a, n, h, signed), 2 * k, signed)
+            val p = self.mul_limbs(x, self.extend_to(self.canon(b, n, h, signed), 2 * k, signed), 2 * k)
 
-            (ps, c.or(c.product_overflows(ps, n, true), c.product_overflows(pu, n, false)))
-    var low: Buf[ValueId] = buf()
+            if low.is_empty()
+                for j in 0..<usize(k)
+                    low.push(p[j])
 
-    for j in 0..<usize(k)
-        low.push(p[j])
+            self.product_overflows(p, n, signed)
+        val fs = if s then Some(over(true)) else None
+        val fu = if u then Some(over(false)) else None
 
-    c.by_mode(mode, op, low, f)
-end x_mul
+        (low, fs, fu)
+    end asked_product
+
+// A wide sum, difference, product or link and the questions about it that are asked beside it, by one computation.
+x_asked(c: *Legaliser, i: InstId) -> string
+    val g = c.asked.group_of(i).unwrap()
+
+    if g.lead != i then return ""
+
+    val (k, _) = asked_about(c.src.inst_at(i).op)
+    val n = c.bits(c.arg_ty(i, 0))
+    val cin = if c.src.inst_at(i).args_len > 2 then Some(c.arg(i, 2)[0]) else None
+    val (s, u) = (g.signed.is_some(), g.unsigned.is_some())
+
+    if k == ArMul && !c.expands(FmMul) then return c.refuse(i, c.unavailable(FmMul, n))
+
+    val (r, fs, fu) =
+        if k == ArMul then c.asked_product(c.arg(i, 0), c.arg(i, 1), n, s, u) else c.asked_sum(k, c.arg(i, 0), c.arg(i, 1), cin, n, s, u)
+
+    c.answer(g, r, fs, fu)
+end x_asked
 
 // The chain's link that `add` or `sub` is.
 carry_of(k: Arith) -> Carry = if k == ArAdd then CyAdd else CySub
@@ -628,6 +645,32 @@ impl Legaliser
         self.b.select(c, self.b.cmp(with, a, b), self.b.cmp(cc, a, b))
 end Legaliser
 
+// What a member of a group is about: the arithmetic, and whether it is a link with a carry in.
+asked_about(op: Op) -> (Arith, bool) = op match
+    OpArith(k, _) -> (k, false)
+    OpOver(k, _) -> (k, false)
+    OpCarry(k, _) -> (if k == CyAdd then ArAdd else ArSub, true)
+    OpCarryOver(k, _) -> (if k == CyAdd then ArAdd else ArSub, true)
+    _ -> (ArSub, op is OpCmpBorrow(_))
+
+impl Legaliser
+    // Binds the members of group `g`: its value to `r`, and its questions to `s` and `u`.
+    answer(*self, g: Asked, r: Buf[ValueId], s: Option[ValueId], u: Option[ValueId]) -> string
+        g.value match
+            Some(i) -> self.bind_result(i, 0, r)
+            None -> ()
+
+        for (at, f) in [(g.signed, s), (g.unsigned, u)]
+            (at, f) match
+                (Some(i), Some(v)) ->
+                    var one: Buf[ValueId] = buf()
+
+                    one.push(v)
+                    self.bind_result(i, 0, one)
+                _ -> ()
+
+        ""
+
 // `neg` as `0 − a`, whose signed and unsigned overflows are `neg.s`'s and `neg.u`'s.
 x_neg(c: *Legaliser, i: InstId) -> string
     val op = c.src.inst_at(i).op
@@ -651,15 +694,14 @@ x_abs(c: *Legaliser, i: InstId) -> string
     val (l, k, t) = c.shape(n)
     val a = c.arg(i, 0)
     val plain = mode == OvWrap || mode is OvPoison(_)
-    val how = if plain then OvWrap else OvFlag(SgS)
-    val ng = c.add_sub(ArSub, how, OpNeg(how), c.zeros(k), a, None, n)
+    val (ng, over, _) = c.asked_sum(ArSub, c.zeros(k), a, None, n, !plain, false)
     val sign = c.b.cmp(CcSlt, c.up(a[usize(k - 1)], t, l), c.int(l, 0))
     var r: Buf[ValueId] = buf()
 
     for j in 0..<usize(k)
         r.push(c.b.select(sign, ng[j], a[j]))
 
-    bind_limbs(c, i, if plain then r else c.by_mode(mode, op, r, ng[usize(k)]))
+    bind_limbs(c, i, c.raised(mode, op, r, over, None))
     ""
 
 // `div` and `rem`: where the table's division row has a routine at least as wide, a call into it

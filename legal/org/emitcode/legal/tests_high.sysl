@@ -177,7 +177,7 @@ wide_products_from_high_halves_refine_the_original()
     for op in ["mul.wrap", "mul.poison.s", "mul.trap.s", "mul.trap.u"]
         assert_eq(lines_on(limb_only(), [op], bin, 2, [65, 100, 128, 192]), lines([op], bin, 2, [65, 100, 128, 192]))
 
-    for op in ["mul.flag.s", "mul.flag.u"]
+    for op in ["mul.over.s", "mul.over.u"]
         assert_eq(lines_on(limb_only(), [op], binf, 2, [64, 65, 128]), lines([op], binf, 2, [64, 65, 128]))
 
 @test

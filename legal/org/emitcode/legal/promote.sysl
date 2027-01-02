@@ -27,13 +27,6 @@ private one_of(v: ValueId) -> Buf[ValueId]
     out.push(v)
     out
 
-private two_of(a: ValueId, b: ValueId) -> Buf[ValueId]
-    var out: Buf[ValueId] = buf()
-
-    out.push(a)
-    out.push(b)
-    out
-
 impl Legaliser
     // Rewrites original operation `i`, judged by its first operand, with `core`. A condition operand
     // is zero-extended into the narrowest register, and a result of the condition's type comes back
@@ -89,9 +82,8 @@ end Legaliser
 
 // `add`, `sub`, `mul` in every mode. `wrap` needs no extension; the other modes move the operands to
 // the top of the register (a product only its first, the second extended by the sign judged), so the
-// register's overflow is the narrow one, and bring the result back down; but a `flag` mode compares, where the
-// exact result fits the register, as it does but for a product of more than half its bits. `mul` in an `su` mode needs
-// a signed and an unsigned product, so it computes both flags and raises the trap itself.
+// register's overflow is the narrow one, and bring the result back down. `mul` in an `su` mode needs
+// a signed and an unsigned product, so it asks about both and raises the trap itself.
 core_arith(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
     val (n, w, xs) = (p.n, p.w, p.xs)
     val op = c.src.inst_at(i).op
@@ -102,41 +94,70 @@ core_arith(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
     if mode == OvWrap then return one_of(c.b.arith(k, OvWrap, c.signed_constant(xs[0], n, w), c.signed_constant(xs[1], n, w)))
 
     val s = ovf_sign(mode).unwrap()
-
-    // Where the register holds every sum, difference or product of the two extended operands, a flag is that the
-    // exact result is not the extension of its low bits (D2858). An operand a load extended needs nothing, and
-    // the result is where the wrapping operation has it.
-    if mode is OvFlag(_) && s != SgSU && (if k == ArMul then 2 * n <= w else n < w)
-        val r = c.b.arith(k, OvWrap, c.ext_low(xs[0], n, w, s == SgS), c.ext_low(xs[1], n, w, s == SgS))
-
-        return two_of(r, c.b.cmp(CcNe, r, c.ext_low(r, n, w, s == SgS)))
-
     val ta = c.up(xs[0], n, w)
 
     if k == ArMul && s is SgSU
-        val (rs, fs) = c.b.arith_flag(ArMul, SgS, ta, c.sx(xs[1], n, w))
-        val (_, fu) = c.b.arith_flag(ArMul, SgU, ta, c.zx(xs[1], n, w))
-        val f = c.or(fs, fu)
-        val v = c.down(rs, n, w)
+        val (v, fs, fu) = c.asked_at_top(k, xs[0], xs[1], n, w, true, true)
+        val f = c.either(fs, fu)
 
-        return mode match
-            OvTrap(_) ->
-                c.raise_ovf(op, f, w)
-                one_of(v)
-            OvPoison(_) -> one_of(c.b.select(f, c.poison(w), v))
-            _ -> two_of(v, f)
+        if mode is OvPoison(_) then return one_of(c.b.select(f, c.poison(w), v))
+
+        c.raise_ovf(op, f, w)
+        return one_of(v)
 
     val tb = if k != ArMul then c.up(xs[1], n, w) else s match
         SgS -> c.sx(xs[1], n, w)
         _ -> c.zx(xs[1], n, w)
 
-    mode match
-        OvFlag(_) ->
-            val (r, f) = c.b.arith_flag(k, s, ta, tb)
-
-            two_of(c.down(r, n, w), f)
-        _ -> one_of(c.down(c.b.arith(k, mode, ta, tb), n, w))
+    one_of(c.down(c.b.arith(k, mode, ta, tb), n, w))
 end core_arith
+
+impl Legaliser
+    // `n`-bit `x` `k` `y` in `w`-bit registers, and whether it overflows as a signed and as an unsigned operation, each where
+    // it is asked, one of them at least: by the register's own overflow, the operands moved to its top.
+    private asked_at_top(*self, k: Arith, x: ValueId, y: ValueId, n: u32, w: u32, s: bool, u: bool) -> (ValueId, Option[ValueId], Option[ValueId])
+        val ta = self.up(x, n, w)
+        val other = (signed: bool) -> if k != ArMul then self.up(y, n, w) else if signed then self.sx(y, n, w) else self.zx(y, n, w)
+        val tb = other(s)
+        val r = self.b.arith(k, OvWrap, ta, tb)
+        val fs = if s then Some(self.b.over(k, SgS, ta, tb)) else None
+        val fu = if u then Some(self.b.over(k, SgU, ta, if s && k == ArMul then other(false) else tb)) else None
+
+        (self.down(r, n, w), fs, fu)
+
+    // The same as `n`-bit operands extended by the sign asked give it exactly, which a register holds of a sum, a
+    // difference, a link and a product of half its bits at most: it overflows where the exact result is not the extension of
+    // its low bits (D2858). An operand a load extended needs nothing, and the result is where the wrapping
+    // operation has it.
+    private asked_exactly(*self, k: Arith, x: ValueId, y: ValueId, cin: Option[ValueId], n: u32, w: u32, s: bool, u: bool) -> (ValueId, Option[ValueId], Option[ValueId])
+        val exact = (signed: bool) -> self.link_last(k, self.ext_low(x, n, w, signed), self.ext_low(y, n, w, signed), cin)
+        val misfit = (v: ValueId, signed: bool) -> self.b.cmp(CcNe, v, self.ext_low(v, n, w, signed))
+        val r = exact(s)
+        val fs = if s then Some(misfit(r, true)) else None
+        val fu = if u then Some(misfit(if s then exact(false) else r, false)) else None
+
+        (r, fs, fu)
+
+// A narrow sum, difference, product or link and the questions about it that are asked beside it.
+p_asked(c: *Legaliser, i: InstId) -> string
+    val g = c.asked.group_of(i).unwrap()
+
+    if g.lead != i then return ""
+
+    val (k, link) = asked_about(c.src.inst_at(i).op)
+    val n = c.bits(c.arg_ty(i, 0))
+    val h = c.hold(c.arg_ty(i, 0))
+    val w = c.reg_of(h)
+    val operand = (j: u32) -> if h == HBool then c.widen(false, c.one(c.src.arg(i, j)), w) else c.one(c.src.arg(i, j))
+    val x = operand(0)
+    val y = operand(1)
+    val cin = if link then Some(c.one(c.src.arg(i, 2))) else None
+    val (s, u) = (g.signed.is_some(), g.unsigned.is_some())
+    val exactly = link || (!(s && u) && (k != ArMul || 2 * n <= w))
+    val (r, fs, fu) = if exactly then c.asked_exactly(k, x, y, cin, n, w, s, u) else c.asked_at_top(k, x, y, n, w, s, u)
+
+    c.answer(g, one_of(if h == HBool then c.bool_of(r, w) else r), fs, fu)
+end p_asked
 
 // `add.carry` and `sub.borrow`: a narrow sum with its carry in fits the register, one bit wider at least, so
 // an overflow is a result that is not the extension of its low bits. The carry in is the `i1` it was.
@@ -148,19 +169,11 @@ core_carry(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
 
     if mode == OvWrap || mode is OvPoison(_) then return one_of(c.link_last(k, xs[0], xs[1], cin))
 
-    val exact = (signed: bool) -> c.link_last(k, c.ext_low(xs[0], n, w, signed), c.ext_low(xs[1], n, w, signed), cin)
-    val misfit = (v: ValueId, signed: bool) -> c.b.cmp(CcNe, v, c.ext_low(v, n, w, signed))
     val s = ovf_sign(mode).unwrap()
-    val r = exact(s != SgU)
-    val f = s match
-        SgSU -> c.or(misfit(r, true), misfit(exact(false), false))
-        _ -> misfit(r, s == SgS)
+    val (r, fs, fu) = c.asked_exactly(k, xs[0], xs[1], cin, n, w, s != SgU, s != SgS)
 
-    mode match
-        OvTrap(_) ->
-            c.raise_ovf(op, f, w)
-            one_of(r)
-        _ -> two_of(r, f)
+    c.raise_ovf(op, c.either(fs, fu), w)
+    one_of(r)
 end core_carry
 
 // `cmp.borrow`, on operands extended by its sign.
@@ -183,14 +196,7 @@ core_neg(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
 
     if mode == OvWrap then return one_of(c.b.neg(OvWrap, xs[0]))
 
-    val t = c.up(xs[0], n, w)
-
-    mode match
-        OvFlag(s) ->
-            val (r, f) = c.b.neg_flag(s, t)
-
-            two_of(c.down(r, n, w), f)
-        _ -> one_of(c.down(c.b.neg(mode, t), n, w))
+    one_of(c.down(c.b.neg(mode, c.up(xs[0], n, w)), n, w))
 
 // `abs` in every mode, at the top of the register: it reads the sign, so `wrap` moves it up too.
 core_abs(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
@@ -198,14 +204,8 @@ core_abs(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
     val mode = c.src.inst_at(i).op match
         OpAbs(m) -> m
         _ -> OvWrap
-    val t = c.up(xs[0], n, w)
 
-    mode match
-        OvFlag(_) ->
-            val (r, f) = c.b.abs_flag(t)
-
-            two_of(c.down(r, n, w), f)
-        _ -> one_of(c.down(c.b.abs(mode, t), n, w))
+    one_of(c.down(c.b.abs(mode, c.up(xs[0], n, w)), n, w))
 
 // `div` and `rem`: the operands extended by the division's sign, so a zero divisor is zero in the
 // register too. A signed narrow MIN / −1 does not overflow the register, so it is detected: the

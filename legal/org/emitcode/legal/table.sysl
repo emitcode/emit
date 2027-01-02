@@ -60,7 +60,7 @@ enum Fam
     FmCtz
     FmPopcnt
     // `add.carry`, `sub.borrow` and `cmp.borrow` (D2537). A target that keeps no carry has no row, and
-    // both the operations and the chains of wide integers are written with an `add.flag.u` for each operand.
+    // both the operations and the chains of wide integers are written with an `add.over.u` for each operand.
     FmCarry
     // `mul.high.s` and `mul.high.u` (D2603). A target without the instruction has no row: a wide product is
     // written from products of halves, and a division by a constant stays a division.

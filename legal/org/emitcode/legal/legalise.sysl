@@ -21,6 +21,9 @@ enum Family
     // `add.carry` and `sub.borrow`, and `cmp.borrow`.
     FaCarry
     FaCmpBorrow
+    // A member of a group that one computation answers (`Asked`, D3070): a question whether an operation overflows, and that
+    // operation where the question is asked beside it.
+    FaAsked
     FaNeg
     FaAbs
     FaDiv
@@ -107,6 +110,8 @@ struct Legaliser
     vec: bool = false
     // In the type step, where each slot of the original goes (D2553).
     slots: SlotPlan = no_slot_plan()
+    // In the type step and the rows', the operations written together (D3070).
+    asked: AskedGroups = AskedGroups()
 
     // -- types ------------------------------------------------------------------------------------
 
@@ -524,6 +529,8 @@ struct Legaliser
             Some((fam, w)) -> if !self.t.covers(fam, w) then return Key(FaFloatCall, KLegal)
             None -> ()
 
+        if self.asked.group_of(i).is_some() then return a0(FaAsked)
+
         op match
             OpArith(_, _) -> a0(FaArith)
             OpCarry(_, _) -> a0(FaCarry)
@@ -883,7 +890,11 @@ private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key],
         StRows ->
             c.asis = true
             c.used = uses_of(f)
-        StTypes -> c.place_slots()
+            c.asked = asked_groups(m, f, NO_ID)
+        StTypes ->
+            c.place_slots()
+            // A wide comparison is the borrow of the subtraction beside it where a chain is links, and elsewhere costs less by itself.
+            c.asked = asked_groups(m, f, if c.carries() then t.regs[t.regs.len() - 1] else NO_ID)
 
     val e = c.region(f.body(), g.body(), Some(g.entry()))
 

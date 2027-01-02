@@ -1,0 +1,136 @@
+module org.emitcode.ir
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+
+// The operations of one block that one computation answers together (D3070): an addition, a subtraction or a
+// multiplication, or a link of a chain, in `wrap`, and the questions about it over the same operands. No
+// operation of the IR has two results for them (D3054), and a machine's one instruction gives both, so what
+// writes a function out asks here which operations to write at once. Any of the three may be absent.
+struct Asked
+    // The member that comes first, whose operands are all the others'.
+    lead: InstId
+    value: Option[InstId] = None
+    // Whether it overflows as a signed operation, and as an unsigned one: for a subtraction the second is the comparison
+    // `a < b` it is, and for a link `cmp.borrow.ult`.
+    signed: Option[InstId] = None
+    unsigned: Option[InstId] = None
+
+// What an operation in no group has for one.
+private val NO_GROUP: u32 = 0xffffffff
+
+// The groups of a function, and the one each operation is in.
+struct AskedGroups
+    all: Buf[Asked] = buf()
+    of: Buf[u32] = buf()
+
+    // The group operation `i` is in, if it is in one.
+    group_of(self, i: InstId) -> Option[Asked] =
+        if self.of.is_empty() || self.of[i.ix()] == NO_GROUP then None else Some(self.all[usize(self.of[i.ix()])])
+
+// Which of a group's places an operation takes.
+private enum Place
+    PlValue
+    PlSigned
+    PlUnsigned
+
+// What the members of a group have in common: what is done, and to what. The operands of an operation that takes
+// them in either order are in the order of their numbers.
+private struct AskKey derives Eq, Hash
+    k: Arith
+    x: u32
+    y: u32
+    // The carry in, one past its number, or 0 for none.
+    cin: u32
+
+// The place operation `op` takes and the arithmetic it is about.
+private asked_as(op: Op) -> Option[(Place, Arith)] = op match
+    OpArith(k, OvWrap) -> Some((PlValue, k))
+    OpCarry(k, OvWrap) -> Some((PlValue, if k == CyAdd then ArAdd else ArSub))
+    OpOver(k, s) -> Some((if s == SgS then PlSigned else PlUnsigned, k))
+    OpCarryOver(k, s) -> Some((if s == SgS then PlSigned else PlUnsigned, if k == CyAdd then ArAdd else ArSub))
+    OpCmpBorrow(CcUlt) -> Some((PlUnsigned, ArSub))
+    OpCmp(CcUlt) -> Some((PlUnsigned, ArSub))
+    _ -> None
+
+// Whether `op` is a question in the IR's own words, and not a comparison.
+private is_question(op: Op) -> bool = op is OpOver(_, _) || op is OpCarryOver(_, _)
+
+// The groups of `f`'s blocks. Every question is in one, alone where nothing of its block goes with it. A comparison is
+// in one only beside another member: `cmp.borrow.ult` always, and `cmp.ult` where the integers it compares are wider
+// than `wide` bits.
+asked_groups(m: &Module, f: &Function, wide: u32) -> AskedGroups
+    val asks = (i: InstId) -> f.inst_at(i).op match
+        OpCmp(CcUlt) -> m.int_bits(f.type_of(f.arg(i, 0))) > wide
+        op -> is_question(op) || op == OpCmpBorrow(CcUlt)
+    var all: Buf[Asked] = buf()
+    var of: Buf[u32] = buf()
+    var any = false
+
+    // Most functions ask nothing, and are read once.
+    for ii in 0..<f.insts.len()
+        if asks(InstId(u32(ii)))
+            any = true
+            break
+
+    if !any then return AskedGroups(all, of)
+
+    of = buf_filled(f.insts.len(), NO_GROUP)
+
+    for b in f.blocks
+        var open: Map[AskKey, u32] = map()
+
+        for i in b.insts
+            val op = f.inst_at(i).op
+            val (place, k) = asked_as(op) match
+                Some(p) -> p
+                None -> continue
+
+            if op == OpCmp(CcUlt) && !asks(i) then continue
+
+            val p = u32(f.arg(i, 0))
+            val q = u32(f.arg(i, 1))
+            val turned = k != ArSub && q < p
+            val cin = if f.inst_at(i).args_len > 2 then u32(f.arg(i, 2)) + 1 else 0
+            val key = AskKey(k, if turned then q else p, if turned then p else q, cin)
+            val at = open.get(key) match
+                Some(g) if free_place(all[usize(g)], place) -> usize(g)
+                _ ->
+                    all.push(Asked(i))
+                    open.put(key, u32(all.len() - 1))
+                    all.len() - 1
+
+            place match
+                PlValue -> all[at].value = Some(i)
+                PlSigned -> all[at].signed = Some(i)
+                PlUnsigned -> all[at].unsigned = Some(i)
+        end for
+    end for
+
+    for g in 0..<all.len()
+        val members = [all[g].value, all[g].signed, all[g].unsigned]
+        var count: u32 = 0
+        var asked = false
+
+        for w in members
+            w match
+                Some(i) ->
+                    count += 1
+                    asked = asked || is_question(f.inst_at(i).op)
+                None -> ()
+
+        if count < 2 && !asked then continue
+
+        for w in members
+            w match
+                Some(i) -> of[i.ix()] = u32(g)
+                None -> ()
+
+    AskedGroups(all, of)
+end asked_groups
+
+// Whether nothing has taken `place` in `g` yet.
+private free_place(g: Asked, place: Place) -> bool = place match
+    PlValue -> g.value.is_none()
+    PlSigned -> g.signed.is_none()
+    PlUnsigned -> g.unsigned.is_none()

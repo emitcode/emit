@@ -28,18 +28,20 @@ private carrying64() -> Bench
 // `op %a, %b, c` with the carry in a constant or, for "poison", poison.
 private with_carry(c: string) -> &Fn(string, string) -> string = (op: string, ty: string) ->
     val cin = if c == "poison" then "poison i1" else s"i1 ${c}"
-    val flag = op.contains(".flag.")
-    val rs = if flag then "%r, %f" else "%r"
-    val to = if op.starts_with("cmp") then "i1" else if flag then s"(${ty}, i1)" else ty
+    val asks = op.contains(".over.")
+    val rs = if asks then "%r, %f" else "%r"
+    val to = if op.starts_with("cmp") then "i1" else if asks then s"(${ty}, i1)" else ty
+    val args = s"%a, %b, ${cin}"
+    val lines = if asks then asked_lines(op, ty, args) else s"    %r = ${op} ${args}  #2:5\n"
 
-    s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> ${to} {\n    ${rs} = ${op} %a, %b, ${cin}  #2:5\n    ret ${rs}\n}\n"
+    s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> ${to} {\n${lines}    ret ${rs}\n}\n"
 
 private modes(op: string) -> Buf[string]
     var out: Buf[string] = buf()
 
     out.push(s"${op}.wrap")
 
-    for m in ["trap", "poison", "flag"]
+    for m in ["trap", "poison", "over"]
         for s in ["s", "u", "su"]
             out.push(s"${op}.${m}.${s}")
 
@@ -60,7 +62,7 @@ private failures(got: string) -> string
 wide_arithmetic_by_links_refines_the_original_as_written_out()
     for k in ["add", "sub"]
         for op in modes(k)
-            if op.contains(".flag.") then assert_eq(lines_on(carrying(), [op], binf, 2, WIDE_AND_NARROW), lines([op], binf, 2, WIDE_AND_NARROW))
+            if op.contains(".over.") then assert_eq(lines_on(carrying(), [op], binf, 2, WIDE_AND_NARROW), lines([op], binf, 2, WIDE_AND_NARROW))
             else assert_eq(lines_on(carrying(), [op], bin, 2, WIDE_AND_NARROW), lines([op], bin, 2, WIDE_AND_NARROW))
 
     for cc in ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
@@ -69,7 +71,7 @@ wide_arithmetic_by_links_refines_the_original_as_written_out()
     for op in ["neg.wrap", "neg.trap.s", "neg.trap.u", "neg.poison.s", "abs.wrap", "abs.trap.s"]
         assert_eq(lines_on(carrying(), [op], un, 1, WIDE_AND_NARROW), lines([op], un, 1, WIDE_AND_NARROW))
 
-    for op in ["neg.flag.s", "neg.flag.u", "abs.flag.s"]
+    for op in ["neg.over.s", "neg.over.u", "abs.over.s"]
         assert_eq(lines_on(carrying(), [op], unf, 1, WIDE_AND_NARROW), lines([op], unf, 1, WIDE_AND_NARROW))
 
 @test(timeout: 300)
@@ -77,7 +79,7 @@ wide_products_and_quotients_by_links_refine_the_original()
     for op in ["mul.wrap", "mul.poison.s", "div.u.trap", "div.s.trap", "rem.u.trap", "rem.s.trap"]
         assert_eq(lines_on(carrying(), [op], bin, 2, [65, 100, 128, 256]), lines([op], bin, 2, [65, 100, 128, 256]))
 
-    for op in ["mul.flag.s", "mul.flag.u"]
+    for op in ["mul.over.s", "mul.over.u"]
         assert_eq(lines_on(carrying(), [op], binf, 2, [65, 128, 192]), lines([op], binf, 2, [65, 128, 192]))
 
 // The links themselves, given in the IR: every mode and carry in, at every width, on a table with a carry at
@@ -125,17 +127,22 @@ private chain_text(b: Bench, ty: string, to: string, line: string) -> string = i
 @test
 a_128_bit_add_is_two_links()
     assert_eq(chain_text(carrying(), "i128", "i128", "    %r = add.wrap %a, %b\n    ret %r"), raw"""
-        %r, %0 = add.flag.u %a, %b
+        %r = add.wrap %a, %b
+        %0 = add.over.u %a, %b
         %r.1 = add.carry.wrap %a.1, %b.1, %0
         ret %r, %r.1""")
 
 @test
 a_256_bit_subtract_and_its_borrow_are_four_links()
-    assert_eq(chain_text(carrying(), "i256", "(i256, i1)", "    %r, %o = sub.flag.u %a, %b\n    ret %r, %o"), raw"""
-        %r, %0 = sub.flag.u %a, %b
-        %r.1, %1 = sub.borrow.flag.u %a.1, %b.1, %0
-        %r.2, %2 = sub.borrow.flag.u %a.2, %b.2, %1
-        %r.3, %o = sub.borrow.flag.u %a.3, %b.3, %2
+    assert_eq(chain_text(carrying(), "i256", "(i256, i1)", "    %r = sub.wrap %a, %b\n    %o = cmp.ult %a, %b\n    ret %r, %o"), raw"""
+        %r = sub.wrap %a, %b
+        %0 = cmp.ult %a, %b
+        %r.1 = sub.borrow.wrap %a.1, %b.1, %0
+        %1 = cmp.borrow.ult %a.1, %b.1, %0
+        %r.2 = sub.borrow.wrap %a.2, %b.2, %1
+        %2 = cmp.borrow.ult %a.2, %b.2, %1
+        %r.3 = sub.borrow.wrap %a.3, %b.3, %2
+        %o = cmp.borrow.ult %a.3, %b.3, %2
         ret %r, %r.1, %r.2, %r.3, %o""")
 
 @test
@@ -157,7 +164,8 @@ a_chain_starts_above_the_limbs_that_add_nothing()
         %r = cmp.slt %a.1, i64 0
         ret %r""")
     assert_eq(chain_text(carrying(), "i192", "i192", "    %r = add.wrap %a, i192 0x10000000000000000\n    ret %r"), raw"""
-        %r, %0 = add.flag.u %a.1, i64 1
+        %r = add.wrap %a.1, i64 1
+        %0 = add.over.u %a.1, i64 1
         %r.1 = add.carry.wrap %a.2, i64 0, %0
         ret %a, %r, %r.1""")
 
@@ -205,10 +213,13 @@ without_a_row_a_chain_is_written_out()
 
     assert(!out.contains("add.carry"))
     assert_eq(out, raw"""
-        %r, %0 = add.flag.u %a, %b
-        %1, %2 = add.flag.u %a.1, %b.1
+        %r = add.wrap %a, %b
+        %0 = add.over.u %a, %b
+        %1 = add.wrap %a.1, %b.1
+        %2 = add.over.u %a.1, %b.1
         %3 = ext.u i64, %0
-        %r.1, %4 = add.flag.u %1, %3
+        %r.1 = add.wrap %1, %3
+        %4 = add.over.u %1, %3
         %5 = or %2, %4
         %6 = add.wrap %a.2, %b.2
         %7 = ext.u i64, %5
