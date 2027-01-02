@@ -9,7 +9,7 @@
 package {
   name    = "conform"
   version = "0.1.0"
-  sysl    = "0.27.0"
+  sysl    = "0.28.0"
 }
 
 // The corpus is data the runner embeds and compiles, not a module of this package.

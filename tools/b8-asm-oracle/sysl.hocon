@@ -10,7 +10,7 @@
 package {
   name    = "b8-asm-oracle"
   version = "0.1.0"
-  sysl    = "0.27.0"
+  sysl    = "0.28.0"
 }
 
 dependencies {

@@ -9,7 +9,7 @@
 package {
   name    = "bench"
   version = "0.1.0"
-  sysl    = "0.27.0"
+  sysl    = "0.28.0"
 }
 
 // The benchmark's C programs, compiled by the harness and never by sysl.
