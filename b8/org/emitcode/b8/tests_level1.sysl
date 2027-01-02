@@ -2,9 +2,10 @@ module org.emitcode.b8
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.ir.{OpCmp, CcEq}
+import sysl.container.{Map, map}
+import org.emitcode.ir.{OpCmp, CcEq, CcSlt}
 import org.emitcode.opt.{MPat, MpReg, MpOp}
-import org.emitcode.backend.{Derivation, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_errors, coverage_keys, authored_rules, key_sources, mem_forms, Entry, Search, search_identities, comp_line}
+import org.emitcode.backend.{Derivation, Derived, derive_rules, derive_all, search_level1, level1_rules, check_derived, coverage_errors, coverage_keys, authored_rules, key_sources, mem_forms, Entry, Search, search_identities, comp_line}
 
 // The keys of Bitty8's legal table no derived rule covers, each with why (D1331).
 val B8_AUTHORED: []const (string, string) = [
@@ -143,3 +144,24 @@ b8_a_piece_is_read_through_a_copy()
     val made = level1_rules(t, bitty8_table(), [comp_line(t, e, d)]).unwrap()[0]
 
     assert_eq((made.steps.len(), d.cost), (5, made.cost + 1))
+
+// A wide comparison's value is as long as the end of the byte one's makes it, and six steps are the most. A byte's value
+// of two steps more than Bitty8 needs makes the signed wide one eight, which is a branch's work.
+@test
+b8_a_comparison_of_more_than_six_steps_is_none()
+    val t = b8_cached()
+    var xs: Buf[MPat] = buf()
+
+    xs.push(MpReg(0, 16))
+    xs.push(MpReg(1, 16))
+
+    val e = Entry(MpOp(OpCmp(CcSlt), 1, xs), false)
+    var s = Search(buf(), 0, 0)
+
+    assert_eq(search_identities(t, e, &s, buf()).unwrap().steps.len(), 6)
+
+    val long = "cmp.ult(%0:8, %1:8) := BSubR(RA) [%0 %1] ; BAluImm(OAnd) [@0.0 =0] ; BUnary(URol) [@1.0] ; BUnary(URor) [@2.0] ; BUnary(URol) [@3.0] => @4.0"
+    val known: Map[string, Option[Derived[BOp]]] = map()
+
+    known.put("cmp.ult(%0:8, %1:8) 3", Some(level1_rules(t, bitty8_table(), [long]).unwrap()[0]))
+    assert(search_identities(t, e, &s, buf(), known).is_none())
