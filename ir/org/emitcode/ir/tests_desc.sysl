@@ -86,6 +86,10 @@ desc_add_and_mul_commute_in_every_overflow_mode_and_sub_does_not()
         assert(desc(OpArith(ArMul, m)).commutative)
         assert(!desc(OpArith(ArSub, m)).commutative)
 
+    for k in [ArAdd, ArSub, ArMul]
+        for s in [SgS, SgU]
+            assert_eq(desc(OpOver(k, s)).commutative, k != ArSub)
+
 @test
 desc_neg_and_abs_do_not_commute_in_any_mode()
     for m in every_ovf()

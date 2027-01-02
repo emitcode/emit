@@ -38,7 +38,7 @@ Lines of code without tests.
 
 | target | all | exceptions | rules a person wrote | handled for another reason |
 |---|---|---|---|---|
-| `a64` | 8369 | 3317 | 0 | 1143 |
+| `a64` | 8497 | 3445 | 0 | 1143 |
 | `k48` | 1174 | 0 | 0 | 0 |
 | `b8` | 1397 | 0 | 0 | 53 |
 | `power` | 1270 | 0 | 0 | 44 |
@@ -52,13 +52,13 @@ All of them are AArch64's, in files older than the rule, so nothing else was tri
 
 | code | lines | what it does | what takes it out |
 |---|---|---|---|
-| `a64/select.sysl` | 907 | the selector: which operation waits for its reader, addresses folded into accesses, constants made of `movz` and `movk`, comparisons shared, and what the convention refuses | step 5 takes `address` and `materialise`, step 7 the rest |
-| `a64/rules.sysl` | 472 | a rule written by hand for each operation: arithmetic, fields and shifts, extensions, selects, branches, loads and stores | step 5 the accesses, step 7 the rest, the fields among it (D3042) |
+| `a64/select.sysl` | 1001 | the selector: which operation waits for its reader, addresses folded into accesses, constants made of `movz` and `movk`, comparisons shared, a difference and its borrow by one `subs` (D3073), and what the convention refuses | step 3 takes the sharing of flags, step 5 `address` and `materialise`, step 7 the rest |
+| `a64/rules.sysl` | 513 | a rule written by hand for each operation: arithmetic, a value and its questions by one instruction (D3073), fields and shifts, extensions, selects, branches, loads and stores | step 5 the accesses, step 7 the rest, the fields among it (D3042) |
 | `a64/conds.sysl` | 183 | comparisons joined by *and* and *or*, as `cmp` and `ccmp` | step 4 |
 | `a64/zero.sysl` | 135 | comparisons with 0 as `tst`, `cbz` and `tbz` | step 4 |
 | `a64/extend.sysl` | 136 | extensions that cost nothing: in the operand that reads them, in the load, or already done by a `w` instruction | step 7: step 2 built the ability in the shared selector, which this one cannot ask (D3042) |
 | `a64/flags.sysl` | 50 | a condition read from the flags that still hold it | step 3 |
-| `a64/carry.sysl` | 168 | `adc` and `sbc` reading the carry the link below left | step 3 |
+| `a64/carry.sysl` | 161 | `adc` and `sbc` reading the carry the link below left | step 3 |
 | `a64/pairs.sysl` | 106 | two accesses of neighbouring bytes as one `ldp` or `stp` | step 6 |
 | `a64/encode.sysl`: `is_dispatch`, `Dispatch`, `dispatch_of`, `copies`, `jump_pieces`, `cond_pieces` | 37 | each jump to a dispatch given the dispatch's own code (D2456), as the function is encoded | step 6: it is a copy of a block made after allocation, and needs only which branch goes to an address and what a block weighs |
 | `a64/float.sysl` | 166 | selection of scalar floating point | step 8: derivation does not read these classes yet |

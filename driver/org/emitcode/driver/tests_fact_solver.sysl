@@ -103,7 +103,7 @@ fact_solver_every_transfer_function_is_proved_where_recorded_7() = assert_eq(pro
 
 // Every operation the facts are made for, each part, and the two lemmas.
 @test
-fact_solver_every_transfer_function_is_a_group() = assert_eq(groups().len(), 196)
+fact_solver_every_transfer_function_is_a_group() = assert_eq(groups().len(), 238)
 
 // -- planted wrong transfer functions ---------------------------------------------------------------
 
@@ -299,15 +299,15 @@ fact_solver_the_encodings_agree_with_the_interpreter()
                     val n = op match
                         OpExt(_, _) -> if from < to then 1 else 0
                         OpTrunc(_, _) -> if to < from then 1 else 0
-                        OpSelect -> if from == to then 3 else 0
+                        OpSelect | OpCarry(_, _) | OpCarryOver(_, _) | OpCmpBorrow(_) -> if from == to then 3 else 0
                         OpNot | OpNeg(_) | OpAbs(_) -> if from == to then 1 else 0
                         OpCount(k) -> if from != to || k == CtBswap then 0 else if k == CtRotl || k == CtRotr then 2 else 1
                         _ -> if from == to then 2 else 0
 
                     for k in 0..<n
-                        ws.push(if op == OpSelect && k == 0 then 1 else from)
+                        ws.push(if (op == OpSelect && k == 0) || (op != OpSelect && k == 2) then 1 else from)
 
-                    val result = if op is OpCmp(_) then 1 else to
+                    val result = if op is OpCmp(_) || op is OpOver(_, _) || op is OpCarryOver(_, _) || op is OpCmpBorrow(_) then 1 else to
 
                     if n > 0
                         var total: u64 = 1
