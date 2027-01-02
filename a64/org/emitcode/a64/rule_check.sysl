@@ -220,7 +220,7 @@ private with_k(op: string, ty: string, k: string, first: bool, result: string) -
 
 private one(op: string, ty: string, result: string) -> string = tpl(s"%a: ${ty}", result, s"%r = ${op} %a\nret %r")
 
-// The `flag` modes' two results.
+// A value and whether it overflows (`asked_text`).
 private flagged(op: string, ty: string) -> string = tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, i1)", s"%r, %o = ${op} %a, %b\nret %r, %o")
 
 private flagged_k(op: string, ty: string, k: string) -> string = tpl(s"%a: ${ty}", s"(${ty}, i1)", s"%r, %o = ${op} %a, ${ty} ${k}\nret %r, %o")

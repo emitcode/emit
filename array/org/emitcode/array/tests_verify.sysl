@@ -205,8 +205,8 @@ verify_what_a_body_may_do()
 
     // Whatever the order, a trap is no failure of the layer's.
     for kind in ["", "inorder "]
-        assert_eq(in_map(kind, "        %t = add.trap.s %k, i64 1\n"), "@f: add: traps in the body of a `map`: use a `flag` mode or a test, and `fail.if`")
-        assert_eq(in_map(kind, "        %t = div.s.trap %k, i64 1\n"), "@f: div.s: traps in the body of a `map`: use a `flag` mode or a test, and `fail.if`")
+        assert_eq(in_map(kind, "        %t = add.trap.s %k, i64 1\n"), "@f: add: traps in the body of a `map`: ask with an `over` or a comparison, and `fail.if`")
+        assert_eq(in_map(kind, "        %t = div.s.trap %k, i64 1\n"), "@f: div.s: traps in the body of a `map`: ask with an `over` or a comparison, and `fail.if`")
 
     assert_eq(in_map("", "        store %s, %q, align 8\n"), s"@f: store: has effects(writes) in ${free}")
     assert_eq(in_map("par ", "        store %s, %q, align 8\n"), s"@f: store: has effects(writes) in ${free}")

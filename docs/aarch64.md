@@ -324,8 +324,13 @@ floating-point flag never runs early. Integer comparisons that several `select`s
 are made once, before the first, and stay in the flags while nothing else writes them; so a wide `select` is one
 `cmp` and a `csel` for each limb. **Decided (Claude, 2026-12-25, D2610).**
 
-**An overflow is read where it stands** (**Decided (Claude, 2026-12-26, D2855)**). An operation in a `flag` mode puts its
-flag in a register by `cset`. A branch, a `select` or a chain that wants it, in the same block with nothing
+**A value and the questions about it are one instruction** (**Decided (Claude, 2027-01-02, D3073)**). Where a block has
+`add.wrap %a, %b` and `add.over.s` or `add.over.u` of the same operands, `adds` makes them together at the first of them.
+So do `subs`, `adcs`, `sbcs` and the multiplications. An unsigned overflow of `sub.wrap` is a `cmp.ult`, and a `sub` after a
+comparison of its operands is `subs` in the comparison's place. `negs` leaves both of its overflows.
+
+**An overflow is read where it stands** (**Decided (Claude, 2026-12-26, D2855)**). A question puts its
+answer in a register by `cset`. A branch, a `select` or a chain that wants it, in the same block with nothing
 between that writes the flags, takes the `cset`'s own condition, and the last such reader removes the `cset`: `adds;
 b.vs`. Where something did write them the reader compares the register with 0. A product's check (D2857) is `smulh; mul; cmp h, l, asr #63` at 64
 bits and `smull; cmp x, w, sxtw` at 32, both `b.ne`; `umulh` against 0 is a `cbnz` where a branch alone reads it; `su` adds a

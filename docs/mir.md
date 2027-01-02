@@ -142,8 +142,9 @@ the table exists.
 
 **Carry chains.** A table row, `add with a carry`, lists the widths at which a register adds and subtracts
 with a carry in. Where it lists the limb's, a wide `add`, `sub`, `neg` and order, and the sums inside a
-wide product, are links (`ir.md` § Carry chains): `add.flag.u`, then `add.carry.flag.u` for each further
-limb, the top one in the operation's own mode, so its overflow is that link's. Bottom limbs that add 0
+wide product, are links (`ir.md` § Carry chains): `add.wrap` and `add.over.u`, then `add.carry.wrap` and
+`add.carry.over.u` for each further limb, the top one in the operation's own mode, so its overflow is that link's.
+A wide value and the questions about it over the same operands in one block are one chain (`asked.sysl`, D3070). Bottom limbs that add 0
 pass through and the chain starts above them. An order's equal limbs (one value, or both 0) are no link,
 and at the top they end the chain below them, in the unsigned order: two zero-extended values compare as
 their low limbs do. Where the row does not list it, each link is written out: two adds,
@@ -272,10 +273,10 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   shift by a constant (largest first), or by the expansion — `popcnt` the sum of bit fields with no
   multiplication, `clz` the `popcnt` of the zeros a smear leaves, `ctz` the `popcnt` of the trailing
   zeros made ones, or the width less the `clz` of them where `clz` is an instruction (D1207). A
-  product that overflows (`trap`, `flag`) is the full product at twice the width, by an instruction or
+  product whose overflow matters (`trap`, `over`) is the full product at twice the width, by an instruction or
   a routine there, judged against its own extension; with nothing there it is refused (D1205). An `i8` or
-  `i16` operation in `flag.s` or `flag.u` is made on extended operands where the register holds the exact
-  result, and the flag is whether that is its own low bits extended (D2858). A raise
+  `i16` operation asked whether it overflows is made on extended operands where the register holds the exact
+  result, and the answer is whether that is its own low bits extended (D2858). The value is that result's. A raise
   — a `trap` operation whose results are unused — stays at its width, and selection owes its
   test-and-trap form (D1204). A shift's amount below its width must fit the one limb it is held in
   (D1214). Six more families are optional (D2939): `min`/`max`, the rotates, `bswap`, `bitrev`, `abs`, and an

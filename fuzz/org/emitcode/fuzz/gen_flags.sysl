@@ -2,7 +2,7 @@ module org.emitcode.fuzz
 
 import sysl.buf.{Buf, buf}
 
-// Checked arithmetic (D2854): operations in a `flag` mode and the links of a carry chain, over operands that settle
+// Checked arithmetic (D2854): operations with the questions whether they overflow, and the links of a carry chain, over operands that settle
 // a flag as often as they leave it open, and what reads the flag: at once, after something that writes a target's
 // flags, joined with another, turned round, or not at all.
 

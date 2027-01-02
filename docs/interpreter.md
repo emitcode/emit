@@ -128,7 +128,7 @@ and its provenance, an allocation or none; `ptr.from_exposed` resolves at the ca
 wildcard is held. `freeze` of a poison pointer gives an address with no provenance (`null`, or a
 seeded one), and a returned pointer is written `ptr 0x10028 ($s in @main + 4)`. **Decided (director,
 2026-12-10, D87, superseding D83):** a poison operand in a `trap` mode is undefined behaviour, item 8;
-a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmetic`).
+a question of overflow is poison (`ir.md § Questions of overflow`).
 
 ## Memory
 

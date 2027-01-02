@@ -225,15 +225,14 @@ descriptor; none of them switches on opcodes to learn a property (`design.md § 
 MLIR`). The set of opcodes is closed: it grows only through this specification.
 
 A descriptor belongs to an operation, not to a bare opcode name, because the modes in the name
-change its properties: `add.trap.s` has `traps` and `add.wrap` has none, `flag` modes give a second
-result, and `observe` and `volatile` add effects. It is computed from the whole operation and folds
+change its properties: `add.trap.s` has `traps` and `add.wrap` has none, and `observe` and `volatile` add effects. It is computed from the whole operation and folds
 wherever the operation is a constant. A call's effects come from its callee, as below; the
 descriptor gives a call every effect, which is right when the callee is unknown.
 
 - **Commutative** means the first two operands may be swapped without changing any result or
-  effect. The commutative operations are `add` and `mul` in every overflow mode (the overflow
-  condition and the flag are symmetric in the operands, so a trap, a poison or a flag happens on
-  the same inputs either way round); `and`, `or`, `xor`; the four integer `min`/`max`; `cmp.eq` and
+  effect. The commutative operations are `add` and `mul` in every overflow mode, and the questions of them (the overflow
+  condition is symmetric in the operands, so a trap or a poison happens on the same inputs either way
+  round); `and`, `or`, `xor`; the four integer `min`/`max`; `cmp.eq` and
   `cmp.ne` (on pointers too, which compare addresses only); `fadd`, `fmul`, `fmin`, `fmax`,
   `fminnum` and `fmaxnum`, in either exception mode; `fma`, whose first two operands are its
   factors; and `fcmp` with a symmetric predicate (`oeq`, `one`, `ord`, `ueq`, `une`, `uno`). The
@@ -250,8 +249,7 @@ descriptor gives a call every effect, which is right when the callee is unknown.
   function body is the isolated region; an outlined region will be the first operation's.
 - **The typing rule** is the operand count (or "the operation's own", for calls, `ret`, `yield`,
   `break`, `continue`, `loop` and `switch`) and the **result rule**: none; the first operand's type;
-  that and an `i1` in its shape (a `flag` mode); an `i1` in the first operand's shape (a
-  comparison); the second operand's type (`select`); the type the name holds; a pointer-width
+  an `i1` in the first operand's shape (a comparison, or a question of overflow); the second operand's type (`select`); the type the name holds; a pointer-width
   integer in the first operand's shape (`ptr.addr`, `ptr.expose`); `ptr`; the callee's or the
   signature's results; or the operation's own (a structured operation's, written with it). The
   checks on the operands' types (both operands the same integer type, a pointer first, a
@@ -326,12 +324,10 @@ The modes that decide what happens when the mathematical result does not fit:
 | `wrap` | the result is taken modulo 2ᴺ |
 | `trap.s`, `trap.u`, `trap.su` | traps if the result overflows as signed, as unsigned, or as either |
 | `poison.s`, `poison.u`, `poison.su` | the result is poison under the same conditions |
-| `flag.s`, `flag.u`, `flag.su` | two results: the wrapped value and an `i1` (a vector of `i1` for vector operands) set under the same conditions |
 
 `add`, `sub`, `mul`, `neg` and `abs` take exactly one mode: `add.wrap`, `mul.trap.s`, `neg.poison.s`,
-`abs.flag.s`. Every one of them takes every mode, `flag` included: a mode is one idea, and a
-checked negation or absolute value needs the overflow bit as much as a checked sum does (C's
-`__builtin_sub_overflow(0, x, &r)`, Rust's `overflowing_neg`).
+`abs.wrap`. Every one of them takes every mode. Whether an operation overflows is not a mode of it but
+a question about it, which is an operation of its own (§ Questions of overflow).
 
 A sign says which interpretations of the operands the mathematical result is judged under: `su`
 overflows if it overflows as signed *or* as unsigned (`mul.trap.su` traps when either product does
@@ -347,7 +343,7 @@ meaning one spelling, so they are refused:
 | operation | meaning |
 |---|---|
 | `add.M` `sub.M` `mul.M` `neg.M` | arithmetic in mode M |
-| `add.flag.S` `neg.flag.S` (and `sub`, `mul`, `abs`) | two results: the wrapped value and the overflow bit |
+| `add.over.s` `add.over.u` `sub.over.s` `mul.over.s` `mul.over.u` | result `i1`: whether the exact result does not fit |
 | `div.s.M` `div.u.M` `rem.s.M` `rem.u.M` | M is `trap` (divisor zero, or MIN / −1 signed: traps) or `poison` (the same cases give poison, so the operation is pure and may be speculated) |
 | `and` `or` `xor` `not` | bitwise |
 | `shl.M` `shr.s.M` `shr.u.M` | M is `mod` (the amount is taken modulo N) or `poison` (an amount ≥ N gives poison). A shift has no overflow mode: bits shifted out are lost. A front end that must check a left shift (C's signed `<<`) writes the check, or uses `mul` by a power of two in the mode it needs |
@@ -366,14 +362,40 @@ operand, for a division the dividend as well as the divisor — is **undefined b
 Compiled code checks whatever bits the register holds: the overflow, zero or MIN / −1 test on them
 may fire or not, and a trap is observable, so neither "traps" nor "gives poison" is a behaviour every
 target can refine. It is the same shape as branching on poison. The other modes keep propagating
-poison: `wrap` and `poison` give poison, a `flag` mode (which never traps) gives a poison value and a
-poison flag, and `div.*.poison` and `rem.*.poison` give poison for a poison operand as for a zero
-divisor. A zero divisor with no poison operand traps in the `trap` mode.
+poison: `wrap` and `poison` give poison, a question of overflow (which never traps) is poison, and
+`div.*.poison` and `rem.*.poison` give poison for a poison operand as for a zero divisor. A zero divisor with no poison operand traps in the `trap` mode.
 
 **Decided (director, 2026-12-10, D87):** poison in a checked operation, above; it supersedes D83,
 which let a `trap` mode give poison.
 
 All of these but `mul.high` apply elementwise to vectors (see Vectors).
+
+#### Questions of overflow
+
+**No pure operation has two results.** A program that wants a sum and whether it overflowed writes two
+operations over the same operands, and a machine that answers both with one instruction is found to do
+so by the target's selection:
+
+```
+%r = add.wrap %a, %b
+%f = add.over.s %a, %b
+```
+
+`K.over.S` is an `i1` (a vector of `i1` for vector operands): whether the exact result of `K` does not fit
+in N bits, read as signed or as unsigned. Each meaning has one spelling, so a question a comparison answers
+has no `over`, and writing it is refused with a message that names the comparison:
+
+| question | spelling |
+|---|---|
+| `add` or `mul` overflows | `add.over.s`, `add.over.u`, `mul.over.s`, `mul.over.u` |
+| `sub` overflows as signed | `sub.over.s` |
+| `sub` overflows as unsigned | `cmp.ult %a, %b` |
+| `neg` overflows as signed; as unsigned | `cmp.eq %a, MIN`; `cmp.ne %a, 0` |
+| `abs` overflows | `cmp.eq %a, MIN` |
+| either, as `trap.su` asks | `or` of the two |
+
+**Decided (Claude, 2027-01-02, D3054):** the questions, above. They replace a `flag` mode that gave the value and the
+overflow as two results.
 
 #### Carry chains
 
@@ -385,15 +407,19 @@ ordinary `i1` value:
 | `add.carry.M %a, %b, %c` | a + b + c, for an `i1` `%c`, in mode M |
 | `sub.borrow.M %a, %b, %c` | a − b − c, in mode M |
 | `cmp.borrow.C %a, %b, %c` | whether a and b + c, neither wrapped, are in the order C: `slt`, `sge`, `ult` or `uge` |
+| `add.carry.over.u %a, %b, %c` | whether a + b + c does not fit unsigned, which is the carry out |
+| `add.carry.over.s` `sub.borrow.over.s` | whether a + b + c, or a − b − c, does not fit signed |
 
 ```
-%lo, %c = add.flag.u %a0, %b0
-%hi     = add.carry.wrap %a1, %b1, %c
+%lo = add.wrap %a0, %b0
+%c  = add.over.u %a0, %b0
+%hi = add.carry.wrap %a1, %b1, %c
 ```
 
-The mode judges the whole result, the carry included, once: `flag.u` gives the carry out, which is the
-carry in of the next limb, and `flag.s` at the top limb is the signed overflow of the whole number. A
-borrow is `i1` 1 where one was taken, whatever a target's flag says. A comparison starts with `cmp.ult` of
+A mode and a question judge the whole result, the carry included, once: `add.carry.over.u` gives the carry
+out, which is the carry in of the next limb, and `add.carry.over.s` at the top limb is the signed overflow of
+the whole number. What a link of a subtraction borrows is `cmp.borrow.ult`, and `sub.borrow.over.u` is refused
+with a message that says so. A borrow is `i1` 1 where one was taken, whatever a target's flag says. A comparison starts with `cmp.ult` of
 the bottom limbs, goes on with `cmp.borrow.ult`, and ends with the order wanted. `gt` and `le` are not
 among its conditions: with the operands exchanged they are `lt` and `ge`, and no one subtraction gives
 them otherwise.

@@ -4,6 +4,7 @@ module org.emitcode.a64
 import sysl.buf.{Buf, buf}
 import sysl.text.replace_all
 import org.emitcode.ir.parse_module
+import org.emitcode.legal.asked_text
 import org.emitcode.opt.{OptLevel, O0, O1}
 
 // Conditions the flags hold already (`flags.sysl`, D2855): each reader of an overflow reads the flags, each thing

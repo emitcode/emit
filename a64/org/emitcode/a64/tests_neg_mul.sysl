@@ -4,6 +4,7 @@ module org.emitcode.a64
 import sysl.buf.{Buf, buf}
 import sysl.text.replace_all
 import org.emitcode.ir.{Module, parse_module, ValueId, NOWHERE}
+import org.emitcode.legal.asked_text
 import org.emitcode.interp.{IVal, run_func, default_options, EReturned}
 import org.emitcode.opt.{OptLevel, O0, O1, O2}
 

@@ -807,7 +807,7 @@ A64.
   comparisons, conversions, control flow, dense and sparse `switch`, recursion, function pointers,
   varargs, structs by value, arrays and pointers, globals, strings, bit-fields, unions, many
   parameters and register pressure, binary32 and binary64, `exit`, and `__builtin_trap`; the IR
-  programs what C cannot say: i1, i3, i17, i33 and i63, the `flag` modes, `clz`/`ctz`/`popcnt`/
+  programs what C cannot say: i1, i3, i17, i33 and i63, the questions of overflow, `clz`/`ctz`/`popcnt`/
   `bswap`/`bitrev`/rotations/`min`/`max`, i65, i100 and i128 inside a function and across a call,
   structured regions with several results, and the three ways to trap.
 - **The runner** (`runner.sysl`) holds each program to its expectation on every path of a

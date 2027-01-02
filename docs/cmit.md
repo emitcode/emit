@@ -333,8 +333,8 @@ against zero (D2314). `__builtin_add_overflow`, `sub` and `mul` compute in the n
 integer holding every value of their three types, as clang does (a constant operand asks only for the
 bits of its value, D2859) — signed if any is, one bit wider
 for an unsigned type beside a signed one — so `long long` and `unsigned long long` meet in `i65`:
-`add.flag.s`, the result wrapped to `*r`'s type, and the answer true when either the flag or the
-wrapping lost something (D106).
+`add.wrap` and `add.over.s`, the result wrapped to `*r`'s type, and the answer true when either the sum did
+not fit or the wrapping lost something (D106).
 
 Floating-point arithmetic has no undefined behaviour of its own — division by zero, overflow and an
 invalid operation give an infinity or a NaN (Annex F) — so `-fcheck` adds nothing to it; the one

@@ -15,7 +15,7 @@ private groups(params: string, body: string, wide: u32 = 64) -> string
 
     if why != "" then return why
 
-    val f = m.functions[0]
+    val f = m.funcs[0]
     val g = asked_groups(m, f, wide)
     val at = (i: Option[InstId]) -> i match
         Some(i) -> s"${i.ix()}"

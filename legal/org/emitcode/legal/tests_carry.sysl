@@ -243,6 +243,108 @@ without_a_row_a_link_is_two_operations()
         %r = select %c, %0, %1
         ret %r""")
 
+// The links of a value and of its questions are one chain (D3070), whatever the order of the operands. A question alone
+// writes the chain's values too, which nothing reads and the optimiser drops.
+@test
+a_value_and_its_questions_are_one_chain()
+    val at = (ty: string, to: string, lines: string) -> inside(legalised_on(carrying(), body(s"%a: ${ty}, %b: ${ty}", to, lines)))
+
+    assert_eq(at("i128", "(i128, i1, i1)", "    %r = add.wrap %a, %b\n    %s = add.over.s %b, %a\n    %u = add.over.u %a, %b\n    ret %r, %s, %u"), raw"""
+        %r = add.wrap %a, %b
+        %0 = add.over.u %a, %b
+        %r.1 = add.carry.wrap %a.1, %b.1, %0
+        %s = add.carry.over.s %a.1, %b.1, %0
+        %u = add.carry.over.u %a.1, %b.1, %0
+        ret %r, %r.1, %s, %u""")
+    assert_eq(at("i192", "i1", "    %s = sub.over.s %a, %b\n    ret %s"), raw"""
+        %0 = sub.wrap %a, %b
+        %1 = cmp.ult %a, %b
+        %2 = sub.borrow.wrap %a.1, %b.1, %1
+        %3 = cmp.borrow.ult %a.1, %b.1, %1
+        %4 = sub.borrow.wrap %a.2, %b.2, %3
+        %s = sub.borrow.over.s %a.2, %b.2, %3
+        ret %s""")
+    assert_eq(at("i256", "i1", "    %u = add.over.u %a, %b\n    ret %u"), raw"""
+        %0 = add.wrap %a, %b
+        %1 = add.over.u %a, %b
+        %2 = add.carry.wrap %a.1, %b.1, %1
+        %3 = add.carry.over.u %a.1, %b.1, %1
+        %4 = add.carry.wrap %a.2, %b.2, %3
+        %5 = add.carry.over.u %a.2, %b.2, %3
+        %6 = add.carry.wrap %a.3, %b.3, %5
+        %u = add.carry.over.u %a.3, %b.3, %5
+        ret %u""")
+
+// A narrow sum is made once for its value and its questions.
+@test
+a_narrow_value_and_its_questions_share_their_sum()
+    val at = (ty: string, to: string, lines: string) -> inside(legalised_on(wide(), body(s"%a: ${ty}, %b: ${ty}", to, lines)))
+
+    assert_eq(at("i8", "(i8, i1)", "    %r = add.wrap %a, %b\n    %s = add.over.s %a, %b\n    ret %r, %s"), raw"""
+        %0 = shl.mod %a, i32 24
+        %1 = shr.s.mod %0, i32 24
+        %2 = shl.mod %b, i32 24
+        %3 = shr.s.mod %2, i32 24
+        %r = add.wrap %1, %3
+        %4 = shl.mod %r, i32 24
+        %5 = shr.s.mod %4, i32 24
+        %s = cmp.ne %r, %5
+        %6 = and %r, i32 255
+        ret %6, %s""")
+    // A product is asked at the register's width, its bits moved to the top, and is that one's.
+    assert_eq(at("i8", "(i1, i8, i1)", "    %u = mul.over.u %a, %b\n    %r = mul.wrap %b, %a\n    %s = mul.over.s %a, %b\n    ret %u, %r, %s"), raw"""
+        %0 = shl.mod %a, i32 24
+        %1 = shl.mod %b, i32 24
+        %2 = shr.s.mod %1, i32 24
+        %3 = mul.wrap %0, %2
+        %s = mul.over.s %0, %2
+        %4 = and %b, i32 255
+        %u = mul.over.u %0, %4
+        %r = shr.u.mod %3, i32 24
+        %5 = and %r, i32 255
+        ret %u, %5, %s""")
+    assert_eq(at("i8", "i1", "    %s = sub.over.s %a, %b\n    ret %s"), raw"""
+        %0 = shl.mod %a, i32 24
+        %1 = shr.s.mod %0, i32 24
+        %2 = shl.mod %b, i32 24
+        %3 = shr.s.mod %2, i32 24
+        %4 = sub.wrap %1, %3
+        %5 = shl.mod %4, i32 24
+        %6 = shr.s.mod %5, i32 24
+        %s = cmp.ne %4, %6
+        ret %s""")
+    assert_eq(at("i1", "(i1, i1)", "    %r = add.wrap %a, %b\n    %s = add.over.s %a, %b\n    ret %r, %s"), raw"""
+        %0 = ext.u i32, %a
+        %1 = ext.u i32, %b
+        %2 = shl.mod %0, i32 31
+        %3 = shr.s.mod %2, i32 31
+        %4 = shl.mod %1, i32 31
+        %5 = shr.s.mod %4, i32 31
+        %6 = add.wrap %3, %5
+        %7 = shl.mod %6, i32 31
+        %8 = shr.s.mod %7, i32 31
+        %s = cmp.ne %6, %8
+        %9 = and %6, i32 1
+        %r = cmp.ne %9, i32 0
+        ret %r, %s""")
+
+// A value in another block than its question is worked out again there.
+@test
+a_group_ends_with_its_block()
+    val at = (ty: string, to: string, lines: string) -> inside(legalised_on(carrying(), body(s"%a: ${ty}, %b: ${ty}", to, lines)))
+
+    assert_eq(at("i128", "i128", "    %u = add.over.u %a, %b\n    br.if %u, ^t, ^e\n^t:\n    ret %a\n^e:\n    %r = add.wrap %a, %b\n    ret %r"), raw"""
+        %0 = add.wrap %a, %b
+        %1 = add.over.u %a, %b
+        %2 = add.carry.wrap %a.1, %b.1, %1
+        %u = add.carry.over.u %a.1, %b.1, %1
+        br.if %u, ^t, ^e
+        ret %a, %a.1
+        %r = add.wrap %a, %b
+        %3 = add.over.u %a, %b
+        %r.1 = add.carry.wrap %a.1, %b.1, %3
+        ret %r, %r.1""")
+
 @test
 the_carry_family_is_an_integer_one_that_expands()
     assert_eq(fam_name(FmCarry), "add with a carry")

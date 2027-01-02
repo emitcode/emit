@@ -318,7 +318,7 @@ Beside the skeleton's checks:
 - a view's subscript uses at most one new axis, a view has a subscript for each source axis, and the view of a place uses every
   new axis, so that a broadcast place cannot be written twice;
 - a body has no effect but `fail.if`, `get` and `reads`, unless its map is `inorder`; `trap` modes are refused in all
-  bodies, with a message that says to use a `flag` mode and `fail.if`;
+  bodies, with a message that says to ask with an `over` or a comparison, and `fail.if`;
 - a body computes elements: it holds no array and no place, only their `get` and `put`, and it is left only by its `yield` or a `fail.if`;
 - a call in a body has a stated effect set, of reads and no more, unless its map is `inorder`;
 - a fold's regions agree in type with `init`, and `tree` has a positive constant block and an identity;

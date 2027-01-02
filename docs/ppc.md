@@ -88,7 +88,7 @@ was first written.
 | 9 | an `i32` result returned | nothing, since D3032 and D3040, where the instruction left zeros above | nothing | nothing now. The word's doubleword is remembered with what its instruction left there. A word nothing is known above is still cleaned, as the convention wants | `Reg(class, upper)` |
 | 10 | `shl.poison %a, %n` | `sld`, since D3050 | `sld` | nothing now. The search had no entry for a shift whose count is promised, and the rule of the one that wraps masks it | **No.** It is not about places |
 | 11 | `and %a, (not %b)` | `andc`, since D2935 | `andc` | nothing now. A rule's price left out the operands it leaves to be made, so `and` tied with `andc` and the first won | **Yes**: "the form's price and the costs of its operands" is this |
-| 12 | `add.flag.u`, then `add.carry` | refused | `addc; adde` | a carry between two operations | **Yes**, `State(units, p)` and "Two results" |
+| 12 | `add.wrap` with `add.over.u`, then `add.carry` | refused | `addc; adde` | a carry between two operations | **Yes**, `State(units, p)` and "Two results" |
 | 13 | `load i8`, then `ext.u i64`; `load i32`, then `ext.s i64`; `store i8` | `lbz`; `lwa`; `stb`, since D3033 | the same | nothing now: a load takes the extension its readers wish, and a store reads eight bits | not as first written |
 | 14 | `load (ptr.add %p, %i)` | `add; ld` | `ldx`; `ldu` | an index in an address; a base that moves on | **Yes** for the index. The moved base is a second *result* of a load, and is not mentioned |
 | 15 | a counted loop | `addi; cmpd; bne` | `bdnz` | a counter kept in a register that holds no other integer | **No.** It is a choice over a loop, in a place no arithmetic reads |

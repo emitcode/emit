@@ -185,7 +185,7 @@ private in_body(c: *ArrayChecker, b: BlockId, i: InstId, p: InstId) -> bool
             val e = desc(op).effects
 
             if (e & EFF_TRAPS) != 0
-                c.fail(i, s"traps in ${word}: use a `flag` mode or a test, and `fail.if`")
+                c.fail(i, s"traps in ${word}: ask with an `over` or a comparison, and `fail.if`")
                 return false
 
             val more = e & ~(EFF_READS | EFF_EXPOSES | EFF_CONTROL)
