@@ -34,19 +34,20 @@ a_trap_in_any_lane_traps()
     assert_eq(gives("<2 x i32>", "%r = add.trap.s <2 x i32> [1, _], <2 x i32> [1, 1]"),
         "UB 8 (poison in a trap mode) at nowhere in @main: add.trap.s: operand 0 is poison")
 
-// Both results of a `flag` mode are vectors.
+// A question is asked of each lane, and a poison lane spoils only its own answer.
 @test
-a_flag_mode_gives_a_vector_of_flags()
-    assert_eq(run_main(" -> (<2 x i8>, <2 x i1>)", "    %r, %o = add.flag.s <2 x i8> [127, 1], <2 x i8> [1, 2]\n    ret %r, %o"),
-        "ret <2 x i8> [-128, 3], <2 x i1> [1, 0]")
+a_question_of_overflow_is_answered_lane_by_lane()
+    assert_eq(gives("<3 x i1>", "%r = add.over.s <3 x i8> [127, 1, _], <3 x i8> [1, 2, 3]"), "ret <3 x i1> [1, 0, _]")
+    assert_eq(gives("<2 x i1>", "%r = sub.over.s <2 x i8> [-128, 1], <2 x i8> [1, 2]"), "ret <2 x i1> [1, 0]")
+    assert_eq(gives("<2 x i1>", "%r = mul.over.u <2 x i8> [16, 15], <2 x i8> [16, 17]"), "ret <2 x i1> [1, 0]")
 
 // Each lane of a carry chain's link takes its own lane of the carry, and a poison carry spoils only its lane.
 @test
 the_links_of_a_carry_chain_run_lane_by_lane()
-    val flags = (body: string) -> run_main(" -> (<2 x i8>, <2 x i1>)", s"    %r, %o = ${body}\n    ret %r, %o")
-
-    assert_eq(flags("add.carry.flag.u <2 x i8> [-1, 1], <2 x i8> [0, 2], <2 x i1> [1, 0]"), "ret <2 x i8> [0, 3], <2 x i1> [1, 0]")
-    assert_eq(flags("sub.borrow.flag.u <2 x i8> [5, 5], <2 x i8> [5, 5], <2 x i1> [0, 1]"), "ret <2 x i8> [0, -1], <2 x i1> [0, 1]")
+    assert_eq(gives("<2 x i8>", "%r = add.carry.wrap <2 x i8> [-1, 1], <2 x i8> [0, 2], <2 x i1> [1, 0]"), "ret <2 x i8> [0, 3]")
+    assert_eq(gives("<2 x i1>", "%r = add.carry.over.u <2 x i8> [-1, 1], <2 x i8> [0, 2], <2 x i1> [1, 0]"), "ret <2 x i1> [1, 0]")
+    assert_eq(gives("<2 x i8>", "%r = sub.borrow.wrap <2 x i8> [5, 5], <2 x i8> [5, 5], <2 x i1> [0, 1]"), "ret <2 x i8> [0, -1]")
+    assert_eq(gives("<2 x i1>", "%r = sub.borrow.over.s <2 x i8> [-128, 5], <2 x i8> [0, 5], <2 x i1> [1, 1]"), "ret <2 x i1> [1, 0]")
     assert_eq(gives("<2 x i1>", "%r = cmp.borrow.ult <2 x i8> [1, 1], <2 x i8> [1, 1], <2 x i1> [1, 0]"), "ret <2 x i1> [1, 0]")
     assert_eq(gives("<2 x i8>", "%r = add.carry.wrap <2 x i8> [1, 1], <2 x i8> [1, 1], <2 x i1> [_, 1]"), "ret <2 x i8> [_, 3]")
 

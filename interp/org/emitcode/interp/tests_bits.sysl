@@ -393,8 +393,8 @@ arithmetic_at_the_widest_width()
     assert_eq(run_main(" -> (i32, i32, i1)", s"    %s = shl.mod ${w} 1, ${w} 8388606\n    %z = ctz %s\n    %l = clz %s\n    %t = trunc.wrap i32, %z\n    %u = trunc.wrap i32, %l\n    %n = cmp.slt %s, ${w} 0\n    ret %t, %u, %n"),
         "ret i32 8388606, i32 0, i1 1")
     assert_eq(run_main(" -> i1", s"    %s = add.wrap ${w} -1, ${w} 1\n    %z = cmp.eq %s, ${w} 0\n    ret %z"), "ret i1 1")
-    assert_eq(run_main(" -> i1", s"    %s = add.flag.u ${w} -1, ${w} 1\n    ret %s"), "error: the text does not parse: `add.flag.u` gives 2 results, and 1 is named")
-    assert_eq(run_main(" -> i1", s"    %s, %o = add.flag.u ${w} -1, ${w} 1\n    ret %o"), "ret i1 1")
+    assert_eq(run_main(" -> i1", s"    %o = add.over.u ${w} -1, ${w} 1\n    ret %o"), "ret i1 1")
+    assert_eq(run_main(" -> i1", s"    %o = add.over.s ${w} -1, ${w} 1\n    ret %o"), "ret i1 0")
 
     val big = s"    %a = shl.mod ${w} 1, ${w} 4000000\n    %b = shl.mod ${w} 1, ${w} 4388606\n"
 

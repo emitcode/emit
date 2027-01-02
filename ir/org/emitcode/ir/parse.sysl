@@ -2445,10 +2445,15 @@ struct BodyReader[L: Layer]
 
         var op = found match
             Some(o) -> o
-            None -> return Err(error(sp, s"no operation is named `${w}`"))
+            None ->
+                val why = over_word_refusal(w)
+
+                return Err(error(sp, if why != "" then why else s"no operation is named `${w}`"))
 
         val refused = op match
             OpCmpBorrow(cc) -> borrow_refusal(cc)
+            OpOver(_, _) -> over_refusal(op)
+            OpCarryOver(_, _) -> over_refusal(op)
             _ -> ovf_refusal(op)
 
         if refused != "" then return Err(error(sp, refused))
@@ -2761,7 +2766,12 @@ private op_table() -> Map[string, Op]
     for s in [SgS, SgU, SgSU]
         modes.push(OvTrap(s))
         modes.push(OvPoison(s))
-        modes.push(OvFlag(s))
+
+        for k in [ArAdd, ArSub, ArMul]
+            t.put(over_name(k, s), OpOver(k, s))
+
+        for k in [CyAdd, CySub]
+            t.put(carry_over_name(k, s), OpCarryOver(k, s))
 
     for mode in modes
         for k in [ArAdd, ArSub, ArMul]

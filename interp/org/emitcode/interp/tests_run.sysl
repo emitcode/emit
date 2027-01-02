@@ -26,13 +26,6 @@ bin(op: string, ty: string, a: string, b: string) -> string = bin_to(op, ty, ty,
 // `op` over constant `a`, giving a result of its type.
 un(op: string, ty: string, a: string) -> string = run_main(s" -> ${ty}", s"    %r = ${op} ${opnd(ty, a)}\n    ret %r")
 
-// A `flag`-mode `op` over `a` and `b`: the wrapped value and the flag.
-flagged(op: string, ty: string, a: string, b: string) -> string =
-    run_main(s" -> (${ty}, i1)", s"    %r, %o = ${op} ${opnd(ty, a)}, ${opnd(ty, b)}\n    ret %r, %o")
-
-// A `flag`-mode `op` over `a` alone.
-un_flagged(op: string, ty: string, a: string) -> string = run_main(s" -> (${ty}, i1)", s"    %r, %o = ${op} ${opnd(ty, a)}\n    ret %r, %o")
-
 // What a trap of `kind` at operation `op` of `@main`, with no location, is written as.
 trapped(kind: string, op: string) -> string = s"trap (${kind}) at nowhere in @main: ${op}"
 
@@ -48,10 +41,10 @@ check_bins(cases: []const (string, string, string, string, string))
     for (op, ty, a, b, want) in cases
         assert_eq(s"${op} ${ty} ${a}, ${b}: ${bin(op, ty, a, b)}", s"${op} ${ty} ${a}, ${b}: ${want}")
 
-// `op ty a, b` in a `flag` mode against its outcome.
-check_flags(cases: []const (string, string, string, string, string))
+// The question `op ty a, b` against its answer, `1` or `0`.
+check_asks(cases: []const (string, string, string, string, string))
     for (op, ty, a, b, want) in cases
-        assert_eq(s"${op} ${ty} ${a}, ${b}: ${flagged(op, ty, a, b)}", s"${op} ${ty} ${a}, ${b}: ${want}")
+        assert_eq(s"${op} ${ty} ${a}, ${b}: ${bin_to(op, ty, "i1", a, b)}", s"${op} ${ty} ${a}, ${b}: ret i1 ${want}")
 
 // `op ty a` against its outcome.
 check_uns(cases: []const (string, string, string, string))

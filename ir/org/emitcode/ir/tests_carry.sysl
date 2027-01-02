@@ -23,7 +23,6 @@ private all_modes() -> Buf[Ovf]
     for s in [SgS, SgU, SgSU]
         out.push(OvTrap(s))
         out.push(OvPoison(s))
-        out.push(OvFlag(s))
 
     out
 
@@ -57,14 +56,14 @@ the_links_are_named_by_their_word()
     assert_eq(carry_name(CyAdd), "add.carry")
     assert_eq(carry_name(CySub), "sub.borrow")
     assert_eq(op_word(OpCarry(CyAdd, OvWrap)), "add.carry")
-    assert_eq(op_word(OpCarry(CySub, OvFlag(SgU))), "sub.borrow")
+    assert_eq(op_word(OpCarry(CySub, OvTrap(SgU))), "sub.borrow")
     assert_eq(op_word(OpCmpBorrow(CcUlt)), "cmp.borrow")
 
 @test
 links_differ_by_kind_mode_and_order()
     assert(OpCarry(CyAdd, OvWrap) == OpCarry(CyAdd, OvWrap))
     assert(OpCarry(CyAdd, OvWrap) != OpCarry(CySub, OvWrap))
-    assert(OpCarry(CyAdd, OvFlag(SgS)) != OpCarry(CyAdd, OvFlag(SgU)))
+    assert(OpCarry(CyAdd, OvTrap(SgS)) != OpCarry(CyAdd, OvTrap(SgU)))
     assert(OpCarry(CyAdd, OvWrap) != OpArith(ArAdd, OvWrap))
     assert(OpCmpBorrow(CcUlt) != OpCmpBorrow(CcUge))
     assert(OpCmpBorrow(CcUlt) != OpCmp(CcUlt))
@@ -97,11 +96,7 @@ the_builder_and_the_text_agree_on_every_form()
         for s in [SgS, SgU, SgSU]
             b.carry(k, OvTrap(s), x, y, c)
             b.carry(k, OvPoison(s), y, x, c)
-
-            val (v, o) = b.carry_flag(k, s, x, y, c)
-
-            assert_eq(b.type_of(v), t)
-            assert_eq(b.type_of(o), m.bool_type())
+            assert_eq(b.type_of(b.carry_over(k, s, x, y, c)), m.bool_type())
 
     for cc in BORROW_CCS
         assert_eq(b.type_of(b.cmp_borrow(cc, x, y, c)), m.bool_type())
@@ -117,27 +112,31 @@ the_builder_and_the_text_agree_on_every_form()
             %3 = add.carry.wrap %0, %1, %2
             %4 = add.carry.trap.s %0, %1, %2
             %5 = add.carry.poison.s %1, %0, %2
-            %6, %7 = add.carry.flag.s %0, %1, %2
-            %8 = add.carry.trap.u %0, %1, %2
-            %9 = add.carry.poison.u %1, %0, %2
-            %10, %11 = add.carry.flag.u %0, %1, %2
-            %12 = add.carry.trap.su %0, %1, %2
-            %13 = add.carry.poison.su %1, %0, %2
-            %14, %15 = add.carry.flag.su %0, %1, %2
-            %16 = sub.borrow.wrap %0, %1, %2
-            %17 = sub.borrow.trap.s %0, %1, %2
-            %18 = sub.borrow.poison.s %1, %0, %2
-            %19, %20 = sub.borrow.flag.s %0, %1, %2
-            %21 = sub.borrow.trap.u %0, %1, %2
-            %22 = sub.borrow.poison.u %1, %0, %2
-            %23, %24 = sub.borrow.flag.u %0, %1, %2
-            %25 = sub.borrow.trap.su %0, %1, %2
-            %26 = sub.borrow.poison.su %1, %0, %2
-            %27, %28 = sub.borrow.flag.su %0, %1, %2
-            %29 = cmp.borrow.slt %0, %1, %2
-            %30 = cmp.borrow.sge %0, %1, %2
-            %31 = cmp.borrow.ult %0, %1, %2
-            %32 = cmp.borrow.uge %0, %1, %2
+            %6 = add.carry.over.s %0, %1, %2
+            %7 = add.carry.trap.u %0, %1, %2
+            %8 = add.carry.poison.u %1, %0, %2
+            %9 = add.carry.over.u %0, %1, %2
+            %10 = add.carry.trap.su %0, %1, %2
+            %11 = add.carry.poison.su %1, %0, %2
+            %12 = add.carry.over.s %0, %1, %2
+            %13 = add.carry.over.u %0, %1, %2
+            %14 = or %12, %13
+            %15 = sub.borrow.wrap %0, %1, %2
+            %16 = sub.borrow.trap.s %0, %1, %2
+            %17 = sub.borrow.poison.s %1, %0, %2
+            %18 = sub.borrow.over.s %0, %1, %2
+            %19 = sub.borrow.trap.u %0, %1, %2
+            %20 = sub.borrow.poison.u %1, %0, %2
+            %21 = cmp.borrow.ult %0, %1, %2
+            %22 = sub.borrow.trap.su %0, %1, %2
+            %23 = sub.borrow.poison.su %1, %0, %2
+            %24 = sub.borrow.over.s %0, %1, %2
+            %25 = cmp.borrow.ult %0, %1, %2
+            %26 = or %24, %25
+            %27 = cmp.borrow.slt %0, %1, %2
+            %28 = cmp.borrow.sge %0, %1, %2
+            %29 = cmp.borrow.ult %0, %1, %2
+            %30 = cmp.borrow.uge %0, %1, %2
             ret
         }
         """)
@@ -149,16 +148,16 @@ end the_builder_and_the_text_agree_on_every_form
 @test
 links_verify_at_every_integer_and_on_vectors()
     for t in ["i1", "i8", "i100", "i128", "i256"]
-        assert_eq(report(s"%a: ${t}, %c: i1", s"    %r = add.carry.wrap %a, ${t} 0, %c\n    %s, %o = sub.borrow.flag.u ${t} 0, %a, i1 1\n    %l = cmp.borrow.ult %a, %a, %o"), "")
+        assert_eq(report(s"%a: ${t}, %c: i1", s"    %r = add.carry.wrap %a, ${t} 0, %c\n    %o = sub.borrow.over.s ${t} 0, %a, i1 1\n    %l = cmp.borrow.ult %a, %a, %o"), "")
 
-    assert_eq(report("%a: <4 x i32>, %c: <4 x i1>", "    %r, %o = add.carry.flag.u %a, %a, %c\n    %l = cmp.borrow.slt %a, %a, %o"), "")
+    assert_eq(report("%a: <4 x i32>, %c: <4 x i1>", "    %o = add.carry.over.u %a, %a, %c\n    %l = cmp.borrow.slt %a, %a, %o"), "")
 
 @test
 the_text_refuses_what_is_not_a_link()
-    for w in ["add.carry", "sub.borrow", "add.carry.wrapx", "sub.carry.wrap", "add.borrow.wrap", "cmp.borrow", "cmp.carry.ult"]
+    for w in ["add.carry", "sub.borrow", "add.carry.wrapx", "sub.carry.wrap", "add.borrow.wrap", "cmp.borrow", "cmp.carry.ult", "add.carry.flag.u", "sub.borrow.flag.s", "add.carry.over"]
         assert_eq(refusal(s"emit 1\nfunc @f(%a: i8, %c: i1) {\n    %r = ${w} %a, %a, %c\n    ret\n}\n"), s"no operation is named `${w}`")
 
-    assert_eq(report("%a: i8, %c: i1", "    %r = add.carry.flag.u %a, %a, %c"), "`add.carry.flag.u` gives 2 results, and 1 is named")
+    assert_eq(report("%a: i8, %c: i1", "    %r, %o = add.carry.over.u %a, %a, %c"), "`add.carry.over.u` gives 1 result, and 2 are named")
     assert_eq(report("%a: i8, %c: i1", "    %r = cmp.borrow.eq %a, %a, %c"),
         "`cmp.borrow` compares by `slt`, `sge`, `ult` or `uge`, not `eq`: only what a subtraction's sign or borrow answers")
     assert_eq(report("%a: i8, %c: i1", "    %r = cmp.borrow.sgt %a, %a, %c"),
@@ -167,8 +166,8 @@ the_text_refuses_what_is_not_a_link()
 // The operands: integers, of one type, and an `i1` of their shape.
 @test
 the_verifier_checks_a_links_operands()
-    for w in ["add.carry.wrap", "sub.borrow.wrap", "cmp.borrow.ult"]
-        val word = if w == "cmp.borrow.ult" then "cmp.borrow" else w[0..<w.len - 5]
+    for (w, word) in [("add.carry.wrap", "add.carry"), ("sub.borrow.wrap", "sub.borrow"), ("cmp.borrow.ult", "cmp.borrow"),
+            ("add.carry.over.u", "add.carry.over"), ("sub.borrow.over.s", "sub.borrow.over")]
         val at = (params: string, args: string) -> report(params, s"    %r = ${w} ${args}")
 
         assert_eq(at("%a: f32, %c: i1", "%a, %a, %c"), s"@f: ${word}: operand 0 is `f32`, not an integer")

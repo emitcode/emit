@@ -21,9 +21,47 @@ ops_every_overflow_mode_has_its_name()
     assert_eq(ovf_name(OvPoison(SgS)), "poison.s")
     assert_eq(ovf_name(OvPoison(SgU)), "poison.u")
     assert_eq(ovf_name(OvPoison(SgSU)), "poison.su")
-    assert_eq(ovf_name(OvFlag(SgS)), "flag.s")
-    assert_eq(ovf_name(OvFlag(SgU)), "flag.u")
-    assert_eq(ovf_name(OvFlag(SgSU)), "flag.su")
+
+@test
+ops_every_question_of_overflow_has_its_name()
+    assert_eq(over_name(ArAdd, SgS), "add.over.s")
+    assert_eq(over_name(ArSub, SgS), "sub.over.s")
+    assert_eq(over_name(ArMul, SgU), "mul.over.u")
+    assert_eq(carry_over_name(CyAdd, SgU), "add.carry.over.u")
+    assert_eq(carry_over_name(CySub, SgS), "sub.borrow.over.s")
+    assert_eq(op_word(OpOver(ArAdd, SgS)), "add.over")
+    assert_eq(op_word(OpOver(ArMul, SgU)), "mul.over")
+    assert_eq(op_word(OpCarryOver(CyAdd, SgU)), "add.carry.over")
+    assert_eq(op_word(OpCarryOver(CySub, SgS)), "sub.borrow.over")
+
+// Each meaning has one spelling: what a comparison says is that comparison, and either sign is an `or`.
+@test
+ops_over_refusal_names_what_to_write_instead()
+    for (op, name) in [(OpOver(ArAdd, SgSU), "add"), (OpOver(ArSub, SgSU), "sub"), (OpOver(ArMul, SgSU), "mul"),
+            (OpCarryOver(CyAdd, SgSU), "add.carry"), (OpCarryOver(CySub, SgSU), "sub.borrow")]
+        assert_eq(over_refusal(op), s"`${name}.over` asks as `s` or as `u`, not `su`: ask each, and write the `or` of the two")
+
+    assert_eq(over_refusal(OpOver(ArSub, SgU)), "`sub.over.u` is a comparison: write `cmp.ult` of the same operands")
+    assert_eq(over_refusal(OpCarryOver(CySub, SgU)), "`sub.borrow.over.u` is a comparison: write `cmp.borrow.ult` of the same operands")
+
+    for op in [OpOver(ArAdd, SgS), OpOver(ArAdd, SgU), OpOver(ArSub, SgS), OpOver(ArMul, SgS), OpOver(ArMul, SgU), OpCarryOver(CyAdd, SgS),
+            OpCarryOver(CyAdd, SgU), OpCarryOver(CySub, SgS), OpNot, OpCmpBorrow(CcUlt)]
+        assert_eq(over_refusal(op), "")
+end ops_over_refusal_names_what_to_write_instead
+
+// A `neg` and an `abs` have no question of their own.
+@test
+ops_over_word_refusal_names_the_comparison_of_one_operand()
+    for w in ["neg.over.s", "abs.over.s", "abs.over.su"]
+        assert_eq(over_word_refusal(w), s"`${w}` is a comparison: write `cmp.eq` of the operand and the minimum")
+
+    for w in ["neg.over.u", "neg.over.su"]
+        assert_eq(over_word_refusal(w), s"`${w}` is a comparison: write `cmp.ne` of the operand and 0")
+
+    assert_eq(over_word_refusal("abs.over.u"), "`abs.over.u` is never true: every N-bit integer's absolute value fits in N unsigned bits")
+
+    for w in ["", "neg", "neg.over", "abs.over", "add.over.s", "not.over.s"]
+        assert_eq(over_word_refusal(w), "")
 
 // The five operations that take an overflow mode say which; no other does.
 @test
@@ -31,18 +69,17 @@ ops_op_ovf_names_the_mode_of_the_five_that_take_one()
     for k in [ArAdd, ArSub, ArMul]
         assert(op_ovf(OpArith(k, OvTrap(SgU))) == Some(OvTrap(SgU)))
 
-    assert(op_ovf(OpNeg(OvFlag(SgS))) == Some(OvFlag(SgS)))
+    assert(op_ovf(OpNeg(OvPoison(SgS))) == Some(OvPoison(SgS)))
     assert(op_ovf(OpAbs(OvWrap)) == Some(OvWrap))
 
-    for op in [OpNot, OpDiv(DvDivS, DmTrap), OpShift(ShShl, AmMod), OpCount(CtClz), OpFreeze, OpRet]
+    for op in [OpNot, OpDiv(DvDivS, DmTrap), OpShift(ShShl, AmMod), OpCount(CtClz), OpFreeze, OpRet, OpOver(ArAdd, SgS), OpCarryOver(CyAdd, SgU)]
         assert(op_ovf(op) == None)
 
 @test
 ops_ovf_sign_is_none_only_for_wrap()
     assert(ovf_sign(OvWrap) is None)
     assert(ovf_sign(OvTrap(SgS)) is Some(SgS))
-    assert(ovf_sign(OvPoison(SgU)) is Some(SgU))
-    assert(ovf_sign(OvFlag(SgSU)) is Some(SgSU))
+    assert(ovf_sign(OvPoison(SgSU)) is Some(SgSU))
 
 // `neg` refuses `su`, `abs` refuses `u` and `su`; the binary operations and `wrap` refuse nothing.
 @test
@@ -52,7 +89,7 @@ ops_ovf_refusal_names_the_redundant_unary_signs()
     val neg_su = "`neg` takes no `su` mode: it would overflow exactly where `u` does, for every operand but 0"
 
     for s in [SgS, SgU, SgSU]
-        for mode in [OvTrap(s), OvPoison(s), OvFlag(s)]
+        for mode in [OvTrap(s), OvPoison(s)]
             assert_eq(ovf_refusal(OpArith(ArMul, mode)), "")
             assert_eq(ovf_refusal(OpNeg(mode)), if s is SgSU then neg_su else "")
             assert_eq(ovf_refusal(OpAbs(mode)), if s is SgU then abs_u elif s is SgSU then abs_su else "")
@@ -234,7 +271,7 @@ ops_integer_arithmetic_traps_only_in_trap_mode()
         assert_eq(desc(OpArith(k, OvTrap(SgU))).effects, EFF_TRAPS)
         assert_eq(desc(OpArith(k, OvTrap(SgSU))).effects, EFF_TRAPS)
         assert_eq(desc(OpArith(k, OvPoison(SgS))).effects, 0)
-        assert_eq(desc(OpArith(k, OvFlag(SgU))).effects, 0)
+        assert_eq(desc(OpOver(k, SgU)).effects, 0)
 
     assert_eq(desc(OpNeg(OvWrap)).effects, 0)
     assert_eq(desc(OpNeg(OvTrap(SgS))).effects, EFF_TRAPS)

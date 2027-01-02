@@ -110,7 +110,7 @@ parse_round_trips_calls_slots_and_labels()
             %1 = call @puts(%0)
             %2 = fadd.rtz.ignore.nnan.contract %d, %d
             call.indirect (f64) cc fast, %fp(%2)
-            %3, %4 = add.flag.s i32 1, i32 2
+            %3 = add.over.s i32 1, i32 2
             block 'found {
                 loop '0 {
                     loop {
@@ -536,24 +536,27 @@ parse_refuses_an_extern_global_with_an_initialiser()
 @test
 parse_refuses_a_result_count_mismatch()
     assert_eq(refusal("emit 1\nfunc @f(%x: i32) {\n    %a, %b = add.wrap %x, %x\n    ret\n}\n"), "`add.wrap` gives 1 result, and 2 are named")
-    assert_eq(refusal("emit 1\nfunc @f(%x: i32) {\n    %a = add.flag.s %x, %x\n    ret\n}\n"), "`add.flag.s` gives 2 results, and 1 is named")
-    assert_eq(refusal("emit 1\nfunc @f(%x: i32) {\n    %a, %b, %c = add.flag.s %x, %x\n    ret\n}\n"), "`add.flag.s` gives 2 results, and 3 are named")
+    assert_eq(refusal("emit 1\nfunc @f(%p: ptr) {\n    %a = cmpxchg relaxed relaxed %p, i32 0, i32 1, align 4\n    ret\n}\n"), "`cmpxchg` gives 2 results, and 1 is named")
+    assert_eq(refusal("emit 1\nfunc @f(%p: ptr) {\n    %a, %b, %c = cmpxchg relaxed relaxed %p, i32 0, i32 1, align 4\n    ret\n}\n"), "`cmpxchg` gives 2 results, and 3 are named")
     assert_eq(refusal("emit 1\nfunc @f(%x: i32) {\n    add.wrap %x, %x\n    ret\n}\n"), "`add.wrap` gives 1 result, and 0 are named")
     assert_eq(refusal("emit 1\nfunc @f() {\n    %a = ret\n}\n"), "`ret` gives 0 results, and 1 is named")
     assert_eq(refusal("emit 1\nfunc @f() {\n    %a, %b = ret\n}\n"), "`ret` gives 0 results, and 2 are named")
 
-// `neg` and `abs` take a `flag` mode as `add` does: two results, the second in the operand's shape.
+// Every question of overflow, its answer in the operands' shape.
 @test
-parse_round_trips_unary_flag_modes()
+parse_round_trips_every_question_of_overflow()
     val text = raw"""
         emit 1
 
-        func @u(%x: i8, %v: <2 x i64>) {
-            %a, %b = neg.flag.s %x
-            %c, %d = neg.flag.u %x
-            %e, %f = abs.flag.s %x
-            %g, %h = neg.flag.s %v
-            %i, %j = abs.flag.s %v
+        func @u(%x: i8, %v: <2 x i64>, %c: i1) {
+            %a = add.over.s %x, %x
+            %b = add.over.u %x, %x
+            %d = sub.over.s %x, %x
+            %e = mul.over.s %x, %x
+            %f = mul.over.u %v, %v
+            %g = add.carry.over.s %x, %x, %c
+            %h = add.carry.over.u %x, %x, %c
+            %i = sub.borrow.over.s %x, %x, %c
             ret
         }
         """
@@ -564,16 +567,37 @@ parse_round_trips_unary_flag_modes()
     val f = m.func_at(FuncId(0))
     val ins = f.block_at(f.entry()).insts
 
-    assert_eq(f.type_of(f.inst_at(ins[2]).result(0)), m.int(8))
-    assert_eq(f.type_of(f.inst_at(ins[2]).result(1)), m.bool_type())
-    assert_eq(f.type_of(f.inst_at(ins[4]).result(0)), m.ty(TVec(2, m.int(64))))
-    assert_eq(f.type_of(f.inst_at(ins[4]).result(1)), m.ty(TVec(2, m.bool_type())))
+    assert_eq(f.type_of(f.inst_at(ins[0]).result(0)), m.bool_type())
+    assert_eq(f.type_of(f.inst_at(ins[4]).result(0)), m.ty(TVec(2, m.bool_type())))
+    assert_eq(f.type_of(f.inst_at(ins[5]).result(0)), m.bool_type())
+end parse_round_trips_every_question_of_overflow
 
+// Each meaning has one spelling, and the message says what it is.
 @test
-parse_refuses_a_unary_flag_mode_with_one_result_named()
-    assert_eq(refusal_in("%x: i32", "    %a = neg.flag.s %x\n    ret"), "`neg.flag.s` gives 2 results, and 1 is named")
-    assert_eq(refusal_in("%x: i32", "    %a = abs.flag.s %x\n    ret"), "`abs.flag.s` gives 2 results, and 1 is named")
-    assert_eq(refusal_in("%x: i32", "    %a, %b, %c = neg.flag.u %x\n    ret"), "`neg.flag.u` gives 2 results, and 3 are named")
+parse_refuses_a_question_a_comparison_answers()
+    val at = (w: string, args: string) -> refusal_in("%x: i32, %c: i1", s"    %a = ${w} ${args}\n    ret")
+
+    assert_eq(at("sub.over.u", "%x, %x"), "`sub.over.u` is a comparison: write `cmp.ult` of the same operands")
+    assert_eq(at("sub.borrow.over.u", "%x, %x, %c"), "`sub.borrow.over.u` is a comparison: write `cmp.borrow.ult` of the same operands")
+    assert_eq(at("neg.over.s", "%x"), "`neg.over.s` is a comparison: write `cmp.eq` of the operand and the minimum")
+    assert_eq(at("neg.over.u", "%x"), "`neg.over.u` is a comparison: write `cmp.ne` of the operand and 0")
+    assert_eq(at("neg.over.su", "%x"), "`neg.over.su` is a comparison: write `cmp.ne` of the operand and 0")
+    assert_eq(at("abs.over.s", "%x"), "`abs.over.s` is a comparison: write `cmp.eq` of the operand and the minimum")
+    assert_eq(at("abs.over.su", "%x"), "`abs.over.su` is a comparison: write `cmp.eq` of the operand and the minimum")
+    assert_eq(at("abs.over.u", "%x"), "`abs.over.u` is never true: every N-bit integer's absolute value fits in N unsigned bits")
+
+    for w in ["add", "sub", "mul"]
+        assert_eq(at(s"${w}.over.su", "%x, %x"), s"`${w}.over` asks as `s` or as `u`, not `su`: ask each, and write the `or` of the two")
+
+    for w in ["add.carry", "sub.borrow"]
+        assert_eq(at(s"${w}.over.su", "%x, %x, %c"), s"`${w}.over` asks as `s` or as `u`, not `su`: ask each, and write the `or` of the two")
+end parse_refuses_a_question_a_comparison_answers
+
+// No operation has a second result for its overflow.
+@test
+parse_knows_no_flag_mode()
+    for w in ["add.flag.s", "sub.flag.u", "mul.flag.su", "neg.flag.s", "abs.flag.s"]
+        assert_eq(refusal_in("%x: i32", s"    %a, %b = ${w} %x, %x\n    ret"), s"no operation is named `${w}`")
 
 // Every mode `neg` and `abs` take, with every sign their rule allows, reads back as written.
 @test
@@ -586,7 +610,7 @@ parse_round_trips_every_unary_mode()
 // A sign that is redundant for one operand is refused, in every mode that carries a sign.
 @test
 parse_refuses_the_redundant_unary_signs()
-    for mode in ["trap", "poison", "flag"]
+    for mode in ["trap", "poison"]
         assert_eq(refusal_in("%x: i32", s"    %a, %b = abs.${mode}.u %x\n    ret"),
                 "`abs` takes no `u` mode: every N-bit integer's absolute value fits in N unsigned bits, so it never overflows; write `abs.wrap`")
         assert_eq(refusal_in("%x: i32", s"    %a, %b = abs.${mode}.su %x\n    ret"), "`abs` takes no `su` mode: it would overflow exactly where `s` does, at the minimum")
@@ -1135,8 +1159,8 @@ parse_round_trips_function_attributes()
         decl @ctl() effects(writes, control)
 
         func @two(%x: i32) -> (i32, i1) export file "t.c" {
-            %s, %o = add.flag.s %x, %x
-            ret %s, %o
+            %o = add.over.s %x, %x
+            ret %x, %o
         }
         """
 
@@ -1234,7 +1258,7 @@ parse_refuses_a_malformed_statement()
     assert_eq(refusal_in("%x: i32", "    %a add.wrap %x, %x"), "`=` expected, found `add.wrap`")
     assert_eq(refusal_in("%x: i32", "    %a = 5"), "an operation expected, found `5`")
     assert_eq(refusal_in("%x: i32", "    %a = %x"), "an operation expected, found `%x`")
-    assert_eq(refusal_in("%x: i32", "    %a, %a = add.flag.s %x, %x"), "`%a` is defined twice")
+    assert_eq(refusal_in("%p: ptr", "    %a, %a = cmpxchg relaxed relaxed %p, i32 0, i32 1, align 4"), "`%a` is defined twice")
     assert_eq(refusal_in("", "    'l"), "an operation expected, found `'l`")
 
 // `ret`, `yield`, `break` and `continue` take operands only from their own line.
@@ -1280,14 +1304,14 @@ parse_round_trips_every_integer_operation()
             %r4 = sub.poison.s %a, %b
             %r5 = sub.poison.u %a, %b
             %r6 = sub.poison.su %a, %b
-            %r7, %o7 = mul.flag.s %a, %b
-            %r8, %o8 = mul.flag.u %a, %b
-            %r9, %o9 = mul.flag.su %a, %b
+            %r7 = mul.over.s %a, %b
+            %r8 = mul.over.u %a, %b
+            %r9 = mul.trap.su %a, %b
             %n0 = neg.wrap %a
             %n1 = neg.trap.s %a
             %n2 = abs.poison.s %a
-            %n3, %o3 = abs.flag.s %a
-            %n4, %o4 = neg.flag.u %a
+            %n3 = abs.trap.s %a
+            %n4 = neg.trap.u %a
             %n5 = neg.poison.u %a
             %d0 = div.s.trap %a, %b
             %d1 = div.s.poison %a, %b

@@ -122,45 +122,37 @@ struct LayerBuilder[L: Layer]
 
     // -- integers --------------------------------------------------------------------------------
 
-    // `add`, `sub` or `mul` in mode `mode`, which is not a `flag` mode (`arith_flag` has two results).
+    // `add`, `sub` or `mul` in mode `mode`.
     arith(*self, k: Arith, mode: Ovf, a: ValueId, b: ValueId) -> ValueId = self.one(OpArith(k, mode), [a, b])
 
     add(*self, mode: Ovf, a: ValueId, b: ValueId) -> ValueId = self.arith(ArAdd, mode, a, b)
     sub(*self, mode: Ovf, a: ValueId, b: ValueId) -> ValueId = self.arith(ArSub, mode, a, b)
     mul(*self, mode: Ovf, a: ValueId, b: ValueId) -> ValueId = self.arith(ArMul, mode, a, b)
 
-    // The wrapped result and the overflow bit.
-    arith_flag(*self, k: Arith, on: Sign, a: ValueId, b: ValueId) -> (ValueId, ValueId)
-        val i = self.typed(OpArith(k, OvFlag(on)), [a, b])
+    // Whether `a` `k` `b` overflows as `on` says, in the spelling the IR has for it: an `over`, the comparison that
+    // says the same, or for `su` the `or` of the two.
+    over(*self, k: Arith, on: Sign, a: ValueId, b: ValueId) -> ValueId
+        if on == SgSU
+            val s = self.over(k, SgS, a, b)
 
-        (self.result(i, 0), self.result(i, 1))
+            return self.bit(BwOr, s, self.over(k, SgU, a, b))
 
-    // `add.carry` or `sub.borrow` in mode `mode`, which is not a `flag` mode (`carry_flag` has two results):
-    // `a` ± `b` ± the `i1` `c`.
+        if k == ArSub && on == SgU then self.cmp(CcUlt, a, b) else self.one(OpOver(k, on), [a, b])
+
+    // `add.carry` or `sub.borrow` in mode `mode`: `a` ± `b` ± the `i1` `c`.
     carry(*self, k: Carry, mode: Ovf, a: ValueId, b: ValueId, c: ValueId) -> ValueId = self.one(OpCarry(k, mode), [a, b, c])
 
-    // The wrapped result and the overflow bit, which for `u` is the carry or borrow out.
-    carry_flag(*self, k: Carry, on: Sign, a: ValueId, b: ValueId, c: ValueId) -> (ValueId, ValueId)
-        val i = self.typed(OpCarry(k, OvFlag(on)), [a, b, c])
+    // Whether that link overflows as `on` says, which for `u` is the carry or the borrow out.
+    carry_over(*self, k: Carry, on: Sign, a: ValueId, b: ValueId, c: ValueId) -> ValueId
+        if on == SgSU
+            val s = self.carry_over(k, SgS, a, b, c)
 
-        (self.result(i, 0), self.result(i, 1))
+            return self.bit(BwOr, s, self.carry_over(k, SgU, a, b, c))
 
-    // `neg` or `abs` in mode `mode`, which is not a `flag` mode (`neg_flag` and `abs_flag` have two
-    // results).
+        if k == CySub && on == SgU then self.cmp_borrow(CcUlt, a, b, c) else self.one(OpCarryOver(k, on), [a, b, c])
+
     neg(*self, mode: Ovf, a: ValueId) -> ValueId = self.one(OpNeg(mode), [a])
     abs(*self, mode: Ovf, a: ValueId) -> ValueId = self.one(OpAbs(mode), [a])
-
-    // The wrapped negation and the overflow bit: `s` is set for the minimum, `u` for all but 0.
-    neg_flag(*self, on: Sign, a: ValueId) -> (ValueId, ValueId)
-        val i = self.typed(OpNeg(OvFlag(on)), [a])
-
-        (self.result(i, 0), self.result(i, 1))
-
-    // The wrapped absolute value and the overflow bit, set for the minimum (`abs` judges by `s` only).
-    abs_flag(*self, a: ValueId) -> (ValueId, ValueId)
-        val i = self.typed(OpAbs(OvFlag(SgS)), [a])
-
-        (self.result(i, 0), self.result(i, 1))
 
     div(*self, k: DivKind, mode: DivMode, a: ValueId, b: ValueId) -> ValueId = self.one(OpDiv(k, mode), [a, b])
 

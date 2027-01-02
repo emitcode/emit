@@ -34,7 +34,7 @@ private listed(op: Op, ops: []const Op) -> bool
 
     false
 
-// Every overflow mode: `wrap` and each sign of `trap`, `poison` and `flag`.
+// Every overflow mode: `wrap` and each sign of `trap` and `poison`.
 private every_ovf() -> Buf[Ovf]
     var ms: Buf[Ovf] = buf()
 
@@ -43,7 +43,6 @@ private every_ovf() -> Buf[Ovf]
     for s in [SgS, SgU, SgSU]
         ms.push(OvTrap(s))
         ms.push(OvPoison(s))
-        ms.push(OvFlag(s))
 
     ms
 
@@ -65,12 +64,11 @@ desc_the_fixture_holds_each_of_the_61_opcodes_once()
 desc_every_overflow_mode_is_listed_once()
     val ms = every_ovf()
 
-    assert_eq(ms.len(), 10)
+    assert_eq(ms.len(), 7)
     assert(ms[0] == OvWrap)
     assert(ms[1] == OvTrap(SgS))
     assert(ms[2] == OvPoison(SgS))
-    assert(ms[3] == OvFlag(SgS))
-    assert(ms[9] == OvFlag(SgSU))
+    assert(ms[6] == OvPoison(SgSU))
 
 @test
 desc_listed_finds_only_what_is_listed()
@@ -80,8 +78,7 @@ desc_listed_finds_only_what_is_listed()
 
 // -- commutativity --------------------------------------------------------------------------------
 
-// `add` and `mul` give the same value, the same overflow and the same flag either way round, in every
-// mode; `sub` does not.
+// `add` and `mul` give the same value and the same overflow either way round, in every mode; `sub` does not.
 @test
 desc_add_and_mul_commute_in_every_overflow_mode_and_sub_does_not()
     for m in every_ovf()
@@ -290,7 +287,7 @@ desc_an_operation_is_pure_exactly_when_it_has_no_effects()
         assert_eq(desc(op).pure(), desc(op).effects == 0)
 
     assert(!desc(OpArith(ArAdd, OvTrap(SgS))).pure())
-    assert(desc(OpArith(ArAdd, OvFlag(SgS))).pure())
+    assert(desc(OpOver(ArAdd, SgS)).pure())
     assert(!desc(OpFBin(FbAdd, loud())).pure())
 
 // -- terminators and targets ----------------------------------------------------------------------
@@ -388,15 +385,34 @@ desc_a_rotate_takes_two_operands_and_every_other_count_one()
         assert_eq(desc(OpCount(k)).operands, 1)
 
 @test
-desc_a_flag_mode_gives_a_flagged_result_and_every_other_mode_the_first_operands()
+desc_every_overflow_mode_gives_the_first_operands_type()
     for m in every_ovf()
-        val want = if m is OvFlag(_) then RrFlagged else RrFirst
+        assert(desc(OpArith(ArAdd, m)).results == RrFirst)
+        assert(desc(OpArith(ArSub, m)).results == RrFirst)
+        assert(desc(OpArith(ArMul, m)).results == RrFirst)
+        assert(desc(OpNeg(m)).results == RrFirst)
+        assert(desc(OpAbs(m)).results == RrFirst)
 
-        assert(desc(OpArith(ArAdd, m)).results == want)
-        assert(desc(OpArith(ArSub, m)).results == want)
-        assert(desc(OpArith(ArMul, m)).results == want)
-        assert(desc(OpNeg(m)).results == want)
-        assert(desc(OpAbs(m)).results == want)
+// A question of overflow is a pure predicate of its operands, and commutes where the operation does.
+@test
+desc_a_question_of_overflow_is_a_pure_predicate()
+    for s in [SgS, SgU]
+        for k in [ArAdd, ArSub, ArMul]
+            val d = desc(OpOver(k, s))
+
+            assert(d.pure())
+            assert(d.results == RrPredicate)
+            assert_eq(d.operands, 2)
+            assert_eq(d.commutative, k != ArSub)
+
+        for k in [CyAdd, CySub]
+            val d = desc(OpCarryOver(k, s))
+
+            assert(d.pure())
+            assert(d.results == RrPredicate)
+            assert_eq(d.operands, 3)
+            assert_eq(d.commutative, k == CyAdd)
+end desc_a_question_of_overflow_is_a_pure_predicate
 
 @test
 desc_each_integer_and_float_rule_names_its_result()

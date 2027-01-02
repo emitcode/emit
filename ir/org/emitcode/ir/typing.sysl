@@ -25,9 +25,6 @@ ir_results[L: Layer](m: &Module, op: Op, args: []const L::Ty) -> Buf[L::Ty]
     desc(op).results match
         RrNone -> ()
         RrFirst -> rs.push(args[0])
-        RrFlagged ->
-            rs.push(args[0])
-            rs.push(in_shape[L](m, args[0], m.bool_type()))
         RrPredicate -> rs.push(in_shape[L](m, args[0], m.bool_type()))
         RrSecond -> rs.push(args[1])
         RrExchanged ->

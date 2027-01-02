@@ -142,6 +142,8 @@ verify_text(m: &Module) -> string
 op_word(op: Op) -> string = op match
     OpArith(k, _) -> arith_name(k)
     OpCarry(k, _) -> carry_name(k)
+    OpOver(k, _) -> arith_name(k) + ".over"
+    OpCarryOver(k, _) -> carry_name(k) + ".over"
     OpCmpBorrow(_) -> "cmp.borrow"
     OpNeg(_) -> "neg"
     OpAbs(_) -> "abs"
@@ -933,6 +935,8 @@ private struct Rules
     private rule(self, op: Op, ts: []const TypeId) -> string = op match
         OpArith(_, _) -> first(self.need_int(ts, 0), self.same(ts))
         OpCarry(_, _) -> self.link(ts)
+        OpOver(_, _) -> first(over_refusal(op), first(self.need_int(ts, 0), self.same(ts)))
+        OpCarryOver(_, _) -> first(over_refusal(op), self.link(ts))
         OpCmpBorrow(cc) -> first(borrow_refusal(cc), self.link(ts))
         OpNeg(_) -> first(self.need_int(ts, 0), ovf_refusal(op))
         OpAbs(_) -> first(self.need_int(ts, 0), ovf_refusal(op))

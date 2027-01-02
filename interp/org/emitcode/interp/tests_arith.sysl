@@ -86,25 +86,37 @@ add_poison_gives_poison_on_the_overflows_its_sign_names()
     ])
 
 @test
-add_flag_gives_the_wrapped_sum_and_the_overflow()
-    check_flags([
-        ("add.flag.s", "i8", "127", "1", "ret i8 -128, i1 1"),
-        ("add.flag.s", "i8", "1", "1", "ret i8 2, i1 0"),
-        ("add.flag.s", "i8", "255", "1", "ret i8 0, i1 0"),
-        ("add.flag.u", "i8", "255", "1", "ret i8 0, i1 1"),
-        ("add.flag.u", "i8", "127", "1", "ret i8 -128, i1 0"),
-        ("add.flag.su", "i8", "255", "1", "ret i8 0, i1 1"),
-        ("add.flag.su", "i8", "127", "1", "ret i8 -128, i1 1"),
-        ("add.flag.su", "i8", "1", "1", "ret i8 2, i1 0"),
-        ("add.flag.s", "i1", "1", "1", "ret i1 0, i1 1"),
-        ("add.flag.u", "i1", "1", "0", "ret i1 1, i1 0"),
-        ("add.flag.u", "i13", "-1", "1", "ret i13 0, i1 1"),
-        ("add.flag.u", "i13", "8190", "1", "ret i13 -1, i1 0"),
-        ("add.flag.s", "i64", "9223372036854775807", "1", "ret i64 -9223372036854775808, i1 1"),
-        ("add.flag.u", "i65", "-1", "1", "ret i65 0x0, i1 1"),
-        ("add.flag.u", "i65", "18446744073709551615", "1", "ret i65 0x10000000000000000, i1 0"),
-        ("add.flag.s", "i65", "18446744073709551615", "1", "ret i65 0x10000000000000000, i1 1"),
-        ("add.flag.u", "i100", "-1", "1", "ret i100 0x0, i1 1"),
+add_over_says_whether_the_sum_does_not_fit()
+    check_asks([
+        ("add.over.s", "i8", "127", "1", "1"),
+        ("add.over.s", "i8", "126", "1", "0"),
+        ("add.over.s", "i8", "-128", "-1", "1"),
+        ("add.over.s", "i8", "-127", "-1", "0"),
+        ("add.over.s", "i8", "255", "1", "0"),
+        ("add.over.u", "i8", "255", "1", "1"),
+        ("add.over.u", "i8", "254", "1", "0"),
+        ("add.over.u", "i8", "127", "1", "0"),
+        ("add.over.s", "i1", "1", "1", "1"),
+        ("add.over.s", "i1", "1", "0", "0"),
+        ("add.over.u", "i1", "1", "1", "1"),
+        ("add.over.u", "i1", "1", "0", "0"),
+        ("add.over.s", "i13", "4095", "1", "1"),
+        ("add.over.u", "i13", "-1", "1", "1"),
+        ("add.over.u", "i13", "8190", "1", "0"),
+        ("add.over.s", "i16", "32767", "1", "1"),
+        ("add.over.u", "i16", "32767", "1", "0"),
+        ("add.over.s", "i32", "2147483647", "1", "1"),
+        ("add.over.u", "i32", "-1", "1", "1"),
+        ("add.over.s", "i64", "9223372036854775807", "1", "1"),
+        ("add.over.u", "i64", "9223372036854775807", "1", "0"),
+        ("add.over.u", "i64", "-1", "1", "1"),
+        ("add.over.u", "i65", "-1", "1", "1"),
+        ("add.over.u", "i65", "18446744073709551615", "1", "0"),
+        ("add.over.s", "i65", "18446744073709551615", "1", "1"),
+        ("add.over.u", "i100", "-1", "1", "1"),
+        ("add.over.s", "i100", "0x7ffffffffffffffffffffffff", "1", "1"),
+        ("add.over.s", "i128", "0x7fffffffffffffffffffffffffffffff", "1", "1"),
+        ("add.over.u", "i128", "0x7fffffffffffffffffffffffffffffff", "1", "0"),
     ])
 
 // -- sub -------------------------------------------------------------------------------------------
@@ -165,16 +177,22 @@ sub_poison_gives_poison_on_the_overflows_its_sign_names()
     ])
 
 @test
-sub_flag_gives_the_wrapped_difference_and_the_overflow()
-    check_flags([
-        ("sub.flag.s", "i8", "-128", "1", "ret i8 127, i1 1"),
-        ("sub.flag.s", "i8", "0", "1", "ret i8 -1, i1 0"),
-        ("sub.flag.u", "i8", "0", "1", "ret i8 -1, i1 1"),
-        ("sub.flag.u", "i8", "-128", "1", "ret i8 127, i1 0"),
-        ("sub.flag.su", "i8", "3", "1", "ret i8 2, i1 0"),
-        ("sub.flag.su", "i8", "0", "1", "ret i8 -1, i1 1"),
-        ("sub.flag.u", "i1", "0", "1", "ret i1 1, i1 1"),
-        ("sub.flag.s", "i100", "0x8000000000000000000000000", "1", "ret i100 0x7ffffffffffffffffffffffff, i1 1"),
+sub_over_says_whether_the_difference_does_not_fit()
+    check_asks([
+        ("sub.over.s", "i8", "-128", "1", "1"),
+        ("sub.over.s", "i8", "-127", "1", "0"),
+        ("sub.over.s", "i8", "127", "-1", "1"),
+        ("sub.over.s", "i8", "126", "-1", "0"),
+        ("sub.over.s", "i8", "0", "1", "0"),
+        ("sub.over.s", "i8", "0", "-128", "1"),
+        ("sub.over.s", "i1", "0", "1", "1"),
+        ("sub.over.s", "i1", "1", "1", "0"),
+        ("sub.over.s", "i16", "-32768", "1", "1"),
+        ("sub.over.s", "i32", "-2147483648", "1", "1"),
+        ("sub.over.s", "i64", "-9223372036854775808", "1", "1"),
+        ("sub.over.s", "i65", "0x10000000000000000", "1", "1"),
+        ("sub.over.s", "i100", "0x8000000000000000000000000", "1", "1"),
+        ("sub.over.s", "i128", "0x80000000000000000000000000000000", "0", "0"),
     ])
 
 // -- mul -------------------------------------------------------------------------------------------
@@ -245,19 +263,28 @@ mul_poison_gives_poison_on_the_overflows_its_sign_names()
     ])
 
 @test
-mul_flag_gives_the_wrapped_product_and_the_overflow()
-    check_flags([
-        ("mul.flag.s", "i8", "64", "2", "ret i8 -128, i1 1"),
-        ("mul.flag.s", "i8", "-1", "-1", "ret i8 1, i1 0"),
-        ("mul.flag.u", "i8", "16", "16", "ret i8 0, i1 1"),
-        ("mul.flag.u", "i8", "-1", "-1", "ret i8 1, i1 1"),
-        ("mul.flag.su", "i8", "2", "3", "ret i8 6, i1 0"),
-        ("mul.flag.su", "i8", "0", "-128", "ret i8 0, i1 0"),
-        ("mul.flag.su", "i8", "64", "2", "ret i8 -128, i1 1"),
-        ("mul.flag.s", "i1", "1", "1", "ret i1 1, i1 1"),
-        ("mul.flag.s", "i65", "-1", "-1", "ret i65 0x1, i1 0"),
-        ("mul.flag.u", "i65", "-1", "-1", "ret i65 0x1, i1 1"),
-        ("mul.flag.u", "i100", "0x10000000000000000", "0x10000000000000000", "ret i100 0x0, i1 1"),
+mul_over_says_whether_the_product_does_not_fit()
+    check_asks([
+        ("mul.over.s", "i8", "64", "2", "1"),
+        ("mul.over.s", "i8", "64", "-2", "0"),
+        ("mul.over.s", "i8", "-128", "-1", "1"),
+        ("mul.over.s", "i8", "-1", "-1", "0"),
+        ("mul.over.s", "i8", "0", "-128", "0"),
+        ("mul.over.u", "i8", "64", "2", "0"),
+        ("mul.over.u", "i8", "16", "16", "1"),
+        ("mul.over.u", "i8", "15", "17", "0"),
+        ("mul.over.u", "i8", "-1", "-1", "1"),
+        ("mul.over.s", "i1", "1", "1", "1"),
+        ("mul.over.u", "i1", "1", "1", "0"),
+        ("mul.over.s", "i16", "256", "128", "1"),
+        ("mul.over.u", "i32", "65536", "65536", "1"),
+        ("mul.over.u", "i64", "4294967296", "4294967296", "1"),
+        ("mul.over.s", "i64", "-4294967296", "2147483648", "0"),
+        ("mul.over.s", "i65", "-1", "-1", "0"),
+        ("mul.over.u", "i65", "-1", "-1", "1"),
+        ("mul.over.u", "i100", "0x10000000000000000", "0x10000000000000000", "1"),
+        ("mul.over.s", "i128", "0x8000000000000000", "0x10000000000000000", "1"),
+        ("mul.over.u", "i128", "0x8000000000000000", "0x10000000000000000", "0"),
     ])
 
 // -- neg -------------------------------------------------------------------------------------------
@@ -291,20 +318,6 @@ neg_in_each_mode()
         ("neg.poison.u", "i8", "0", "ret i8 0"),
     ])
 
-@test
-neg_flag_gives_the_negation_and_the_overflow()
-    val cases = [
-        ("neg.flag.s", "i8", "-128", "ret i8 -128, i1 1"),
-        ("neg.flag.s", "i8", "1", "ret i8 -1, i1 0"),
-        ("neg.flag.u", "i8", "1", "ret i8 -1, i1 1"),
-        ("neg.flag.u", "i8", "0", "ret i8 0, i1 0"),
-        ("neg.flag.s", "i1", "1", "ret i1 1, i1 1"),
-        ("neg.flag.u", "i65", "0", "ret i65 0x0, i1 0"),
-    ]
-
-    for (op, ty, a, want) in cases
-        assert_eq(s"${op} ${a}: ${un_flagged(op, ty, a)}", s"${op} ${a}: ${want}")
-
 // -- abs -------------------------------------------------------------------------------------------
 
 @test
@@ -328,18 +341,6 @@ abs_in_each_mode()
         ("abs.poison.s", "i8", "-128", "ret poison i8"),
         ("abs.poison.s", "i8", "-1", "ret i8 1"),
     ])
-
-@test
-abs_flag_gives_the_absolute_value_and_the_overflow()
-    val cases = [
-        ("abs.flag.s", "i8", "-128", "ret i8 -128, i1 1"),
-        ("abs.flag.s", "i8", "-1", "ret i8 1, i1 0"),
-        ("abs.flag.s", "i1", "1", "ret i1 1, i1 1"),
-        ("abs.flag.s", "i65", "-1", "ret i65 0x1, i1 0"),
-    ]
-
-    for (op, ty, a, want) in cases
-        assert_eq(s"${op} ${a}: ${un_flagged(op, ty, a)}", s"${op} ${a}: ${want}")
 
 // -- poison in, poison out -------------------------------------------------------------------------
 
@@ -380,14 +381,12 @@ a_poison_operand_in_a_trap_mode_reports_its_location()
     assert_eq(run("emit 1\nfunc @main() -> i8 file \"t.c\" {\n    %r = add.trap.s i8 1, poison i8  #2:7\n    ret %r\n}\n"),
         "UB 8 (poison in a trap mode) at \"t.c\":2:7 in @main: add.trap.s: operand 1 is poison")
 
+// A question never traps, so its answer about a poison operand is poison, even where the other operand decides.
 @test
-a_flag_mode_with_a_poison_operand_gives_a_poison_flag_too()
-    for op in ["add.flag.s", "add.flag.u", "add.flag.su", "sub.flag.s", "mul.flag.u"]
-        assert_eq(s"${op}: ${flagged(op, "i13", "poison", "1")}", s"${op}: ret poison i13, poison i1")
-        assert_eq(s"${op}: ${flagged(op, "i13", "1", "poison")}", s"${op}: ret poison i13, poison i1")
-
-    assert_eq(un_flagged("neg.flag.s", "i8", "poison"), "ret poison i8, poison i1")
-    assert_eq(un_flagged("abs.flag.s", "i8", "poison"), "ret poison i8, poison i1")
+a_question_about_a_poison_operand_has_a_poison_answer()
+    for op in ["add.over.s", "add.over.u", "sub.over.s", "mul.over.s", "mul.over.u"]
+        assert_eq(s"${op}: ${bin_to(op, "i13", "i1", "poison", "1")}", s"${op}: ret poison i1")
+        assert_eq(s"${op}: ${bin_to(op, "i13", "i1", "0", "poison")}", s"${op}: ret poison i1")
 
 // -- refusals --------------------------------------------------------------------------------------
 

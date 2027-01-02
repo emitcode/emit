@@ -222,7 +222,8 @@ print_calls_slots_and_labels()
 
     b.call_indirect(cb, f.param(1), [y])
 
-    val (s, o) = b.arith_flag(ArAdd, SgS, b.int(32, 1), b.int(32, 2))
+    b.over(ArAdd, SgS, b.int(32, 1), b.int(32, 2))
+
     val found = b.block_op("found", [])
 
     b.at(b.entry_of(found, 0))
@@ -242,7 +243,6 @@ print_calls_slots_and_labels()
     b.at(f.entry())
     b.ret([])
 
-    assert(o != s)
     assert_eq(verify_text(m), "")
     assert_eq(print_module(m), raw"""
         emit 1
@@ -256,7 +256,7 @@ print_calls_slots_and_labels()
             %1 = call @puts(%0)
             %2 = fadd.rtz.ignore.nnan.contract %d, %d
             call.indirect (f64) cc fast, %fp(%2)
-            %3, %4 = add.flag.s i32 1, i32 2
+            %3 = add.over.s i32 1, i32 2
             block 'found {
                 loop '0 {
                     loop {
@@ -282,7 +282,8 @@ builder_result_types_follow_the_operands()
     var b = builder(m, fid)
     val c = b.cmp(CcSlt, f.param(0), f.param(1))
     val a = b.ptr_addr(f.param(2))
-    val (s, o) = b.arith_flag(ArMul, SgU, f.param(0), f.param(1))
+    val s = b.mul(OvWrap, f.param(0), f.param(1))
+    val o = b.over(ArMul, SgU, f.param(0), f.param(1))
 
     b.ret([])
     assert_eq(verify_text(m), "")

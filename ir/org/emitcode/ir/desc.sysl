@@ -28,9 +28,7 @@ enum ResultRule derives Eq, Hash
     RrNone
     // The first operand's type.
     RrFirst
-    // The first operand's type, then an `i1` in its shape: a `flag` mode's value and overflow bit.
-    RrFlagged
-    // An `i1` in the first operand's shape: a comparison.
+    // An `i1` in the first operand's shape: a comparison, or whether a result overflows.
     RrPredicate
     // The second operand's type: a `select`.
     RrSecond
@@ -91,8 +89,6 @@ end OpDesc
 
 private ovf_effects(m: Ovf) -> Effects = if m is OvTrap(_) then EFF_TRAPS else 0
 
-private ovf_results(m: Ovf) -> ResultRule = if m is OvFlag(_) then RrFlagged else RrFirst
-
 // `dyn` reads the environment and `observe` writes it, so either is the `fpenv` effect (D540).
 private fp_effects(env: FpEnv) -> Effects = if fp_touches(env) then EFF_FPENV else 0
 
@@ -110,10 +106,12 @@ private holder(k: RegionKind, min: u32, max: u32, operands: i32) -> OpDesc[Resul
 
 // The descriptor of `op`.
 desc(op: Op) -> OpDesc[ResultRule] = op match
-    OpArith(k, m) -> plain(ovf_effects(m), k != ArSub, 2, ovf_results(m))
-    OpCarry(k, m) -> plain(ovf_effects(m), k == CyAdd, 3, ovf_results(m))
-    OpNeg(m) -> plain(ovf_effects(m), false, 1, ovf_results(m))
-    OpAbs(m) -> plain(ovf_effects(m), false, 1, ovf_results(m))
+    OpArith(k, m) -> plain(ovf_effects(m), k != ArSub, 2, RrFirst)
+    OpCarry(k, m) -> plain(ovf_effects(m), k == CyAdd, 3, RrFirst)
+    OpOver(k, _) -> plain(0, k != ArSub, 2, RrPredicate)
+    OpCarryOver(k, _) -> plain(0, k == CyAdd, 3, RrPredicate)
+    OpNeg(m) -> plain(ovf_effects(m), false, 1, RrFirst)
+    OpAbs(m) -> plain(ovf_effects(m), false, 1, RrFirst)
     OpDiv(_, m) -> plain(if m == DmTrap then EFF_TRAPS else 0, false, 2, RrFirst)
     OpBit(_) -> plain(0, true, 2, RrFirst)
     OpNot -> plain(0, false, 1, RrFirst)

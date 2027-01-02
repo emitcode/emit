@@ -36,8 +36,8 @@ print_integer_arithmetic_in_every_mode()
     b.add(OvWrap, x, y)
     b.sub(OvTrap(SgU), x, y)
     b.mul(OvPoison(SgSU), y, x)
-    b.arith_flag(ArAdd, SgU, x, y)
-    b.arith_flag(ArSub, SgSU, x, y)
+    b.over(ArAdd, SgU, x, y)
+    b.over(ArSub, SgSU, x, y)
     b.neg(OvTrap(SgS), x)
     b.abs(OvPoison(SgS), x)
     b.neg(OvWrap, y)
@@ -51,8 +51,10 @@ print_integer_arithmetic_in_every_mode()
             %2 = add.wrap %0, %1
             %3 = sub.trap.u %0, %1
             %4 = mul.poison.su %1, %0
-            %5, %6 = add.flag.u %0, %1
-            %7, %8 = sub.flag.su %0, %1
+            %5 = add.over.u %0, %1
+            %6 = sub.over.s %0, %1
+            %7 = cmp.ult %0, %1
+            %8 = or %6, %7
             %9 = neg.trap.s %0
             %10 = abs.poison.s %0
             %11 = neg.wrap %1
@@ -64,33 +66,38 @@ print_integer_arithmetic_in_every_mode()
         """)
 end print_integer_arithmetic_in_every_mode
 
-// `neg` and `abs` in a `flag` mode give two results, as `add` does: on scalars and on vectors.
+// The questions of overflow, on scalars and on vectors.
 @test
-print_unary_flag_modes()
+print_questions_of_overflow()
     val m = new_module(64)
     val v = m.ty(TVec(4, m.int(8)))
-    var b = pstart(m, [m.int(16), v], [])
+    var b = pstart(m, [m.int(16), v, m.bool_type()], [])
     val x = b.f.param(0)
     val y = b.f.param(1)
+    val c = b.f.param(2)
 
-    b.neg_flag(SgS, x)
-    b.neg_flag(SgU, x)
-    b.abs_flag(x)
-    b.neg_flag(SgU, y)
-    b.abs_flag(y)
+    b.over(ArAdd, SgS, x, x)
+    b.over(ArSub, SgS, x, x)
+    b.over(ArMul, SgS, x, x)
+    b.over(ArMul, SgU, y, y)
+    b.carry_over(CyAdd, SgU, x, x, c)
+    b.carry_over(CyAdd, SgS, x, x, c)
+    b.carry_over(CySub, SgS, x, x, c)
     b.ret([])
 
     assert_eq(printed(m), raw"""
-        func @t(%0: i16, %1: <4 x i8>) {
-            %2, %3 = neg.flag.s %0
-            %4, %5 = neg.flag.u %0
-            %6, %7 = abs.flag.s %0
-            %8, %9 = neg.flag.u %1
-            %10, %11 = abs.flag.s %1
+        func @t(%0: i16, %1: <4 x i8>, %2: i1) {
+            %3 = add.over.s %0, %0
+            %4 = sub.over.s %0, %0
+            %5 = mul.over.s %0, %0
+            %6 = mul.over.u %1, %1
+            %7 = add.carry.over.u %0, %0, %2
+            %8 = add.carry.over.s %0, %0, %2
+            %9 = sub.borrow.over.s %0, %0, %2
             ret
         }
         """)
-end print_unary_flag_modes
+end print_questions_of_overflow
 
 @test
 print_divisions_bitwise_operations_and_shifts()
@@ -943,14 +950,14 @@ print_vector_operations()
     val c = b.cmp(CcSlt, b.f.param(0), b.f.param(1))
 
     b.select(c, b.f.param(0), b.f.param(1))
-    b.arith_flag(ArAdd, SgS, b.f.param(0), b.f.param(1))
+    b.over(ArAdd, SgS, b.f.param(0), b.f.param(1))
     b.ret([])
 
     assert_eq(printed(m), raw"""
         func @t(%0: <4 x i32>, %1: <4 x i32>) {
             %2 = cmp.slt %0, %1
             %3 = select %2, %0, %1
-            %4, %5 = add.flag.s %0, %1
+            %4 = add.over.s %0, %1
             ret
         }
         """)

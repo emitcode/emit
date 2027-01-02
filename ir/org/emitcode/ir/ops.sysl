@@ -16,7 +16,8 @@ sign_name(s: Sign) -> string = s match
     SgSU -> "su"
 
 // What an `add`, `sub`, `mul`, `neg` or `abs` does when the result does not fit. Every one of them
-// takes every mode, `flag` included; `neg` and `abs` refuse the signs `ovf_refusal` names.
+// takes every mode; `neg` and `abs` refuse the signs `ovf_refusal` names. Whether a result fits is a question
+// of its own, `OpOver` or a comparison (D3054).
 enum Ovf derives Eq, Hash
     // The result is taken modulo 2ᴺ.
     OvWrap
@@ -24,15 +25,11 @@ enum Ovf derives Eq, Hash
     OvTrap(on: Sign)
     // The result is poison on overflow as `on` says.
     OvPoison(on: Sign)
-    // Two results: the wrapped value and an `i1` (a vector of them for vector operands) that is set
-    // on overflow as `on` says.
-    OvFlag(on: Sign)
 
 ovf_name(m: Ovf) -> string = m match
     OvWrap -> "wrap"
     OvTrap(s) -> "trap." + sign_name(s)
     OvPoison(s) -> "poison." + sign_name(s)
-    OvFlag(s) -> "flag." + sign_name(s)
 
 // The overflow mode `op` takes, if it takes one.
 op_ovf(op: Op) -> Option[Ovf] = op match
@@ -47,7 +44,6 @@ ovf_sign(m: Ovf) -> Option[Sign] = m match
     OvWrap -> None
     OvTrap(s) -> Some(s)
     OvPoison(s) -> Some(s)
-    OvFlag(s) -> Some(s)
 
 // Why `op` may not take its overflow mode's sign, or "" (`docs/ir.md § Integer arithmetic`). With
 // one operand a sign can be redundant: `abs.u` never overflows, `abs.su` overflows where `abs.s`
@@ -76,9 +72,36 @@ arith_name(k: Arith) -> string = k match
     ArSub -> "sub"
     ArMul -> "mul"
 
+// The question whether `k` of two operands overflows: `add.over`, `sub.over`, `mul.over`.
+over_name(k: Arith, s: Sign) -> string = s"${arith_name(k)}.over.${sign_name(s)}"
+
+// Why `op`, a question of overflow, may not be asked, or "": each meaning has one spelling (`docs/conditions.md §
+// Questions in the IR`), so one a comparison answers is that comparison, and either of two is their `or`.
+over_refusal(op: Op) -> string
+    val (name, s) = op match
+        OpOver(k, s) -> (arith_name(k), s)
+        OpCarryOver(k, s) -> (carry_name(k), s)
+        _ -> return ""
+
+    if s == SgSU then return s"`${name}.over` asks as `s` or as `u`, not `su`: ask each, and write the `or` of the two"
+
+    op match
+        OpOver(ArSub, SgU) -> "`sub.over.u` is a comparison: write `cmp.ult` of the same operands"
+        OpCarryOver(CySub, SgU) -> "`sub.borrow.over.u` is a comparison: write `cmp.borrow.ult` of the same operands"
+        _ -> ""
+end over_refusal
+
+// Why `word`, which names no operation, is none, where it asks whether a `neg` or an `abs` overflows; "" for any
+// other. One operand has a comparison for every such question.
+over_word_refusal(word: string) -> string = word match
+    "neg.over.s" | "abs.over.s" | "abs.over.su" -> s"`${word}` is a comparison: write `cmp.eq` of the operand and the minimum"
+    "neg.over.u" | "neg.over.su" -> s"`${word}` is a comparison: write `cmp.ne` of the operand and 0"
+    "abs.over.u" -> "`abs.over.u` is never true: every N-bit integer's absolute value fits in N unsigned bits"
+    _ -> ""
+
 // A link of a chain: `add.carry a, b, c` is a + b + c, `sub.borrow a, b, c` is a − b − c, `c` an `i1`
-// counted 0 or 1. Its overflow is that of the exact sum or difference of all three, so the `u` flag is the
-// carry or borrow into the next link.
+// counted 0 or 1. Its overflow is that of the exact sum or difference of all three, so `add.carry.over.u` is the
+// carry into the next link, and `cmp.borrow.ult` the borrow.
 enum Carry derives Hash
     CyAdd
     CySub
@@ -86,6 +109,9 @@ enum Carry derives Hash
 carry_name(k: Carry) -> string = k match
     CyAdd -> "add.carry"
     CySub -> "sub.borrow"
+
+// The question whether a link overflows: `add.carry.over`, `sub.borrow.over`.
+carry_over_name(k: Carry, s: Sign) -> string = s"${carry_name(k)}.over.${sign_name(s)}"
 
 // The comparisons a borrow can be handed to: those a subtraction's sign and borrow answer. The other four
 // orders are these with the operands exchanged, and equality takes no borrow.
@@ -447,6 +473,11 @@ enum Op derives Eq, Hash
     // `add.carry` and `sub.borrow`: a link of a chain of adds or subtracts (`docs/ir.md § Carry chains`),
     // its third operand the `i1` the link below hands it.
     OpCarry(k: Carry, m: Ovf)
+    // `add.over.S`, `sub.over.s` and `mul.over.S`: whether the exact result of the operands does not fit, read as
+    // `on` says. `over_refusal` has the ones that are comparisons.
+    OpOver(k: Arith, on: Sign)
+    // `add.carry.over.S` and `sub.borrow.over.s`: the same of a link, the carry or borrow in counted.
+    OpCarryOver(k: Carry, on: Sign)
     OpNeg(m: Ovf)
     OpAbs(m: Ovf)
     OpDiv(k: DivKind, m: DivMode)

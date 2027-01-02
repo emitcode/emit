@@ -968,7 +968,7 @@ layer_the_builder_leaves_a_row_misused_to_the_verifier()
 
     f.name_value(a, "a")
     b.cmp(CcEq, a, a)
-    b.arith_flag(ArAdd, SgS, a, a)
+    b.over(ArAdd, SgS, a, a)
     b.ptr_addr(a)
     // A row has no lanes, so what is taken out of one is typed as the row is.
     assert(b.type_of(b.extract(a, b.int(32, 0))) == row)
@@ -982,7 +982,7 @@ layer_the_builder_leaves_a_row_misused_to_the_verifier()
 
     assert_eq(row_errors(env), raw"""
         @f: cmp: operand 0 is `[f64; 4]`, not one of the IR's types
-        @f: add: operand 0 is `[f64; 4]`, not one of the IR's types
+        @f: add.over: operand 0 is `[f64; 4]`, not one of the IR's types
         @f: ptr.addr: operand 0 is `[f64; 4]`, not one of the IR's types
         @f: vec.extract: operand 0 is `[f64; 4]`, not one of the IR's types
         @f: vec.shuffle: operand 0 is `[f64; 4]`, not one of the IR's types

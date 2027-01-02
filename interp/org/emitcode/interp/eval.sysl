@@ -37,6 +37,8 @@ two(a: IVal, b: IVal) -> Res
 op_name(op: Op) -> string = op match
     OpArith(k, mode) -> s"${arith_name(k)}.${ovf_name(mode)}"
     OpCarry(k, mode) -> s"${carry_name(k)}.${ovf_name(mode)}"
+    OpOver(k, s) -> over_name(k, s)
+    OpCarryOver(k, s) -> carry_over_name(k, s)
     OpCmpBorrow(cc) -> s"cmp.borrow.${cc_name(cc)}"
     OpNeg(mode) -> s"neg.${ovf_name(mode)}"
     OpAbs(mode) -> s"abs.${ovf_name(mode)}"
@@ -63,19 +65,23 @@ op_name(op: Op) -> string = op match
 
 private volatile_word(v: bool) -> string = if v then ".volatile" else ""
 
-// The result of an operation in overflow mode `mode`, whose wrapped value is `r` and which overflows
-// as signed when `os` and as unsigned when `ou`.
-private by_mode(mode: Ovf, r: IVal, os: bool, ou: bool) -> Res
-    val over = (on: Sign) -> on match
-        SgS -> os
-        SgU -> ou
-        SgSU -> os || ou
+// A result wrapped, and whether the exact one does not fit as signed (`os`) and as unsigned (`ou`).
+private struct Exact
+    r: IVal
+    os: bool
+    ou: bool
 
-    mode match
-        OvWrap -> one(r)
-        OvTrap(on) -> if over(on) then RTrap("overflow") else one(r)
-        OvPoison(on) -> one(if over(on) then poison_val(r.bits) else r)
-        OvFlag(on) -> two(r, bool_val(over(on)))
+    over(self, on: Sign) -> bool = on match
+        SgS -> self.os
+        SgU -> self.ou
+        SgSU -> self.os || self.ou
+
+    // What an operation in overflow mode `mode` gives for it.
+    by_mode(self, mode: Ovf) -> Res = mode match
+        OvWrap -> one(self.r)
+        OvTrap(on) -> if self.over(on) then RTrap("overflow") else one(self.r)
+        OvPoison(on) -> one(if self.over(on) then poison_val(self.r.bits) else self.r)
+end Exact
 
 // A poison operand of an operation in a `trap` mode is undefined behaviour, item 8 (`docs/ir.md §
 // Undefined behaviour`): compiled code checks whatever bits the register holds, so it may trap or
@@ -83,17 +89,17 @@ private by_mode(mode: Ovf, r: IVal, os: bool, ou: bool) -> Res
 private trap_poison(x: IVal, y: IVal) -> Res = RUb(8, s"operand ${if x.poison then 0 else 1} is poison")
 
 // What an operation in mode `mode` gives for a poison operand `x` or `y`: undefined behaviour in a
-// `trap` mode; otherwise poison, and a poison flag in a `flag` mode.
+// `trap` mode; otherwise poison.
 private poisoned(mode: Ovf, x: IVal, y: IVal) -> Res = mode match
     OvTrap(_) -> trap_poison(x, y)
-    OvFlag(_) -> two(poison_val(x.bits), poison_val(1))
     _ -> one(poison_val(x.bits))
 
-private arith(k: Arith, mode: Ovf, x: IVal, y: IVal) -> Res
+private arith(k: Arith, mode: Ovf, x: IVal, y: IVal) -> Res =
+    if x.poison || y.poison then poisoned(mode, x, y) else exact(k, x, y).by_mode(mode)
+
+// `x` `k` `y` for operands that are no poison.
+private exact(k: Arith, x: IVal, y: IVal) -> Exact
     val n = x.bits
-
-    if x.poison || y.poison then return poisoned(mode, x, y)
-
     val a = x.w
     val b = y.w
 
@@ -102,12 +108,12 @@ private arith(k: Arith, mode: Ovf, x: IVal, y: IVal) -> Res
             val r = add(a, b, n)
             val sa = negative(a, n)
 
-            by_mode(mode, int_val(n, r), sa == negative(b, n) && negative(r, n) != sa, ult(r, a))
+            Exact(int_val(n, r), sa == negative(b, n) && negative(r, n) != sa, ult(r, a))
         ArSub ->
             val r = sub(a, b, n)
             val sa = negative(a, n)
 
-            by_mode(mode, int_val(n, r), sa != negative(b, n) && negative(r, n) != sa, ult(a, b))
+            Exact(int_val(n, r), sa != negative(b, n) && negative(r, n) != sa, ult(a, b))
         ArMul ->
             // The full products, 2N bits wide, unsigned and signed: each fits when the wrapped
             // N-bit product extends back to it.
@@ -116,22 +122,22 @@ private arith(k: Arith, mode: Ovf, x: IVal, y: IVal) -> Res
             val ps = mul(sext(a, n, n2), sext(b, n, n2), n2)
             val r = trunc(pu, n)
 
-            by_mode(mode, int_val(n, r), !same(sext(r, n, n2), ps), !same(zext(r, n2), pu))
-end arith
+            Exact(int_val(n, r), !same(sext(r, n, n2), ps), !same(zext(r, n2), pu))
+end exact
+
+// `add.over`, `sub.over` and `mul.over`: a question never traps, so a poison operand makes its answer poison.
+private asks(k: Arith, on: Sign, x: IVal, y: IVal) -> Res =
+    one(if x.poison || y.poison then poison_val(1) else bool_val(exact(k, x, y).over(on)))
+
+// `add.carry.over` and `sub.borrow.over`: the same of a link.
+private link_asks(k: Carry, on: Sign, x: IVal, y: IVal, c: IVal) -> Res =
+    one(if x.poison || y.poison || c.poison then poison_val(1) else bool_val(exact_link(k, x, y, c).over(on)))
 
 // `add.carry` and `sub.borrow`: the exact sum or difference of all three, one bit wider than the operands,
 // which holds it whichever way they are read, the carry or borrow taking no further one; it fits where its
 // low N bits extend back to it.
-private link(k: Carry, mode: Ovf, x: IVal, y: IVal, c: IVal) -> Res
+private exact_link(k: Carry, x: IVal, y: IVal, c: IVal) -> Exact
     val n = x.bits
-
-    if x.poison || y.poison then return poisoned(mode, x, y)
-
-    if c.poison
-        return mode match
-            OvTrap(_) -> RUb(8, "operand 2 is poison")
-            _ -> poisoned(mode, x, y)
-
     val n2 = n + 1
     val cw = zext(c.w, n2)
     val exact = (a: Buf[u64], b: Buf[u64]) -> k match
@@ -141,8 +147,18 @@ private link(k: Carry, mode: Ovf, x: IVal, y: IVal, c: IVal) -> Res
     val eu = exact(zext(x.w, n2), zext(y.w, n2))
     val r = trunc(eu, n)
 
-    by_mode(mode, int_val(n, r), !same(sext(r, n, n2), es), !same(zext(r, n2), eu))
-end link
+    Exact(int_val(n, r), !same(sext(r, n, n2), es), !same(zext(r, n2), eu))
+end exact_link
+
+private link(k: Carry, mode: Ovf, x: IVal, y: IVal, c: IVal) -> Res
+    if x.poison || y.poison then return poisoned(mode, x, y)
+
+    if c.poison
+        return mode match
+            OvTrap(_) -> RUb(8, "operand 2 is poison")
+            _ -> poisoned(mode, x, y)
+
+    exact_link(k, x, y, c).by_mode(mode)
 
 private negate(mode: Ovf, x: IVal) -> Res
     val n = x.bits
@@ -150,7 +166,7 @@ private negate(mode: Ovf, x: IVal) -> Res
     if x.poison then return poisoned(mode, x, x)
 
     // Signed, only the minimum's negation does not fit; unsigned, everything's but zero's.
-    by_mode(mode, int_val(n, neg(x.w, n)), same(x.w, min_signed(n)), !is_zero(x.w))
+    Exact(int_val(n, neg(x.w, n)), same(x.w, min_signed(n)), !is_zero(x.w)).by_mode(mode)
 
 private absolute(mode: Ovf, x: IVal) -> Res
     val n = x.bits
@@ -160,7 +176,7 @@ private absolute(mode: Ovf, x: IVal) -> Res
     val r = if negative(x.w, n) then neg(x.w, n) else x.w
 
     // Read as unsigned every absolute value fits, which is why `abs` takes no `u` mode.
-    by_mode(mode, int_val(n, r), same(x.w, min_signed(n)), false)
+    Exact(int_val(n, r), same(x.w, min_signed(n)), false).by_mode(mode)
 
 divide(k: DivKind, mode: DivMode, x: IVal, y: IVal) -> Res
     val n = x.bits
@@ -290,6 +306,8 @@ private truncate(mode: TruncMode, x: IVal, m: u32) -> Res
 eval_int(op: Op, args: Buf[IVal], to: u32) -> Res = op match
     OpArith(k, mode) -> arith(k, mode, args[0], args[1])
     OpCarry(k, mode) -> link(k, mode, args[0], args[1], args[2])
+    OpOver(k, on) -> asks(k, on, args[0], args[1])
+    OpCarryOver(k, on) -> link_asks(k, on, args[0], args[1], args[2])
     OpCmpBorrow(cc) -> compare_borrow(cc, args[0], args[1], args[2])
     OpNeg(mode) -> negate(mode, args[0])
     OpAbs(mode) -> absolute(mode, args[0])

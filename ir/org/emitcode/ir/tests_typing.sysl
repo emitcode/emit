@@ -32,7 +32,7 @@ typing_binary_operations_take_two_operands()
     val m = new_module(64)
     val env = fp_default()
 
-    for op in [OpArith(ArAdd, OvWrap), OpArith(ArMul, OvFlag(SgU)), OpDiv(DvRemU, DmPoison), OpBit(BwXor),
+    for op in [OpArith(ArAdd, OvWrap), OpOver(ArMul, SgU), OpDiv(DvRemU, DmPoison), OpBit(BwXor),
             OpShift(ShShrU, AmPoison), OpCount(CtRotl), OpCount(CtRotr), OpMinMax(MmMinU), OpCmp(CcUle),
             OpFBin(FbMaxNum, env), OpFCmp(FpUno, false, env), OpFCmp(FpUno, true, env), OpPtrAdd(true), OpPtrWithAddr, OpStore(1, true)]
         assert_eq(desc(op).operands, 2)
@@ -96,51 +96,31 @@ typing_integer_operations_give_their_first_operands_type()
         for op in [OpNeg(OvWrap), OpAbs(OvPoison(SgS)), OpNot, OpCount(CtPopcnt), OpFreeze]
             assert_eq(one_type(m, op, [t]), t)
 
-// A `flag` mode gives the wrapped value and an overflow bit, in the operands' shape.
+// A question of overflow gives an `i1` in the operands' shape, from `i1` up to a wide type.
 @test
-typing_flag_arithmetic_gives_a_value_and_an_i1()
-    val m = new_module(64)
-    val i8t = m.int(8)
-
-    for k in [ArAdd, ArSub, ArMul]
-        for s in [SgS, SgU, SgSU]
-            val rs = result_types(m, OpArith(k, OvFlag(s)), [i8t, i8t])
-
-            assert_eq(rs.len(), 2)
-            assert_eq(rs[0], i8t)
-            assert_eq(rs[1], m.bool_type())
-
-// `neg` and `abs` in a `flag` mode give two results as `add` does, whatever the sign, from `i1` up
-// to a wide type.
-@test
-typing_unary_flag_modes_give_a_value_and_an_i1()
+typing_a_question_of_overflow_gives_an_i1()
     val m = new_module(64)
     val i1 = m.bool_type()
 
     for t in [i1, m.int(8), m.int(100)]
-        for s in [SgS, SgU, SgSU]
-            for op in [OpNeg(OvFlag(s)), OpAbs(OvFlag(s))]
-                val rs = result_types(m, op, [t])
+        for s in [SgS, SgU]
+            for k in [ArAdd, ArSub, ArMul]
+                assert_eq(one_type(m, OpOver(k, s), [t, t]), i1)
 
-                assert_eq(rs.len(), 2)
-                assert_eq(rs[0], t)
-                assert_eq(rs[1], i1)
+            for k in [CyAdd, CySub]
+                assert_eq(one_type(m, OpCarryOver(k, s), [t, t, i1]), i1)
 
 @test
-typing_vector_unary_flag_modes_give_a_vector_of_i1()
+typing_a_question_of_vectors_gives_a_vector_of_i1()
     val m = new_module(64)
     val v = m.ty(TVec(3, m.int(32)))
+    val bits = m.ty(TVec(3, m.bool_type()))
 
-    for op in [OpNeg(OvFlag(SgU)), OpAbs(OvFlag(SgS))]
-        val rs = result_types(m, op, [v])
+    assert_eq(one_type(m, OpOver(ArMul, SgU), [v, v]), bits)
+    assert_eq(one_type(m, OpCarryOver(CySub, SgS), [v, v, bits]), bits)
 
-        assert_eq(rs.len(), 2)
-        assert_eq(rs[0], v)
-        assert_eq(rs[1], m.ty(TVec(3, m.bool_type())))
-
-// Only a `flag` mode adds the overflow bit: `neg` and `abs` give one result in every other mode.
 @test
-typing_unary_operations_give_one_result_outside_flag_modes()
+typing_unary_operations_give_one_result_in_every_mode()
     val m = new_module(64)
     val t = m.int(16)
 
@@ -149,16 +129,6 @@ typing_unary_operations_give_one_result_outside_flag_modes()
             assert_eq(one_type(m, op, [t]), t)
 
     assert_eq(one_type(m, OpAbs(OvWrap), [t]), t)
-
-@test
-typing_vector_flag_arithmetic_gives_a_vector_of_i1()
-    val m = new_module(64)
-    val v = m.ty(TVec(8, m.int(16)))
-    val rs = result_types(m, OpArith(ArSub, OvFlag(SgS)), [v, v])
-
-    assert_eq(rs.len(), 2)
-    assert_eq(rs[0], v)
-    assert_eq(rs[1], m.ty(TVec(8, m.int(1))))
 
 @test
 typing_a_comparison_gives_i1_in_its_operands_shape()

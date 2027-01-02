@@ -184,57 +184,60 @@ builder_add_sub_mul_and_arith_name_their_operation()
     made(b, b.mul(OvPoison(SgSU), x, x), OpArith(ArMul, OvPoison(SgSU)), [x, x], i32t)
     made(b, b.arith(ArSub, OvWrap, x, y), OpArith(ArSub, OvWrap), [x, y], i32t)
 
+// A question is an operation of its own, or the comparison that says the same.
 @test
-builder_arith_flag_gives_both_results_of_one_operation()
+builder_over_asks_by_the_one_spelling_there_is()
     val m = new_module(64)
     val i64t = m.int(64)
+    val i1 = m.bool_type()
     var b = start([i64t, i64t], m)
     val x = b.f.param(0)
     val y = b.f.param(1)
-    val (s, o) = b.arith_flag(ArMul, SgSU, x, y)
-    val i = maker(b, s)
 
-    is_op(b, i, OpArith(ArMul, OvFlag(SgSU)), [x, y])
-    assert_eq(b.f.inst_at(i).nresults, 2)
-    assert_eq(b.result(i, 0), s)
-    assert_eq(b.result(i, 1), o)
-    assert_eq(b.type_of(s), i64t)
-    assert_eq(b.type_of(o), m.bool_type())
+    made(b, b.over(ArAdd, SgS, x, y), OpOver(ArAdd, SgS), [x, y], i1)
+    made(b, b.over(ArAdd, SgU, x, y), OpOver(ArAdd, SgU), [x, y], i1)
+    made(b, b.over(ArSub, SgS, x, y), OpOver(ArSub, SgS), [x, y], i1)
+    made(b, b.over(ArSub, SgU, x, y), OpCmp(CcUlt), [x, y], i1)
+    made(b, b.over(ArMul, SgS, x, y), OpOver(ArMul, SgS), [x, y], i1)
+    made(b, b.over(ArMul, SgU, x, y), OpOver(ArMul, SgU), [x, y], i1)
 
 @test
-builder_neg_flag_gives_both_results_of_one_operation()
+builder_carry_over_asks_by_the_one_spelling_there_is()
     val m = new_module(64)
-    val i16t = m.int(16)
-    var b = start([i16t], m)
+    val i64t = m.int(64)
+    val i1 = m.bool_type()
+    var b = start([i64t, i1], m)
     val x = b.f.param(0)
+    val c = b.f.param(1)
 
-    for on in [SgS, SgU]
-        val (s, o) = b.neg_flag(on, x)
-        val i = maker(b, s)
+    made(b, b.carry_over(CyAdd, SgS, x, x, c), OpCarryOver(CyAdd, SgS), [x, x, c], i1)
+    made(b, b.carry_over(CyAdd, SgU, x, x, c), OpCarryOver(CyAdd, SgU), [x, x, c], i1)
+    made(b, b.carry_over(CySub, SgS, x, x, c), OpCarryOver(CySub, SgS), [x, x, c], i1)
+    made(b, b.carry_over(CySub, SgU, x, x, c), OpCmpBorrow(CcUlt), [x, x, c], i1)
 
-        is_op(b, i, OpNeg(OvFlag(on)), [x])
-        assert_eq(b.f.inst_at(i).nresults, 2)
-        assert_eq(b.result(i, 0), s)
-        assert_eq(b.result(i, 1), o)
-        assert_eq(b.type_of(s), i16t)
-        assert_eq(b.type_of(o), m.bool_type())
-
-// `abs` judges overflow by `s` alone, so its helper takes no sign; on a vector the bit is a vector.
+// Signed or unsigned is the `or` of the two.
 @test
-builder_abs_flag_gives_both_results_of_one_operation()
+builder_asks_either_sign_as_the_or_of_both()
     val m = new_module(64)
     val v = m.ty(TVec(4, m.int(8)))
-    var b = start([v], m)
+    val bits = m.ty(TVec(4, m.bool_type()))
+    var b = start([v, bits], m)
     val x = b.f.param(0)
-    val (s, o) = b.abs_flag(x)
-    val i = maker(b, s)
+    val c = b.f.param(1)
+    val o = b.over(ArSub, SgSU, x, x)
+    val i = maker(b, o)
 
-    is_op(b, i, OpAbs(OvFlag(SgS)), [x])
-    assert_eq(b.f.inst_at(i).nresults, 2)
-    assert_eq(b.result(i, 0), s)
-    assert_eq(b.result(i, 1), o)
-    assert_eq(b.type_of(s), v)
-    assert_eq(b.type_of(o), m.ty(TVec(4, m.bool_type())))
+    assert(b.f.inst_at(i).op == OpBit(BwOr))
+    made(b, b.f.arg(i, 0), OpOver(ArSub, SgS), [x, x], bits)
+    made(b, b.f.arg(i, 1), OpCmp(CcUlt), [x, x], bits)
+
+    val l = b.carry_over(CyAdd, SgSU, x, x, c)
+    val j = maker(b, l)
+
+    assert(b.f.inst_at(j).op == OpBit(BwOr))
+    made(b, b.f.arg(j, 0), OpCarryOver(CyAdd, SgS), [x, x, c], bits)
+    made(b, b.f.arg(j, 1), OpCarryOver(CyAdd, SgU), [x, x, c], bits)
+end builder_asks_either_sign_as_the_or_of_both
 
 @test
 builder_unary_integer_helpers_name_their_operation()
