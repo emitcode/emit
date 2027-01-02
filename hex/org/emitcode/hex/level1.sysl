@@ -22,5 +22,8 @@ val HEX_LEVEL1: []const string = [
     "br cmp.ule(%0:32, %1:32) := HCmp(false, CGtu) [%0 %1] ; HJumpP(false) [@0.0] => not-taken",
     "br cmp.ugt(%0:32, %1:32) := HCmp(false, CGtu) [%0 %1] ; HJumpP(false) [@0.0] => taken",
     "cmp.uge(%0:32, %1:32) := HCmp(true, CGtu) [%1 %0] => @0.0",
-    "br cmp.uge(%0:32, %1:32) := HCmp(false, CGtu) [%1 %0] ; HJumpP(false) [@0.0] => not-taken"
+    "br cmp.uge(%0:32, %1:32) := HCmp(false, CGtu) [%1 %0] ; HJumpP(false) [@0.0] => not-taken",
+    "shl.poison(%0:32, %1:32) := HShR(RAsl) [%0 %1] => @0.0",
+    "shr.u.poison(%0:32, %1:32) := HShR(RLsr) [%0 %1] => @0.0",
+    "shr.s.poison(%0:32, %1:32) := HShR(RAsr) [%0 %1] => @0.0"
 ]

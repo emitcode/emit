@@ -101,7 +101,7 @@ constants read as the immediate reads them (D2929). Nothing in `hex/` changed bu
 | 18 | `select k, a, b` with `k`'s bit in `r` | refused, `unspec` | `r = p`, `p = r` | A register whose upper bits are unknown, so that a predicate can be spilled or passed. | yes: `upper` = `any` |
 | 19 | a loop that ends in `br.if c, ^loop(…), ^done` | the back edge is a block of its own: one more jump each time | the branch goes back itself | Copies for block parameters placed so the edge needs no block, and the branch turned. | no: layout |
 | 20 | `func(i32, i64)` | the `i64` in r1 and r2 | r3:2, r1 left empty | A convention action that aligns the registers it takes. | not a matter of places |
-| 21 | `shl.mod a, n` | found by the search: the count masked, then the shift (D3047) | derived | Semantics wider than 64 bits in derivation (the shift's signed 7-bit amount needs 128) would give the shift itself as a level-0 rule. | no |
+| 21 | `shl.mod a, n` | found by the search: the count masked, then the shift (D3047); the shift alone where the count is promised (D3050) | derived | Semantics wider than 64 bits in derivation (the shift's signed 7-bit amount needs 128) would give the shift itself as a level-0 rule. | no |
 | 22 | any form | the template starts with a word | `d = add(a,b)` | A syntax whose destination comes first. | not a matter of places |
 | 23 | a counted loop; `cmp` and `jump` | — | `loop0`; `if (cmp.eq(r.new,#0)) jump`; packets | A trip count; and a scheduler. Out of scope here. | no |
 

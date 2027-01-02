@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import org.emitcode.ir.*
 import org.emitcode.interp.{IVal, int_val}
 import org.emitcode.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mpat_text, mach_value}
-import org.emitcode.legal.{LegalTable, FmDiv, FmMul, FmShift, Row, native, widths}
+import org.emitcode.legal.{LegalTable, FmDiv, FmMul, FmShift, FmShiftConst, Row, native, widths}
 
 // The facts of arithmetic the level-1 search takes an entry apart by (`identity.sysl`, D3047), each held to what it
 // says; the search that uses them, on a toy 8-bit target whose forms are switched by features; the search of a target's
@@ -152,6 +152,8 @@ enum IOp derives Eq, Hash
     // Shifts left by the low four bits of its count, one more than the width takes.
     IShl
     IShlX
+    // Shifts left by the low three bits of its count, as the width takes.
+    IShlW
     // Shifts left by what its count is with every bit turned, and the instruction that turns them.
     IShlN
     INot
@@ -186,6 +188,7 @@ private i_sem(op: IOp) -> Sem
             s.set("e", s.zext(s.cmp(CcEq, r, s.k(0, 8)), 8))
         IAnd(_) -> s.set("d", s.band(s.r("a", 8), s.r("k", 8)))
         IShl | IShlX -> s.set("d", s.trunc(s.shl(s.zext(s.r("a", 8), 16), s.band(s.zext(s.r("b", 8), 16), s.k(15, 16))), 8))
+        IShlW -> s.set("d", s.shl(s.r("a", 8), s.band(s.r("b", 8), s.k(7, 8))))
         IShlN -> s.set("d", s.trunc(s.shl(s.zext(s.r("a", 8), 16), s.band(s.zext(s.bxor(s.r("b", 8), s.k(255, 8)), 16), s.k(15, 16))), 8))
         INot -> s.set("d", s.bxor(s.r("a", 8), s.k(255, 8)))
         IDiv -> s.set("d", s.div(DvDivU, s.r("a", 8), s.r("b", 8)))
@@ -207,6 +210,7 @@ private i_shape(op: IOp) -> Desc[ICls] = op match
     IAnd(_) -> syntax_desc([def("d", R8), use("a", R8), imm[ICls]("k", 0, 255)], "andi").needing(["andi"])
     IShl -> three("shl").needing(["shl"])
     IShlX -> syntax_desc([def("d", R8), use("a", R8), use("b", X8)], "shlx").needing(["shlx"])
+    IShlW -> three("shlw").needing(["shlw"])
     IShlN -> three("shln").needing(["shln"])
     INot -> syntax_desc([def("d", R8), use("a", R8)], "not").needing(["not"])
     IDiv -> three("div").costing(5).needing(["div"])
@@ -226,7 +230,7 @@ private toy(asked: []const string) -> TargetDesc[IOp, ICls]
     classes.push(class_desc(X8, "x", 0, [4, 5], 8))
     states.push(state_desc("f", 1, ["c"]))
 
-    for n in ["subf", "andf", "andi", "shl", "shlx", "shln", "not", "div", "mul", "keep", "mask"]
+    for n in ["subf", "andf", "andi", "shl", "shlx", "shlw", "shln", "not", "div", "mul", "keep", "mask"]
         fs.push(feature_switch(n))
 
     var t = TargetDesc("identity-toy", banks, classes, describe_forms(op -> i_shape(op).with_sem(i_sem(op))), states, 16)
@@ -255,6 +259,7 @@ private found(asked: []const string) -> string
     out.join("\n")
 
 private val SHIFT = "shl.mod(%0:8, %1:8) := IAnd [%1 =7] ; IShl [%0 @0.0] => @1.0"
+private val PLAIN = "shl.poison(%0:8, %1:8) := IShl [%0 %1] => @0.0"
 private val CHOICE = "select(%0:1, %1:8, %2:8) := IKeep(false) [%1 %0] ; IKeep(true) [%2 %0] ; IOr [@1.0 @0.0] => @2.0"
 
 @test
@@ -324,6 +329,58 @@ identity_what_is_found_passes_the_check()
     assert_eq(check_cases(t, rules, cases).errors.join("\n"), "")
     assert_eq(whole, "level1 rem.u.poison(%0:8, %1:8) 9\nlevel1 select(%0:1, %1:8, %2:8) 3\n")
 
+// -- a shift whose count is under the width --------------------------------------------------------------
+
+// Each shift by a register the catalogue has, beside itself with a count that may be taken to be under the width; no
+// shift by a constant, and none where the machine has no shift.
+@test
+plain_shifts_are_the_catalogues_by_a_register()
+    var out: Buf[string] = buf()
+
+    for (a, b) in plain_shifts(table())
+        out.push(s"${mpat_text(a.pat)} ${mpat_text(b.pat)} ${b.branch}")
+
+    assert_eq(out.join("\n"), "shl.mod(%0:8, %1:8) shl.poison(%0:8, %1:8) false\n" +
+        "shr.u.mod(%0:8, %1:8) shr.u.poison(%0:8, %1:8) false\nshr.s.mod(%0:8, %1:8) shr.s.poison(%0:8, %1:8) false")
+
+    var rows: Buf[Row] = buf()
+
+    rows.push(native(FmShiftConst, [8]))
+    assert_eq(plain_shifts(LegalTable("identity-toy", widths([8]), widths([8]), false, rows, buf(), buf(), 1, buf())).len(), 0)
+
+// The lines of the toy with `asked` for a count under the width.
+private plain(asked: []const string) -> string
+    val t = toy(asked)
+    var out: Buf[string] = buf()
+
+    for line in search_level1(t, table(), derive_rules(t)).lines
+        if line.index_of(".poison(").is_some() && !line.starts_with("rem.") then out.push(line)
+
+    out.join("\n")
+
+@test
+plain_shift_is_found_with_no_mask()
+    assert_eq(plain(["shl", "andi"]), PLAIN)
+    // It asks nothing of the count, so it is there where the wrapping one is not.
+    assert_eq(plain(["shl"]), PLAIN)
+    assert_eq(plain(["andi"]), "")
+
+// A machine whose own shift wraps its count has a rule that does for both, and needs no second.
+@test
+plain_shift_is_not_asked_where_the_machine_wraps()
+    assert_eq(plain(["shlw"]), "")
+    assert_eq(plain(["shlw", "shl"]), "")
+    assert_eq(search_features(toy([]), table(), buf(), toy(["shlw", "shl"])).lines.join("\n").index_of("shl."), None)
+
+// It passes the check, which asks nothing of it where the count is not under the width.
+@test
+plain_shift_passes_the_check()
+    val t = toy(["shl"])
+    val rules = level1_rules(t, table(), [PLAIN]).unwrap()
+
+    assert_eq((rules.len(), rules[0].cost), (1, 1))
+    assert_eq(check_cases(t, rules, rule_cases(t, rules[0])).errors.join("\n"), "")
+
 // -- a target's optional features -----------------------------------------------------------------------
 
 // The base has no choice and no shift; with every feature it has, and the table gains those lines alone, which are no
@@ -334,8 +391,8 @@ features_the_table_gains_what_the_base_leaves()
     val full = toy(["andi", "shl", "keep"])
     val lines = search_level1(base, table(), derive_rules(base)).lines
 
-    assert_eq(search_features(base, table(), lines, full).lines.join("\n"), SHIFT + "\n" + CHOICE)
-    assert_eq(level1_lines(base, table(), false, Some(full)).join("\n"), lines.join("\n") + "\n" + SHIFT + "\n" + CHOICE)
+    assert_eq(search_features(base, table(), lines, full).lines.join("\n"), SHIFT + "\n" + CHOICE + "\n" + PLAIN)
+    assert_eq(level1_lines(base, table(), false, Some(full)).join("\n"), lines.join("\n") + "\n" + SHIFT + "\n" + CHOICE + "\n" + PLAIN)
     assert_eq(level1_lines(base, table()).join("\n"), lines.join("\n"))
     assert_eq(level1_rules(base, table(), [SHIFT, CHOICE]).unwrap().len(), 0)
     assert_eq(level1_rules(toy(["keep"]), table(), [SHIFT, CHOICE]).unwrap().len(), 1)
@@ -346,6 +403,8 @@ features_the_table_gains_what_the_base_leaves()
     var has = lines.copy()
 
     has.push(SHIFT)
+    assert_eq(search_features(base, table(), has, full).lines.join("\n"), CHOICE + "\n" + PLAIN)
+    has.push(PLAIN)
     assert_eq(search_features(base, table(), has, full).lines.join("\n"), CHOICE)
 
 // -- two compositions of one cost ------------------------------------------------------------------------

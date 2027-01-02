@@ -167,6 +167,19 @@ legal_idioms(lt: LegalTable) -> Buf[Entry]
 
     out
 
+// Each shift of `lt`'s catalogue by a register whose count wraps, with the same shift where the count is known to be
+// under the width (D3050). The rule of the first does for the second (D1292), so no target owes one of its own; where
+// the first has to make its count wrap, the second is worth finding without that.
+plain_shifts(lt: LegalTable) -> Buf[(Entry, Entry)]
+    var out: Buf[(Entry, Entry)] = buf()
+
+    for e in catalogue(lt)
+        e.pat match
+            MpOp(OpShift(k, AmMod), w, args) if args[1] is MpReg(_, _) -> out.push((e, Entry(MpOp(OpShift(k, AmPoison), w, args), false)))
+            _ -> ()
+
+    out
+
 // The widths under `w` a register or a memory access of `lt` has, ascending.
 private narrower(lt: LegalTable, w: u32) -> Buf[u32]
     var out: Buf[u32] = buf()
@@ -732,7 +745,17 @@ search_level1[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, level0: Derivation[
     for e in catalogue(lt)
         if e.branch || covered.get(mpat_text(e.pat)).is_none() then want.push(e)
 
+    want.extend(unwrapped(lt, covered).view())
     search_entries(t, want, usable_pieces(t))
+
+// The shifts by a count under the width that no rule of a form, those `covered` names, already does by wrapping it.
+private unwrapped(lt: LegalTable, covered: Map[string, bool]) -> Buf[Entry]
+    var out: Buf[Entry] = buf()
+
+    for (wraps, plain) in plain_shifts(lt)
+        if covered.get(mpat_text(wraps.pat)).is_none() then out.push(plain)
+
+    out
 
 // The level-1 lines of `t` against `lt`'s catalogue for the entries no rule of `t` and none of `found`, its table so far,
 // covers, found with `full`, the same target with every optional feature on (D3048). A line over a form of a feature
@@ -744,12 +767,18 @@ search_features[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, found: Buf[string
         for r in rules
             covered.put((if r.out is DoBranch(_) then "br " else "") + mpat_text(r.pat), true)
 
+    // Asked before the table's own lines are added: one that wraps a count is no reason to go without the plain shift.
+    val plain = unwrapped(lt, covered)
+
     for line in found
         covered.put(split(line, " := ")[0], true)
 
     var want: Buf[Entry] = buf()
 
     for e in catalogue(lt)
+        if covered.get(entry_text(e)).is_none() then want.push(e)
+
+    for e in plain
         if covered.get(entry_text(e)).is_none() then want.push(e)
 
     search_entries(full, want, usable_pieces(full))
@@ -1367,6 +1396,9 @@ level1_rules[F, C: Eq](t: TargetDesc[F, C], lt: LegalTable, lines: []const strin
         entries.put(entry_text(e), e)
 
     for e in legal_idioms(lt)
+        entries.put(entry_text(e), e)
+
+    for (_, e) in plain_shifts(lt)
         entries.put(entry_text(e), e)
 
     var out: Buf[Derived[F]] = buf()

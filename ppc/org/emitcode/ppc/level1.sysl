@@ -64,5 +64,11 @@ val PPC_LEVEL1: []const string = [
     "br cmp.ugt(%0:64, %1:64) := PCmp(false, WD) [%1 %0] ; PBcF(false, BLt) [@0.0] => not-taken",
     "cmp.uge(%0:64, %1:64) := PCmp(false, WD) [%0 %1] ; PCrBit(true, BLt) [@0.0] => @1.0",
     "br cmp.uge(%0:64, %1:64) := PCmp(false, WD) [%0 %1] ; PBcF(false, BLt) [@0.0] => taken",
-    "select(%0:1, %1:64, %2:64) := PIsel(WD) [%1 %2 %0] => @0.0"
+    "select(%0:1, %1:64, %2:64) := PIsel(WD) [%1 %2 %0] => @0.0",
+    "shl.poison(%0:32, %1:32) := PShiftR(SShl, WW) [%0 %1] => @0.0",
+    "shr.u.poison(%0:32, %1:32) := PShiftR(SShrU, WW) [%0 %1] => @0.0",
+    "shr.s.poison(%0:32, %1:32) := PShiftR(SShrS, WW) [%0 %1] => @0.0",
+    "shl.poison(%0:64, %1:64) := PShiftR(SShl, WD) [%0 %1] => @0.0",
+    "shr.u.poison(%0:64, %1:64) := PShiftR(SShrU, WD) [%0 %1] => @0.0",
+    "shr.s.poison(%0:64, %1:64) := PShiftR(SShrS, WD) [%0 %1] => @0.0"
 ]

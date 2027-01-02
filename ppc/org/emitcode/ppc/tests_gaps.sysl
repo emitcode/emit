@@ -112,8 +112,11 @@ ppc_gap_no_index_in_an_address()
         "    %p:g64 = arg r3\n    %i:g64 = arg r4\n    %q:g64 = add %q, %p, %i\n    %r:g64 = ld %r, 0(%q)\n    blr r3: %r\n")
 
 @test
-ppc_gap_a_count_is_masked_that_cannot_be_too_large()
+ppc_a_count_that_cannot_be_too_large_is_not_masked()
     assert_eq(body("%a: i64, %n: i64", "i64", "%r = shl.poison %a, %n\nret %r"),
+        "    %a:g64 = arg r3\n    %n:g64 = arg r4\n    %r:g64 = sld %r, %a, %n\n    blr r3: %r\n")
+    // One that can is.
+    assert_eq(body("%a: i64, %n: i64", "i64", "%r = shl.mod %a, %n\nret %r"),
         "    %a:g64 = arg r3\n    %n:g64 = arg r4\n    %0:g64 = rldicl %0, %n, 0, 0x3f\n    %r:g64 = sld %r, %a, %0\n    blr r3: %r\n")
 
 @test
