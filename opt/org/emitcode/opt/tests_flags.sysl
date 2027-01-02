@@ -169,7 +169,7 @@ flags_the_rules_of_the_table()
                 assert_eq(r.solver, 64)
             _ -> ()
 
-    assert_eq(questions, 15)
+    assert_eq(questions, 14)
     assert_eq(links, 19)
 
 // A rule without what keeps it to widths that hold its constant is refused where they do not.
@@ -224,14 +224,14 @@ flags_the_algebra_that_cannot_overflow()
     assert_eq(asked("mul.over.s %a, i1 1", "i1"), "ret %a")
     assert_eq(asked("mul.over.u %a, i1 1", "i1"), "ret i1 0")
 
-// A negation overflows for the least value alone, and a constant taken away is one added.
+// A negation overflows for the least value alone, and a constant taken away stays so, as in the value.
 @test
 flags_a_negation_is_a_comparison()
     assert_eq(asked("sub.over.s i32 0, %a"), "%o = cmp.eq %a, i32 -2147483648; ret %o")
     assert_eq(asked("mul.over.s %a, i32 -1"), "%o = cmp.eq %a, i32 -2147483648; ret %o")
     assert_eq(asked("mul.over.u %a, i32 -1"), "%o = mul.over.u %a, i32 -1; ret %o")
-    assert_eq(asked("sub.over.s %a, i32 5"), "%o = add.over.s %a, i32 -5; ret %o")
-    assert_eq(asked("sub.over.s %a, i32 -7"), "%o = add.over.s %a, i32 7; ret %o")
+    assert_eq(asked("sub.over.s %a, i32 5"), "%o = sub.over.s %a, i32 5; ret %o")
+    assert_eq(asked("sub.over.s %a, i32 -7"), "%o = sub.over.s %a, i32 -7; ret %o")
     assert_eq(asked("sub.over.s %a, i32 -2147483648"), "%o = sub.over.s %a, i32 -2147483648; ret %o")
 
 // Doubling is an addition, and a greater power of two a shift.
@@ -467,6 +467,8 @@ flags_what_is_not_written_together()
     assert_eq(of(TWO64, "i64", split("cmp.eq %a, i64 0x8000000000000000", "neg.wrap %a")), apart("cmp.eq %a, i64 -9223372036854775808", "neg.wrap %a"))
     assert_eq(back(TWO64, "i64", split("cmp.eq %a, i64 1", "neg.wrap %a")), apart("cmp.eq %a, i64 1", "neg.wrap %a"))
     assert_eq(back(TWO64, "i64", split("cmp.ne %a, i64 0", "neg.wrap %a")), apart("cmp.ne %a, i64 0", "neg.wrap %a"))
+    // A borrow of `0 − x` that no chain reads is a test of `x`.
+    assert_eq(back(TWO64, "i64", split("cmp.ult i64 0, %a", "neg.wrap %a")), apart("cmp.ult i64 0, %a", "neg.wrap %a"))
 
     val arms = back(TWO64 + ", %c: i1", "i64", "br.if %c, ^t, ^f\n^t:\n%o = add.over.u %a, %b\n%r = ext.u i64, %o\nret %r\n^f:\n%v = add.wrap %a, %b\nret %v\n")
 

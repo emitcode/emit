@@ -55,8 +55,8 @@ flags_each_reader_reads_the_condition()
 
             // Whether `-a` overflows unsigned is a comparison of `a` with 0, and a branch on that needs no flags.
             if op == "neg.over.u %a"
-                assert(branch.starts_with("%v = neg.x %a; cbnz.x %a, ^t, ^f; "), branch)
-                assert(turned.starts_with("%v = neg.x %a; cbz.x %a, ^t, ^f; "), turned)
+                assert(branch.starts_with(if l == O0 then "%v = neg.x %a; cbnz.x %a, ^t, ^f; " else "cbnz.x %a, ^t, ^f; %v = neg.x %a; "), branch)
+                assert(turned.starts_with(if l == O0 then "%v = neg.x %a; cbz.x %a, ^t, ^f; " else "cbz.x %a, ^t, ^f; "), turned)
             else
                 assert(branch.starts_with(s"${sets}b.${c} ^") || branch.starts_with(s"${sets}b.${opposite(c)} ^"), branch)
                 assert(turned.starts_with(s"${sets}b.${c} ^") || turned.starts_with(s"${sets}b.${opposite(c)} ^"), turned)
@@ -179,8 +179,10 @@ flags_a_product_s_two_questions_apart()
 // Of an add or a subtraction read both ways, one condition is put in a register and the other read where it stands.
 @test
 flags_a_sum_of_both_signs_joins_two()
-    assert_eq(code(TWO, "i64", s"%v, %o = add.over.su %a, %b\n${BRANCH}"), "")
-    assert_eq(code(TWO, "i64", s"%v, %o = sub.over.su %a, %b\n${BRANCH}"), "")
+    assert_eq(code(TWO, "i64", s"%v, %o = add.over.su %a, %b\n${BRANCH}"),
+        "%v = adds.x %a, %b; %ou = cset.w hs; ccmp.w %ou, 0, 0, vc; b.ne ^t, ^f; ret x0: %v; %0 = movz.x 0x1; ret x0: %0")
+    assert_eq(code(TWO, "i64", s"%v, %o = sub.over.su %a, %b\n${BRANCH}"),
+        "%v = subs.x %a, %b; ccmp.x %a, %b, 0, vc; b.lo ^t, ^f; ret x0: %v; %0 = movz.x 0x1; ret x0: %0")
 
 // An overflow among conditions joined comes first, where the flags still hold it, and the others are `ccmp`s.
 @test
@@ -264,3 +266,31 @@ flags_the_product_that_just_fits()
 
     for s in ["s", "u", "su"]
         runs(func_text("%a: i32, %b: i32", "i32", s"%v, %o = mul.over.${s} %a, %b\n%r = select %o, i32 5, %v\nret %r"), cases)
+
+// A value read after the branch its question decides is made once, with the question, by one instruction (D3074): a sum, a
+// sum of a constant, a product that a shifted add would make alone, and the borrow of a difference.
+@test
+flags_a_value_read_in_another_block_is_made_once()
+    val split = (q: string, v: string) -> code_at(TWO, "i64", s"%o = ${q}\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = ${v}\nret %v", O1)
+    val rest = "^t, ^f; ret x0: %v; %0 = movz.x 0x1; ret x0: %0"
+
+    assert_eq(split("add.over.s %a, %b", "add.wrap %a, %b"), s"%v = adds.x %a, %b; b.vs ${rest}")
+    assert_eq(split("sub.over.s %a, i64 5", "sub.wrap %a, i64 5"), s"%v = subs.x %a, 5; b.vs ${rest}")
+    assert_eq(split("add.over.s %a, i64 -5", "add.wrap %a, i64 -5"), s"%v = subs.x %a, 5; b.vs ${rest}")
+    assert_eq(split("cmp.ult %a, %b", "sub.wrap %a, %b"), s"%v = subs.x %a, %b; b.lo ${rest}")
+    assert_eq(split("cmp.ult %a, i64 5", "add.wrap %a, i64 -5"), s"%v = subs.x %a, 5; b.lo ${rest}")
+    assert_eq(split("cmp.eq %a, i64 0x8000000000000000", "neg.wrap %a"), s"%v = negs.x %a; b.vs ${rest}")
+
+    val five = code_at("%a: i32", "i32", "%o = mul.over.s %a, i32 5\nbr.if %o, ^t, ^f\n^t:\nret i32 1\n^f:\n%v = mul.wrap %a, i32 5\nret %v", O1)
+
+    assert_eq((count(five, "smull"), count(five, "add.w")), (1, 0))
+
+    for (q, v) in [("add.over.s", "add.wrap"), ("sub.over.s", "sub.wrap"), ("mul.over.s", "mul.wrap"), ("mul.over.u", "mul.wrap")]
+        runs(func_text(TWO, "i64", s"%o = ${q} %a, %b\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = ${v} %a, %b\nret %v"), pairs(64))
+
+// That 0 is below `a` is that `a` is not 0, which its negation beside it leaves in the flags; alone, `a` is tested.
+@test
+flags_a_borrow_from_zero_is_read_after_negs()
+    assert_eq(code_at(TWO, "(i64, i1)", "%v = neg.wrap %a\n%o = cmp.ult i64 0, %a\nret %v, %o", O0), "%v = negs.x %a; %o = cset.w lo; ret x0: %v, w1: %o")
+    assert_eq(code_at(TWO, "(i64, i1)", "%v = neg.wrap %b\n%o = cmp.ult i64 0, %a\nret %v, %o", O0), "%v = neg.x %b; cmp.x %a, 0; %o = cset.w hi; ret x0: %v, w1: %o")
+    runs(func_text(TWO, "(i64, i1)", "%v = neg.wrap %a\n%o = cmp.ult i64 0, %a\nret %v, %o"), pairs(64))

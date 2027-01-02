@@ -342,6 +342,8 @@ struct Session
     // by flow node, those written at its end, in the program's order. Each is `dropped` where it stood.
     moved: Buf[u32] = buf()
     moved_at: Buf[Buf[InstId]] = buf()
+    // By question, the value written just before it (`bring_together`, D3074).
+    beside: Map[u32, u32] = map()
     // Choices (`choice.sysl`, D2545): what each side of an `if` passes for each of its results, by the result's
     // `ValueId` doubled and the side; and by `InstId`, whether an `if` asked about is a choice.
     sides: Map[u64, u32] = map()
@@ -1723,6 +1725,7 @@ struct Session
 
                     if is_written(self.vals[usize(r)]) then last[usize(r)] = self.join(last[usize(r)], best)
 
+        self.beside = map()
         bring_together(self)
         self.placed = buf()
 
@@ -1784,6 +1787,10 @@ struct Session
         if !is_written(x) || (self.place[usize(v)] != self.node_at && !fresh) then panic(s"@${self.f.name}: graph value ${v} is not available where it is used")
 
         if self.x.over_of(v) != NONE then panic(s"@${self.f.name}: graph value ${v} is written though the loop phase replaced it")
+
+        self.beside.get(v) match
+            Some(n) if self.place[usize(n)] == self.node_at -> self.emit(n)
+            _ -> ()
 
         if x.kind == K_MACH || x.kind == K_REACH
             val m = if x.kind == K_MACH then mach_emit(self, v) else self.write_reach(v)

@@ -45,22 +45,18 @@ bring_together(s: *Session)
 
         val x = s.vals[usize(node_of(s, u32(q)))]
 
-        val keys = values_of(s, x)
-
-        for k in keys
-            bring(s, u32(q), k, keys[0])
+        for k in values_of(s, x)
+            bring(s, u32(q), k)
 
 // Writes question `q` and the value of `k`, where that is written, in the earlier of their places. Whatever was picked
-// to write the value, from other operands or by an operation cheaper alone, gives way to the operation asked about,
-// which is that of `asked`.
-private bring(s: *Session, q: u32, k: Key, asked: Key)
+// to write the value, from other operands or by an operation cheaper alone, gives way to the operation asked about, and stands
+// before the question.
+private bring(s: *Session, q: u32, k: Key)
     val w = s.table.get(k) match
         Some(w) -> w
         None -> return
     val v = s.res[usize(w)]
-    val n = s.table.get(asked) match
-        Some(u) -> if node_by(s, u, asked.op) == NONE then node_by(s, w, k.op) else node_by(s, u, asked.op)
-        None -> node_by(s, w, k.op)
+    val n = node_by(s, w, k.op)
 
     if s.place[usize(v)] == NONE || n == NONE then return
 
@@ -79,6 +75,7 @@ private bring(s: *Session, q: u32, k: Key, asked: Key)
                 if s.res[j] == v then s.res[j] = n
 
         s.place[usize(n)] = at
+        s.beside.put(q, n)
     else if s.dom.dominates(to, at) && !(s.vals[usize(node_of(s, q))].op is OpCmp(_)) then s.place[usize(q)] = to
 end bring
 
@@ -111,19 +108,12 @@ private values_of(s: *Session, x: GVal) -> Buf[Key]
     val keys: Buf[Key] = buf()
 
     x.op match
-        OpOver(k, _) ->
-            keys.push(s.key_of(OpArith(k, OvWrap), x.a, x.b, NONE))
-
-            // `x + (−C)` is written `x − C`.
-            if k == ArAdd then negative_of(s, x.b) match
-                Some(w) -> keys.push(s.key_of(OpArith(ArSub, OvWrap), x.a, w, NONE))
-                None -> ()
+        OpOver(k, _) -> keys.push(s.key_of(OpArith(k, OvWrap), x.a, x.b, NONE))
         OpCarryOver(k, _) -> keys.push(s.key_of(OpCarry(k, OvWrap), x.a, x.b, x.c))
         OpCmpBorrow(CcUlt) -> keys.push(s.key_of(OpCarry(CySub, OvWrap), x.a, x.b, x.c))
         OpCmp(CcUlt) ->
             if !borrows(s, x.a) then return keys
 
-            // `0 − x` is written `−x`. Whether it borrows is whether `x` is 0, which needs no flags but in a chain.
             if word_of(s, x.a) == Some(0)
                 if in_chain(s, x) then keys.push(s.key_of(OpNeg(OvWrap), x.b, NONE, NONE))
 
@@ -136,6 +126,9 @@ private values_of(s: *Session, x: GVal) -> Buf[Key]
             negative_of(s, x.b) match
                 Some(w) -> keys.push(s.key_of(OpArith(ArAdd, OvWrap), x.a, w, NONE))
                 None -> ()
+        // `0 − x` is written `−x`, and borrows unless `x` is 0, which is a test of `x` and needs no flags but in a chain.
+        OpCmp(CcNe) ->
+            if word_of(s, x.b) == Some(0) && borrows(s, x.a) && in_chain(s, x) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))
         // Whether `−x` overflows.
         OpCmp(CcEq) ->
             if borrows(s, x.a) && word_of(s, x.b) == Some(u64(1) << u64(s.bits(s.type_of(x.a)) - 1)) then keys.push(s.key_of(OpNeg(OvWrap), x.a, NONE, NONE))

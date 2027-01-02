@@ -172,7 +172,7 @@ carry_from_a_comparison()
     val at = (cc: string, op: string) -> code(THREE, "i64", s"%f = cmp.${cc} %a, %b\n%r = ${op} %c, %a, %f\nret %r")
 
     assert_eq(at("ult", "sub.borrow.wrap"), "cmp.x %a, %b; %r = sbc.x %c, %a; ret x0: %r")
-    assert_eq(at("uge", "add.carry.wrap"), "cmp.x %a, %b; %r = adc.x %c, %a; ret x0: %r")
+    assert_eq(at("uge", "add.carry.wrap"), "cmp.x %a, %b; %r = adc.x %a, %c; ret x0: %r")
 
     for (cc, op) in [("uge", "sub.borrow.wrap"), ("ult", "add.carry.wrap"), ("ugt", "add.carry.wrap"), ("slt", "sub.borrow.wrap")]
         assert_eq(s"${cc} ${op} ${count(at(cc, op), "cset.w")}", s"${cc} ${op} 1")
@@ -210,7 +210,7 @@ carry_read_twice_keeps_its_register()
     val body = "%d, %f = add.over.u %a, %b\n%r = add.carry.wrap %c, %b, %f\nret %d, %r, %f"
     val got = code(THREE, "(i64, i64, i1)", body)
 
-    assert_eq(got, "%d = adds.x %a, %b; %f = cset.w hs; %r = adc.x %c, %b; ret x0: %d, x1: %r, w2: %f")
+    assert_eq(got, "%d = adds.x %a, %b; %f = cset.w hs; %r = adc.x %b, %c; ret x0: %d, x1: %r, w2: %f")
     agrees(func_text(THREE, "(i64, i64, i1)", body), triples(64))
 
     // By two links: the first leaves C as it was.
@@ -222,12 +222,13 @@ carry_read_twice_keeps_its_register()
 // Another write of the flags between two links: the carry comes back from its register.
 @test
 carry_survives_another_write_of_the_flags()
-    for (one, two, set) in [("add.over.u", "add.carry.wrap", "cmp.w"), ("sub.over.u", "sub.borrow.wrap", "negs.w")]
+    for (one, two) in [("add.over.u", "add.carry.wrap"), ("sub.over.u", "sub.borrow.wrap")]
         val body = s"%d, %f = ${one} %a, %b\n%e = cmp.eq %b, %c\n%r = ${two} %c, %a, %f\nret %d, %r, %e, %e"
 
-        // The optimiser puts the comparison after the link, so only without it is there anything between.
-        assert_eq(count(code_at(THREE, "(i64, i64, i1, i1)", body, O0), set), 1)
-        assert_eq(count(code(THREE, "(i64, i64, i1, i1)", body), set), 0)
+        // The optimiser puts the comparison after the link, so only without it is there anything between. A borrow is a
+        // comparison that waits for the link, and needs no register.
+        assert_eq(count(code_at(THREE, "(i64, i64, i1, i1)", body, O0), "cmp.w"), if one == "add.over.u" then 1 else 0)
+        assert_eq(count(code(THREE, "(i64, i64, i1, i1)", body), "cmp.w"), 0)
         agrees(func_text(THREE, "(i64, i64, i1, i1)", body), triples(64))
 
     // A flag the link would read from is overwritten by another carry.
@@ -245,11 +246,17 @@ carry_is_set_after_the_operands_are_made()
 // A call writes the flags too.
 @test
 carry_survives_a_call()
-    val m = parse_module(asked_text("emit 1\ndecl @g()\nfunc @main(%a: i64, %b: i64, %c: i64) -> (i64, i64) export {\n    %d, %f = add.over.u %a, %b\n    call @g()\n" +
-        "    %h = add.carry.wrap %c, %c, %f\n    ret %d, %h\n}\n"), 64).unwrap()
-    val got = print_mir(compile_with(m, Checks(true, None, O1)).unwrap())
+    val at = (l: OptLevel) ->
+        val m = parse_module(asked_text("emit 1\ndecl @g()\nfunc @main(%a: i64, %b: i64, %c: i64) -> (i64, i64) export {\n    %d, %f = add.over.u %a, %b\n    call @g()\n" +
+            "    %h = add.carry.wrap %c, %c, %f\n    ret %d, %h\n}\n"), 64).unwrap()
 
-    assert(got.contains("cset.w hs") && got.contains("cmp.w") && got.contains("adc.x"))
+        print_mir(compile_with(m, Checks(true, None, l)).unwrap())
+
+    val got = at(O0)
+
+    assert(got.contains("cset.w hs") && got.contains("cmp.w") && got.contains("adc.x"), got)
+    // The optimiser writes both links after the call, where they are read.
+    assert(at(O1).contains("bl @g()\n    %d:gpr64 = adds.x %a, %b\n    %h:gpr64 = adc.x %c, %c\n"), at(O1))
 
 // A carry from another block is in a register.
 @test

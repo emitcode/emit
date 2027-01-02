@@ -902,10 +902,6 @@ private questions(t: Buf[Rule])
     t.push(rule("sub.over.s x, 0 => 0", op2(dif, x, zero), zero, 1))
     t.push(rule("sub.over.s x, x => 0", op2(dif, x, x), zero, 1))
 
-    // As `sub.wrap x, C` is `add.wrap x, -C`, the one form of both. The least value is its own negation.
-    t.push(rule_all("sub.over.s x, C => add.over.s x, -C if C is not the least", op2(dif, x, c), op2(OpOver(ArAdd, SgS), x, op1(OpNeg(OvWrap), c)),
-        [CTrue(op2(OpCmp(CcNe), c, least))], 2, 0))
-
     // A negation overflows for the least value alone.
     t.push(rule_if("sub.over.s C, x => cmp.eq x, the least if C is 0", op2(dif, c, x), op2(OpCmp(CcEq), x, least), above(CcEq, 0), 2, 0))
     t.push(rule_if("mul.over.s x, C => cmp.eq x, the least if C is -1", op2(OpOver(ArMul, SgS), x, c), op2(OpCmp(CcEq), x, least), above(CcEq, -1), 2, 0))

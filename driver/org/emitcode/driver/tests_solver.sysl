@@ -253,7 +253,7 @@ solver_every_recorded_proof_is_proved()
         if v[k] != "proved" then out = out + s"${if k < wide.len() then wide[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 246)
+    assert_eq(v.len(), 245)
     assert_eq(narrow.len(), 8)
 
     for r in narrow
@@ -448,7 +448,7 @@ solver_the_queries_agree_with_the_interpreter_at_small_widths()
         if v[k] != "proved" then out = out + s"${if k < t.len() then t[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 275)
+    assert_eq(v.len(), 274)
 
 // -- how z3 is asked and what its answer says (D2395-D2398) ------------------------------------------
 

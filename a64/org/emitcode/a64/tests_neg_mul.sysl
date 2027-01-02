@@ -271,7 +271,7 @@ ngc_in_the_checked_modes()
             val got = code_at("%a: i128", "i128", s"%r = neg.${m} %a  #2:5\nret %r", l)
 
             // What follows raises the trap, by an operation of the width of a register that names it.
-            assert(got.starts_with(s"%r = negs.x %a  #2:5; %r.1 = ngcs.x %a.1  #2:5; %0 = ${c}  #2:5; "))
+            assert(got.starts_with(s"%r = negs.x %a  #2:5; %r.1 = ngcs.x %a.1  #2:5; %0 = ${c}  #2:5; "), got)
             assert_eq(got.split("ngcs.x").len, 2)
 
 // Written by hand: at 32 bits, and after a `subs` of two registers or of an immediate.

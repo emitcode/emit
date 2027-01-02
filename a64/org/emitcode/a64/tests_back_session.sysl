@@ -58,7 +58,7 @@ back_i128_add_carry_into_a_zero_limb_before()
 // The high limb is two zeros and the carry, which selection makes the carry alone (`carry_alone_is_a_cset`).
 @test
 back_i128_add_carry_into_a_zero_limb_after()
-    assert_eq(back_text(T, ADD_CARRY, 64), "emit 1\n\nfunc @main(%a: i64) -> i64 {\n    %0 = add.over.u %a, i64 5\n    %y.1 = add.carry.wrap i64 0, i64 0, %0\n    ret %y.1\n}\n")
+    assert_eq(back_text(T, ADD_CARRY, 64), "emit 1\n\nfunc @main(%a: i64) -> i64 {\n    %0 = add.over.u %a, i64 5\n    %y = add.carry.wrap i64 0, i64 0, %0\n    ret %y\n}\n")
 
 @test
 back_i128_add_carry_into_a_zero_limb_runs()
@@ -69,7 +69,7 @@ private val ADD_TWO = two("i64", "    %x = ext.u i128, %a\n    %y = ext.u i128, 
 
 @test
 back_i128_add_of_two_zero_extended_values_after()
-    assert_eq(back_text(T, ADD_TWO, 64), "emit 1\n\nfunc @main(%a: i64, %b: i64) -> i64 {\n    %0 = add.over.u %a, %b\n    %s.1 = add.carry.wrap i64 0, i64 0, %0\n    ret %s.1\n}\n")
+    assert_eq(back_text(T, ADD_TWO, 64), "emit 1\n\nfunc @main(%a: i64, %b: i64) -> i64 {\n    %0 = add.over.u %a, %b\n    %s = add.carry.wrap i64 0, i64 0, %0\n    ret %s\n}\n")
 
 @test
 back_i128_add_of_two_zero_extended_values_runs()

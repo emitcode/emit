@@ -20,8 +20,8 @@ every_rule_of_the_table_is_proved()
         total += p.cases
 
     assert_eq(bad, "")
-    assert_eq(rule_table().len(), 275)
-    assert_eq(total, 3866097)
+    assert_eq(rule_table().len(), 274)
+    assert_eq(total, 3778725)
 
 private two(op: Op, a: Term, b: Term) -> Term
     var ts: Buf[Term] = buf()
