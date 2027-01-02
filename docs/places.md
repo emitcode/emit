@@ -260,8 +260,8 @@ Each step ends with a hand-written file deleted. [`exceptions.md`](exceptions.md
 |---|---|---|
 | 1 | **done:** `labels` moved to shared code, unchanged (D2900); the list of exceptions, held by a test (D2901) | `labels` |
 | 2 | **done for the shared selector** ([`bitmaps.md`](bitmaps.md), D3030–D3045): bit maps: what is known above a value, which bits a reader demands, fields and rotates; results over an operand | nothing yet: `extend` and the field rules are asked by AArch64's own selector, and go with step 7 (D3042) |
-| 3 | predicates, setters and readers derived; the ledger; the checks | `flags`, `carry` |
-| 4 | conditions chosen by cost: chains, tests, branches | `conds`, `zero` |
+| 3 | designed in [`conditions.md`](conditions.md): predicates, setters and readers derived; the ledger; the checks | `flags`, `carry`, with step 7 |
+| 4 | designed there too: conditions chosen by cost: chains, tests, branches | `conds`, `zero`, with step 7 |
 | 5 | addresses, with the moved base and the width of the access; constants | `address`, `materialise` |
 | 6 | the passes over machine code: neighbouring accesses, and a dispatch copied to the jumps that go to it (§ below) | `pairs`, and the copying in `encode` |
 | 7 | AArch64's integers on the shared selector | most of `rules` and `select` |

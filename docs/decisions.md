@@ -22248,3 +22248,39 @@ A pointer stored in pieces and then read whole through an aligned load has no pr
 **Choice:** Three facts. A signed comparison is the unsigned one with both sign bits turned, in whole operands or in their high halves. Two values are equal where the differences of their halves, ored, are 0. And what turns the states a comparison leaves into a value does not care how wide the comparison was: so the value of a wide one is the steps of its branch without the jump, and then the end of the composition for halves. Each fact says how many steps it is worth, six for a comparison's value and three for the rest, since a `select` of more is better as a branch. A piece's answer may be read through the target's own copy where it is made in another register, and the copy is paid for. Everything found is proved as every rule is, and z3 proves it again.
 `b8/authored.sysl` is gone, and with it the last rule written by a person. `authored_rules` stays, and the page of exceptions wants a row for any that comes back.
 **Alternatives:** *Search to six steps* — three over every form take minutes already. *A borrow as a value in the catalogue* — an entry no program has, for what the branch's rule holds already. *Leave them, since Bitty8 is not in use* — each said something true of every machine with no instruction for a comparison's value.
+
+## D3054. A pure operation has one result, and a question about it is an operation
+*2027-01-02 · `conditions.md` § Questions in the IR · Decided (Claude, 2027-01-02, D3054), not built*
+
+**Question:** `add.flag.s` gives a value and an overflow, so it is no node of the graph, and 435 lines of `opt/flags.sysl` do again for it what the graph does for all else. How should the IR say that a sum overflows?
+**Choice:** By an operation over the same operands with an `i1` result, `add.over.s`. The `flag` modes go. An overflow that is a comparison is spelled as one: `sub`'s unsigned overflow is `cmp.ult`, and `neg`'s and `abs`'s are an equality. `cmp.borrow` was of this kind already. The carry stays a value (D2536).
+**Alternatives:** *Nodes with several results* — every rule, price and extraction would carry which result is meant, for a handful of operations. *Leave it* — each new fact about overflow is written twice. *Comparisons only, with no `over`* — `add.over.u` is `a + b < a`, but signed overflow, a product's and a link's take several operations that selection would have to find again, which is what D2536 refused.
+**Above LLVM:** its `with.overflow` intrinsics return a pair, which its passes take apart by hand. **Cost:** the two may drift apart, and selection must bring them together (D3058). cmit must write two operations.
+
+## D3055. The IR has no value with three outcomes; the engine reads a comparison as a set
+*2027-01-02 · `conditions.md` § No value with three outcomes · Decided (Claude, 2027-01-02, D3055), not built*
+
+**Question:** One `cmp` answers `a < b`, `a = b` and `b < a`. Should the IR have that comparison as a value, and the three as readings of it?
+**Choice:** No. Comparisons stay ten operations. In the engine each is a set of the five ways two integers can stand, or of the four for floats; exchanging operands, `not`, `and` and `or` are operations on sets.
+**Alternatives:** *An `order` type* — it covers comparisons and not carries or overflow, says one thing where machines differ in what one comparison answers, and is a type every pass must know. *Any of the 32 sets as a comparison in the IR* — most mix the signed and the unsigned order, and no program asks them.
+
+## D3056. What an instruction answers is two tables, setters and readers, found from semantics
+*2027-01-02 · `conditions.md` § What a form answers · Decided (Claude, 2027-01-02, D3056), not built*
+
+**Question:** Today's search pairs each instruction that writes flags with each that reads them, so the table grows with the product and cannot say a chain of three.
+**Choice:** Two tables. A reader has a predicate, a truth table over stored bits. A setter has, for each predicate, the question about its operands it answers, found on samples and proved as rules are. Where the bits are kept, flags or a register, makes no difference.
+**Alternatives:** *Condition codes named by the target* — LLVM's way, and each target then writes their inverses, their exchanges and what each instruction leaves in them.
+
+## D3057. A condition is priced in each place it can be read
+*2027-01-02 · `conditions.md` § Where an answer is kept · Decided (Claude, 2027-01-02, D3057), not built*
+
+**Question:** A condition may be in flags, a register or the branch itself, and joined in either. AArch64's code tries them in a fixed order. What decides?
+**Choice:** The least price over a setter's row, `not`, a joining form, and the ways from and to a number, each taken again inside another. Joining two tests or branching twice is settled earlier, in the optimiser, and not here.
+**Alternatives:** *An order of preference for each target* — it is what goes.
+
+## D3058. A setter is shared like any value, and flags have a ledger
+*2027-01-02 · `conditions.md` § One setter, several answers · Decided (Claude, 2027-01-02, D3058), not built*
+
+**Question:** How do two questions that one instruction answers come to use one instruction?
+**Choice:** In a block a setter is known by its form and operands. In registers it is a value and the allocator keeps it. In flags the selector remembers which setter wrote each unit last; a reader whose setter is gone has it made again, or reads the number. A value and a question over the same operands are priced as one form that gives both.
+**Alternatives:** *Glue, as in LLVM* — every pass must know of it. *Flags as an allocated register* — nothing can move or spill it (D2536).
