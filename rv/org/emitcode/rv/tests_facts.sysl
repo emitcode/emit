@@ -185,7 +185,7 @@ facts_above_what_a_spill_keeps_are_no_facts()
 
     val whole = rv_select_by()
     val t = words_kept()
-    val words = select_by(t, whole.rules, whole.table)
+    val words = select_by(t, whole.rules, whole.table, whole.movers)
 
     assert_eq((kept_bits(rv_desc(), RGpr), kept_bits(t, RGpr)), (64, 32))
 

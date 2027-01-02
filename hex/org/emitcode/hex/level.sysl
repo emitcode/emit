@@ -2,7 +2,7 @@ module org.emitcode.hex
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, movers_from, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
     op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
@@ -102,7 +102,7 @@ hex_rules() -> Buf[Derived[HxOp]]
 var HEX_SELECT_BY: Option[SelectBy[HxOp]] = None
 
 hex_select_by() -> SelectBy[HxOp]
-    if HEX_SELECT_BY.is_none() then HEX_SELECT_BY = Some(select_by(hex_cached(), hex_rules(), hex_table()))
+    if HEX_SELECT_BY.is_none() then HEX_SELECT_BY = Some(select_by(hex_cached(), hex_rules(), hex_table(), movers_from(hex_cached(), HEX_MOVERS)))
 
     HEX_SELECT_BY.unwrap()
 

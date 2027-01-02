@@ -1,0 +1,341 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// The table of movers (`mover_table.sysl`, D3061), on a toy of 32-bit registers that no other code knows: what the
+// search finds as lines, the lines read back into the same movers, and every line that does not fit refused.
+
+enum TCls derives Hash
+    T32
+    T64
+
+enum TOp derives Eq, Hash
+    TAdd(@immediate k: i64)
+    TBoth(@immediate n: i64)
+    TBr
+    TByte
+    TCarry
+    TChoose
+    THalf
+    THigh(@immediate k: i64)
+    TMany
+    TMul
+    TPut(@immediate w: i64, @immediate o: i64)
+    TRor(@immediate n: i64)
+    TSlot
+
+private t_sem(op: TOp) -> Sem
+    val s = new_sem()
+
+    op match
+        // A byte and a number: bits move where the number is 0 and nowhere else it is tried.
+        TAdd(_) -> s.set("d", s.add(s.lshr(s.r("a", 32), s.k(8, 32)), s.r("k", 32)))
+        // Two writes, and the first is none: a product.
+        TBoth(_) ->
+            s.set("d", s.mul(s.r("a", 32), s.r("a", 32)))
+            s.set("e", s.shl(s.r("a", 32), s.r("n", 32)))
+        TBr -> s.branch_if(s.cmp(CcEq, s.r("a", 32), s.k(0, 32)), "t")
+        TByte -> s.set("d", s.zext(s.trunc(s.r("a", 32), 8), 32))
+        TCarry -> s.set("d", s.zext(s.state("f.c", 1), 32))
+        TChoose -> s.set("d", s.bor(s.band(s.r("a", 32), s.r("b", 32)), s.r("c", 32)))
+        THalf -> s.set("d", s.zext(s.trunc(s.r("a", 32), 16), 32))
+        THigh(_) -> s.set("d", s.band(s.r("a", 32), s.shl(s.r("k", 32), s.k(8, 32))))
+        TMany -> s.set("d", s.zext(s.trunc(s.r("a", 32), 4), 32))
+        TMul -> s.set("d", s.mul(s.r("a", 32), s.r("b", 32)))
+        // The low `w` bits, `o` places up.
+        TPut(_, _) ->
+            val ones = s.sub(s.shl(s.k(1, 32), s.r("w", 32)), s.k(1, 32))
+
+            s.set("d", s.shl(s.band(s.r("a", 32), ones), s.r("o", 32)))
+        TRor(_) -> s.set("d", s.lshr(s.r("a", 32), s.r("n", 32)))
+        TSlot -> s.set("d", s.load(s.r("a", 32), 32))
+
+    s
+end t_sem
+
+private t_shape(op: TOp) -> Desc[TCls] = op match
+    TAdd(_) -> syntax_desc([def("d", T32), use("a", T32), imm[TCls]("k", -128, 127)], "add")
+    TBoth(_) -> syntax_desc([def("d", T32), def("e", T32), use("a", T32), imm[TCls]("n", 0, 31)], "both")
+    TBr -> syntax_desc([use("a", T32), label[TCls]("t", -128, 127, 1)], "br {a}, {t}")
+    TByte -> syntax_desc([def("d", T32), use("a", T32)], "byte")
+    TCarry -> syntax_desc([def("d", T32)], "carry").reads("f.c")
+    TChoose -> syntax_desc([def("d", T32), use("a", T32), use("b", T32), use("c", T32)], "choose")
+    THalf -> syntax_desc([def("d", T32), use("a", T32)], "half").needing(["halves"])
+    THigh(_) -> syntax_desc([def("d", T32), use("a", T32), imm[TCls]("k", 0, 255)], "high")
+    TMany -> syntax_desc([def("d", T64), use("a", T32)], "many")
+    TMul -> syntax_desc([def("d", T32), use("a", T32), use("b", T32)], "mul")
+    TPut(_, _) -> syntax_desc([def("d", T32), use("a", T32), imm[TCls]("w", 1, 31), imm[TCls]("o", 0, 31)], "put")
+    TRor(_) -> syntax_desc([def("d", T32), use("a", T32), imm[TCls]("n", 0, 31)], "srl")
+    TSlot -> syntax_desc([def("d", T32), use("a", T32)], "slot")
+
+// The toy, with the form of `halves` where `asked` names it, and described by `shape`.
+private t_toy(asked: []const string, shape: &Fn(TOp) -> Desc[TCls] = op -> t_shape(op)) -> TargetDesc[TOp, TCls]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[TCls]] = buf()
+    var states: Buf[StateDesc] = buf()
+    var fs: Buf[FeatureDesc] = buf()
+
+    banks.push(bank_desc("gpr", [0, 1, 2, 3], [], [0, 1, 2, 3]))
+    classes.push(class_desc(T32, "r", 0, [0, 1, 2, 3], 32))
+    classes.push(class_desc(T64, "x", 0, [0, 1, 2, 3], 128))
+    states.push(state_desc("f", 1, ["c"]))
+    fs.push(feature_switch("halves"))
+
+    var t = TargetDesc("mover-toy", banks, classes, describe_forms(op -> shape(op).with_sem(t_sem(op))), states, 32)
+
+    t.int_classes.push(T32)
+    t.int_classes.push(T64)
+    t.feature_descs = fs
+    t.features = select_features("mover-toy", fs, asked).unwrap()
+    t
+
+// Worked by hand. A feature is a place modulo 64, and a run of bits that ends at bit 31 stays there as it is moved up.
+val T_MOVERS: []const string = [
+    // (a >> 8) + k moves bits at k = 0.
+    "TAdd d := k: 0",
+    // a << n: its bits move n up and start at n, so those it does not give end at n - 1, which is 63 + n.
+    "TBoth e := n: by0 = 0 + n, top-by0 = 0 + n, from0 = 0 + n, gap-to0 = 63 + n",
+    "TByte d",
+    "THalf d",
+    "THigh d := k: moved0 = k << 8",
+    // The low w bits, o up: w ends the run, at w + o - 1, once o is known.
+    "TPut d := o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w + o",
+    // a >> n: n down, its top bit at 31 - n.
+    "TRor d := n: by0 = 0 - n, top-by0 = 0 - n, to0 = 31 - n, gap-from0 = 32 - n"
+]
+
+@test
+mover_table_the_lines_of_the_toy()
+    assert_eq(mover_lines(t_toy(["halves"])).join("\n"), T_MOVERS.join("\n"))
+
+// Read back they are the movers found, field for field, and every map is the semantics'.
+@test
+mover_table_reads_back_what_was_found()
+    val t = t_toy(["halves"])
+    val got = table_movers(t, T_MOVERS).unwrap()
+
+    assert_eq((got.len(), movers_clash(got, movers_of(t))), (7, ""))
+    assert_eq(check_movers(t, got).0.join("\n"), "")
+    assert_eq(unread_maps(got).0.join("\n"), "")
+    assert_eq(movers_clash(movers_from(t, T_MOVERS), got), "")
+
+// A table is over every feature: the line of a form that is off is left out, and what is left is what a search finds.
+@test
+mover_table_a_form_that_is_off_is_left_out()
+    val t = t_toy([])
+    val got = table_movers(t, T_MOVERS).unwrap()
+
+    assert_eq((got.len(), movers_clash(got, movers_of(t))), (6, ""))
+
+@test
+mover_table_of_no_line_is_no_mover()
+    assert_eq(table_movers(t_toy([]), []).unwrap().len(), 0)
+
+// The file: what it is, and the lines under the name asked for.
+@test
+mover_table_the_file()
+    val text = movers_file(t_toy(["halves"]), "org.toy", "TOY_MOVERS", "toy/tests_movers.sysl")
+
+    assert_eq(text, "module org.toy\n\n// The forms of mover-toy that only move bits, and how the immediates of each are read from a map\n" +
+        "// (`docs/bitmaps.md § The table of movers`, D3061). Derived from the forms' semantics and nothing else: it says what the\n" +
+        "// instructions do, and holds no optimisation and nothing a person chose. Generated by `tools/derive-search`;\n" +
+        "// `toy/tests_movers.sysl` searches again and holds this table to what it finds.\n" +
+        "val TOY_MOVERS: []const string = [\n    \"" + T_MOVERS.join("\",\n    \"") + "\"\n]\n")
+
+// The names of the features are one each, and as many as a map has.
+@test
+mover_table_every_feature_has_a_name()
+    var all: Buf[string] = buf()
+
+    for x in FEATURES
+        assert(!all.contains(x), x)
+        all.push(x)
+
+    for x in VALUES
+        assert(!all.contains(x), x)
+        all.push(x)
+
+    assert_eq((FEATURES.len, VALUES.len), (SCALARS, 5))
+
+// What is had of a way for each form it has: both signs, another immediate added and taken away, a value, and numbers
+// at the ends of what a base and a shift can be.
+@test
+mover_table_each_way_is_read()
+    val t = t_toy([])
+    val fit = (line: string) -> table_movers(t, [line]).unwrap()[0].fits[0]
+    val put = fit("TPut d := o: by0 = 0 + o, flip = o << 63; w: to1 = 63 - w - o, flip-to = 1 + w + o")
+
+    assert_eq(put.order.join(" "), "1 0")
+    assert(same_reading(put.imms[1].readings[0], Reading(0, false, false, 0, buf())))
+    assert(same_reading(put.imms[1].readings[1], Reading(4, true, false, 63, buf())))
+
+    val taken: Buf[(u32, bool)] = buf()
+    val added: Buf[(u32, bool)] = buf()
+
+    taken.push((1, true))
+    added.push((1, false))
+    assert(same_reading(put.imms[0].readings[0], Reading(11, false, true, 63, taken)))
+    assert(same_reading(put.imms[0].readings[1], Reading(17, false, false, 1, added)))
+    assert_eq((put.imms[0].readings.len(), put.imms[1].readings.len(), put.imms[0].only, put.imms[1].only), (2, 2, None, None))
+
+    // Numbers, the least and the greatest the immediate takes, and more fits than one.
+    assert_eq(fit("TAdd d := k: -128").imms[0].only, Some(-128))
+    assert_eq(fit("TAdd d := k: 127").imms[0].only, Some(127))
+    assert_eq(table_movers(t, ["TAdd d := k: 1 | k: 2"]).unwrap()[0].fits.len(), 2)
+
+// Why each line that does not fit is refused: the line, and what is wrong with it.
+@test
+mover_table_a_line_that_does_not_fit_is_refused()
+    val t = t_toy([])
+    val bad = (line: string, why: string) -> assert_eq(table_movers(t, ["TAdd d := k: 0", line]).unwrap_err(), s"'${line}': ${why}")
+
+    // The form and what it writes.
+    bad("", "it names no form and a register it writes")
+    bad("TByte", "it names no form and a register it writes")
+    bad("TBite d", "no form 'TBite'")
+    bad("TByte x", "form 'TByte' writes no 'x'")
+    bad("TByte a", "form 'TByte' writes no 'a'")
+    bad("TSlot d", "form 'TSlot' is no piece: its semantics has 'v1 = load.i32 v0'")
+    bad("TBr a", "form 'TBr' writes no 'a'")
+    bad("TCarry d", "form 'TCarry' branches or reads a state, so it moves no bits")
+    bad("TChoose d", "form 'TChoose' has not the operands of one that moves bits")
+    bad("TMany d", "form 'TMany' has not the operands of one that moves bits")
+    bad("TMul d", "form 'TMul' moves no bits")
+
+    // Its immediates: one that is not there, and none or not all where there are some.
+    bad("TByte d := k: 0", "form 'TByte' has no immediate to read")
+    bad("THigh d", "no ' := ', and form 'THigh' has immediates")
+    bad("THigh d := ", "'' reads no immediate")
+    bad("THigh d := k", "'k' reads no immediate")
+    bad("THigh d := k: 1 | ", "'' reads no immediate")
+    bad("THigh d := j: 0", "no immediate 'j'")
+    bad("THigh d := k: 0; k: 1", "'k' is read twice")
+    bad("TPut d := o: 0", "'w' is not read")
+    bad("TPut d := w: 1", "'o' is not read")
+    bad("THigh d := k: 256", "'k' does not take 256")
+    bad("THigh d := k: -1", "'k' does not take -1")
+    bad("THigh d := k: 18446744073709551615", "'k' does not take 18446744073709551615")
+
+    // The ways.
+    bad("THigh d := k: ", "'' is no way to read an immediate")
+    bad("THigh d := k: by0", "'by0' is no way to read an immediate")
+    bad("THigh d := k: by0 = 0", "'by0 = 0' is no way to read an immediate")
+    bad("THigh d := k: by0 = 0 +", "'by0 = 0 +' is no way to read an immediate")
+    bad("THigh d := k: by0 = 0 + k +", "'by0 = 0 + k +' is no way to read an immediate")
+    bad("THigh d := k: by0 : 0 + k", "'by0 : 0 + k' is no way to read an immediate")
+    bad("THigh d := k: by2 = 0 + k", "'by2' is no feature of a map")
+    bad("THigh d := k: by0 = 64 + k", "'64' is no number under 64")
+    bad("THigh d := k: by0 = -1 + k", "'-1' is no number under 64")
+    bad("THigh d := k: by0 = 0 * k", "'*' is no sign")
+    bad("THigh d := k: by0 = 0 + d", "'by0 = 0 + d' is no way to read 'k'")
+    bad("THigh d := k: moved0 = k << 64", "'64' is no number under 64")
+    bad("THigh d := k: moved0 = k >> 8", "'moved0 = k >> 8' is no way to read 'k'")
+    bad("THigh d := k: moved0 = d << 8", "'moved0 = d << 8' is no way to read 'k'")
+    bad("THigh d := k: moved0 = k << 8 + k", "'moved0 = k << 8 + k' is no way to read 'k'")
+    bad("THigh d := k: by0 = 0 + k, ", "'' is no way to read an immediate")
+
+    // Another immediate: one that is not there, one not read yet, and a sign that is none.
+    bad("TPut d := o: 0; w: to0 = 63 + w + x", "no immediate 'x'")
+    bad("TPut d := o: 0; w: to0 = 63 + w / o", "'/' is no sign")
+    bad("TPut d := o: by0 = 0 + o + w; w: to0 = 63 + w", "'by0 = 0 + o + w' hangs on 'w', which is not read before it")
+    bad("TPut d := w: to0 = 63 + w + w; o: by0 = 0 + o", "'to0 = 63 + w + w' hangs on 'w', which is not read before it")
+
+    // Its place: a form again, and one before the last.
+    bad("TAdd d := k: 0", "it is out of its place, after 'TAdd d'")
+    assert_eq(table_movers(t, ["TByte d", "TAdd d := k: 0"]).unwrap_err(), "'TAdd d := k: 0': it is out of its place, after 'TByte d'")
+    assert_eq(table_movers(t, ["TBoth e := n: 1", "TBoth d := n: 1"]).unwrap_err(), "'TBoth d := n: 1': it is out of its place, after 'TBoth e'")
+end mover_table_a_line_that_does_not_fit_is_refused
+
+// A target with a table that does not read does not start.
+@test(should_trap)
+mover_table_a_target_s_own_must_read()
+    movers_from(t_toy([]), ["TBite d"])
+
+// What a table that is behind its description is seen by: a form that moves bits and has no line, a line more, one read
+// back otherwise, and what the description says of a form, each told from what the search finds.
+@test
+mover_table_what_differs_from_the_search_is_named()
+    val t = t_toy([])
+    val want = movers_of(t)
+    val clash = (lines: []const string) -> movers_clash(table_movers(t, lines).unwrap(), want)
+
+    assert_eq(clash(T_MOVERS[0..<6]), "'TRor d' is missing")
+    assert_eq(clash(T_MOVERS[1..]), "mover 0, 'TBoth e': it is 'TAdd d'")
+    assert_eq(movers_clash(want, table_movers(t, T_MOVERS[0..<6]).unwrap()), "'TRor d' is one more")
+
+    val altered = (k: usize, line: string) ->
+        var lines: Buf[string] = buf()
+
+        for i in 0..<T_MOVERS.len
+            lines.push(if i == k then line else T_MOVERS[i])
+
+        clash(lines.view())
+    val said = (k: usize, line: string) -> assert_eq(altered(k, line), s"mover ${if k > 3 then k - 1 else k}, '${line[0..<line.index_of(" := ").unwrap()]}': read back otherwise:\n${line}\n${T_MOVERS[k]}")
+
+    said(0, "TAdd d := k: 1")
+    said(0, "TAdd d := k: 0 | k: 0")
+    said(4, "THigh d := k: moved0 = k << 7")
+    said(4, "THigh d := k: kept0 = k << 8")
+    said(4, "THigh d := k: moved0 = k << 8, moved0 = k << 8")
+    said(4, "THigh d := k: 1")
+    said(5, "TPut d := o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w - o")
+    said(5, "TPut d := o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w")
+    said(5, "TPut d := o: by0 = 0 - o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w + o")
+    said(5, "TPut d := w: 1; o: 1")
+
+    // The same of each field that is the description's.
+    val off = (change: &Fn(Mover[TOp]) -> Mover[TOp]) ->
+        val got = movers_of(t)
+
+        got[3] = change(got[3])
+        movers_clash(got, want)
+    val with = (m: Mover[TOp], x: &Fn(*Mover[TOp]) -> ()) ->
+        var c = m
+
+        x(&c)
+        c
+    val one: Buf[u32] = buf()
+
+    one.push(7)
+    assert_eq(off(m -> with(m, c -> c.op = TByte)), "mover 3, 'THigh d': another operation or name")
+    assert_eq(off(m -> with(m, c -> c.name = "THy")), "mover 3, 'THy d': another operation or name")
+    assert_eq(off(m -> with(m, c -> c.target = "e")), "mover 3, 'THigh e': another operation or name")
+    assert_eq(off(m -> with(m, c -> c.out = 1)), "mover 3, 'THigh d': it is 'THigh d'")
+    assert_eq(off(m -> with(m, c -> c.sem = new_sem())), "mover 3, 'THigh d': another semantics")
+    assert_eq(off(m -> with(m, c -> c.cost = 9)), "mover 3, 'THigh d': it costs 9, and 1")
+    assert_eq(off(m -> with(m, c -> c.names = buf())), "mover 3, 'THigh d': other registers")
+    assert_eq(off(m -> with(m, c -> c.regs = one)), "mover 3, 'THigh d': other registers")
+    assert_eq(off(m -> with(m, c -> c.writes = one)), "mover 3, 'THigh d': other registers")
+    assert_eq(off(m -> with(m, c -> c.w = 8)), "mover 3, 'THigh d': other registers")
+    assert_eq(off(m -> with(m, c -> c.over = buf())), "mover 3, 'THigh d': other registers")
+    assert_eq(off(m -> with(m, c -> c.imms = buf())), "mover 3, 'THigh d': other immediates")
+    assert_eq(off(m -> with(m, c -> c.still = Some(map_source(0, 32)))), "mover 3, 'THigh d': another map")
+
+    val check = (c: ImmCheck, name: string) ->
+        var is: Buf[MoverImm] = buf()
+
+        is.push(MoverImm(name, c))
+        off(m -> with(m, c -> c.imms = is))
+    val r = ImmRange(0, 255, 1)
+
+    assert_eq(check(ImmCheck(Some(r), None, 0), "k"), "")
+    assert_eq(check(ImmCheck(Some(r), None, 0), "j"), "mover 3, 'THigh d': other immediates")
+    assert_eq(check(ImmCheck(Some(ImmRange(0, 254, 1)), None, 0), "k"), "mover 3, 'THigh d': other immediates")
+    assert_eq(check(ImmCheck(Some(r), None, 8), "k"), "mover 3, 'THigh d': other immediates")
+    assert_eq(check(ImmCheck(Some(r), Some(ImmPred("any", (v: i128, bits: u32) -> true, buf())), 0), "k"), "mover 3, 'THigh d': other immediates")
+end mover_table_what_differs_from_the_search_is_named
+
+// A description that has moved on under a table that has not: an immediate of another name, a register more, a form gone over
+// to a state. Each is refused, not read as something else.
+@test
+mover_table_a_stale_line_is_refused()
+    val why = (op: TOp, d: Desc[TCls]) -> table_movers(t_toy([], o -> if o == op then d else t_shape(o)), T_MOVERS).unwrap_err()
+
+    assert_eq(why(THigh(0), syntax_desc([def("d", T32), use("a", T32), imm[TCls]("j", 0, 255)], "high")),
+        "'THigh d := k: moved0 = k << 8': no immediate 'k'")
+    assert_eq(why(THigh(0), syntax_desc([def("d", T32), use("a", T32), imm[TCls]("k", 0, 255), imm[TCls]("j", 0, 255)], "high")),
+        "'THigh d := k: moved0 = k << 8': 'j' is not read")
+    assert_eq(why(TAdd(0), syntax_desc([def("d", T32), use("a", T32), imm[TCls]("k", 1, 127)], "add")), "'TAdd d := k: 0': 'k' does not take 0")
+    assert_eq(why(TByte, syntax_desc([def("e", T32), use("a", T32)], "byte")), "'TByte d': form 'TByte' writes no 'd'")

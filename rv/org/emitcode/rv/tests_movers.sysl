@@ -2,7 +2,7 @@ module org.emitcode.rv
 @tests
 
 import sysl.buf.{Buf, buf}
-import org.emitcode.backend.{movers_of, check_movers, unread_maps}
+import org.emitcode.backend.{movers_of, mover_lines, table_movers, movers_clash, check_movers, unread_maps}
 
 // The forms that only move bits (D3031), found with none named: what each moves where is what its semantics does, and
 // every map one can make is read back to immediates that make it.
@@ -21,3 +21,39 @@ every_mover_s_map_is_its_semantics()
     val (missed, asked) = unread_maps(mvs)
 
     assert_eq((missed.join("\n"), asked), ("", 726))
+
+// The checked-in tables are what the search finds now with every extension. A form that moves bits and has no line is seen
+// here. `tools/derive-search` writes the tables again.
+@test
+the_tables_of_movers_are_what_the_search_finds()
+    for (width, table) in [("rv64", RV64_MOVERS), ("rv32", RV32_MOVERS)]
+        assert_eq(mover_lines(rv_full(rv_select([width]).unwrap())).join("\n"), table.join("\n"))
+
+// A form is what it is whichever others there are: for every set of extensions, at both widths, what is read from the one
+// table of a width is what the search finds of that set, field for field.
+@test
+the_tables_of_movers_serve_every_set_of_extensions()
+    var sets = 0
+
+    for width in ["rv64", "rv32"]
+        for n in 0u64..<(u64(1) << u64(RV_EXTENSIONS.len))
+            var asked: Buf[string] = buf()
+
+            asked.push(width)
+
+            for i in 0..<RV_EXTENSIONS.len
+                if (n >> u64(i)) & 1 == 1 then asked.push(RV_EXTENSIONS[i])
+
+            val t = rv_target(rv_select(asked.view()).unwrap())
+
+            assert_eq(movers_clash(table_movers(t, rv_movers(t)).unwrap(), movers_of(t)), "", asked.join(" "))
+            sets += 1
+
+    assert_eq(sets, 128)
+
+// What the selector has is what the search finds, for the features in force.
+@test
+the_selector_has_the_movers_of_its_features()
+    for asked in [["rv64", "zbb"], ["rv32", "zbs"]]
+        rv_use(asked).unwrap()
+        assert_eq(movers_clash(rv_select_by().movers, movers_of(rv_desc())), "")

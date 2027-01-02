@@ -2,7 +2,7 @@ module org.emitcode.b8
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, movers_from, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
     op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, select_desc, address_costs_of, Frame}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
@@ -102,7 +102,7 @@ b8_rules() -> Buf[Derived[BOp]]
 var B8_SELECT_BY: Option[SelectBy[BOp]] = None
 
 b8_select_by() -> SelectBy[BOp]
-    if B8_SELECT_BY.is_none() then B8_SELECT_BY = Some(select_by(b8_cached(), b8_rules(), bitty8_table()))
+    if B8_SELECT_BY.is_none() then B8_SELECT_BY = Some(select_by(b8_cached(), b8_rules(), bitty8_table(), movers_from(b8_cached(), B8_MOVERS)))
 
     B8_SELECT_BY.unwrap()
 

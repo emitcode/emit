@@ -2,7 +2,7 @@ module org.emitcode.rv
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, select_by, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, SelectBy, select_by, movers_from, DescSelected, FeatureSet, desc_op_desc, desc_refers, desc_check, desc_of,
     op_word, value_names_of, derive_all, legal_rules, access_needs, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
@@ -55,11 +55,14 @@ rv_full(fs: FeatureSet) -> TargetDesc[RvOp, RvCls]
 rv_rules(t: TargetDesc[RvOp, RvCls], lt: LegalTable) -> Buf[Derived[RvOp]] =
     legal_rules(t, lt, derive_all(t, lt, if t.addr_bits == 64 then RV64_LEVEL1 else RV32_LEVEL1).rules)
 
+// The table of `t`'s movers: one for each width, over every extension, of which a target reads the lines of those it has.
+rv_movers(t: TargetDesc[RvOp, RvCls]) -> []const string = if t.addr_bits == 64 then RV64_MOVERS else RV32_MOVERS
+
 rv_select_by() -> SelectBy[RvOp]
     var m = machine()
 
     if m.by.is_none()
-        m.by = Some(select_by(m.desc, rv_rules(m.desc, m.table), m.table))
+        m.by = Some(select_by(m.desc, rv_rules(m.desc, m.table), m.table, movers_from(m.desc, rv_movers(m.desc))))
         RV_MACHINE = Some(m)
 
     m.by.unwrap()

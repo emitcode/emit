@@ -2,7 +2,7 @@ module org.emitcode.power
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.ir.{Level, OpDesc, Checker, InstId, BlockId, Module, Func, VerifyError, verify_func, error_text, Loc}
-import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
+import org.emitcode.backend.{Target, Stages, TargetDesc, PReg, Derived, Derivation, SelectBy, select_by, movers_from, DescSelected, desc_op_desc, desc_refers, desc_check, desc_of,
     op_word, def_summary, CsOne, CsNone, value_names_of, stateFaults, derive_all, select_desc, address_costs_of}
 import org.emitcode.legal.{LegalTable}
 import org.emitcode.opt.{Costs, Pick}
@@ -102,7 +102,7 @@ power_rules() -> Buf[Derived[POp]]
 var POWER_SELECT_BY: Option[SelectBy[POp]] = None
 
 power_select_by() -> SelectBy[POp]
-    if POWER_SELECT_BY.is_none() then POWER_SELECT_BY = Some(select_by(power_cached(), power_rules(), power_table()))
+    if POWER_SELECT_BY.is_none() then POWER_SELECT_BY = Some(select_by(power_cached(), power_rules(), power_table(), movers_from(power_cached(), POWER_MOVERS)))
 
     POWER_SELECT_BY.unwrap()
 
