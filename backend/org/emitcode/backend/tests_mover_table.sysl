@@ -36,7 +36,10 @@ private t_sem(op: TOp) -> Sem
         TBoth(_) ->
             s.set("d", s.mul(s.r("a", 32), s.r("a", 32)))
             s.set("e", s.shl(s.r("a", 32), s.r("n", 32)))
-        TBr -> s.branch_if(s.cmp(CcEq, s.r("a", 32), s.k(0, 32)), "t")
+        // It moves bits, and goes elsewhere.
+        TBr ->
+            s.set("d", s.lshr(s.r("a", 32), s.k(1, 32)))
+            s.branch_if(s.cmp(CcEq, s.r("a", 32), s.k(0, 32)), "t")
         TByte -> s.set("d", s.zext(s.trunc(s.r("a", 32), 8), 32))
         TCarry -> s.set("d", s.zext(s.state("f.c", 1), 32))
         TChoose -> s.set("d", s.bor(s.band(s.r("a", 32), s.r("b", 32)), s.r("c", 32)))
@@ -58,7 +61,7 @@ end t_sem
 private t_shape(op: TOp) -> Desc[TCls] = op match
     TAdd(_) -> syntax_desc([def("d", T32), use("a", T32), imm[TCls]("k", -128, 127)], "add")
     TBoth(_) -> syntax_desc([def("d", T32), def("e", T32), use("a", T32), imm[TCls]("n", 0, 31)], "both")
-    TBr -> syntax_desc([use("a", T32), label[TCls]("t", -128, 127, 1)], "br {a}, {t}")
+    TBr -> syntax_desc([def("d", T32), use("a", T32), label[TCls]("t", -128, 127, 1)], "br {d}, {a}, {t}")
     TByte -> syntax_desc([def("d", T32), use("a", T32)], "byte")
     TCarry -> syntax_desc([def("d", T32)], "carry").reads("f.c")
     TChoose -> syntax_desc([def("d", T32), use("a", T32), use("b", T32), use("c", T32)], "choose")
@@ -199,7 +202,7 @@ mover_table_a_line_that_does_not_fit_is_refused()
     bad("TByte x", "form 'TByte' writes no 'x'")
     bad("TByte a", "form 'TByte' writes no 'a'")
     bad("TSlot d", "form 'TSlot' is no piece: its semantics has '%1:32 = load %0'")
-    bad("TBr a", "form 'TBr' writes no 'a'")
+    bad("TBr d", "form 'TBr' branches or reads a state, so it moves no bits")
     bad("TCarry d", "form 'TCarry' branches or reads a state, so it moves no bits")
     bad("TChoose d", "form 'TChoose' has not the operands of one that moves bits")
     bad("TMany d", "form 'TMany' has not the operands of one that moves bits")
@@ -285,6 +288,11 @@ mover_table_what_differs_from_the_search_is_named()
     said(5, "TPut d := o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w")
     said(5, "TPut d := o: by0 = 0 - o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w + o")
     said(5, "TPut d := w: 1; o: 1")
+
+    // The order alone.
+    val (first, second) = ("TPut d := w: 1; o: 1", "TPut d := o: 1; w: 1")
+
+    assert_eq(movers_clash(table_movers(t, [first]).unwrap(), table_movers(t, [second]).unwrap()), s"mover 0, 'TPut d': read back otherwise:\n${first}\n${second}")
 
     // The same of each field that is the description's.
     val off = (change: &Fn(Mover[TOp]) -> Mover[TOp]) ->
