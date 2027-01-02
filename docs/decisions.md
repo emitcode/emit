@@ -22265,6 +22265,13 @@ No selected code changed. Against the version before bit maps a function now cos
 **Choice:** Power ISA for the architecture, Power for the target, and `power` for its member, its module, its tools and its page. What another tool calls it keeps that tool's spelling, for it is typed to them: clang's and LLVM's `powerpc64` triple, QEMU's `ppc64`, ELF's `R_PPC64_ADDR64`. The entries of this log before this one stay as they were written, so where one says `ppc/` read `power/`, and for `docs/ppc.md` read `docs/power.md`.
 **Alternatives:** *`ppc64` as clang and QEMU have it* — one spelling everywhere, but it is the old name. *`powerisa`* — longer, and no other target's name says that it is an instruction set.
 
+## D3060. Who reads each value is found once in a function
+*2027-01-02 · `backend/…/readers.sysl`, `backend/…/select_desc.sysl` `folds`, `load_swapped` · Decided (Claude, 2027-01-02, D3060)*
+
+**Question:** Whether an operation waits for the one that reads it was answered by reading its whole block, for each operation with one result, on every target the shared selector serves. A block of n operations took work in n squared. What should be held?
+**Choice:** Of every value, its readers: which operation, and which operand of it, or that it is handed to a block. One walk counts them, a second puts them down in one array, and both leave out what is dead. `folds` asks it for the readers of a result, and a load asks it for the `bswap`s of what it reads, so the map of byte swaps D3065 kept is gone: it said this is the right fact once a second question asks it.
+**Alternatives:** *A list for each value* — an allocation for each, where two arrays hold them all. *Readers by block* — `folds` wants one block's, but a value read in another block never folds, so the first such reader ends the question. One answer differs by that: a value that a `select` of a known condition names in another block and does not read used to fold, and does not now.
+
 ## D3065. The byte swaps of each value are found once in a function
 *2027-01-02 · `backend/…/select_desc.sysl` `find_swaps`, `swap_at` · Decided (Claude, 2027-01-02, D3065)*
 

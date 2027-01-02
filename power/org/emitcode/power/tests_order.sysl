@@ -292,9 +292,10 @@ power_order_an_atomic_load_is_not_made_swapped()
 power_order_a_load_nobody_reads_is_plain()
     assert_eq(given_text("%p: ptr", "", "%x = load i32, %p, align 4\nret"), "%x:g32 = lwz %x, 0(%p); blr")
 
-// The swaps are found in one walk, however many loads there are (D3065): each operation is looked at once.
+// The swaps are found by who reads the load, however many loads there are (D3065, D3060): every operand is put down once, and
+// asked about when its value may fold and when its load is made.
 @test
-power_order_the_swaps_are_found_in_one_walk()
+power_order_the_swaps_are_found_by_who_reads_the_load()
     val loads = (n: int, swap: bool) ->
         var lines = ""
 
@@ -306,15 +307,29 @@ power_order_the_swaps_are_found_in_one_walk()
     for (n, swaps) in [(0, true), (1, true), (2, true), (50, true), (1, false), (50, false)]
         val (text, looks) = loads(n, swaps)
 
-        assert_eq((n, looks), (n, u64(n * (if swaps then 3 else 2) + 1)))
+        assert_eq((n, looks), (n, u64(n * (if swaps then 7 else 5))))
         assert_eq(text.split(" = lwbrx ").len, usize(if swaps then n + 1 else 1))
 
     // Of a module, each function's.
     val one = "(%p: ptr) -> i32 {\n    %x = load i32, %p, align 4\n    %r = bswap %x\n    ret %r\n}\n"
     val m = parse_module("emit 1\nmemory big\ndecl @none(ptr) -> i32\nfunc @main" + one + "func @other" + one, 64).unwrap()
 
-    assert_eq(power_select(m).unwrap().looks, 6)
-end power_order_the_swaps_are_found_in_one_walk
+    assert_eq(power_select(m).unwrap().looks, 12)
+end power_order_the_swaps_are_found_by_who_reads_the_load
+
+// A long block takes work by its length and not by its square (D3060): of each operation, its two operands put down and the one
+// reader of its result asked about.
+@test
+power_order_a_long_block_is_read_once()
+    for n in [1, 2, 10, 400]
+        var lines = ""
+
+        for i in 0..<n
+            lines = lines + s"%x${i + 1} = mul.wrap %x${i}, %b\n"
+
+        val (_, looks) = given("%x0: i64, %b: i64", "i64", lines + s"ret %x${n}")
+
+        assert_eq((n, looks), (n, u64(3 * n + 1)))
 
 // Beside no access the number goes through a frame object: a register's, a volatile load's, which is made once, and a halfword's,
 // which is a word by then.

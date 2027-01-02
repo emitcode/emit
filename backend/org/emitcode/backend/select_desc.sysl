@@ -52,7 +52,7 @@ struct DescSelected[L: Level]
     counts: Buf[u32]
     // By function and MIR value, the bits that may hold anything (`loose_of`).
     loose: Buf[Buf[u64]]
-    // How many operations were looked at for the byte swaps an access may make (`swap_at`): each of a function at most once.
+    // How many readers of values were found or asked about (`Readers.looks`): a few for each operand, however long a block is.
     looks: u64
 
 // Where a selected operation came from, as `DescSelected.counts` numbers it.
@@ -130,10 +130,8 @@ struct DSel[L: Level]
     // By MIR value, the bits the readers of the IR values in it ask for; and the values something was left out on.
     read: Map[u32, u64]
     relied: Set[u32]
-    // By IR value, the byte swaps of it that somebody reads, as they are numbered (`find_swaps`, D3065); and how many
-    // operations were looked at for them.
-    swapped: Map[u32, Buf[InstId]] = map()
-    looks: u64 = 0
+    // Who reads each IR value (D3060).
+    readers: Readers
 
 impl[L: Level] DSel[L]
     // The refusal of operation `i`: `@f: word: why`.
@@ -999,39 +997,72 @@ impl[L: Level] DSel[L]
     // Whether a load and a store of `bits` bits swap their bytes on their way, in a register as wide.
     private swaps(self, bits: u32) -> bool = self.by.table.swap_mem.contains(bits)
 
-    // What operation `j` swaps the bytes of, where it is a `bswap` somebody reads.
-    private swap_at(*self, j: InstId) -> Option[ValueId]
-        val n = self.src.inst_at(j)
+    // Operation `i` as the selector folds it into its users, where it may: a comparison whose one use is
+    // the condition of a branch or a `select` in its block; a frame object's address, or a register plus a
+    // constant, every use of which is the address of a load or a store in its block; a pure operation with one
+    // use in its block.
+    private folds(*self, i: InstId) -> bool
+        val f = self.src
+        val n = f.inst_at(i)
 
-        self.looks += 1
+        if n.nresults != 1 then return false
 
-        if n.op is OpCount(CtBswap) && self.uses[n.result(0).ix()] != 0 then Some(self.src.arg(j, 0)) else None
+        val r = n.result(0)
+        val at = self.readers.of(r)
 
-    // The byte swaps of each value found in one walk of the function (D3065), where the target has an access that swaps.
-    private find_swaps(*self)
-        if self.by.table.swap_mem.is_empty() then return
+        // Every reader is in the operation's own block, and none hands it to another.
+        for (j, k) in at
+            if k == HANDED || f.inst_at(j).block != n.block then return false
 
-        for k in 0..<self.src.insts.len()
-            val j = InstId(u32(k))
+        if at.len != usize(self.uses[r.ix()]) then return false
 
-            if self.swap_at(j) is Some(v)
-                self.swapped.get(u32(v)) match
-                    Some(of) -> of.push(j)
-                    None ->
-                        var of: Buf[InstId] = buf()
+        n.op match
+            OpCmp(_) -> at.len == 1 && at[0].1 == 0 && (f.inst_at(at[0].0).op is OpBrIf || f.inst_at(at[0].0).op is OpSelect)
+            OpAddr(_) | OpPtrAdd(_) ->
+                if n.op is OpPtrAdd(_)
+                    val c = f.args(i)[1]
 
-                        of.push(j)
-                        self.swapped.put(u32(v), of)
-    end find_swaps
+                    val constant = f.value_at(c).def match
+                        DConst(k) -> self.m.const_at(k) is CInt(_, _)
+                        _ -> false
+
+                    if !constant then return false
+
+                for (j, k) in at
+                    val op = f.inst_at(j).op
+
+                    if !((op is OpLoad(_, _, _, _) && k == 0) || (op is OpStore(_, _) && k == 1)) then return false
+
+                at.len != 0
+            // A pure operation with one use in its block waits for that use: a rule whose pattern covers it
+            // folds it there, and otherwise the use selects it then (`reg`).
+            OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpCount(_) | OpMinMax(_) | OpMulHigh(_) |
+                OpDiv(_, DmPoison) | OpFreeze -> at.len == 1
+            // A `select` that is one of its operands is that operand.
+            OpSelect -> at.len == 1 && reads(self.m, f, i, self.known).len() == 1
+            // A truncation only stored is the store's, whose form takes the register's low bits.
+            OpTrunc(_, _) ->
+                var stored = at.len != 0
+
+                for (j, k) in at
+                    if !(f.inst_at(j).op is OpStore(_, _)) || k != 0 then stored = false
+
+                stored || at.len == 1
+            _ -> false
+    end folds
 
     // Load `i` of `r` made one that swaps its bytes for each `bswap` of `r` (D3026), and whether nothing else reads `r`, so
     // that the plain load is not wanted.
     private load_swapped(*self, i: InstId, r: ValueId, align: u32) -> Result[bool, string]
         if !self.swaps(self.vbits(r)) || !swappable_load(self.src, r) then return Ok(false)
 
-        val of = self.swapped.get(u32(r)) match
-            Some(js) -> js
-            None -> return Ok(false)
+        var of: Buf[InstId] = buf()
+
+        for (j, _) in self.readers.of(r)
+            if self.src.inst_at(j).op is OpCount(CtBswap) then of.push(j)
+
+        if of.is_empty() then return Ok(false)
+
         val (op, _, addr) = self.mem_at(i, true, self.vbits(r), MxNone, self.src.arg(i, 0), align, true)?
         var args: Buf[ValueId] = buf()
 
@@ -1644,70 +1675,9 @@ private settle(m: &Module, f: &Function, order: Buf[BlockId]) -> (Buf[Option[u64
     (known, dead, uses)
 end settle
 
-// Operation `i` of `f` as the selector folds it into its users, where it may: a comparison whose one use is
-// the condition of a branch or a `select` in its block; a frame object's address, or a register plus a
-// constant, every use of which is the address of a load or a store in its block; a pure operation with one
-// use in its block.
-private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32], dead: Buf[bool], known: Buf[Option[u64]]) -> bool
-    val n = f.inst_at(i)
-
-    if n.nresults != 1 then return false
-
-    val r = n.result(0)
-    var at: Buf[(InstId, u32)] = buf()
-
-    for j in f.block_at(n.block).insts
-        if dead[j.ix()] then continue
-
-        val xs = f.args(j)
-
-        for k in 0..<xs.len
-            if xs[k] == r then at.push((j, u32(k)))
-
-        for s in 0..<f.inst_at(j).succ_len
-            for v in f.succ_args(f.succ(j, s))
-                if v == r then return false
-
-    if u32(at.len()) != uses[r.ix()] then return false
-
-    n.op match
-        OpCmp(_) -> at.len() == 1 && at[0].1 == 0 && (f.inst_at(at[0].0).op is OpBrIf || f.inst_at(at[0].0).op is OpSelect)
-        OpAddr(_) | OpPtrAdd(_) ->
-            if n.op is OpPtrAdd(_)
-                val c = f.args(i)[1]
-
-                val constant = f.value_at(c).def match
-                    DConst(k) -> m.const_at(k) is CInt(_, _)
-                    _ -> false
-
-                if !constant then return false
-
-            for (j, k) in at
-                val op = f.inst_at(j).op
-
-                if !((op is OpLoad(_, _, _, _) && k == 0) || (op is OpStore(_, _) && k == 1)) then return false
-
-            !at.is_empty()
-        // A pure operation with one use in its block waits for that use: a rule whose pattern covers it
-        // folds it there, and otherwise the use selects it then (`reg`).
-        OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpExt(_, _) | OpCount(_) | OpMinMax(_) | OpMulHigh(_) |
-            OpDiv(_, DmPoison) | OpFreeze -> at.len() == 1
-        // A `select` that is one of its operands is that operand.
-        OpSelect -> at.len() == 1 && reads(m, f, i, known).len() == 1
-        // A truncation only stored is the store's, whose form takes the register's low bits.
-        OpTrunc(_, _) ->
-            var stored = !at.is_empty()
-
-            for (j, k) in at
-                if !(f.inst_at(j).op is OpStore(_, _)) || k != 0 then stored = false
-
-            stored || at.len() == 1
-        _ -> false
-end folds
-
 // Function `f` of `m`, legal and flat, selected by the shared selector for `t` with `by`: the function, and
 // how many operations each source selected (`SRC_DERIVED`…), the bits of its values that may hold anything, and how many
-// operations were looked at for byte swaps.
+// readers of values were found or asked about.
 select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Module, f: &Function) -> Result[(&Func[L], Buf[u32], Buf[u64], u64), string]
     val g = new_func[L](f.name, f.sig, f.linkage, [])
 
@@ -1741,14 +1711,14 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
     var c = DSel[L](t, by, m, f, g, buf_filled(f.values.len(), NO_VAL), uses, buf_filled(f.insts.len(), false), buf_filled(f.blocks.len(), NO_VAL),
         g.entry(), f.entry(), NOWHERE, own, counts,
         known, buf_filled(f.insts.len(), NO_COST), buf_filled(by.rules.len() + by.lows.len(), NO_COST), map(), Demands(buf(), buf(), buf()), map(), map(),
-        buf_filled(f.insts.len(), None), least_cost(by.movers), map(), set())
+        buf_filled(f.insts.len(), None), least_cost(by.movers), map(), set(), readers_of(f, order, dead))
 
     c.asked = demands_of(m, f, order, dead, known, (v: ValueId, code: u32) -> arrives_free(m, f, by.lows, known, v, code),
         (k: ShiftKind, w: u32) -> by.trusts.contains((k, w)))
 
     for b in order
         for i in f.block_at(b).insts
-            if !dead[i.ix()] && folds(m, f, i, uses, dead, known) then c.covered[i.ix()] = true
+            if !dead[i.ix()] && c.folds(i) then c.covered[i.ix()] = true
 
     // Every block is made first, so a branch may name one selected after it.
     for b in order
@@ -1773,7 +1743,6 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
                 if c.can_extend(code / 2, w, code % 2 == 1) then c.facts.put(u32(g.block_at(nb).param(k)), known_ext(code / 2, w, code % 2 == 1))
                 else c.asked.arrives[p.ix()] = 0
 
-    c.find_swaps()
     c.prologue()?
 
     for b in order
@@ -1788,7 +1757,7 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
     for b in f.region_at(f.body()).blocks
         if c.blocks[b.ix()] == NO_VAL then drop_block_locs(g, f, b)
 
-    Ok((g, c.counts, c.loose_of(), c.looks))
+    Ok((g, c.counts, c.loose_of(), c.readers.looks))
 end select_desc_func
 
 // What covers each key of `coverage_keys(lt)` (D1331, D1511): the first of `rules` whose pattern is the

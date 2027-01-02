@@ -1,0 +1,57 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf_filled}
+import org.emitcode.ir.*
+
+// The operand a reader has where it hands the value on to a block and does not read it.
+val HANDED: u32 = 0xffffffff
+
+// Who reads each value of a function: of value `v`, `by[first[v]..<first[v + 1]]`, each an operation and which operand of it
+// `v` is, `HANDED` for an argument of a successor. They stand in the order of the walk they were found in, so those of one
+// block are in the block's order.
+struct Readers
+    first: Buf[u32]
+    by: Buf[(InstId, u32)]
+    // How many readers were put down or given out (`of`): what the work on them grows with.
+    looks: u64
+
+    of(*self, v: ValueId) -> []const (InstId, u32)
+        val a = usize(self.first[v.ix()])
+        val b = usize(self.first[v.ix() + 1])
+
+        self.looks += u64(b - a)
+        self.by.view()[a..<b]
+end Readers
+
+// The readers of every value of `f` among the operations of `order` that are not `dead`, found in one walk (D3060).
+readers_of(f: &Function, order: Buf[BlockId], dead: Buf[bool]) -> Readers
+    val first = buf_filled(f.values.len() + 1, u32(0))
+    val each = (found: &Fn(ValueId, InstId, u32) -> ()) ->
+        for b in order
+            for i in f.block_at(b).insts
+                if dead[i.ix()] then continue
+
+                val xs = f.args(i)
+
+                for k in 0..<xs.len
+                    found(xs[k], i, u32(k))
+
+                for s in 0..<f.inst_at(i).succ_len
+                    for v in f.succ_args(f.succ(i, s))
+                        found(v, i, HANDED)
+
+    each((v, i, k) -> first[v.ix() + 1] += 1)
+
+    for v in 0..<f.values.len()
+        first[v + 1] += first[v]
+
+    val n = first[f.values.len()]
+    val by = buf_filled(usize(n), (InstId(0), u32(0)))
+    val next = buf_filled(f.values.len(), u32(0))
+
+    each((v, i, k) ->
+        by[usize(first[v.ix()] + next[v.ix()])] = (i, k)
+        next[v.ix()] += 1)
+
+    Readers(first, by, u64(n))
+end readers_of
