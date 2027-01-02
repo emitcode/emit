@@ -136,6 +136,16 @@ s_asked(c: *Selector, g: Asked) -> string
         if m.is_some() then c.loc = c.f.fuse(c.loc, c.src.inst_at(m.unwrap()).loc)
 
     if k == ArMul
+        either_of(c, g) match
+            Some(j) ->
+                val (r, o) = mul_overflow(c, SgSU, sz, a, b, true)
+
+                if g.value.is_some() then c.bind_result(g.value.unwrap(), 0, r)
+
+                c.bind_result(j, 0, c.flag_of(o))
+                return ""
+            None -> ()
+
         for (q, s) in [(g.signed, SgS), (g.unsigned, SgU)]
             if !wanted(c, q) then continue
 
@@ -159,6 +169,23 @@ s_asked(c: *Selector, g: Asked) -> string
 
     ""
 end s_asked
+
+// The `or` of `g`'s two questions, where it alone reads them: one check of a product answers it (`Selector.answered`).
+private either_of(c: *Selector, g: Asked) -> Option[InstId]
+    if !wanted(c, g.signed) || !wanted(c, g.unsigned) then return None
+
+    val s = c.result(g.signed.unwrap(), 0)
+    val u = c.result(g.unsigned.unwrap(), 0)
+
+    if c.uses[s.ix()] != 1 || c.uses[u.ix()] != 1 then return None
+
+    for k in 0..<c.src.insts.len()
+        val i = InstId(u32(k))
+
+        if c.src.inst_at(i).op == OpBit(BwOr) && ((c.arg(i, 0) == s && c.arg(i, 1) == u) || (c.arg(i, 0) == u && c.arg(i, 1) == s)) then return Some(i)
+
+    None
+end either_of
 
 // Whether there is an operation `i`, and something reads its result.
 private wanted(c: *Selector, i: Option[InstId]) -> bool = i match

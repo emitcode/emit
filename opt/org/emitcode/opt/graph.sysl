@@ -1723,6 +1723,7 @@ struct Session
 
                     if is_written(self.vals[usize(r)]) then last[usize(r)] = self.join(last[usize(r)], best)
 
+        bring_together(self)
         self.placed = buf()
 
         for _ in 0..<self.flow.len()

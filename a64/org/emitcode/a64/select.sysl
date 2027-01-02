@@ -265,10 +265,11 @@ struct Selector
     result(self, i: InstId, k: u32) -> ValueId = self.src.inst_at(i).result(k)
     rty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.result(i, k))
 
-    // Whether operation `i` is answered by the instruction selected for an earlier one of its group.
+    // Whether operation `i` is answered by the instruction selected for an earlier one of its group, or joins two
+    // questions which that one answered together.
     answered(self, i: InstId) -> bool = self.asks.group_of(i) match
         Some(g) -> g.lead != i
-        None -> false
+        None -> self.src.inst_at(i).op == OpBit(BwOr) && self.vals[self.result(i, 0).ix()] != NO_ID
 
     // The refusal of IR operation `i` for `why`.
     refuse(self, i: InstId, why: string) -> string = s"@${self.src.name}: ${op_word(self.src.inst_at(i).op)}: ${why}"

@@ -354,7 +354,7 @@ private back(params: string, result: string, lines: string, refused: string = ""
     val f = subject(m)
     val g = flow_of(f)
     val d = dominators(g)
-    val l = Legality((ty: TypeId) -> m.int_bits(ty) == 1 || m.int_bits(ty) == 64, (op: Op, args: Buf[TypeId], amount: Option[u64]) -> !(refused == "arith" && (op is OpArith(_, _) || op is OpOver(_, _))))
+    val l = Legality((ty: TypeId) -> m.int_bits(ty) == 1 || m.int_bits(ty) == 64, (op: Op, args: Buf[TypeId], amount: Option[u64]) -> !(refused == "arith" && (op is OpArith(_, _) || op is OpOver(_, _))) && !(refused == "borrow" && op is OpCmpBorrow(_)))
     val s = session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), globals_of(m), true, Some(l))
     val a = s.audit()
 
@@ -412,6 +412,65 @@ flags_a_comparison_with_a_known_borrow_is_plain()
 flags_on_legal_ir_the_same_link_is_one()
     assert_eq(back("%a: i64, %b: i64", "(i64, i64, i64)", "%v = add.wrap %a, %b\n%o = add.over.u %a, %b\n%w = add.carry.wrap %a, %a, %o\n%p = add.over.u %b, %a\n%y = add.carry.wrap %b, %b, %p\nret %v, %w, %y\n"),
         "%v = add.wrap %a, %b; %o = add.over.u %a, %b; %w = add.carry.wrap %a, %a, %o; %y = add.carry.wrap %b, %b, %o; ret %v, %w, %y")
+
+private val TWO64: string = "%a: i64, %b: i64"
+
+// Of a value and its question read in two blocks, one above the other, the later goes up to the earlier (D3074).
+@test
+flags_on_legal_ir_a_value_and_its_question_are_written_together()
+    val split = (q: string, v: string) -> s"%o = ${q}\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = ${v}\nret %v\n"
+    // The two stand in either order.
+    val together = (params: string, q: string, v: string) ->
+        val got = back(params, "i64", split(q, v))
+        val rest = "; br.if %o, ^t, ^f; ^t:; ret i64 1; ^f:; ret %v"
+
+        assert(got == s"%v = ${v}; %o = ${q}${rest}" || got == s"%o = ${q}; %v = ${v}${rest}", got)
+
+    for (q, v) in [("add.over.s %a, %b", "add.wrap %a, %b"), ("add.over.u %a, %b", "add.wrap %a, %b"), ("sub.over.s %a, %b", "sub.wrap %a, %b"),
+            ("mul.over.s %a, %b", "mul.wrap %a, %b"), ("mul.over.u %a, %b", "mul.wrap %a, %b"), ("cmp.ult %a, %b", "sub.wrap %a, %b"),
+            ("cmp.ult %a, i64 5", "add.wrap %a, i64 -5")]
+        together(TWO64, q, v)
+
+    for (q, v) in [("add.carry.over.u %a, %b, %c", "add.carry.wrap %a, %b, %c"), ("add.carry.over.s %a, %b, %c", "add.carry.wrap %a, %b, %c"),
+            ("sub.borrow.over.s %a, %b, %c", "sub.borrow.wrap %a, %b, %c"), ("cmp.borrow.ult %a, %b, %c", "sub.borrow.wrap %a, %b, %c")]
+        together(TWO64 + ", %c: i1", q, v)
+
+    // The question after the value.
+    val later = "%v = add.wrap %a, %b\n%c = cmp.slt %v, i64 9\nbr.if %c, ^t, ^f\n^t:\nret i1 0\n^f:\n%o = add.over.u %a, %b\nret %o\n"
+
+    assert(back(TWO64, "i1", later).contains("%o = add.over.u %a, %b; %c = ") || back(TWO64, "i1", later).contains("%c = cmp.slt %v, i64 9; %o = "), back(TWO64, "i1", later))
+
+// What stays where it is read: a question where the operation is another or of other operands, a comparison, a subtraction on
+// a target that leaves no borrow, a value read in an arm beside the question's, one in a loop the question is not in,
+// and everything on IR that is not legal yet.
+@test
+flags_what_is_not_written_together()
+    val split = (q: string, v: string) -> s"%o = ${q}\nbr.if %o, ^t, ^f\n^t:\nret i64 1\n^f:\n%v = ${v}\nret %v\n"
+    val apart = (q: string, v: string) -> s"%o = ${q}; br.if %o, ^t, ^f; ^t:; ret i64 1; ^f:; %v = ${v}; ret %v"
+
+    for (q, v) in [("add.over.s %a, %b", "add.wrap %a, %a"), ("add.over.s %a, %b", "sub.wrap %a, %b"), ("sub.over.s %a, %b", "sub.wrap %b, %a"),
+            ("cmp.ugt %a, %b", "sub.wrap %a, %b"), ("cmp.slt %a, %b", "sub.wrap %a, %b"), ("cmp.ult %a, i64 5", "add.wrap %a, i64 5")]
+        assert(back(TWO64, "i64", split(q, v)).ends_with(s"; %v = ${v}; ret %v"), back(TWO64, "i64", split(q, v)))
+
+    assert_eq(back(TWO64, "i64", split("cmp.ult %a, %b", "sub.wrap %a, %b"), "borrow"), apart("cmp.ult %a, %b", "sub.wrap %a, %b"))
+    assert_eq(of(TWO64, "i64", split("add.over.s %a, %b", "add.wrap %a, %b")), apart("add.over.s %a, %b", "add.wrap %a, %b"))
+
+    val arms = back(TWO64 + ", %c: i1", "i64", "br.if %c, ^t, ^f\n^t:\n%o = add.over.u %a, %b\n%r = ext.u i64, %o\nret %r\n^f:\n%v = add.wrap %a, %b\nret %v\n")
+
+    assert_eq(arms, "br.if %c, ^t, ^f; ^t:; %o = add.over.u %a, %b; %r = ext.u i64, %o; ret %r; ^f:; %v = add.wrap %a, %b; ret %v")
+
+    // The comparison comes after the difference and waits for its branch.
+    val after = back(TWO64, "i64", "%v = sub.wrap %a, %b\n%c = cmp.slt %v, i64 9\nbr.if %c, ^t, ^f\n^t:\nret %v\n^f:\n%o = cmp.ult %a, %b\n%r = ext.u i64, %o\nret %r\n")
+
+    assert(after.contains("^f:; %o = cmp.ult %a, %b; "), after)
+end flags_what_is_not_written_together
+
+// A question of a loop's own count and the value read after the loop stay in their places.
+@test
+flags_neither_goes_into_a_loop()
+    val got = back(TWO64, "i64", "br ^l(i64 0)\n^l(%i: i64):\n%o = add.over.u %i, %b\n%j = add.wrap %i, i64 3\nbr.if %o, ^e, ^l(%j)\n^e:\n%v = add.wrap %i, %b\nret %v\n")
+
+    assert(got.contains("^e:; %v = add.wrap %b, %i; ret %v"), got)
 
 // A type the target does not hold is never made a constant of, and the answer, which it holds, is.
 @test

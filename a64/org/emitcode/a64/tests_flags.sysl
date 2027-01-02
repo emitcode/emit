@@ -53,9 +53,16 @@ flags_each_reader_reads_the_condition()
             val branch = code_at(TWO, "i64", line + BRANCH, l)
             val turned = code_at(TWO, "i64", s"${line}%n = not %o\nbr.if %n, ^t, ^f\n^t:\nret i64 1\n^f:\nret %v", l)
 
-            assert(branch.starts_with(s"${sets}b.${c} ^") || branch.starts_with(s"${sets}b.${opposite(c)} ^"), branch)
-            assert(turned.starts_with(s"${sets}b.${c} ^") || turned.starts_with(s"${sets}b.${opposite(c)} ^"), turned)
-            assert_eq(count(branch + turned, "cset") + count(branch + turned, "cb"), 0)
+            // Whether `-a` overflows unsigned is a comparison of `a` with 0, and a branch on that needs no flags.
+            if op == "neg.over.u %a"
+                assert(branch.starts_with("%v = neg.x %a; cbnz.x %a, ^t, ^f; "), branch)
+                assert(turned.starts_with("%v = neg.x %a; cbz.x %a, ^t, ^f; "), turned)
+            else
+                assert(branch.starts_with(s"${sets}b.${c} ^") || branch.starts_with(s"${sets}b.${opposite(c)} ^"), branch)
+                assert(turned.starts_with(s"${sets}b.${c} ^") || turned.starts_with(s"${sets}b.${opposite(c)} ^"), turned)
+                assert_eq(count(branch + turned, "cb"), 0)
+
+            assert_eq(count(branch + turned, "cset"), 0)
 
             val chosen = code_at(TWO, "i64", s"${line}%r = select %o, %b, %v\nret %r", l)
 
@@ -154,14 +161,26 @@ flags_products_of_32_bits_and_of_both_signs()
     assert_eq(count(at("64", "su"), "cset") + count(at("32", "su"), "cset"), 0)
     assert(at("64", "su").contains("cmp.x %0, %v, asr 63; ccmp.x %1, 0, 0, eq; %r = csel.x %a, %v, ne"), at("64", "su"))
 
-// Of an add or a subtraction read both ways, each condition is put in a register and they are joined.
+// Two questions of a product joined, one of them read again: each has its own check.
+@test
+flags_a_product_s_two_questions_apart()
+    val text = "%v, %s = mul.over.s %a, %b\n%u = mul.over.u %a, %b\n%o = or %u, %s\n%r = select %o, %a, %v\n%e = ext.u i64, %u\n%q = xor %r, %e\nret %q"
+
+    runs(func_text(TWO, "i64", text), pairs(64))
+    assert(!code(TWO, "i64", text).contains("ccmp.x %1, 0, 0, eq; %r"), code(TWO, "i64", text))
+
+    // In either order, and in another block, they are one.
+    for o in ["%s, %u", "%u, %s"]
+        val one = s"%v, %s = mul.over.s %a, %b\n%u = mul.over.u %a, %b\nbr ^n\n^n:\n%o = or ${o}\n%r = select %o, %a, %v\nret %r"
+
+        assert(code(TWO, "i64", one).contains("cmp.x %0, %v, asr 63; ccmp.x %1, 0, 0, eq; "), code(TWO, "i64", one))
+        runs(func_text(TWO, "i64", one), pairs(64))
+
+// Of an add or a subtraction read both ways, one condition is put in a register and the other read where it stands.
 @test
 flags_a_sum_of_both_signs_joins_two()
-    for op in ["add", "sub"]
-        val got = code(TWO, "i64", s"%v, %o = ${op}.over.su %a, %b\n${BRANCH}")
-
-        assert_eq(count(got, "cset"), 2)
-        assert(got.contains("cbnz.w"), got)
+    assert_eq(code(TWO, "i64", s"%v, %o = add.over.su %a, %b\n${BRANCH}"), "")
+    assert_eq(code(TWO, "i64", s"%v, %o = sub.over.su %a, %b\n${BRANCH}"), "")
 
 // An overflow among conditions joined comes first, where the flags still hold it, and the others are `ccmp`s.
 @test
