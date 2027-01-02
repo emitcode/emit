@@ -67,6 +67,17 @@ ppc_run_shifts()
 
     all_right(texts)
 
+// A shift that trusts its amount reads one bit more than the width takes, so a mask that makes the promise true stays.
+@test
+ppc_run_trusted_amounts()
+    var texts: Buf[string] = buf()
+
+    for (w, top) in [("i32", 31), ("i64", 63)]
+        for op in ["shl.poison", "shr.u.poison", "shr.s.poison"]
+            texts.push(ppc_func(s"%a: ${w}, %b: ${w}", w, s"%n = and %b, ${w} ${top}\n%r = ${op} %a, %n\nret %r"))
+
+    all_right(texts)
+
 // The two parameters of a function of words arrive in doublewords, each read through its low half.
 @test
 ppc_run_comparisons_as_branches()

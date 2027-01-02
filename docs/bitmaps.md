@@ -94,7 +94,8 @@ than the readers that gain.
 ## What a reader demands (D3033)
 
 One pass backwards over the function gives each value the bits its readers read: a store its width, a truncation what is demanded of it, `and` with a constant the bits it keeps, an addition everything below the
-highest demanded bit, a shift by a register the low bits of the amount. A block parameter met on a back edge before its readers demands everything.
+highest demanded bit, a shift by a register the low bits of the amount, or all of it where the amount is promised to be under the
+width and one of the target's rules trusts that (D3050). A block parameter met on a back edge before its readers demands everything.
 
 It is used three ways:
 

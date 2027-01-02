@@ -62,6 +62,7 @@ private struct Asker
     m: &Module
     f: &Function
     known: Buf[Option[u64]]
+    trusts: &Fn(ShiftKind, u32) -> bool
     bits: Buf[u64]
     wish: Buf[u32]
     changed: bool
@@ -159,7 +160,7 @@ impl Asker
             OpSelect ->
                 self.ask(xs[0], 1)
                 same(1, d)
-            OpShift(k, _) -> self.shift(k, xs, d, w)
+            OpShift(k, mode) -> self.shift(k, xs, d, w, mode == AmPoison && self.trusts(k, w))
             OpCount(CtBswap) -> self.ask(xs[0], map_value(map_bswap(map_source(0, w)), single(d)))
             OpCount(k) ->
                 if (k is CtRotl || k is CtRotr) && w.count_ones() == 1
@@ -187,9 +188,10 @@ impl Asker
             _ -> every()
     end operation
 
-    // `xs[0]` shifted by `xs[1]`, bits `d` of the `w` of the result read. An amount that is `w` or more is poison or
-    // is taken modulo `w`, so its low bits are all that is read.
-    private shift(*self, k: ShiftKind, xs: []const ValueId, d: u64, w: u32)
+    // `xs[0]` shifted by `xs[1]`, bits `d` of the `w` of the result read. An amount that is `w` or more is taken
+    // modulo `w`, so its low bits are all that is read; but where the amount is promised to be less and that is `trusted`,
+    // the machine reads bits above them, which must be the zeros they were (D3050).
+    private shift(*self, k: ShiftKind, xs: []const ValueId, d: u64, w: u32, trusted: bool)
         val x = self.number(xs[1]).map(c -> c % u64(w))
         val top = u64(1) << u64(w - 1)
 
@@ -201,7 +203,7 @@ impl Asker
             None -> k match
                 ShShl -> bits_below(d)
                 _ -> bits_above(d, w))
-        self.ask(xs[1], if w.count_ones() == 1 then u64(w - 1) else ~u64(0))
+        self.ask(xs[1], if w.count_ones() == 1 && !trusted then u64(w - 1) else ~u64(0))
 
     // Every operation but those of `dead`, the last first.
     round(*self, order: Buf[BlockId], dead: Buf[bool])
@@ -223,9 +225,11 @@ private single(x: u64) -> Buf[u64]
     out
 
 // What the operations of `f` ask of its values, those of `dead` asking nothing, its blocks in the order `order`, the
-// values of `known` numbers. `cheap` says of a value whether giving it extended as a code says costs nothing.
-demands_of(m: &Module, f: &Function, order: Buf[BlockId], dead: Buf[bool], known: Buf[Option[u64]], cheap: &Fn(ValueId, u32) -> bool) -> Demands
-    var a = Asker(m, f, known, buf_filled(f.values.len(), u64(0)), buf_filled(f.values.len(), u32(0)), true)
+// values of `known` numbers. `cheap` says of a value whether giving it extended as a code says costs nothing, and `trusts`
+// of a shift of a width whether it may be had by a rule that trusts its amount to be under the width.
+demands_of(m: &Module, f: &Function, order: Buf[BlockId], dead: Buf[bool], known: Buf[Option[u64]], cheap: &Fn(ValueId, u32) -> bool,
+        trusts: &Fn(ShiftKind, u32) -> bool) -> Demands
+    var a = Asker(m, f, known, trusts, buf_filled(f.values.len(), u64(0)), buf_filled(f.values.len(), u32(0)), true)
     var rounds: u32 = 0
 
     // Each round only adds, and a round that adds nothing is the answer.

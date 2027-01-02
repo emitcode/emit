@@ -56,6 +56,17 @@ hex_rung3_arithmetic()
     texts.push(hex_func("%a: i32", "i32", "%r = neg.wrap %a\nret %r"))
     all_hold(texts)
 
+// A shift that trusts its amount reads seven bits of it, so a mask that makes the promise true stays.
+@test
+hex_rung3_trusted_amounts()
+    var texts: Buf[string] = buf()
+
+    for op in ["shl.poison", "shr.u.poison", "shr.s.poison"]
+        texts.push(binary(op))
+        texts.push(hex_func("%a: i32, %b: i32", "i32", s"%n = and %b, i32 31\n%r = ${op} %a, %n\nret %r"))
+
+    all_hold(texts)
+
 @test
 hex_rung3_comparisons_as_selects()
     var texts: Buf[string] = buf()
@@ -263,7 +274,7 @@ hex_the_selector_takes_a_form_the_address_allows()
     val taken = (mem: Buf[MemForm[HxOp]], align: u32) ->
         val m = parse_module(hex_func("%p: ptr", "i32", s"%r = load i32, %p, align ${align}\nret %r"), 32).unwrap()
 
-        select_desc[HexL](hex_cached(), SelectBy(by.rules, mem, by.consts, by.table, by.movers, by.lows, by.kept), m) match
+        select_desc[HexL](hex_cached(), SelectBy(by.rules, mem, by.consts, by.table, by.movers, by.lows, by.kept, by.trusts), m) match
             Ok(s) ->
                 val text = desc_func_text(hex_cached(), m, s.funcs[0], (v: i128, f: string) -> imm_text(v, f))
 
@@ -292,7 +303,7 @@ private selected_through(text: string, of: &Fn(MemForm[HxOp]) -> MemForm[HxOp]) 
     for mf in by.mem
         mem.push(of(mf))
 
-    Ok(select_desc[HexL](hex_cached(), SelectBy(by.rules, mem, by.consts, by.table, by.movers, by.lows, by.kept), parse_module(text, 32).unwrap())?.funcs)
+    Ok(select_desc[HexL](hex_cached(), SelectBy(by.rules, mem, by.consts, by.table, by.movers, by.lows, by.kept, by.trusts), parse_module(text, 32).unwrap())?.funcs)
 
 private needing(mf: MemForm[HxOp], n: u32) -> MemForm[HxOp]
     var out = mf

@@ -38,7 +38,27 @@ private val MOST_BACK: u32 = 16
 // What the shared selector selects a function of `t` by: the rules `rules`, and from the description its memory
 // forms, its constant forms, its movers, and the rules read as the narrower operations they contain.
 select_by[F, C: Eq](t: TargetDesc[F, C], rules: Buf[Derived[F]], table: LegalTable) -> SelectBy[F] =
-    SelectBy(rules, mem_forms(t), const_forms(t), table, movers_of(t), low_rules(rules), kept_of(t))
+    SelectBy(rules, mem_forms(t), const_forms(t), table, movers_of(t), low_rules(rules), kept_of(t), trusting(rules))
+
+// The shifts, each with its width, that some rule of `rules` does trusting the amount to be under the width (D3050).
+trusting[F](rules: Buf[Derived[F]]) -> Buf[(ShiftKind, u32)]
+    var out: Buf[(ShiftKind, u32)] = buf()
+
+    for r in rules
+        trusted_in(r.pat, out)
+
+    out
+
+private trusted_in(p: MPat, out: Buf[(ShiftKind, u32)])
+    p match
+        MpOp(op, w, xs) ->
+            op match
+                OpShift(k, AmPoison) -> if !out.contains((k, w)) then out.push((k, w))
+                _ -> ()
+
+            for x in xs
+                trusted_in(x, out)
+        _ -> ()
 
 // -- rules that are right on the low bits only (D3036) -------------------------------------------------------
 

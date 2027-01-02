@@ -9,13 +9,13 @@ import org.emitcode.opt.{umax_of}
 
 // What readers demand (D3033) and what a block parameter is declared to arrive as (D3034).
 
-private asked(text: string, cheap: &Fn(ValueId, u32) -> bool = (v, code) -> false) -> (&Module, &Function, Demands)
+private asked(text: string, cheap: &Fn(ValueId, u32) -> bool = (v, code) -> false, trusts: &Fn(ShiftKind, u32) -> bool = (k, w) -> false) -> (&Module, &Function, Demands)
     val m = parse_module(text, 64) match
         Ok(m) -> m
         Err(d) -> panic(s"${d.message}\n${text}")
     val f = m.funcs[0]
 
-    (m, f, demands_of(m, f, rpo(f, f.body()), buf_filled(f.insts.len(), false), buf_filled(f.values.len(), None), cheap))
+    (m, f, demands_of(m, f, rpo(f, f.body()), buf_filled(f.insts.len(), false), buf_filled(f.values.len(), None), cheap, trusts))
 
 private main_of(params: string, result: string, lines: string) -> string
     var b = s"emit 1\nfunc @main(${params}) -> ${result} {\n"
@@ -118,6 +118,22 @@ what_each_reader_asks()
     assert_eq(of_x("ret %x"), s"${all} 0")
     // Nobody reads what is made of it.
     assert_eq(of_x("%a = and %x, i64 1\nret %y"), "0 0")
+
+// An amount promised to be under the width is read whole where a rule trusts the promise, as its upper bits are then
+// zeros the machine may look at; of the shifts and widths no rule trusts, and of one that wraps, the low bits are.
+@test
+a_trusted_amount_is_read_whole()
+    val amount = (op: string) ->
+        val (_, f, d) = asked(main_of("%x: i64, %y: i64", "i64", s"%a = ${op} %y, %x\nret %a"), trusts = (k, w) -> k is ShShl && w == 64)
+
+        d.bits[named(f, "x").ix()]
+
+    assert_eq(amount("shl.poison"), ~u64(0))
+    assert_eq((amount("shl.mod"), amount("shr.u.poison"), amount("shr.s.poison")), (63u64, 63u64, 63u64))
+
+    val (_, f, d) = asked(main_of("%x: i32, %y: i32", "i32", "%a = shl.poison %y, %x\nret %a"), trusts = (k, w) -> k is ShShl && w == 64)
+
+    assert_eq(d.bits[named(f, "x").ix()], 31)
 
 @test
 an_extension_is_wished_however_it_is_spelled()

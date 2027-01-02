@@ -372,6 +372,30 @@ plain_shift_is_not_asked_where_the_machine_wraps()
     assert_eq(plain(["shlw", "shl"]), "")
     assert_eq(search_features(toy([]), table(), buf(), toy(["shlw", "shl"])).lines.join("\n").index_of("shl."), None)
 
+// The selector is told which shifts trust their amount: those of the rules, wherever in a pattern, each once.
+@test
+plain_shifts_are_the_ones_that_trust()
+    val t = toy(["shl", "andi"])
+    val rules = level1_rules(t, table(), [SHIFT, PLAIN]).unwrap()
+    val said = (rs: Buf[Derived[IOp]]) ->
+        var out = ""
+
+        for (k, w) in trusting(rs)
+            out = out + mpat_text(two(OpShift(k, AmPoison), w)) + " "
+
+        out
+
+    assert_eq(said(rules), "shl.poison(%0:8, %1:8) ")
+    rules.push(rules[1])
+    assert_eq(said(rules), "shl.poison(%0:8, %1:8) ")
+
+    var inner = rules[1]
+
+    inner.pat = of(OpNot, 8, [two(OpShift(ShShrU, AmPoison), 8)])
+    rules.push(inner)
+    assert_eq(said(rules), "shl.poison(%0:8, %1:8) shr.u.poison(%0:8, %1:8) ")
+    assert_eq(said(level1_rules(t, table(), [SHIFT]).unwrap()), "")
+
 // It passes the check, which asks nothing of it where the count is not under the width.
 @test
 plain_shift_passes_the_check()

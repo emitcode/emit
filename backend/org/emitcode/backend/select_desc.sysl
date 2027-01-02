@@ -39,6 +39,8 @@ struct SelectBy[F]
     lows: Buf[Derived[F]]
     // Of each class, in the description's order, how many low bits the target's own moves of a value keep.
     kept: Buf[u32]
+    // The shifts some rule does trusting the amount, which then is read whole (`trusting`).
+    trusts: Buf[(ShiftKind, u32)]
 
 // What the shared selector made of a module: its functions, and how many operations each source selected
 // — a derived rule, a level-1 one, an authored one, and the selector's own code.
@@ -1711,7 +1713,8 @@ select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: 
         known, buf_filled(f.insts.len(), NO_COST), buf_filled(by.rules.len() + by.lows.len(), NO_COST), map(), Demands(buf(), buf(), buf()), map(), map(),
         buf_filled(f.insts.len(), None), map(), map(), set())
 
-    c.asked = demands_of(m, f, order, dead, known, (v: ValueId, code: u32) -> arrives_free(m, f, by.lows, known, v, code))
+    c.asked = demands_of(m, f, order, dead, known, (v: ValueId, code: u32) -> arrives_free(m, f, by.lows, known, v, code),
+        (k: ShiftKind, w: u32) -> by.trusts.contains((k, w)))
 
     for b in order
         for i in f.block_at(b).insts
