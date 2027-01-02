@@ -819,26 +819,36 @@ private val MOST_STEPS: usize = 3
 search_identities[F, C: Eq](t: TargetDesc[F, C], e: Entry, s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
     var best: Option[Derived[F]] = None
 
-    for goals in identities(e.pat)
-        by_goals(t, e, goals, s, scratch) match
+    for apart in identities(e.pat)
+        by_goals(t, e, apart, s, scratch) match
             Some(d) -> if best.is_none() || better(t, d, best.unwrap()) then best = Some(d)
             None -> ()
 
     best
 
 // The composition that answers each of `goals` by the cheapest of the fewest steps, one or two, each reading what the
-// ones before it answer, where that is no longer than a composition may be; proved as a whole against `e`.
-private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, goals: Buf[Goal], s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
+// ones before it answer, where that is no longer than a composition may be; proved as a whole against `e`. Each
+// of two halves is made in the register that is that half where one step does it.
+private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, apart: Apart, s: *Search, scratch: Buf[u128]) -> Option[Derived[F]]
     val n = entry_operands(e)
+    val half = pat_bits(e.pat) / 2
+
+    // Halves are registers of their own only where a register is described as made of two.
+    val places = if apart.joined then Some(pair_of(t, 2 * half)?) else None
+
     var steps: Buf[DStep[F]] = buf()
     var answers: Buf[(u32, u32)] = buf()
     var cost: u64 = 0
     var size: u64 = 0
 
-    for g in goals
+    for k in 0..<apart.goals.len()
+        val g = apart.goals[k]
         val want = Entry(g.pat, false)
         val us = usable_pieces(t, g.consts)
-        val one = search_entry(t, want, us, 1, s, scratch)
+        val placed = places match
+            Some((hi, lo)) -> search_entry(t, want, writing(t, us, if k == 0 then hi else lo), 1, s, scratch)
+            None -> None
+        val one = if placed.is_some() then placed else search_entry(t, want, us, 1, s, scratch)
         val d = (if one.is_some() then one else search_entry(t, want, us, 2, s, scratch))?
         val base = u32(steps.len())
 
@@ -851,6 +861,7 @@ private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, goals: Buf[Goal], s: *
                     DsRes(j, w) -> DsRes(j + base, w)
                     DsOp(k) -> g.from[usize(k)] match
                         Given(j) -> DsOp(j)
+                        Half(j, high) -> DsPart(j, if high then half else 0, half)
                         Earlier(j) ->
                             val (at, w) = answers[usize(j)]
 
@@ -859,7 +870,7 @@ private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, goals: Buf[Goal], s: *
                             DsRes(at, w)
                     DsPart(k, lo, bits) -> g.from[usize(k)] match
                         Given(j) -> DsPart(j, lo, bits)
-                        Earlier(_) -> return None
+                        Half(_, _) | Earlier(_) -> return None
 
                 reads.push(DRead(r.name, r.imm, src))
 
@@ -875,6 +886,11 @@ private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, goals: Buf[Goal], s: *
     if steps.len() > MOST_STEPS then return None
 
     val (at, w) = answers[answers.len() - 1]
+    val out = if apart.joined
+        val (hi, hw) = answers[answers.len() - 2]
+
+        DoJoin(hi, hw, at, w)
+    else DoWrite(at, w)
     var slots: Buf[string] = buf()
     var regs: Buf[u32] = buf()
 
@@ -882,10 +898,19 @@ private by_goals[F, C: Eq](t: TargetDesc[F, C], e: Entry, goals: Buf[Goal], s: *
         slots.push(s"%${k}")
         regs.push(k)
 
-    val whole = Derived(s"level1 ${entry_text(e)}", 1, e.pat, slots, buf_filled(usize(n), None), regs, steps, DoWrite(at, w), buf(), cost, NO_GROUP, false, size)
+    val whole = Derived(s"level1 ${entry_text(e)}", 1, e.pat, slots, buf_filled(usize(n), None), regs, steps, out, buf(), cost, NO_GROUP, false, size)
 
     judged(t, whole, screen_of(e, n), s, scratch)
 end by_goals
+
+// Those of `us` that write one register, of a class that holds `r`.
+private writing[F, C](t: TargetDesc[F, C], us: Buf[Usable[F]], r: PReg) -> Buf[Usable[F]]
+    var out: Buf[Usable[F]] = buf()
+
+    for u in us
+        if u.p.writes.len() == 1 && holds(t, u.p.opers[usize(u.p.writes[0])].cls, r) then out.push(u)
+
+    out
 
 // Whether operand `name` of form `to` can read what form `from` writes as its write `w` with no move.
 private reaches[F, C: Eq](t: TargetDesc[F, C], from: u32, w: u32, to: u32, name: string) -> bool
@@ -973,7 +998,8 @@ private struct Burden
     // What its steps write beside one register each, a step's states counting as one: flags may hold something for
     // another instruction.
     over: usize
-    // How many steps its results wait through before they are last read: each is a register more at that step.
+    // How many steps its operands and its results wait through before they are last read: each is a register more at
+    // that step.
     held: usize
     size: u64
     // How many operands its steps read, a part of one counting twice: `and x, x` is no better a copy than a copy.
@@ -997,6 +1023,8 @@ private burden[F, C](t: TargetDesc[F, C], d: Derived[F]) -> Burden
     var b = Burden(0, 0, d.size, 0)
     // By step, the last step that reads a result of it.
     var last: Buf[usize] = buf()
+    // By operand, or part of one, the last step that reads it.
+    var waits: Map[(u32, u32), usize] = map()
 
     for k in 0..<d.steps.len()
         val st = d.steps[k]
@@ -1012,11 +1040,17 @@ private burden[F, C](t: TargetDesc[F, C], d: Derived[F]) -> Burden
 
             r.src match
                 DsRes(j, _) -> last[usize(j)] = k
-                DsPart(_, _, _) -> b.reads += 1
+                DsOp(j) -> if !r.imm then waits.put((j, 0), k)
+                DsPart(j, lo, _) ->
+                    b.reads += 1
+                    waits.put((j, lo), k)
                 _ -> ()
 
     for k in 0..<last.len()
         b.held += last[k] - k - 1
+
+    for (_, k) in waits
+        b.held += k
 
     b
 end burden

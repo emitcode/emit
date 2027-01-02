@@ -15,7 +15,7 @@ b8_the_authored_rules_read_back()
     val rs = authored()
 
     assert_eq(rs.len(), B8_AUTHORED_RULES.len)
-    assert_eq(rs.len(), 19)
+    assert_eq(rs.len(), 14)
 
     for k in 0..<rs.len()
         assert(rs[k].authored)
@@ -41,9 +41,9 @@ b8_every_authored_rule_passes_the_check()
 
     assert_eq(rep.errors.join("\n"), "")
     assert_eq(rep.refused, 0)
-    // The four signed byte comparisons and the sign extension take bytes; the rest 16-bit operands.
-    assert_eq((cases.len(), exhaustive), (19, 5))
-    assert_eq((rep.exhaustive, rep.boundary), (5, 14))
+    // The four signed byte comparisons take bytes; the rest 16-bit operands.
+    assert_eq((cases.len(), exhaustive), (14, 4))
+    assert_eq((rep.exhaustive, rep.boundary), (4, 10))
 
 // The reader refuses an authored line as it refuses a level-1 line, by the same messages.
 @test
@@ -89,9 +89,9 @@ b8_every_key_is_covered_by_a_rule_or_the_shared_selector()
 
     assert_eq(none.join(", "), "")
     assert_eq(got.len(), 72)
-    // 15 of level 0, 32 of level 1, 19 authored, and the shared selector's two selects, two loads and two
+    // 15 of level 0, 37 of level 1, 14 authored, and the shared selector's two selects, two loads and two
     // stores.
-    assert_eq((counts[0] + counts[1], counts[1], counts[2], counts[3], counts[4]), (47, 32, 19, 6, 0))
+    assert_eq((counts[0] + counts[1], counts[1], counts[2], counts[3], counts[4]), (52, 37, 14, 6, 0))
 
 // Every authored key of D1331 is an authored rule's or the shared selector's, and no authored rule covers a
 // key a derived rule covers.
@@ -118,7 +118,7 @@ b8_a_key_nothing_covers_is_none()
     for (k, src) in got
         if src == "none" then none.push(k)
 
-    assert_eq(none.len(), 23)
+    assert_eq(none.len(), 18)
     assert(none.contains("load i8"))
     assert(none.contains("store i16"))
     assert(none.contains("cmp.slt(%0:8, %1:8)"))

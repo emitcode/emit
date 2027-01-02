@@ -9,9 +9,11 @@ import org.emitcode.opt.{MPat, MpReg, MpLit, MpOp}
 // itself, it takes the entry apart by these, finds each piece as it finds an entry, and proves the whole as it proves
 // every rule (`compose.sysl`). So a fact here can cost a target a rule it might have had, and never make one wrong.
 
-// Where a piece's operand comes from: operand `k` of the entry, or what the `k`-th piece before it answers, counted from 0.
+// Where a piece's operand comes from: operand `k` of the entry, the high or low half of it, or what the `k`-th piece
+// answers, counted from 0.
 enum GoalArg derives Eq
     Given(k: u32)
+    Half(k: u32, high: bool)
     Earlier(k: u32)
 
 // One piece: its pattern, over its own operands `%0`…, where each of those comes from, and the constants worth trying
@@ -21,6 +23,12 @@ struct Goal
     from: Buf[GoalArg]
     consts: Buf[i128]
 
+// An operation said in others: its pieces, and whether the last two are the high and the low half of the answer, or the
+// last is the whole of it.
+struct Apart
+    goals: Buf[Goal]
+    joined: bool
+
 private goal(pat: MPat, from: []const GoalArg, consts: []const i128 = []) -> Goal
     var fs: Buf[GoalArg] = buf()
     var cs: Buf[i128] = buf()
@@ -29,25 +37,58 @@ private goal(pat: MPat, from: []const GoalArg, consts: []const i128 = []) -> Goa
     cs.extend(consts)
     Goal(pat, fs, cs)
 
+private reg_of_width(p: MPat, w: u32) -> bool = p match
+    MpReg(_, b) -> b == w
+    _ -> false
+
+private literal(p: MPat) -> Option[u64] = p match
+    MpLit(v, _) -> Some(v)
+    _ -> None
+
 private node(op: Op, w: u32, args: []const MPat) -> MPat
     var xs: Buf[MPat] = buf()
 
     xs.extend(args)
     MpOp(op, w, xs)
 
-// The ways `p`, an operation on registers, is other operations: each a list of pieces, the last of which answers.
+// The ways `p`, an operation on registers, is other operations: each a list of pieces, the last of which answers,
+// or the last two a half each.
 //
 // - A count taken modulo a power of two is its low bits, and a shift by a count under the width is the shift the IR
 //   leaves undefined above it: `shl.mod x, n = shl.poison x, (n & (w - 1))`.
 // - A remainder is what a division leaves: `a - (a / b) * b`, for either sign.
 // - A choice of two is each where the condition picks it and 0 where it doesn't, and the two ored. A condition is 0 or
 //   1 in its register (D1325), so it picks by being other than 0.
-identities(p: MPat) -> Buf[Buf[Goal]]
-    var out: Buf[Buf[Goal]] = buf()
+// - `and`, `or` and `xor` are the same operation on each half.
+// - The upper half of a sign extension from half the width is the sign of the lower copied to every bit, which is a
+//   shift right by all but one; and a signed shift right by half the width is that of the upper half.
+identities(p: MPat) -> Buf[Apart]
+    var out: Buf[Apart] = buf()
 
     val (op, w, args) = p match
         MpOp(o, b, xs) -> (o, b, xs)
         _ -> return out
+
+    val h = w / 2
+
+    if w % 2 == 0
+        val part = MpReg(0, h)
+        val sign = (from: GoalArg) -> goal(node(OpShift(ShShrS, AmMod), h, [part, MpLit(u64(h - 1), h)]), [from], [i128(h - 1)])
+        var hs: Buf[Goal] = buf()
+
+        op match
+            OpBit(k) if args[0] is MpReg(_, _) && args[1] is MpReg(_, _) ->
+                for high in [true, false]
+                    hs.push(goal(node(OpBit(k), h, [part, MpReg(1, h)]), [Half(0, high), Half(1, high)]))
+            OpExt(true, _) if reg_of_width(args[0], h) ->
+                hs.push(sign(Given(0)))
+                hs.push(goal(part, [Given(0)]))
+            OpShift(ShShrS, AmMod) if args[0] is MpReg(_, _) && literal(args[1]) == Some(u64(h)) ->
+                hs.push(sign(Half(0, true)))
+                hs.push(goal(part, [Half(0, true)]))
+            _ -> ()
+
+        if !hs.is_empty() then out.push(Apart(hs, true))
 
     for a in args
         if !(a is MpReg(_, _)) then return out
@@ -71,7 +112,7 @@ identities(p: MPat) -> Buf[Buf[Goal]]
             ps.push(goal(node(OpBit(BwOr), w, [x, y]), [Earlier(0), Earlier(1)]))
         _ -> ()
 
-    if !ps.is_empty() then out.push(ps)
+    if !ps.is_empty() then out.push(Apart(ps, false))
 
     out
 end identities

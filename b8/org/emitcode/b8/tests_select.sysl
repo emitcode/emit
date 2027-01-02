@@ -116,7 +116,7 @@ b8_select_counts_each_source()
     val m = parse_module(b8_func("%a: i8, %b: i8, %c: i16", "i16", "%k = cmp.slt %a, %b\n%r = select %k, %a, %b\n%w = ext.s i16, %r\n%s = add.wrap %w, %c\nret %s"), 16).unwrap()
     val s = b8_select(m).unwrap()
 
-    assert_eq(s"${s.counts[0]} ${s.counts[1]} ${s.counts[2]} ${s.counts[3]}", "1 1 1 5")
+    assert_eq(s"${s.counts[0]} ${s.counts[1]} ${s.counts[2]} ${s.counts[3]}", "1 2 0 5")
 
 // A commutative operation whose constant comes first matches a rule with its operands swapped.
 @test

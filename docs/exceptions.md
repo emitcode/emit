@@ -40,7 +40,7 @@ Lines of code without tests.
 |---|---|---|---|---|
 | `a64` | 8369 | 3317 | 0 | 1143 |
 | `k48` | 1174 | 0 | 0 | 0 |
-| `b8` | 1402 | 0 | 21 | 60 |
+| `b8` | 1402 | 0 | 16 | 60 |
 | `ppc` | 1266 | 0 | 0 | 44 |
 | `hex` | 1281 | 0 | 0 | 24 |
 | `rv` | 1034 | 0 | 0 | 16 |
@@ -73,7 +73,7 @@ search does not find it. PowerPC, Hexagon and RISC-V had 24 lines of them, which
 
 | code | lines | what they say | why they are written |
 |---|---|---|---|
-| `b8/authored.sysl` | 21 | signed comparisons, 16-bit logic by halves, 16-bit comparisons as values | most take four steps or more, where the search stops at three; the rest it did not find |
+| `b8/authored.sysl` | 16 | signed comparisons and 16-bit comparisons, as values | most take four steps or more, where the search stops at three |
 
 ## Programs handled for another reason
 

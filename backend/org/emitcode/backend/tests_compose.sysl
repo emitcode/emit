@@ -137,7 +137,7 @@ compose_the_toy_search()
     val s = search_level1(t, c_table(), derive_rules(t))
 
     assert_eq(s.lines.join("\n"), TOY_LEVEL1.join("\n"))
-    assert_eq((s.screened, s.judged), (12418, 89))
+    assert_eq((s.screened, s.judged), (12453, 89))
 
 // A step that reads constants alone computes one, and is no step (D1329); one operand, or a part of one, makes it one.
 @test

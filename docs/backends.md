@@ -292,7 +292,7 @@ value's class is the narrowest that holds its width (D1514).
 **Authored rules** (D1511) are the keys derivation leaves open (D1331), written as level-1 lines
 (`entry := Form srcs ; … => out`) and read by `authored_rules`. Each one goes through the same rule
 check as a derived rule (exhaustive at 8 bits, at the boundaries above) and is proved by z3 (D1332).
-Bitty8's 19 are in `b8/authored.sysl`, and no other target has any (D3047). `key_sources` reports what covers each legal key: derived, level
+Bitty8's 14 are in `b8/authored.sysl`, and no other target has any (D3047). `key_sources` reports what covers each legal key: derived, level
 1, authored, shared, or none. Bitty8 has none.
 
 Rung 3 is completed by running the selected MIR (`backend/select_run.sysl`, D1518): each function becomes

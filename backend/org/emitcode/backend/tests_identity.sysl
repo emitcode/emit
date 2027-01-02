@@ -25,13 +25,14 @@ private choice(w: u32) -> MPat = of(OpSelect, w, [MpReg(0, 1), MpReg(1, w), MpRe
 private text(p: MPat) -> string
     var out = ""
 
-    for gs in identities(p)
-        for g in gs
+    for a in identities(p)
+        for g in a.goals
             out = out + mpat_text(g.pat) + " <-"
 
-            for a in g.from
-                out = out + (a match
+            for x in g.from
+                out = out + (x match
                     Given(k) -> s" %${k}"
+                    Half(k, high) -> s" %${k}.${if high then "hi" else "lo"}"
                     Earlier(k) -> s" @${k}")
 
             for c in g.consts
@@ -58,6 +59,29 @@ identity_a_choice_is_two_halves_ored()
     assert_eq(text(choice(64)), "select(cmp.ne(%0:64, 0x0:64), %1:64, 0x0:64) <- %0 %1\n" +
         "select(cmp.ne(%0:64, 0x0:64), 0x0:64, %1:64) <- %0 %2\nor(%0:64, %1:64) <- @0 @1\n")
 
+// By halves, the high one first: a bit operation is itself on each, and a sign fills the upper half of what it extends.
+@test
+identity_an_operation_on_halves()
+    for (k, n) in [(BwAnd, "and"), (BwOr, "or"), (BwXor, "xor")]
+        assert_eq(text(two(OpBit(k), 16)), s"${n}(%0:8, %1:8) <- %0.hi %1.hi\n${n}(%0:8, %1:8) <- %0.lo %1.lo\n")
+
+    assert_eq(text(of(OpExt(true, TypeId(0)), 16, [MpReg(0, 8)])), "shr.s.mod(%0:8, 0x7:8) <- %0 =7\n%0:8 <- %0\n")
+    assert_eq(text(of(OpShift(ShShrS, AmMod), 32, [MpReg(0, 32), MpLit(16, 32)])), "shr.s.mod(%0:16, 0xf:16) <- %0.hi =15\n%0:16 <- %0.hi\n")
+
+    for a in identities(two(OpBit(BwAnd), 16))
+        assert(a.joined)
+
+    for a in identities(two(OpDiv(DvRemU, DmPoison), 16))
+        assert(!a.joined)
+
+// No halves: an odd width, an extension by zeros or from less than half, a shift by another distance or the other way.
+@test
+identity_what_has_no_halves()
+    for p in [two(OpBit(BwAnd), 7), of(OpExt(false, TypeId(0)), 16, [MpReg(0, 8)]), of(OpExt(true, TypeId(0)), 32, [MpReg(0, 8)]),
+            of(OpShift(ShShrS, AmMod), 16, [MpReg(0, 16), MpLit(7, 16)]), of(OpShift(ShShrU, AmMod), 16, [MpReg(0, 16), MpLit(8, 16)]),
+            of(OpBit(BwAnd), 16, [MpReg(0, 16), MpLit(255, 16)]), of(OpBit(BwAnd), 16, [MpLit(255, 16), MpReg(0, 16)])]
+        assert_eq((mpat_text(p), identities(p).len()), (mpat_text(p), 0))
+
 // What no fact is about: a width the mask of a count is not the low bits of, a count already under the width, a division
 // that must trap, a quotient, a shift by a constant, another operation, and no operation at all.
 @test
@@ -73,15 +97,16 @@ private byte(v: u64) -> IVal = int_val(8, int_words(8, i64.wrap(v)))
 private through(p: MPat, args: Buf[u64]) -> Option[u64]
     var last: Option[u64] = None
 
-    for gs in identities(p)
+    for apart in identities(p)
         var made: Buf[u64] = buf()
 
-        for g in gs
+        for g in apart.goals
             var vals: Buf[IVal] = buf()
 
             for a in g.from
                 vals.push(byte(a match
                     Given(k) -> args[usize(k)]
+                    Half(_, _) -> panic("no halves here")
                     Earlier(k) -> made[usize(k)]))
 
             val v = mach_value(g.pat, vals)?
@@ -477,9 +502,11 @@ ties_what_holds_fewer_results_comes_next()
     val again = line("ISub [%0 %1] ; IOr [@0.0 %1] ; ISub [@1.0 @0.0] => @2.0")
 
     assert_eq(had(chain, waits), (true, false))
-    // A result read twice waits for the last.
-    assert_eq(had(chain, again), (true, false))
-    assert_eq(had(waits, again), (false, false))
+    // A result read twice waits for the last, and so does an operand: here `%1` waits as long as `@0.0` does.
+    assert_eq(had(chain, again), (false, false))
+    assert_eq(had(again, waits), (true, false))
+    // What is read again and was made later waits less than what was there from the start.
+    assert_eq(had(line("ICopy [%0] ; ISub [@0.0 @0.0] => @1.0"), line("ICopy [%0] ; ISub [%0 %0] => @1.0")), (true, false))
     assert_eq(had(sized(chain, 99), waits), (true, false))
 
 @test
