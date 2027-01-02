@@ -164,6 +164,8 @@ identity_each_fact_holds_on_every_byte()
 enum ICls derives Hash
     R8
     X8
+    // A register made of two.
+    W16
 
 enum IOp derives Eq, Hash
     ISub
@@ -244,13 +246,24 @@ private i_shape(op: IOp) -> Desc[ICls] = op match
     IMask(_) -> syntax_desc([def("d", R8), use("c", R8)], "mask").needing(["mask"])
 
 // The toy with the forms of features `asked`.
-private toy(asked: []const string) -> TargetDesc[IOp, ICls]
+private toy(asked: []const string) -> TargetDesc[IOp, ICls] = paired(asked, None)
+
+// The toy with the forms of features `asked`, and with a register of 16 bits whose high and low halves are the
+// registers `halves`, or that is made of none.
+private paired(asked: []const string, halves: Option[(PReg, PReg)], wide: bool = false) -> TargetDesc[IOp, ICls]
     var banks: Buf[BankDesc] = buf()
     var classes: Buf[ClassDesc[ICls]] = buf()
     var states: Buf[StateDesc] = buf()
     var fs: Buf[FeatureDesc] = buf()
 
-    banks.push(bank_desc("gpr", [0, 1, 2, 3, 4, 5], [], [0, 1, 2, 3, 4, 5]))
+    val gpr = bank_desc("gpr", [0, 1, 2, 3, 4, 5], [], [0, 1, 2, 3, 4, 5])
+
+    banks.push(halves match
+        Some((hi, lo)) -> gpr.with_parts(6, [sub_reg("hi", hi, 8, 8), sub_reg("lo", lo, 0, 8)])
+        None -> gpr)
+
+    if wide || halves.is_some() then classes.push(class_desc(W16, "w", 0, [6], 16))
+
     classes.push(class_desc(R8, "r", 0, [0, 1, 2, 3], 8))
     classes.push(class_desc(X8, "x", 0, [4, 5], 8))
     states.push(state_desc("f", 1, ["c"]))
@@ -331,6 +344,25 @@ identity_a_composition_costs_what_all_its_steps_do()
         costs = costs + s"${d.cost}/${d.size} "
 
     assert_eq(costs, "2/8 9/12 3/12 ")
+
+// Halves of an answer are registers where a register is made of two, whether the piece can be made in its half or is
+// moved there; where a register of the width is made of none, there are none.
+@test
+identity_halves_are_registers_of_their_own()
+    val wide = (t: TargetDesc[IOp, ICls]) ->
+        var s = Search(buf(), 0, 0)
+        val e = Entry(two(OpBit(BwOr), 16), false)
+
+        search_identities(t, e, &s, buf()) match
+            Some(d) -> comp_line(t, e, d)
+            None -> "none"
+    val line = "or(%0:16, %1:16) := IOr [%1.8:8 %0.8:8] ; IOr [%1.0:8 %0.0:8] => @0.0:@1.0"
+
+    assert_eq(wide(paired([], Some((0, 1)))), line)
+    // `or` writes none of the registers 4 and 5.
+    assert_eq(wide(paired([], Some((4, 5)))), line)
+    assert_eq(wide(paired([], None, wide = true)), "none")
+    assert_eq(wide(toy([])), "none")
 
 // A piece whose answer the next one's operand cannot hold makes no composition.
 @test
@@ -508,6 +540,26 @@ ties_what_holds_fewer_results_comes_next()
     // What is read again and was made later waits less than what was there from the start.
     assert_eq(had(line("ICopy [%0] ; ISub [@0.0 @0.0] => @1.0"), line("ICopy [%0] ; ISub [%0 %0] => @1.0")), (true, false))
     assert_eq(had(sized(chain, 99), waits), (true, false))
+
+// `d` with its steps 1 and 2 reading `xs` second.
+private reading(d: Derived[IOp], xs: []const DRead) -> Derived[IOp]
+    for k in 0..<xs.len
+        d.steps[k + 1].reads[1] = xs[k]
+
+    d
+
+// An immediate is in no register and waits for nothing; each half of an operand is in one of its own.
+@test
+ties_what_an_operand_waits_by()
+    val made = () -> line("ICopy [%0] ; IOr [@0.0 %1] ; IOr [@1.0 %1] => @2.0")
+    val of_one = (src: DSrc) -> DRead("b", false, src)
+    val fixed = DRead("b", true, DsOp(1))
+
+    assert_eq(had(reading(made(), [fixed, fixed]), made()), (true, false))
+
+    val (hi, lo) = (DsPart(1, 8, 8), DsPart(1, 0, 8))
+
+    assert_eq(had(reading(made(), [of_one(lo), of_one(lo)]), reading(made(), [of_one(lo), of_one(hi)])), (true, false))
 
 @test
 ties_the_shorter_then_the_one_that_reads_less()
