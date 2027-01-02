@@ -761,7 +761,7 @@ asked_of(want: BitMap, on: u64, w: u32, from: Buf[u32], widths: Buf[u32]) -> Ask
     Asked(w, from, whole, like)
 
 // The one of `known` for a mover of `w` bits with its sources in the order `from`, made and kept where it is not there.
-private asked_in(known: Buf[Asked], want: BitMap, on: u64, w: u32, from: Buf[u32], widths: Buf[u32]) -> Asked
+private[backend] asked_in(known: Buf[Asked], want: BitMap, on: u64, w: u32, from: Buf[u32], widths: Buf[u32]) -> Asked
     for a in known
         if a.w == w && a.from.view() == from.view() then return a
 
