@@ -1,0 +1,41 @@
+module org.emitcode.power
+@tests
+
+import org.emitcode.ir.{parse_module}
+import org.emitcode.backend.{MModule}
+
+// Which operation waits for the one that reads it (D3060), from IR the selector is given as it is.
+
+private blocks_of(params: string, result: string, lines: string) -> []string
+    val m = parse_module(power_func(params, result, lines), 64).unwrap()
+
+    power_select(m) match
+        Ok(s) -> power_written(MModule[PowerL](m, s.funcs)).split("\n^")
+        Err(e) -> panic(e)
+
+// What one operation of another block reads is made where it stands, and not where it is read: a product, and
+// an address whose every reader is a store.
+@test
+folds_nothing_into_another_block()
+    val two = blocks_of("%a: i64, %b: i64, %c: i64", "i64", "%m = mul.wrap %a, %b\n%z = cmp.eq %c, i64 0\nbr.if %z, ^one, ^two\n^one:\nret %m\n^two:\nret i64 0")
+
+    assert_eq((two.len, two[0].contains(" = mulld "), two[1].contains(" = mulld ")), (3, true, false))
+
+    val stored = blocks_of("%p: ptr, %a: i64, %c: i64", "", "%q = ptr.add %p, i64 8\n%z = cmp.eq %c, i64 0\nbr.if %z, ^one, ^two\n^one:\nstore %a, %q, align 8\nret\n^two:\nstore %a, %q, align 8\nret")
+
+    assert_eq((stored.len, stored[0].contains(" = addi "), stored[1].contains("8(%p)"), stored[2].contains("8(%p)")), (3, true, false, false))
+
+// In one block each of them waits.
+@test
+folds_into_its_own_block()
+    val stored = blocks_of("%p: ptr, %a: i64", "", "%q = ptr.add %p, i64 8\nstore %a, %q, align 8\nret")
+
+    assert_eq((stored[0].contains(" = addi "), stored[0].contains("std %a, 8(%p)")), (false, true))
+
+// What is handed to a block is made where it stands too: the sum before the product, though the product is handed on first.
+@test
+folds_nothing_handed_to_a_block()
+    val got = blocks_of("%a: i64, %b: i64", "i64", "%s = add.wrap %a, %b\n%m = mul.wrap %a, %b\nbr ^next(%m, %s)\n^next(%x: i64, %y: i64):\n%r = sub.wrap %x, %y\nret %r")
+    val halves = got[0].split(" = mulld ")
+
+    assert_eq((got.len, halves.len, halves[0].contains(" = add ")), (2, 2, true))

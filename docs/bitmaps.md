@@ -46,7 +46,7 @@ No description says which forms move bits, and none has to be changed.
 **Reading the immediates back.** The wanted map is known and the immediates are not. A map has a few **features**, each one a number: how far a piece
 moved, where its mask starts and ends, which bit it copies, where the flipped bit is, and the masks themselves. In every mover, each
 immediate shifts some feature by one step a step, or *is* a mask. Which ones is found by running the semantics at a base point and one step along each immediate, when the
-target's rules are made. That is done from several base points, since a form may be like one thing in one part of what an immediate takes and like another in the next: a mask
+target's table of movers is made. That is done from several base points, since a form may be like one thing in one part of what an immediate takes and like another in the next: a mask
 whose end is before its start is a hole. Selection then solves for the immediates, one after another, from the wanted map's features.
 
 **The solution is a guess, and is proved each time.** The form's map is computed again at the immediates read back, and compared with the wanted map on the bits that are
@@ -59,6 +59,52 @@ word, which is how a plain shift is found for a field at the top.
 **Two in a row (D3038).** A machine without a field instruction uses two shifts. The last form is chosen by the features that do not depend on the first (which bits come out 0, which are
 copies), run backwards to the partial map it needs of its operand, and the first form is matched to that. Longer chains are not tried.
 The answer is kept by map, so a program that extends a thousand bytes searches once.
+
+### The table of movers (D3061)
+
+Trying the immediates takes hundreds of maps a form, and the answer is the same every time: it hangs on the form's own description. So what is found is kept as
+a table in each target, `movers.sysl`, one line a mover, and a compiler that starts reads the lines instead of searching: for Power 2.6 million instructions in place of 53.
+
+```
+PExtsw(false) d
+HExt(false) d := w: to0 = 63 + w, gap-from0 = 0 + w; o: by0 = 0 - o, top-by0 = 0 - o
+RShI(HSrai) d := amount: by0 = 0 - amount, top-by0 = 0 - amount, to0 = 63 - amount, gap-from0 = 0 - amount, copies0 = 0 - amount
+RAluI(IAndi) d := imm: moved0 = imm << 0
+RAddiw d := imm: 0
+```
+
+A line names a form and the register it writes. After `:=` is each immediate, in the order they are read, with the ways it is read from a map. Hexagon's `extractu` takes `w` bits from
+bit `o`, so the last bit it moves comes to `w − 1`, which modulo 64 is `63 + w`. Other forms of the line:
+
+| text | meaning |
+|---|---|
+| `to0 = 31 - mb` | a feature, here where the moved bits of source 0 end, is this, modulo 64. Solved for `mb` |
+| `to0 = 63 + w + o` | the same, with `o` read before it |
+| `moved0 = imm << 16` | the immediate is these bits of the map, shifted |
+| `imm: 0` | the form moves bits at that number alone |
+| `… \| …` | the form is like one thing in one part of what its immediates take, and like another in the next |
+
+| feature | of source 0; source 1 has the same with a `1` |
+|---|---|
+| `by0`, `top-by0` | how far its lowest and its highest moved bit moved |
+| `from0`, `to0` | where its moved bits start and end |
+| `gap-from0`, `gap-to0` | where the bits it does not move start and end |
+| `bit0`, `copies0` | the bit it copies, and where the copies start |
+| `moved0`, `kept0` | the bits it moves and those it does not, as numbers |
+| `flip-from`, `flip-to`, `flip` | of the whole map, where the bits turned over start and end, and those bits as a number |
+
+**Only what the trials find is in it.** The registers, their widths, what each immediate takes and the price are in the description, and are read there. So is the map of a form with no
+immediate. A table can therefore be behind its description in one thing only. Where that makes a line say what cannot be (a form, a register or an immediate that is not there, a number the immediate does not take, a
+line out of the forms' order, which decides between two movers of one cost) it is refused by name, and the target does not start. Where it does not, a guess is wrong, and a guess is proved each time
+it is used. What a table can lose silently is a form that moves bits and has no line, so each target's `tests_movers.sysl` searches again and compares: the text, and then each field of each
+mover. `tools/derive-search -- movers <target> <file>` writes the table again.
+
+**Optional features.** A form is what it is whichever others the machine has. RISC-V has one table a width, made with every extension, and a feature set reads the lines of the forms it has. A test
+compares it with a search for all 64 sets at both widths.
+
+**It is derived data.** It says what the instructions do, in numbers read off their semantics. Nobody chose a line of it, and there is no optimisation in it.
+
+The selector of AArch64 is its own and the 48K has none yet, so neither has a table: nothing would read it.
 
 ## What is known of a register (D3032)
 
@@ -140,7 +186,7 @@ A register wider than its value (Power's words in doublewords) keeps both names:
 - A map is a small fixed-size value, and each operation on it a few word operations.
 - Facts are asked only by an extension that would otherwise cost an instruction, and kept.
 - A mover is tried only on an operation that moves bits, and solves for its immediates instead of trying them.
-- Everything that depends on the target alone is computed with its rules.
+- Everything that depends on the target alone is computed once, with its rules. How each form's immediates are read is computed before that, and kept as a table (D3061).
 
 ## What would show it to be wrong
 
@@ -152,7 +198,7 @@ A register wider than its value (Power's words in doublewords) keeps both names:
 
 ## As built
 
-`bitmap.sysl` is the map, `known.sysl` the facts, `movers.sysl` the forms, `demand.sysl` the demands and `select_bits.sysl` the selector's part of it. No form and no target is named in
+`bitmap.sysl` is the map, `known.sysl` the facts, `movers.sysl` the forms, `mover_table.sysl` their tables, `demand.sysl` the demands and `select_bits.sysl` the selector's part of it. No form and no target is named in
 them, and no description was changed for them.
 
 | target | movers found | maps checked against the semantics | maps asked back |
@@ -160,6 +206,7 @@ them, and no description was changed for them.
 | RISC-V, every extension | 22 | 728 | 726 |
 | Power | 34 | 83,030 | 81,974 |
 | Hexagon | 35 | 4,219 | 3,961 |
+| Bitty8 | 10 | 22 | 20 |
 
 Every map asked for was read back, but for three of Hexagon's, whose immediate is a number added to the sign alone, and one kind of Power's: `rlwinm` rotates a word written twice, and with a mask that wraps and has no hole both copies come out whole. Nobody asks for a
 register holding a word twice, and the low half of that map, which is a rotate of a word, is found.

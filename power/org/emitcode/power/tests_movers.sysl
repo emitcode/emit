@@ -3,7 +3,7 @@ module org.emitcode.power
 
 import sysl.buf.{Buf, buf}
 import org.emitcode.opt.{O0}
-import org.emitcode.backend.{movers_of, check_movers, unread_maps, least_cost}
+import org.emitcode.backend.{movers_of, mover_lines, table_movers, movers_clash, check_movers, unread_maps, least_cost}
 
 // The forms that only move bits (D3031), found with none named: what each moves where is what its semantics does, and
 // every map one can make is read back to immediates that make it.
@@ -25,6 +25,17 @@ every_mover_s_map_is_its_semantics()
         assert(l.starts_with("PRlwinm(false) [") && !l.contains("low half"), l)
 
     assert_eq((missed.len(), asked), (992, 81974))
+
+// The checked-in table is what the search finds now, and read back it is those movers, field for field. A form that moves
+// bits and has no line is seen here. `tools/derive-search` writes the table again.
+@test
+the_table_of_movers_is_what_the_search_finds()
+    val t = power_cached()
+
+    assert_eq(mover_lines(t).join("\n"), POWER_MOVERS.join("\n"))
+    assert_eq(movers_clash(table_movers(t, POWER_MOVERS).unwrap(), movers_of(t)), "")
+    // And it is what the selector has.
+    assert_eq(movers_clash(power_select_by().movers, movers_of(t)), "")
 
 // The selector is made once: what one module asked of the movers is there for the next (D3053).
 @test

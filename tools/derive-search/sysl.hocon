@@ -13,6 +13,15 @@
 //     sysl run tools/derive-search -- hex hex/org/emitcode/hex/level1.sysl
 //     sysl run tools/derive-search -- rv64 rv/org/emitcode/rv/level1.sysl
 //     sysl run tools/derive-search -- rv32 rv/org/emitcode/rv/level1_32.sysl
+//
+// With `movers` first it writes the table of the forms that only move bits instead (`docs/bitmaps.md § The table of
+// movers`, D3061), which `tests_movers.sysl` of each member holds to what is found:
+//
+//     sysl run tools/derive-search -- movers b8 b8/org/emitcode/b8/movers.sysl
+//     sysl run tools/derive-search -- movers power power/org/emitcode/power/movers.sysl
+//     sysl run tools/derive-search -- movers hex hex/org/emitcode/hex/movers.sysl
+//     sysl run tools/derive-search -- movers rv64 rv/org/emitcode/rv/movers.sysl
+//     sysl run tools/derive-search -- movers rv32 rv/org/emitcode/rv/movers_32.sysl
 
 package {
   name    = "derive-search"

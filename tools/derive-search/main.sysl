@@ -1,7 +1,8 @@
 // `derive-search <b8|k48|power|a64|hex|rv64|rv32> <level1.sysl>`: search the target's level-1 rules and write its table.
+// `derive-search movers <b8|power|hex|rv64|rv32> <movers.sysl>`: find the forms that only move bits and write the table of them.
 
 import sysl.fs.write_text
-import org.emitcode.backend.{level1_file}
+import org.emitcode.backend.{level1_file, movers_file}
 import org.emitcode.b8.{b8_target, bitty8_table}
 import org.emitcode.k48.{k48_target, k48_table}
 import org.emitcode.power.{power_target, power_table}
@@ -19,19 +20,37 @@ private rv_base(width: string, name: string) -> string
 
     level1_file(rv_target(fs), rv_table(fs), "org.emitcode.rv", name, "rv/tests_level1.sysl", idioms = true, full = Some(rv_full(fs)))
 
+private level1_text(target: string) -> string = target match
+    "b8" -> level1_file(b8_target(), bitty8_table(), "org.emitcode.b8", "B8_LEVEL1", "b8/tests_level1.sysl")
+    "k48" -> level1_file(k48_target(), k48_table(), "org.emitcode.k48", "K48_LEVEL1", "k48/tests_level1.sysl")
+    "power" -> level1_file(power_target(), power_table(), "org.emitcode.power", "POWER_LEVEL1", "power/tests_level1.sysl")
+    "a64" -> level1_file(a64_cached(), aarch64_table(), "org.emitcode.a64", "A64_LEVEL1", "a64/tests_level1.sysl")
+    "hex" -> level1_file(hex_cached(), hex_table(), "org.emitcode.hex", "HEX_LEVEL1", "hex/tests_level1.sysl")
+    "rv64" -> rv_base("rv64", "RV64_LEVEL1")
+    "rv32" -> rv_base("rv32", "RV32_LEVEL1")
+    _ -> fail(s"no target '${target}': the targets are b8, k48, power, a64, hex, rv64 and rv32")
+
+// RISC-V's movers on every extension, of which each feature set reads its own.
+private rv_movers_text(width: string, name: string) -> string =
+    movers_file(rv_full(rv_select([width]).unwrap()), "org.emitcode.rv", name, "rv/tests_movers.sysl")
+
+// A64 and the 48K are not selected by the shared selector, and nothing would read a table of theirs.
+private movers_text(target: string) -> string = target match
+    "b8" -> movers_file(b8_target(), "org.emitcode.b8", "B8_MOVERS", "b8/tests_movers.sysl")
+    "power" -> movers_file(power_target(), "org.emitcode.power", "POWER_MOVERS", "power/tests_movers.sysl")
+    "hex" -> movers_file(hex_cached(), "org.emitcode.hex", "HEX_MOVERS", "hex/tests_movers.sysl")
+    "rv64" -> rv_movers_text("rv64", "RV64_MOVERS")
+    "rv32" -> rv_movers_text("rv32", "RV32_MOVERS")
+    _ -> fail(s"no table of movers for '${target}': the targets with one are b8, power, hex, rv64 and rv32")
+
 main(args: []string)
-    if args.len != 3 then fail("usage: derive-search <b8|k48|power|a64|hex|rv64|rv32> <level1.sysl>")
+    val movers = args.len == 4 && args[1] == "movers"
 
-    val text = args[1] match
-        "b8" -> level1_file(b8_target(), bitty8_table(), "org.emitcode.b8", "B8_LEVEL1", "b8/tests_level1.sysl")
-        "k48" -> level1_file(k48_target(), k48_table(), "org.emitcode.k48", "K48_LEVEL1", "k48/tests_level1.sysl")
-        "power" -> level1_file(power_target(), power_table(), "org.emitcode.power", "POWER_LEVEL1", "power/tests_level1.sysl")
-        "a64" -> level1_file(a64_cached(), aarch64_table(), "org.emitcode.a64", "A64_LEVEL1", "a64/tests_level1.sysl")
-        "hex" -> level1_file(hex_cached(), hex_table(), "org.emitcode.hex", "HEX_LEVEL1", "hex/tests_level1.sysl")
-        "rv64" -> rv_base("rv64", "RV64_LEVEL1")
-        "rv32" -> rv_base("rv32", "RV32_LEVEL1")
-        _ -> fail(s"no target '${args[1]}': the targets are b8, k48, power, a64, hex, rv64 and rv32")
+    if args.len != 3 && !movers then fail("usage: derive-search <b8|k48|power|a64|hex|rv64|rv32> <level1.sysl>, or derive-search movers <b8|power|hex|rv64|rv32> <movers.sysl>")
 
-    write_text(args[2], text) match
+    val file = args[args.len - 1]
+    val text = if movers then movers_text(args[2]) else level1_text(args[1])
+
+    write_text(file, text) match
         Ok(_) -> ()
-        Err(e) -> fail(s"cannot write '${args[2]}': ${e}")
+        Err(e) -> fail(s"cannot write '${file}': ${e}")

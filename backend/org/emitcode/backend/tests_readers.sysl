@@ -1,0 +1,75 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.legal.{rpo}
+
+// Who reads each value (D3060).
+
+private read_by(text: string, dead: []const u32, names: []const string) -> (Buf[string], u64)
+    val f = (parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) -> panic(s"${d.message}\n${text}")).funcs[0]
+    val gone = buf_filled(f.insts.len(), false)
+
+    for d in dead
+        gone[usize(d)] = true
+
+    var r = readers_of(f, rpo(f, f.body()), gone)
+    val found = r.looks
+    var out: Buf[string] = buf()
+
+    for name in names
+        var line = name + ":"
+
+        for k in 0..<f.values.len()
+            if f.values[k].name == name
+                for (i, at) in r.of(ValueId(u32(k)))
+                    line = line + s" ${u32(i)}." + (if at == HANDED then "handed" else s"${at}")
+
+        out.push(line)
+
+    (out, found)
+
+private val LOOP = "emit 1\nfunc @main(%a: i32, %n: i32) -> i32 {\n    %b = add.wrap %a, %a\n    br ^loop(%b, %n)\n^loop(%x: i32, %k: i32):\n    %y = sub.wrap %x, %b\n    %c = cmp.ne %y, %k\n    br.if %c, ^loop(%y, %y), ^done\n^gone:\n    %z = add.wrap %a, %b\n    br ^done\n^done:\n    ret %b\n}\n"
+
+// Each operand by its place, one that is read twice by one operation twice, and what is handed to a block as handed; in the
+// block's order, and nothing from a block control never reaches.
+@test
+readers_are_every_operand_and_every_block_argument()
+    val (got, found) = read_by(LOOP, [], ["a", "n", "b", "x", "k", "y", "c", "z"])
+    val want = ["a: 0.0 0.1", "n: 1.handed", "b: 1.handed 2.1 7.0", "x: 2.0", "k: 3.1", "y: 3.0 4.handed 4.handed", "c: 4.0", "z:"]
+
+    assert_eq(got.len(), want.len)
+
+    for k in 0..<want.len
+        assert_eq(got[k], want[k])
+
+    assert_eq(found, 12)
+
+// An operation that is dead reads nothing and hands nothing on.
+@test
+readers_leave_out_the_dead()
+    val (got, found) = read_by(LOOP, [2, 4], ["b", "x", "y", "c"])
+
+    assert_eq((got[0], got[1], got[2], got[3]), ("b: 1.handed 7.0", "x:", "y: 3.0", "c:"))
+    assert_eq(found, 7)
+
+@test
+readers_of_a_function_that_reads_nothing()
+    val (got, found) = read_by("emit 1\nfunc @main(%a: i32) {\n    ret\n}\n", [], ["a"])
+
+    assert_eq((got[0], found), ("a:", 0))
+
+    val (none, no) = read_by("emit 1\nfunc @main() {\n    ret\n}\n", [], [])
+
+    assert_eq((none.len(), no), (0, 0))
+
+// What is given out is counted as what was found is.
+@test
+readers_count_what_is_given_out()
+    val f = parse_module(LOOP, 64).unwrap().funcs[0]
+    var r = readers_of(f, rpo(f, f.body()), buf_filled(f.insts.len(), false))
+
+    assert_eq((r.looks, r.of(f.inst_at(InstId(0)).result(0)).len, r.looks), (12, 3, 15))

@@ -35,10 +35,11 @@ private val MOST_CUTS: usize = 8
 // How many instructions back a fact is looked for.
 private val MOST_BACK: u32 = 16
 
-// What the shared selector selects a function of `t` by: the rules `rules`, and from the description its memory
-// forms, its constant forms, its movers, and the rules read as the narrower operations they contain.
-select_by[F, C: Eq](t: TargetDesc[F, C], rules: Buf[Derived[F]], table: LegalTable) -> SelectBy[F] =
-    SelectBy(rules, mem_forms(t), const_forms(t), table, movers_of(t), low_rules(rules), kept_of(t), trusting(rules))
+// What the shared selector selects a function of `t` by: the rules `rules` and the movers `movers`, each read from a
+// table of `t`'s, and from the description its memory forms, its constant forms, and the rules read as the narrower
+// operations they contain.
+select_by[F, C: Eq](t: TargetDesc[F, C], rules: Buf[Derived[F]], table: LegalTable, movers: Buf[Mover[F]]) -> SelectBy[F] =
+    SelectBy(rules, mem_forms(t), const_forms(t), table, movers, low_rules(rules), kept_of(t), trusting(rules))
 
 // The shifts, each with its width, that some rule of `rules` does trusting the amount to be under the width (D3050).
 trusting[F](rules: Buf[Derived[F]]) -> Buf[(ShiftKind, u32)]

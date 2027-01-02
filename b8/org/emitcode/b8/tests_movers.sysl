@@ -1,0 +1,32 @@
+module org.emitcode.b8
+@tests
+
+import org.emitcode.backend.{movers_of, mover_lines, table_movers, movers_clash, check_movers, unread_maps}
+
+// The forms that only move bits (D3031), found with none named: what each moves where is what its semantics does, and
+// every map one can make is read back to immediates that make it.
+
+@test
+every_mover_s_map_is_its_semantics()
+    val t = b8_cached()
+    val mvs = movers_of(t)
+    val (errors, run) = check_movers(t, mvs)
+
+    assert_eq(errors.join("\n"), "")
+    assert_eq((mvs.len(), run), (10, 22))
+
+    val (missed, asked) = unread_maps(mvs)
+
+    // All but `and` with 0 and `or` with 255, which read nothing of the register.
+    assert_eq((missed.join("\n"), asked), ("", 20))
+
+// The checked-in table is what the search finds now, and read back it is those movers, field for field. A form that moves
+// bits and has no line is seen here. `tools/derive-search` writes the table again.
+@test
+the_table_of_movers_is_what_the_search_finds()
+    val t = b8_cached()
+
+    assert_eq(mover_lines(t).join("\n"), B8_MOVERS.join("\n"))
+    assert_eq(movers_clash(table_movers(t, B8_MOVERS).unwrap(), movers_of(t)), "")
+    // And it is what the selector has.
+    assert_eq(movers_clash(b8_select_by().movers, movers_of(t)), "")

@@ -8,7 +8,9 @@ import org.emitcode.opt.{umax_of}
 // The forms that only move bits (`docs/bitmaps.md § A form's map`, D3031): each form whose semantics, at given
 // immediates, writes a register whose every bit is a bit of a register it reads or a constant. What it moves where is
 // found by running its semantics over maps, and the immediates that make a wanted map are read back from a few
-// numbers that say what the map is like. No form is named here, and no description says which its movers are.
+// numbers that say what the map is like. No form is named here, and no description says which its movers are. What the
+// search finds hangs on the forms alone, so each target keeps it as a table (`mover_table.sysl`, D3061), and searches
+// only to write that table and to hold it to what is found.
 
 // How an immediate is read from a map: `feature` of it is `base`, plus or minus (`neg`) the immediate, plus other
 // immediates of the form each with a sign, modulo 64; or, where `value`, the immediate itself shifted left by `base`.
@@ -267,7 +269,7 @@ mover_op[F](mv: Mover[F], imms: Buf[i128]) -> Option[F]
 // moved, where the moved bits start and end, where those the source does not give start and end, the bit it copies and where the copies
 // start; and where the bits turned over start and end. `ABSENT` where a map has no such thing.
 private val PER_SOURCE: usize = 8
-private val SCALARS: usize = 18
+private[backend] val SCALARS: usize = 18
 private val ABSENT: u32 = 0xffffffff
 
 private low_bit(x: u64) -> u32 = if x == 0 then ABSENT else u32(x.trailing_zeros())
@@ -317,7 +319,7 @@ end features
 
 // -- fitting -----------------------------------------------------------------------------------------------
 
-private in_check(c: ImmCheck, x: i128) -> bool = c.range match
+private[backend] in_check(c: ImmCheck, x: i128) -> bool = c.range match
     Some(r) -> x >= i128(r.lo) && x <= i128(r.hi) && x % i128(r.scale) == 0
     None -> c.pred match
         Some(p) -> p.takes(x, c.bits)
@@ -362,13 +364,18 @@ private slope(a: u32, b: u32) -> Option[i32]
         63 -> Some(-1)
         _ -> None
 
-// A mover read from piece `p`, its write `w`; `None` where no immediates tried make it move bits, or it moves none.
-private mover_of[F, C: Eq](t: TargetDesc[F, C], p: Piece[F], w: u32) -> Option[Mover[F]]
+// Whether `p` can be a mover: it goes on to the next instruction and reads no state.
+private[backend] can_move[F](p: Piece[F]) -> bool = !p.branch && p.gets.is_empty()
+
+// Piece `p`, its write `w`, as a mover whose immediates nothing is known of yet: what its description says of it. `None`
+// where it reads no register or more than two, has more than three immediates, or writes more than 64 bits.
+private[backend] mover_shape[F](p: Piece[F], w: u32) -> Option[Mover[F]]
     val target = p.opers[usize(p.writes[usize(w)])]
     var names: Buf[string] = buf()
     var regs: Buf[u32] = buf()
     var over: Buf[bool] = buf()
     var imms: Buf[MoverImm] = buf()
+    var writes: Buf[u32] = buf()
 
     for o in p.opers
         if !o.reg then imms.push(MoverImm(o.name, o.check.unwrap()))
@@ -379,8 +386,17 @@ private mover_of[F, C: Eq](t: TargetDesc[F, C], p: Piece[F], w: u32) -> Option[M
 
     if regs.is_empty() || regs.len() > 2 || imms.len() > 3 || target.bits > 64 then return None
 
-    val inames = imm_names(imms)
-    val at = (xs: Buf[i128]) -> sem_map(p.sem, target.name, names, regs, inames, xs)
+    for k in p.writes
+        writes.push(p.opers[usize(k)].bits)
+
+    Some(Mover(p.form, p.op, p.name, p.sem, p.price.cost, names, regs, writes, w, target.name, target.bits, imms, buf(), over))
+end mover_shape
+
+// The mover that piece `p`, its write `w`, is; `None` where no immediates tried make it move bits, or it moves none.
+private mover_of[F](p: Piece[F], w: u32) -> Option[Mover[F]]
+    val mv = mover_shape(p, w)?
+    val (imms, regs) = (mv.imms, mv.regs)
+    val at = (xs: Buf[i128]) -> mover_map(mv, xs)
     // Every register it reads gives some bit.
     val reads_all = (m: BitMap) ->
         var all = true
@@ -443,14 +459,15 @@ private mover_of[F, C: Eq](t: TargetDesc[F, C], p: Piece[F], w: u32) -> Option[M
     val xs = best?
 
     // A form that leaves its one source as it is moves nothing: that is a copy.
-    if fewest == imms.len() && regs.len() == 1 && regs[0] == target.bits && map_agrees(at(xs)?, map_source(0, regs[0]), umax_of(regs[0])) then return None
+    if fewest == imms.len() && regs.len() == 1 && regs[0] == mv.w && map_agrees(at(xs)?, map_source(0, regs[0]), umax_of(regs[0])) then return None
 
-    var writes: Buf[u32] = buf()
+    var made = mv
 
-    for k in p.writes
-        writes.push(p.opers[usize(k)].bits)
+    made.fits = fits
 
-    Some(Mover(p.form, p.op, p.name, p.sem, p.price.cost, names, regs, writes, w, target.name, target.bits, imms, fits, over, if imms.is_empty() then at(xs) else None))
+    if imms.is_empty() then made.still = at(xs)
+
+    Some(made)
 end mover_of
 
 // The maps a form gives with every choice of the numbers tried for its immediates, `tried[k]` for immediate `k`, the first
@@ -590,7 +607,7 @@ private fitted(imms: Buf[MoverImm], grid: Grid, p: usize, at: &Fn(Buf[i128]) -> 
     if order.len() == n then Some(Fit(out, order)) else None
 end fitted
 
-private same_reading(a: Reading, b: Reading) -> bool
+private[backend] same_reading(a: Reading, b: Reading) -> bool
     if a.feature != b.feature || a.value != b.value || a.neg != b.neg || a.base != b.base || a.others.len() != b.others.len() then return false
 
     for k in 0..<a.others.len()
@@ -614,7 +631,7 @@ private reads_more(fits: Buf[Fit], f: Fit) -> bool
 
     false
 
-// Every mover of `t`, in its forms' order.
+// Every mover of `t`, in its forms' order, by trying what each form does: what a target's table of movers is made of.
 movers_of[F, C: Eq](t: TargetDesc[F, C]) -> Buf[Mover[F]]
     var out: Buf[Mover[F]] = buf()
 
@@ -623,10 +640,10 @@ movers_of[F, C: Eq](t: TargetDesc[F, C]) -> Buf[Mover[F]]
             Ok(p) -> p
             Err(_) -> continue
 
-        if p.branch || !p.gets.is_empty() then continue
+        if !can_move(p) then continue
 
         for w in 0..<p.writes.len()
-            mover_of(t, p, u32(w)) match
+            mover_of(p, u32(w)) match
                 Some(m) -> out.push(m)
                 None -> ()
 

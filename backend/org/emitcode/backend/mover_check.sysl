@@ -298,3 +298,62 @@ moving_func(seed: u64, widths: []const u32, conds: bool) -> (string, string, str
 
     (ps.join(", "), s"i${to}${ext}", out.join("\n"))
 end moving_func
+
+// Where the movers `got` are not those of `want`, field for field: the first that differs and in what, or ""; for a table,
+// what it states against what a search finds.
+movers_clash[F: Eq](got: Buf[Mover[F]], want: Buf[Mover[F]]) -> string
+    val n = if got.len() < want.len() then got.len() else want.len()
+
+    for k in 0..<n
+        val (a, b) = (got[k], want[k])
+        val at = s"mover ${k}, '${a.name} ${a.target}'"
+
+        if a.form != b.form || a.out != b.out then return s"${at}: it is '${b.name} ${b.target}'"
+
+        if a.op != b.op || a.name != b.name || a.target != b.target then return s"${at}: another operation or name"
+
+        if a.sem.steps != b.sem.steps then return s"${at}: another semantics"
+
+        if a.cost != b.cost then return s"${at}: it costs ${a.cost}, and ${b.cost}"
+
+        if a.names != b.names || a.regs != b.regs || a.writes != b.writes || a.w != b.w || a.over != b.over then return s"${at}: other registers"
+
+        if !same_imms(a.imms, b.imms) then return s"${at}: other immediates"
+
+        if !same_still(a.still, b.still) then return s"${at}: another map"
+
+        if !same_fits(a.fits, b.fits) then return s"${at}: read back otherwise:\n${mover_line(a)}\n${mover_line(b)}"
+
+    if got.len() > n then return s"'${got[n].name} ${got[n].target}' is one more"
+
+    if want.len() > n then s"'${want[n].name} ${want[n].target}' is missing" else ""
+end movers_clash
+
+private same_imms(a: Buf[MoverImm], b: Buf[MoverImm]) -> bool
+    if a.len() != b.len() then return false
+
+    for k in 0..<a.len()
+        val (x, y) = (a[k].check, b[k].check)
+
+        if a[k].name != b[k].name || x.range != y.range || x.bits != y.bits || x.pred.map(p -> p.name) != y.pred.map(p -> p.name) then return false
+
+    true
+
+private same_still(a: Option[BitMap], b: Option[BitMap]) -> bool = a.map(m -> map_text(m)) == b.map(m -> map_text(m))
+
+private same_fits(a: Buf[Fit], b: Buf[Fit]) -> bool
+    if a.len() != b.len() then return false
+
+    for k in 0..<a.len()
+        if a[k].order != b[k].order || a[k].imms.len() != b[k].imms.len() then return false
+
+        for i in 0..<a[k].imms.len()
+            val (x, y) = (a[k].imms[i], b[k].imms[i])
+
+            if x.only != y.only || x.readings.len() != y.readings.len() then return false
+
+            for j in 0..<x.readings.len()
+                if !same_reading(x.readings[j], y.readings[j]) then return false
+
+    true
+end same_fits

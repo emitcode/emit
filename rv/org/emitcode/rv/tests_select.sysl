@@ -302,7 +302,18 @@ rv_a_mask_the_shift_makes_itself_is_dropped()
         assert_eq(rv_body([], s"emit 1\nfunc @f(%a: i64, %b: i64) -> i64 {\n    %n = and %b, i64 63\n    %r = ${op} %a, %n\n    ret %r\n}\n"),
             s"%r:x = ${word} %r, %a, %b\nret a0: %r")
 
-// No access of RISC-V swaps its bytes, so nothing is looked at for one (D3065).
+// A comparison that a branch of another block reads is made where it stands (D3060), from IR the selector is given as it is.
+@test
+rv_select_makes_a_comparison_in_its_own_block()
+    rv_use(["rv64"]).unwrap()
+
+    val m = parse_module(rv_func("%a: i64, %b: i64, %c: i64", "i64", "%q = cmp.slt %a, %b\n%z = cmp.eq %c, i64 0\nbr.if %z, ^one, ^two\n^one:\nbr.if %q, ^two, ^three\n^two:\nret i64 0\n^three:\nret i64 1"), 64).unwrap()
+    val bs = desc_func_text(rv_desc(), m, rv_selected(m).unwrap().funcs[0], (v: i128, f: string) -> rv_imm_text(i64(v), f)).split("\n^")
+
+    assert_eq((bs.len, bs[0].contains(" = slt "), bs[1].contains("slt")), (4, true, false))
+
+// No access of RISC-V swaps its bytes, so who reads a load is not asked for one (D3065): three operands are put down, and the
+// readers of the two results asked about once each, for whether they fold (D3060).
 @test
 rv_select_looks_for_no_swapped_access()
     rv_use(["rv64", "zbb"]).unwrap()
@@ -310,5 +321,5 @@ rv_select_looks_for_no_swapped_access()
     val m = parse_module(rv_func("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r"), 64).unwrap()
     val sel = rv_selected(m).unwrap()
 
-    assert_eq((sel.looks, sel.funcs.len()), (0, 1))
+    assert_eq((sel.looks, sel.funcs.len()), (5, 1))
     assert_eq(rv_body(["rv64", "zbb"], rv_func("%p: ptr", "i64", "%x = load i64, %p, align 8\n%r = bswap %x\nret %r")), "%x:x = ld %x, 0(%p)\n%r:x = rev8 %r, %x\nret a0: %r")

@@ -25,6 +25,10 @@ helpers and tables that serve it. In any other file only the definitions that ha
 **What the test does not see:** a rule of a person's put by hand into a generated level-1 table, which the test beside each table finds by searching again; a price that is not
 the machine's; and a definition that works on the pieces of one instruction's encoding.
 
+**What a tool derives is not an exception.** The level-1 tables (`level1.sysl`) and the tables of movers (`movers.sysl`, D3061) are in the targets' folders and counted under *all*. Both are
+worked out from the descriptions alone, and a test beside each works them out again. A table of movers holds no choice at all: it says how the immediates of each
+form that moves bits are read back from what the form does.
+
 ## When the test is red
 
 1. Ask first whether the thing can be a fact of the description and a general ability in shared code. That is the rule, and nearly always the answer.
@@ -40,10 +44,10 @@ Lines of code without tests.
 |---|---|---|---|---|
 | `a64` | 8497 | 3445 | 0 | 1143 |
 | `k48` | 1174 | 0 | 0 | 0 |
-| `b8` | 1397 | 0 | 0 | 53 |
-| `power` | 1270 | 0 | 0 | 44 |
-| `hex` | 1285 | 0 | 0 | 24 |
-| `rv` | 1034 | 0 | 0 | 16 |
+| `b8` | 1409 | 0 | 0 | 53 |
+| `power` | 1306 | 0 | 0 | 44 |
+| `hex` | 1322 | 0 | 0 | 24 |
+| `rv` | 1077 | 0 | 0 | 16 |
 
 ## The exceptions
 
