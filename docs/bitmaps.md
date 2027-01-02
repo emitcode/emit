@@ -63,7 +63,7 @@ The answer is kept by map, so a program that extends a thousand bytes searches o
 ### The table of movers (D3061)
 
 Trying the immediates takes hundreds of maps a form, and the answer is the same every time: it hangs on the form's own description. So what is found is kept as
-a table in each target, `movers.sysl`, one line a mover, and a compiler that starts reads the lines instead of searching.
+a table in each target, `movers.sysl`, one line a mover, and a compiler that starts reads the lines instead of searching: for Power 2.6 million instructions in place of 53.
 
 ```
 PExtsw(false) d

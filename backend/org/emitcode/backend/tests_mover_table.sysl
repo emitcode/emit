@@ -100,8 +100,9 @@ val T_MOVERS: []const string = [
     "TByte d",
     "THalf d",
     "THigh d := k: moved0 = k << 8",
-    // The low w bits, o up: w ends the run, at w + o - 1, once o is known.
-    "TPut d := o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w + o",
+    // The low w bits, o up: w ends the run, at w + o - 1, once o is known. Where o is 0, and nowhere
+    // else, the bits it does not give start at w.
+    "TPut d := o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w + o | o: by0 = 0 + o, top-by0 = 0 + o, from0 = 0 + o; w: to0 = 63 + w + o, gap-from0 = 0 + w",
     // a >> n: n down, its top bit at 31 - n.
     "TRor d := n: by0 = 0 - n, top-by0 = 0 - n, to0 = 31 - n, gap-from0 = 32 - n"
 ]
@@ -197,7 +198,7 @@ mover_table_a_line_that_does_not_fit_is_refused()
     bad("TBite d", "no form 'TBite'")
     bad("TByte x", "form 'TByte' writes no 'x'")
     bad("TByte a", "form 'TByte' writes no 'a'")
-    bad("TSlot d", "form 'TSlot' is no piece: its semantics has 'v1 = load.i32 v0'")
+    bad("TSlot d", "form 'TSlot' is no piece: its semantics has '%1:32 = load %0'")
     bad("TBr a", "form 'TBr' writes no 'a'")
     bad("TCarry d", "form 'TCarry' branches or reads a state, so it moves no bits")
     bad("TChoose d", "form 'TChoose' has not the operands of one that moves bits")
